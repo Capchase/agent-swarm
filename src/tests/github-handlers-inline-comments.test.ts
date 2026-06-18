@@ -10,9 +10,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import { closeDb, createAgent, getDb, initDb } from "../be/db";
-import { handlePullRequestReview } from "../github/handlers";
+import { handleComment, handlePullRequestReview } from "../github/handlers";
 import { GITHUB_BOT_NAME } from "../github/mentions";
-import type { PullRequestReviewEvent } from "../github/types";
+import type { CommentEvent, PullRequestReviewEvent } from "../github/types";
 
 // Mock GitHub App credentials so fetchReviewComments can obtain a token
 // without a real RSA key. Must come before the handlers import is evaluated.
@@ -205,5 +205,51 @@ describe("inline review comment surfacing", () => {
     expect(text).toContain("Needs work");
     // No inline comments section when fetch failed
     expect(text).not.toContain("Inline review comments");
+  });
+
+  test("no-double-spawn: review-attached inline comment via pull_request_review_comment event does not create a second task", async () => {
+    // Step 1: submitted review creates exactly ONE bundle task
+    const fetchSpy = mockFetchWithComments(SAMPLE_INLINE_COMMENTS);
+    const reviewEvent = makeReviewEvent({
+      state: "changes_requested",
+      body: "Please address my comments",
+      installationId: 123,
+    });
+    const reviewResult = await handlePullRequestReview(reviewEvent);
+    fetchSpy.mockRestore();
+
+    expect(reviewResult.created).toBe(true);
+    const taskCountAfterReview = getDb()
+      .prepare<{ n: number }, never>("SELECT COUNT(*) AS n FROM agent_tasks")
+      .get()!.n;
+    expect(taskCountAfterReview).toBe(1);
+
+    // Step 2: GitHub also delivers the same inline comments as individual
+    // pull_request_review_comment events (no @agent-swarm mention). These
+    // must NOT spawn additional tasks — the mention gate in handleComment blocks them.
+    const inlineCommentEvent: CommentEvent = {
+      action: "created",
+      comment: {
+        id: SAMPLE_INLINE_COMMENTS[0].id,
+        body: SAMPLE_INLINE_COMMENTS[0].body, // no @agent-swarm mention
+        html_url: SAMPLE_INLINE_COMMENTS[0].html_url,
+        user: { login: "reviewer" },
+      },
+      pull_request: {
+        number: 99,
+        title: "Bot PR",
+        html_url: "https://github.com/test/repo/pull/99",
+      },
+      repository: BASE_REPO,
+      sender: { login: "reviewer" },
+    };
+    const commentResult = await handleComment(inlineCommentEvent, "pull_request_review_comment");
+    expect(commentResult.created).toBe(false);
+
+    // Total tasks must still be exactly 1 — no double-spawn
+    const taskCountAfter = getDb()
+      .prepare<{ n: number }, never>("SELECT COUNT(*) AS n FROM agent_tasks")
+      .get()!.n;
+    expect(taskCountAfter).toBe(1);
   });
 });
