@@ -164,6 +164,8 @@ declare module "swarm-sdk" {
     workflow_listRuns(args: {
       workflowId: string;
       status?: "running" | "waiting" | "completed" | "failed" | "skipped" | "cancelled";
+      limit?: number;
+      offset?: number;
     }): Promise<unknown>;
     workflow_getRun(args: { id: string }): Promise<unknown>;
     // --- prompt templates ---
@@ -213,6 +215,12 @@ declare module "swarm-sdk" {
     // --- write: tasks ---
     task_send(args: Record<string, unknown>): Promise<unknown>;
     task_cancel(args: { taskId: string }): Promise<unknown>;
+    task_steer(args: {
+      taskId: string;
+      message: string;
+      mode?: "steer" | "queue";
+      onUnsupported?: "degrade" | "fail";
+    }): Promise<unknown>;
     task_action(args: Record<string, unknown>): Promise<unknown>;
 
     // --- write: config ---
@@ -414,6 +422,17 @@ declare module "swarm-sdk" {
     logger: ScriptLogger;
   }
 
+  /**
+   * A swarm script's default export. `args` comes FIRST, `ctx` second — never swap them.
+   *
+   * @example
+   * import type { ScriptContext } from "swarm-sdk";
+   *
+   * export default async function (args: { name: string }, ctx: ScriptContext) {
+   *   await ctx.logger.log(`hello ${args.name}`);
+   *   return { ok: true };
+   * }
+   */
   // biome-ignore lint/suspicious/noExplicitAny: scripts may narrow their args type at the entrypoint.
   export type ScriptMain = (args: any, ctx: ScriptContext) => unknown | Promise<unknown>;
 

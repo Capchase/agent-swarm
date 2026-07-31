@@ -21,7 +21,8 @@ Complete reference for all environment variables used by Agent Swarm.
 | `SWARM_URL` | `localhost` | Base domain for service discovery |
 | `APP_URL` | — | Dashboard URL for Slack message links. `DASHBOARD_URL` is a deprecated alias of `APP_URL`. |
 | `SWARM_DASHBOARD_URL` | Falls back to `APP_URL` | Optional override for the dashboard base URL used to build the "View in Agent Swarm" link posted back to a Linear `AgentSession`. |
-| `TRUST_BODY_REQUESTED_BY_USER_ID` | `false` (unset/off) | Set to `true` only in single-tenant/shared-operator-key deployments where every `POST /api/tasks` caller is already trusted. When enabled, the server may honor a body-supplied `requestedByUserId` (validated against a real user row) if no authenticated/owned-task identity is available. Leave it off in multi-tenant or upstream-safe deployments to preserve the default anti-spoofing behavior. |
+| `TRUST_BODY_REQUESTED_BY_USER_ID` | `true` (unset/on) | When on (default), the server may honor a body-supplied `requestedByUserId` on `POST /api/tasks` (validated against a real user row) if no authenticated/owned-task identity is available — this keeps UI/API task attribution working under a shared operator key. Set to `false` in multi-tenant deployments where callers of the shared key are not all equally trusted, restoring the strict anti-spoofing behavior (body field ignored for operator/global-key callers). |
+| `STEERING_ENABLED` | `false` (unset/off) | Set to `true` or `1` (API server and worker containers) to enable [task steering](/docs/guides/task-steering). Off by default: steering routes reject writes, `steer-task`/`accept-steer` are not registered, and workers skip steering delivery polls. |
 | `ENV` | — | Environment mode (`development` adds prefix to Slack agent names) |
 | `DATABASE_PATH` | `./agent-swarm-db.sqlite` | SQLite database file path |
 | `ASSET_KEY_AUDIT_DISABLE_STARTUP_HARD_FAIL` | `false` | Temporary recovery switch. When `true`, the startup asset-namespace audit logs structural key failures instead of aborting the server. Repair the data and remove the switch before normal operation; mapping-drift warnings never abort startup. See [Asset Namespaces](/docs/guides/asset-namespaces#audit-and-rollout). |
@@ -54,6 +55,7 @@ Complete reference for all environment variables used by Agent Swarm.
 | `MEMORY_CANDIDATE_MULTIPLIER` | `3` | Candidate set size relative to requested limit |
 | `MEMORY_DEMOTION_FLOOR` | `1.0` | Floor for the Beta-Binomial usefulness multiplier applied during memory reranking (paired with `MEMORY_RATERS`). Default `1.0` disables demotion entirely; lower values (e.g. `0.5`) let poorly-rated memories sink below neutral relevance. |
 | `OPENROUTER_API_KEY` | — | Required for the Stop-hook session summarizer + LLM memory rater (calls go through the Vercel AI SDK against OpenRouter). When unset, both session-summary indexing and the `llm` rater are no-ops |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Optional OpenAI-compatible gateway for every OpenRouter consumer, including harness sessions, credential checks, memory/session summarizers, and raw-LLM or validation workflow nodes. Trailing slashes are removed. Leave unset or blank for direct OpenRouter traffic. |
 | `MEMORY_RATERS` | — (unset/empty → no-op rater only) | Comma-separated list of memory raters to enable (`noop`, `implicit-citation`, `explicit-self`, `llm`). Gates the server-side rating pass fired after task completion (`implicit-citation`) and worker-side gates: the Stop-hook's LLM-rating piggyback (`llm`) and the explicit self-rating tool hint (`explicit-self`). Unknown names are logged and skipped; unset/empty is byte-identical to pre-rater behavior. |
 | `MEMORY_RATER_MODEL` | Per credential kind, e.g. `google/gemini-3-flash-preview` (OpenRouter), `anthropic/claude-haiku-4-5`, `openai/gpt-5.4-mini` | Overrides the resolved model slug for the Stop-hook session-summarizer + LLM memory rater, across whichever credential (OpenRouter/Anthropic/OpenAI/Codex OAuth/Claude CLI) the shared `internal-ai` abstraction resolves. |
 | `MEMORY_RATER_WEIGHTS` | `1.0` per rater | Optional `name:multiplier,...` overrides (e.g. `llm:0.5,implicit-citation:2`) applied to each rater's emitted rating weight before it's persisted. Unlisted raters use `1.0`; the final per-event weight is clamped to `[0, 1]`. |
@@ -118,6 +120,7 @@ Which credentials you need depends on your selected harness provider:
 |----------|----------|---------|-------------|
 | `ANTHROPIC_API_KEY` | One of* | — | Anthropic API key for Claude models via pi-mono |
 | `OPENROUTER_API_KEY` | One of* | — | OpenRouter API key for multi-provider model access |
+| `OPENROUTER_BASE_URL` | No | `https://openrouter.ai/api/v1` | OpenAI-compatible gateway used for OpenRouter model and summarizer traffic |
 | `BEDROCK_AUTH_MODE` | No | inferred from `MODEL_OVERRIDE` | Optional Bedrock mode override. Set `sdk` to force AWS SDK credential probing / live model enumeration; `bearer` is reserved for future support |
 | `AWS_REGION` | In Bedrock SDK mode | — | Required region for Bedrock credential probing and account-accurate model enumeration when `BEDROCK_AUTH_MODE=sdk` or `MODEL_OVERRIDE=amazon-bedrock/*` |
 
@@ -142,6 +145,7 @@ Codex can also authenticate through `~/.codex/auth.json`, including ChatGPT OAut
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `OPENROUTER_API_KEY` | One of* | — | OpenRouter API key (primary — unlocks 100+ models at [openrouter.ai](https://openrouter.ai)) |
+| `OPENROUTER_BASE_URL` | No | `https://openrouter.ai/api/v1` | OpenAI-compatible gateway used by the OpenRouter provider, model refreshes, and the session summarizer plugin |
 | `ANTHROPIC_API_KEY` | One of* | — | Anthropic API key for Claude models |
 | `OPENAI_API_KEY` | One of* | — | OpenAI API key for GPT models |
 | `OPENCODE_BINARY` | No | `opencode` | Path to the opencode CLI binary (if not in `$PATH`) |
@@ -407,17 +411,6 @@ Identity envs that brand the swarm and gate cloud-only UX. All are read on every
 
 The no-config default is `local-fs`; set `AGENT_FS_API_URL` globally to keep shared agent-fs behavior. The API boot seeder registers a service identity with agent-fs on first boot, stores `API_AGENT_FS_API_KEY` as an encrypted global swarm config secret, creates the shared org/drive, and persists `AGENT_FS_DEFAULT_*`. Each runner then asks the API to create its own encrypted agent-scoped `AGENT_FS_API_KEY`. The two `AGENT_FS_DEFAULT_*` keys let the server fill in attachment IDs server-side so the renderer can emit full live-host URLs — per-row IDs always win, and missing config + missing row IDs still falls back to the `agent-fs:<path>` form.
 
-## Archil Disk Mounts
-
-Environment variables for optional [Archil](https://www.archil.com/) FUSE disk mounts, giving worker containers persistent shared and per-agent personal disks. Skipped entirely when `ARCHIL_MOUNT_TOKEN` is unset (local dev / non-Archil environments).
-
-| Variable | Description |
-|----------|-------------|
-| `ARCHIL_MOUNT_TOKEN` | Auth token for the Archil CLI. Gates the entire feature — unset disables disk mounting |
-| `ARCHIL_REGION` | Archil region for the mount (e.g. `aws-eu-west-1`) |
-| `ARCHIL_SHARED_DISK_NAME` | Shared disk identifier, mounted at `/workspace/shared` |
-| `ARCHIL_PERSONAL_DISK_NAME` | Per-agent personal disk identifier, mounted at `/workspace/personal` |
-
 ## Pages
 
 Environment variables for the hosted Pages feature (DB-backed, agent-authored web pages). See [MCP Tools Reference](/docs/reference/mcp-tools#pages-tools) for the Pages tools.
@@ -473,6 +466,8 @@ When a session is spawned, the runner splits the credential value by commas and 
 |----------|---------|-------------|
 | `ANONYMIZED_TELEMETRY` | `true` (enabled) | Set to `false` to disable anonymized telemetry. See [Telemetry](/docs/reference/telemetry) for details |
 | `DESPLEGA_TELEMETRY_ENV` | `production` | Explicit telemetry environment tag. Set to `development` or `test` for intentional non-production telemetry. |
+| `INSTALL_METHOD` | unset | Written automatically by the onboard wizard (`onboard_interactive` / `onboard_noninteractive`); not meant to be hand-set. Unset installs are attributed as `manual` (or `e2b` inside an E2B sandbox). |
+| `INSTALL_PRESET` | unset | Written automatically by the onboard wizard with the chosen preset (e.g. `solo`), when applicable. |
 
 ## OpenTelemetry
 

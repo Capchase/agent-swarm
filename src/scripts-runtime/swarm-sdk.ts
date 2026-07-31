@@ -1,5 +1,6 @@
 import { scrubObject } from "../utils/secret-scrubber";
 import { Redacted } from "./redacted";
+import { readScriptSdkJsonResponse } from "./response-limit";
 import { isSdkToolAllowed, mcpToolNameForSdkMethod } from "./sdk-allowlist";
 import type { SwarmConfig } from "./swarm-config";
 
@@ -270,10 +271,20 @@ function bridgeRequestFor(name: string, args: unknown): BridgeRequest | null {
     case "workflow_listRuns": {
       const wfId = typeof body.workflowId === "string" ? body.workflowId : undefined;
       if (!wfId) throw new Error("workflow_listRuns requires string `workflowId`");
+      const limit = body.limit === undefined ? 20 : body.limit;
+      const offset = body.offset === undefined ? 0 : body.offset;
+      if (!Number.isInteger(limit) || (limit as number) < 1 || (limit as number) > 100) {
+        throw new Error("workflow_listRuns `limit` must be an integer between 1 and 100");
+      }
+      if (!Number.isInteger(offset) || (offset as number) < 0) {
+        throw new Error("workflow_listRuns `offset` must be a non-negative integer");
+      }
       return {
         method: "GET",
         path: appendQuery(`/api/workflows/${encodeURIComponent(wfId)}/runs`, {
           status: body.status,
+          limit,
+          offset,
         }),
       };
     }
@@ -433,8 +444,7 @@ async function callBridgeApi(
       headers: headers(config),
       body: JSON.stringify({ tool: mcpToolName, args: args ?? {} }),
     });
-    const text = await res.text();
-    const data = text ? JSON.parse(text) : {};
+    const data = await readScriptSdkJsonResponse(res, `ctx.swarm.${name}`);
     if (!res.ok && options.throwOnError) {
       const message =
         data && typeof data === "object" && "error" in data
@@ -450,8 +460,7 @@ async function callBridgeApi(
     headers: headers(config),
     body: request.body === undefined ? undefined : JSON.stringify(request.body),
   });
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : {};
+  const data = await readScriptSdkJsonResponse(res, `ctx.swarm.${name}`);
   if (!res.ok && options.throwOnError) {
     const message =
       data && typeof data === "object" && "error" in data

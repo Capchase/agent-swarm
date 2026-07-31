@@ -2,14 +2,14 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
-import { closeDb, initDb } from "../be/db";
+import { closeDb, createAgent, createTask, initDb } from "../be/db";
 import { handleMcpBridge } from "../http/mcp-bridge";
 import {
   isMcpToolAllowedForScripts,
   mcpToolNameForSdkMethod,
   SDK_ALLOWLIST,
 } from "../scripts-runtime/sdk-allowlist";
-import type { SwarmConfig } from "../scripts-runtime/swarm-config";
+import { SwarmConfig } from "../scripts-runtime/swarm-config";
 import { createSwarmSdk } from "../scripts-runtime/swarm-sdk";
 import { createServer } from "../server";
 
@@ -27,8 +27,13 @@ async function removeDbFiles(path: string): Promise<void> {
 
 describe("script SDK allowlist", () => {
   let registeredTools: Record<string, unknown>;
+  const originalSteeringEnabled = process.env.STEERING_ENABLED;
 
   beforeAll(async () => {
+    // The SDK covers the full tool universe regardless of the runtime
+    // steering opt-in (mirrors scripts/bundle-script-types.ts) — steer-task
+    // must register for the drift check to span every allowlisted tool.
+    process.env.STEERING_ENABLED = "true";
     await removeDbFiles(TEST_DB_PATH);
     initDb(TEST_DB_PATH);
     // The scripts SDK bridge always builds a full-surface server (capability
@@ -40,6 +45,8 @@ describe("script SDK allowlist", () => {
   });
 
   afterAll(async () => {
+    if (originalSteeringEnabled === undefined) delete process.env.STEERING_ENABLED;
+    else process.env.STEERING_ENABLED = originalSteeringEnabled;
     closeDb();
     await removeDbFiles(TEST_DB_PATH);
   });
@@ -56,6 +63,39 @@ describe("script SDK allowlist", () => {
     await expect(sdk.join_swarm({})).rejects.toThrow(
       "Tool 'join_swarm' is not exposed to scripts (lifecycle/cred tool)",
     );
+  });
+
+  test("workflow_listRuns sends bounded pagination defaults and rejects an excessive limit", async () => {
+    let requestUrl: URL | undefined;
+    const httpServer = Bun.serve({
+      port: 0,
+      fetch(req) {
+        requestUrl = new URL(req.url);
+        return Response.json({ runs: [], page: { limit: 20, offset: 0, total: 0 } });
+      },
+    });
+    const config = new SwarmConfig({
+      system: {
+        apiKey: { value: "sdk-test-key", isSecret: true },
+        agentId: { value: "sdk-test-agent", isSecret: false },
+        mcpBaseUrl: { value: `http://127.0.0.1:${httpServer.port}`, isSecret: false },
+      },
+      user: {},
+    });
+    const sdk = createSwarmSdk(config);
+
+    try {
+      await sdk.workflow_listRuns({ workflowId: "workflow-1" });
+      expect(requestUrl?.pathname).toBe("/api/workflows/workflow-1/runs");
+      expect(requestUrl?.searchParams.get("limit")).toBe("20");
+      expect(requestUrl?.searchParams.get("offset")).toBe("0");
+
+      await expect(sdk.workflow_listRuns({ workflowId: "workflow-1", limit: 101 })).rejects.toThrow(
+        "between 1 and 100",
+      );
+    } finally {
+      httpServer.stop(true);
+    }
   });
 
   test("bundled swarm-sdk.d.ts exposes only allowlisted methods", async () => {
@@ -94,6 +134,7 @@ describe("mcp-bridge allowlist gate", () => {
   const TEST_DB_PATH = "./test-sdk-allowlist-bridge.sqlite";
   const API_KEY = "test-mcp-bridge-key-1234567890";
   let prevApiKey: string | undefined;
+  let oversizedTaskId: string;
 
   async function removeDbFiles(path: string): Promise<void> {
     for (const suffix of ["", "-wal", "-shm"]) {
@@ -110,6 +151,16 @@ describe("mcp-bridge allowlist gate", () => {
     initDb(TEST_DB_PATH);
     prevApiKey = process.env.AGENT_SWARM_API_KEY;
     process.env.AGENT_SWARM_API_KEY = API_KEY;
+    createAgent({
+      id: "test-agent-bridge",
+      name: "test-agent-bridge",
+      isLead: false,
+      status: "idle",
+    });
+    oversizedTaskId = createTask(
+      "test-agent-bridge",
+      `large-script-sdk-task:${"x".repeat(20_000)}`,
+    ).id;
   });
 
   afterAll(async () => {
@@ -180,5 +231,20 @@ describe("mcp-bridge allowlist gate", () => {
     // Completely unknown tool names
     const unknownResult = await postBridge({ tool: "start-worker", args: {} });
     expect(unknownResult.status).toBe(403);
+  });
+
+  test("bridge-origin tool calls return complete oversized data to scripts", async () => {
+    const result = await postBridge({
+      tool: "get-task-details",
+      args: { taskId: oversizedTaskId },
+    });
+    const body = result.body as {
+      task?: { task?: string };
+      truncation?: unknown;
+    };
+
+    expect(result.status).toBe(200);
+    expect(body.task?.task).toBe(`large-script-sdk-task:${"x".repeat(20_000)}`);
+    expect(body).not.toHaveProperty("truncation");
   });
 });

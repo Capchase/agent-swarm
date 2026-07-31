@@ -13,12 +13,12 @@ Quick index:
 
 ## Unit tests
 
-Runner: `bun test` (workspace root).
+Runner: `bun run test:root` (workspace root).
 
 ```bash
-bun test                              # all unit tests
-bun test src/tests/<file>.test.ts     # one file
-bun test --watch src/tests/<file>.test.ts
+bun run test:root                                      # all unit tests
+bun run test:root -- src/tests/<file>.test.ts          # one file
+bun run test:root -- --watch src/tests/<file>.test.ts
 ```
 
 Conventions:
@@ -32,8 +32,8 @@ Memory-system tests have their own required suite (see `src/be/memory/` changes 
 
 Two RBAC suites spawn the **real** server as a subprocess (exception to the minimal-handler convention — the wire path IS what's under test):
 
-- `bun test src/tests/rbac-wire-e2e.test.ts` — gate matrix over a real MCP handshake + HTTP, plus audit-trail fidelity. Runs in the default `bun test` (CI).
-- `RBAC_LIFECYCLE_E2E=1 bun test src/tests/rbac-lifecycle-e2e.test.ts` — audit lifecycle (burst flush, SIGTERM drain, kill-switch, retention purge, boot-race, stdio). Env-gated, ~20s, multiple server boots; run on demand / pre-release. Skipped without the flag.
+- `bun run test:root -- src/tests/rbac-wire-e2e.test.ts` — gate matrix over a real MCP handshake + HTTP, plus audit-trail fidelity. Runs in the default root test command (CI).
+- `RBAC_LIFECYCLE_E2E=1 bun run test:root -- src/tests/rbac-lifecycle-e2e.test.ts` — audit lifecycle (burst flush, SIGTERM drain, kill-switch, retention purge, boot-race, stdio). Env-gated, ~20s, multiple server boots; run on demand / pre-release. Skipped without the flag.
 
 ## E2E with Docker
 
@@ -59,15 +59,17 @@ If you only need to verify the API boots and workers register — no tasks, no U
 rm -f agent-swarm-db.sqlite agent-swarm-db.sqlite-wal agent-swarm-db.sqlite-shm
 bun run start:http &
 
-# 2. Build worker image
-bun run docker:build:worker
+# 2. Build worker image (slim is faster and sufficient for smoke tests;
+#    use `bun run docker:build:worker` + :latest when the test needs
+#    playwright/qa-use, postgres/redis, or glab)
+bun run docker:build:worker:slim
 
 # 3. Start lead + worker (use branch-specific names to avoid worktree collisions)
 SUFFIX=$(git branch --show-current | tr '/' '-')
 docker run --rm -d --name e2e-lead-$SUFFIX --env-file .env.docker-lead \
-  -e AGENT_ROLE=lead -e MAX_CONCURRENT_TASKS=1 -p 3201:3000 agent-swarm-worker:latest
+  -e AGENT_ROLE=lead -e MAX_CONCURRENT_TASKS=1 -p 3201:3000 agent-swarm-worker:slim
 docker run --rm -d --name e2e-worker-$SUFFIX --env-file .env.docker \
-  -e MAX_CONCURRENT_TASKS=1 -p 3203:3000 agent-swarm-worker:latest
+  -e MAX_CONCURRENT_TASKS=1 -p 3203:3000 agent-swarm-worker:slim
 
 # 4. Verify registration (wait ~15s first)
 curl -s -H "Authorization: Bearer 123123" http://localhost:3013/api/agents \

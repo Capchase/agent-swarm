@@ -1,3 +1,4 @@
+import type { LiveModelsCatalog } from "@/lib/agent-runtime-models";
 import { getConfig } from "@/lib/config";
 import type {
   AgentAvatar,
@@ -94,6 +95,10 @@ import type {
   Skill,
   SkillsResponse,
   Stats,
+  SteeringMessage,
+  SteeringMessagesResponse,
+  SteerMode,
+  SteerResult,
   SwarmConfig,
   SwarmConfigsResponse,
   SwarmRepo,
@@ -178,6 +183,12 @@ async function throwTriggerSchemaErrorIfMatch(res: Response, genericLabel: strin
   throw new Error(`${genericLabel}: ${res.status}`);
 }
 
+export interface ModelsCatalogResponse {
+  source: "live" | "snapshot";
+  updatedAt: number | null;
+  providers: LiveModelsCatalog;
+}
+
 class ApiClient {
   private getHeaders(): HeadersInit {
     const config = getConfig();
@@ -196,6 +207,13 @@ class ApiClient {
       return "";
     }
     return config.apiUrl;
+  }
+
+  async fetchModelsCatalog(): Promise<ModelsCatalogResponse> {
+    const url = `${this.getBaseUrl()}/api/models-catalog`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch models catalog: ${res.status}`);
+    return res.json();
   }
 
   async fetchAgents(includeTasks = true): Promise<AgentsResponse> {
@@ -400,6 +418,40 @@ class ApiClient {
       throw new Error(error.error || `Failed to resume task: ${res.status}`);
     }
     return res.json();
+  }
+
+  /**
+   * Steering (≥1.122.1). `mode` defaults to `"queue"` server-side; the UI always
+   * sends it explicitly (decision 14). We deliberately do NOT send
+   * `onUnsupported: "fail"` — the UI already refuses to offer a mode the target
+   * harness can't honor (decision 16), so a degrade here would be a server-side
+   * surprise rather than a user-visible one.
+   */
+  async steerTask(
+    id: string,
+    input: { message: string; mode: SteerMode; requestedByUserId?: string },
+  ): Promise<SteerResult> {
+    const url = `${this.getBaseUrl()}/api/tasks/${id}/steer`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      // Identify the surface so the steering row is attributed to the dashboard
+      // rather than defaulting to a generic "api" caller.
+      body: JSON.stringify({ ...input, source: "ui" }),
+    });
+    if (!res.ok) {
+      const error = await res.json().catch(() => ({ error: "Failed to steer task" }));
+      throw new Error(error.error || `Failed to steer task: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  async fetchTaskSteeringMessages(taskId: string): Promise<SteeringMessage[]> {
+    const url = `${this.getBaseUrl()}/api/tasks/${taskId}/steering-messages`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch steering messages: ${res.status}`);
+    const data = (await res.json()) as SteeringMessagesResponse;
+    return data.messages;
   }
 
   async fetchTaskSessionLogs(taskId: string): Promise<SessionLog[]> {

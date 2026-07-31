@@ -37,6 +37,7 @@ import { startSlackApp, stopSlackApp } from "../slack";
 import { initTelemetry, telemetry } from "../telemetry";
 import { getApiKey } from "../utils/api-key";
 import { getMcpBaseUrl } from "../utils/constants";
+import { isEnvFlagEnabled } from "../utils/env-flag";
 import { scrubSecrets } from "../utils/secret-scrubber";
 import { initWorkflows } from "../workflows";
 import { handleActiveSessions } from "./active-sessions";
@@ -71,6 +72,7 @@ import { handleMcpServers } from "./mcp-servers";
 import { closeIdleMcpUserTransports, handleMcpUser } from "./mcp-user";
 import { handleMemory, startMemoryGc, stopMemoryGc } from "./memory";
 import { handleMetrics } from "./metrics";
+import { handleModelsCatalog } from "./models-catalog";
 import { handleOAuthCallback, startOAuthPendingGc, stopOAuthPendingGc } from "./oauth-callback";
 import { handleGenericOAuth } from "./oauth-generic";
 import { handleOAuthLocks } from "./oauth-locks";
@@ -328,6 +330,7 @@ const httpServer = createHttpServer(async (req, res) => {
         () => handlePromptTemplates(req, res, pathSegments, queryParams),
         () => handleDbQuery(req, res, pathSegments, queryParams),
         () => handleMetrics(req, res, pathSegments, queryParams, myAgentId),
+        () => handleModelsCatalog(req, res, pathSegments, queryParams),
         () => handleRepos(req, res, pathSegments, queryParams),
         () => handleSkills(req, res, pathSegments, queryParams, myAgentId),
         () => handleScriptConnections(req, res, pathSegments, queryParams, myAgentId),
@@ -629,8 +632,11 @@ httpServer
       });
     }
 
-    // Start heartbeat triage (unless disabled)
-    if (process.env.HEARTBEAT_DISABLE !== "true") {
+    // Start heartbeat triage (unless disabled). Read post-hydration (this block
+    // runs after `loadGlobalConfigsIntoEnv`), so a DB-saved value applies on
+    // restart — which is what the Configuration page's "Restart required"
+    // badge promises for HEARTBEAT_DISABLE / HEARTBEAT_INTERVAL_MS.
+    if (!isEnvFlagEnabled("HEARTBEAT_DISABLE", false)) {
       const { startHeartbeat } = await import("../heartbeat");
       const heartbeatMs = Number(process.env.HEARTBEAT_INTERVAL_MS) || 90000;
       startHeartbeat(heartbeatMs);

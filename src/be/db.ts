@@ -86,6 +86,10 @@ import type {
   SkillScope,
   SkillType,
   SkillWithInstallInfo,
+  SteeringMessage,
+  SteeringSource,
+  SteeringStatus,
+  SteerMode,
   SwarmConfig,
   SwarmRepo,
   TaskAttachment,
@@ -119,6 +123,7 @@ import {
   RoutingAffinitySchema,
 } from "../types";
 import { deriveProviderFromKeyType } from "../utils/credentials";
+import { isEnvFlagEnabled } from "../utils/env-flag";
 import type { RateLimitWindowTelemetry } from "../utils/error-tracker";
 import { getCurrentRequestUserId } from "../utils/request-auth-context";
 import { scrubSecrets } from "../utils/secret-scrubber";
@@ -129,6 +134,7 @@ import { normalizeDate, normalizeDateRequired } from "./date-utils";
 import { runMigrations } from "./migrations/runner";
 import { autoEncryptLegacyOAuthSecrets } from "./oauth-encryption-backfill";
 import { seedDefaultTemplates } from "./seed-prompt-templates";
+import { promotePendingSteeringForTask } from "./steering";
 import { isReservedConfigKey, reservedKeyError } from "./swarm-config-guard";
 import { emitTaskStarted } from "./task-lifecycle-events";
 
@@ -1070,7 +1076,7 @@ export function updateAgentStatusFromCapacity(agentId: string): void {
  * src/tasks/worker-follow-up.ts for the same pattern).
  */
 export function isPoolAffinityEnforcementEnabled(): boolean {
-  return process.env.POOL_AFFINITY_ENFORCEMENT !== "0";
+  return isEnvFlagEnabled("POOL_AFFINITY_ENFORCEMENT", true);
 }
 
 /**
@@ -2350,6 +2356,29 @@ export function getLatestActiveTaskInThread(channelId: string, threadTs: string)
 }
 
 /**
+ * Find the latest task assigned to a lead agent in a specific Slack thread.
+ * Source is deliberately restricted to Slack ingress so inherited worker-task
+ * metadata cannot become the thread's steering target.
+ */
+export function getLatestLeadTaskInThread(channelId: string, threadTs: string): AgentTask | null {
+  const row = getDb()
+    .prepare<AgentTaskRow, [string, string]>(
+      `SELECT t.*
+       FROM agent_tasks t
+       JOIN agents a ON a.id = t.agentId
+       WHERE t.source = 'slack'
+         AND t.slackChannelId = ?
+         AND t.slackThreadTs = ?
+         AND a.isLead = 1
+       ORDER BY t.createdAt DESC, t.rowid DESC
+       LIMIT 1`,
+    )
+    .get(channelId, threadTs);
+
+  return row ? rowToAgentTask(row) : null;
+}
+
+/**
  * Find the most recent task in a Slack thread, regardless of source or status.
  * Unlike getAgentWorkingOnThread (which filters source='slack'), this finds ALL tasks
  * including worker tasks that inherited Slack metadata via parentTaskId.
@@ -2483,6 +2512,14 @@ export function completeTask(id: string, output?: string): AgentTask | null {
         });
       });
     } catch {}
+    try {
+      promotePendingSteeringForTask(id, "Task completed before steering was delivered");
+    } catch (error) {
+      console.error(
+        "[completeTask] pending steering promotion error:",
+        scrubSecrets(error instanceof Error ? error.message : String(error)),
+      );
+    }
   }
 
   return row ? rowToAgentTask(row) : null;
@@ -2536,6 +2573,14 @@ export function failTask(id: string, reason: string): AgentTask | null {
         });
       });
     } catch {}
+    try {
+      promotePendingSteeringForTask(id, "Task failed before steering was delivered");
+    } catch (error) {
+      console.error(
+        "[failTask] pending steering promotion error:",
+        scrubSecrets(error instanceof Error ? error.message : String(error)),
+      );
+    }
 
     // Cascade-fail any non-terminal tasks that depend on this one.
     // The cascade is recursive (transitive closure) and cycle-safe.
@@ -2596,6 +2641,14 @@ export function cancelTask(id: string, reason?: string): AgentTask | null {
         });
       });
     } catch {}
+    try {
+      promotePendingSteeringForTask(id, "Task was cancelled before steering was delivered");
+    } catch (error) {
+      console.error(
+        "[cancelTask] pending steering promotion error:",
+        scrubSecrets(error instanceof Error ? error.message : String(error)),
+      );
+    }
 
     try {
       cascadeFailDependents(id, "cancelled");
@@ -3683,6 +3736,231 @@ export function getTaskAttachments(taskId: string): TaskAttachment[] {
 }
 
 // ============================================================================
+// Task Steering Messages
+// ============================================================================
+
+type TaskSteeringMessageRow = {
+  id: string;
+  task_id: string;
+  body: string;
+  mode: string;
+  status: string;
+  delivered_mode: string | null;
+  source: string;
+  created_by_kind: string;
+  created_by_user_id: string | null;
+  created_by_agent_id: string | null;
+  promoted_task_id: string | null;
+  created_at: string;
+  delivered_at: string | null;
+  handled_at: string | null;
+  handled_note: string | null;
+};
+
+function rowToSteeringMessage(row: TaskSteeringMessageRow): SteeringMessage {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    body: row.body,
+    mode: row.mode as SteerMode,
+    status: row.status as SteeringStatus,
+    deliveredMode: (row.delivered_mode as SteerMode | null) ?? undefined,
+    source: row.source as SteeringSource,
+    createdByKind: row.created_by_kind as SteeringMessage["createdByKind"],
+    createdByUserId: row.created_by_user_id ?? undefined,
+    createdByAgentId: row.created_by_agent_id ?? undefined,
+    promotedTaskId: row.promoted_task_id ?? undefined,
+    createdAt: row.created_at,
+    deliveredAt: row.delivered_at ?? undefined,
+    handledAt: row.handled_at ?? undefined,
+    handledNote: row.handled_note ?? undefined,
+  };
+}
+
+export interface CreateSteeringMessageArgs {
+  taskId: string;
+  body: string;
+  mode: SteerMode;
+  source: SteeringSource;
+  createdByKind: SteeringMessage["createdByKind"];
+  createdByUserId?: string;
+  createdByAgentId?: string;
+}
+
+export function createSteeringMessage(args: CreateSteeringMessageArgs): SteeringMessage {
+  const id = crypto.randomUUID();
+  const row = getDb()
+    .prepare<
+      TaskSteeringMessageRow,
+      [string, string, string, SteerMode, SteeringSource, string, string | null, string | null]
+    >(
+      `INSERT INTO task_steering_messages
+         (id, task_id, body, mode, source, created_by_kind,
+          created_by_user_id, created_by_agent_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       RETURNING *`,
+    )
+    .get(
+      id,
+      args.taskId,
+      args.body,
+      args.mode,
+      args.source,
+      args.createdByKind,
+      args.createdByUserId ?? null,
+      args.createdByAgentId ?? null,
+    );
+  if (!row) throw new Error("Failed to create steering message");
+
+  try {
+    createLogEntry({
+      eventType: "task_steering",
+      taskId: args.taskId,
+      agentId: args.createdByAgentId,
+      newValue: "pending",
+      metadata: {
+        steeringMessageId: id,
+        mode: args.mode,
+        source: args.source,
+      },
+    });
+  } catch {}
+
+  return rowToSteeringMessage(row);
+}
+
+export function getSteeringMessagesForTask(
+  taskId: string,
+  opts?: { status?: SteeringStatus },
+): SteeringMessage[] {
+  const rows = opts?.status
+    ? getDb()
+        .prepare<TaskSteeringMessageRow, [string, SteeringStatus]>(
+          `SELECT * FROM task_steering_messages
+           WHERE task_id = ? AND status = ?
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(taskId, opts.status)
+    : getDb()
+        .prepare<TaskSteeringMessageRow, [string]>(
+          `SELECT * FROM task_steering_messages
+           WHERE task_id = ?
+           ORDER BY created_at ASC, rowid ASC`,
+        )
+        .all(taskId);
+  return rows.map(rowToSteeringMessage);
+}
+
+export function getSteeringMessageById(id: string): SteeringMessage | null {
+  const row = getDb()
+    .prepare<TaskSteeringMessageRow, [string]>(
+      `SELECT * FROM task_steering_messages
+       WHERE id = ?`,
+    )
+    .get(id);
+  return row ? rowToSteeringMessage(row) : null;
+}
+
+export function getPendingSteeringForTask(taskId: string): SteeringMessage[] {
+  return getSteeringMessagesForTask(taskId, { status: "pending" });
+}
+
+export function getPendingSteeringForAgent(agentId: string): SteeringMessage[] {
+  return getDb()
+    .prepare<TaskSteeringMessageRow, [string]>(
+      `SELECT m.*
+       FROM task_steering_messages m
+       JOIN agent_tasks t ON t.id = m.task_id
+       WHERE t.agentId = ? AND m.status = 'pending'
+       ORDER BY m.created_at ASC, m.rowid ASC`,
+    )
+    .all(agentId)
+    .map(rowToSteeringMessage);
+}
+
+export function markSteeringDelivered(
+  id: string,
+  deliveredMode: SteerMode,
+): SteeringMessage | null {
+  const row = getDb()
+    .prepare<TaskSteeringMessageRow, [SteerMode, string]>(
+      `UPDATE task_steering_messages
+       SET status = 'delivered',
+           delivered_mode = ?,
+           delivered_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE id = ? AND status = 'pending'
+       RETURNING *`,
+    )
+    .get(deliveredMode, id);
+
+  if (row) {
+    try {
+      createLogEntry({
+        eventType: "task_steering",
+        taskId: row.task_id,
+        newValue: "delivered",
+        metadata: {
+          steeringMessageId: id,
+          requestedMode: row.mode,
+          deliveredMode,
+        },
+      });
+    } catch {}
+  }
+
+  return row ? rowToSteeringMessage(row) : null;
+}
+
+export function markSteeringHandled(id: string, note?: string): SteeringMessage | null {
+  const row = getDb()
+    .prepare<TaskSteeringMessageRow, [string | null, string]>(
+      `UPDATE task_steering_messages
+       SET status = 'handled',
+           handled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+           handled_note = ?
+       WHERE id = ? AND status = 'delivered'
+       RETURNING *`,
+    )
+    .get(note ?? null, id);
+  return row ? rowToSteeringMessage(row) : null;
+}
+
+export function markSteeringPromoted(id: string, promotedTaskId: string): SteeringMessage | null {
+  const row = getDb()
+    .prepare<TaskSteeringMessageRow, [string, string]>(
+      `UPDATE task_steering_messages
+       SET status = 'promoted',
+           promoted_task_id = ?
+       WHERE id = ? AND status = 'pending'
+       RETURNING *`,
+    )
+    .get(promotedTaskId, id);
+  return row ? rowToSteeringMessage(row) : null;
+}
+
+export function cancelPendingSteeringForTask(taskId: string): number {
+  return getDb().run(
+    `UPDATE task_steering_messages
+       SET status = 'cancelled'
+       WHERE task_id = ? AND status = 'pending'`,
+    [taskId],
+  ).changes;
+}
+
+export function hasPendingSteering(taskId: string): boolean {
+  return (
+    getDb()
+      .prepare<{ present: number }, [string]>(
+        `SELECT 1 AS present
+         FROM task_steering_messages
+         WHERE task_id = ? AND status = 'pending'
+         LIMIT 1`,
+      )
+      .get(taskId) !== null
+  );
+}
+
+// ============================================================================
 // Combined Queries (Agent with Tasks)
 // ============================================================================
 
@@ -3906,6 +4184,12 @@ export interface CreateTaskOptions {
   requestedByUserId?: string;
   contextKey?: string;
   /**
+   * Internal control-plane escape hatch for continuations that MUST coexist
+   * with their active Linear parent (for example promoted steering). General
+   * task creation keeps tracker-context dedup enabled.
+   */
+  bypassTrackerContextDedup?: boolean;
+  /**
    * Routing-affinity snapshot gating pool eligibility (see
    * `isAgentEligibleForTask`). Inherited from the parent (via `parentTaskId`)
    * when not explicitly set — same treatment as `vcsRepo`/`contextKey`.
@@ -4101,7 +4385,9 @@ export function createTaskExtended(task: string, options?: CreateTaskOptions): A
     }
   }
 
-  const existingTrackerWork = findExistingLinearTrackerContextWork(options?.contextKey);
+  const existingTrackerWork = options?.bypassTrackerContextDedup
+    ? null
+    : findExistingLinearTrackerContextWork(options?.contextKey);
   if (existingTrackerWork) {
     console.log(
       `[task-dedup] Skipping Linear tracker task creation for ${options?.contextKey}: ${existingTrackerWork.reason} ${existingTrackerWork.task.id.slice(0, 8)} already exists`,
@@ -8393,13 +8679,90 @@ export function updateWorkflowRun(
   return run;
 }
 
-export function listWorkflowRuns(workflowId: string): WorkflowRun[] {
+export type WorkflowRunListOptions = {
+  status?: WorkflowRunStatus;
+  limit?: number;
+  offset?: number;
+};
+
+export type WorkflowRunPage = {
+  runs: WorkflowRun[];
+  page: {
+    limit: number;
+    offset: number;
+    total: number;
+    hasMore: boolean;
+    nextOffset?: number;
+  };
+};
+
+export function listWorkflowRuns(
+  workflowId: string,
+  options: WorkflowRunListOptions = {},
+): WorkflowRun[] {
+  const conditions = ["workflowId = ?"];
+  const params: Array<string | number> = [workflowId];
+  if (options.status) {
+    conditions.push("status = ?");
+    params.push(options.status);
+  }
+
+  let pagination = "";
+  if (options.limit !== undefined) {
+    pagination = " LIMIT ? OFFSET ?";
+    params.push(options.limit, options.offset ?? 0);
+  } else if (options.offset !== undefined) {
+    pagination = " LIMIT -1 OFFSET ?";
+    params.push(options.offset);
+  }
+
   return getDb()
-    .prepare<WorkflowRunRow, [string]>(
-      "SELECT * FROM workflow_runs WHERE workflowId = ? ORDER BY startedAt DESC",
+    .prepare<WorkflowRunRow, Array<string | number>>(
+      `SELECT * FROM workflow_runs
+       WHERE ${conditions.join(" AND ")}
+       ORDER BY startedAt DESC, id DESC${pagination}`,
     )
-    .all(workflowId)
+    .all(...params)
     .map(rowToWorkflowRun);
+}
+
+export function countWorkflowRuns(
+  workflowId: string,
+  options: Pick<WorkflowRunListOptions, "status"> = {},
+): number {
+  const conditions = ["workflowId = ?"];
+  const params: string[] = [workflowId];
+  if (options.status) {
+    conditions.push("status = ?");
+    params.push(options.status);
+  }
+  const row = getDb()
+    .prepare<{ count: number }, string[]>(
+      `SELECT COUNT(*) AS count FROM workflow_runs WHERE ${conditions.join(" AND ")}`,
+    )
+    .get(...params);
+  return row?.count ?? 0;
+}
+
+export function listWorkflowRunsPage(
+  workflowId: string,
+  options: Required<Pick<WorkflowRunListOptions, "limit" | "offset">> &
+    Pick<WorkflowRunListOptions, "status">,
+): WorkflowRunPage {
+  const runs = listWorkflowRuns(workflowId, options);
+  const total = countWorkflowRuns(workflowId, { status: options.status });
+  const nextOffset = options.offset + runs.length;
+  const hasMore = nextOffset < total;
+  return {
+    runs,
+    page: {
+      limit: options.limit,
+      offset: options.offset,
+      total,
+      hasMore,
+      ...(hasMore ? { nextOffset } : {}),
+    },
+  };
 }
 
 // ============================================================================
@@ -13292,6 +13655,36 @@ export function getKv(namespace: string, key: string): KvEntry | null {
     return null;
   }
   return decodeKvRow(row);
+}
+
+/** Delete expired entries in one namespace. Used by internal TTL-backed stores
+ * that need proactive cleanup rather than waiting for a point read. */
+export function sweepExpiredKv(namespace: string, now = Date.now()): number {
+  const result = getDb()
+    .prepare<unknown, [string, number]>(
+      `DELETE FROM kv_entries
+        WHERE namespace = ?
+          AND expires_at IS NOT NULL
+          AND expires_at <= ?`,
+    )
+    .run(namespace, now);
+  return result.changes;
+}
+
+/** Delete expired entries across a namespace family (`prefix` and
+ * `prefix:*`). Used by per-agent internal stores whose inactive owners may
+ * never return to trigger a namespace-local sweep. */
+export function sweepExpiredKvPrefix(prefix: string, now = Date.now()): number {
+  const escaped = prefix.replace(/[\\%_]/g, "\\$&");
+  const result = getDb()
+    .prepare<unknown, [string, string, number]>(
+      `DELETE FROM kv_entries
+        WHERE (namespace = ? OR namespace LIKE ? ESCAPE '\\')
+          AND expires_at IS NOT NULL
+          AND expires_at <= ?`,
+    )
+    .run(prefix, `${escaped}:%`, now);
+  return result.changes;
 }
 
 /**

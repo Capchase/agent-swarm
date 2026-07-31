@@ -81,6 +81,96 @@ describe("PiMonoAdapter.createSession — reasoning_effort", () => {
   });
 });
 
+// ─── OPENROUTER_BASE_URL gateway routing (session model composition) ─────────
+
+describe("PiMonoAdapter.createSession — OPENROUTER_BASE_URL gateway", () => {
+  const GATEWAY = "https://control-plane.example/proxy/v1";
+  const agentDir = `/tmp/pi-or-gateway-test-${Date.now()}`;
+  const origAgentDirEnv = process.env.PI_CODING_AGENT_DIR;
+
+  let createAgentSessionSpy: ReturnType<typeof spyOn>;
+  let capturedOptions: Record<string, unknown> | undefined;
+
+  beforeAll(() => {
+    mkdirSync(agentDir, { recursive: true });
+    // getAgentDir() reads process.env directly (config.env doesn't reach it).
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+  });
+
+  afterAll(() => {
+    if (origAgentDirEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = origAgentDirEnv;
+    rmSync(agentDir, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    createAgentSessionSpy?.mockRestore();
+    capturedOptions = undefined;
+  });
+
+  function makeConfig(env: Record<string, string>): ProviderSessionConfig {
+    return {
+      prompt: "hello",
+      systemPrompt: "",
+      model: "openrouter/google/gemini-3-flash-preview",
+      role: "worker",
+      agentId: "test-agent",
+      taskId: "test-task",
+      apiUrl: "",
+      apiKey: "",
+      cwd: "/tmp",
+      logFile: `/tmp/pi-or-gateway-test-${Date.now()}-${Math.random().toString(36).slice(2)}.log`,
+      env: { OPENROUTER_API_KEY: "sk-or-test", ...env },
+    };
+  }
+
+  function spyOnCreateAgentSession() {
+    createAgentSessionSpy = spyOn(piCodingAgent, "createAgentSession").mockImplementation((async (
+      opts: Record<string, unknown>,
+    ) => {
+      capturedOptions = opts;
+      return {
+        session: {
+          sessionId: "fake-session",
+          isStreaming: false,
+          model: undefined,
+          subscribe: () => () => {},
+          dispose: () => {},
+        },
+      };
+    }) as typeof piCodingAgent.createAgentSession);
+  }
+
+  test("session model carries the gateway baseUrl when OPENROUTER_BASE_URL is set", async () => {
+    spyOnCreateAgentSession();
+    const adapter = new PiMonoAdapter();
+    await adapter.createSession(makeConfig({ OPENROUTER_BASE_URL: GATEWAY }));
+    const model = capturedOptions?.model as { baseUrl?: string; id?: string } | undefined;
+    expect(model?.id).toBe("google/gemini-3-flash-preview");
+    expect(model?.baseUrl).toBe(GATEWAY);
+    // The override was materialized for the runtime to load.
+    expect(existsSync(join(agentDir, "models.json"))).toBe(true);
+  });
+
+  test("session model keeps the default openrouter.ai baseUrl when env is unset", async () => {
+    // Fresh agent dir so the previous test's models.json doesn't leak in.
+    const cleanDir = `${agentDir}-clean`;
+    mkdirSync(cleanDir, { recursive: true });
+    process.env.PI_CODING_AGENT_DIR = cleanDir;
+    try {
+      spyOnCreateAgentSession();
+      const adapter = new PiMonoAdapter();
+      await adapter.createSession(makeConfig({}));
+      const model = capturedOptions?.model as { baseUrl?: string } | undefined;
+      expect(model?.baseUrl).toBe("https://openrouter.ai/api/v1");
+      expect(existsSync(join(cleanDir, "models.json"))).toBe(false);
+    } finally {
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      rmSync(cleanDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("AGENTS.md symlink management", () => {
   const tmpDir = `/tmp/pi-mono-test-${Date.now()}`;
 
@@ -506,6 +596,9 @@ function autoRetryEnd(success: boolean, finalError?: string): AgentSessionEvent 
 function makeMockAgentSession(opts: {
   events?: AgentSessionEvent[];
   throwError?: string;
+  steerCalls?: string[];
+  followUpCalls?: string[];
+  steeringError?: string;
 }): AgentSession {
   const listeners: Array<(event: AgentSessionEvent) => void> = [];
   return {
@@ -533,6 +626,14 @@ function makeMockAgentSession(opts: {
       assistantMessages: 0,
     }),
     abort: async () => {},
+    async steer(text: string) {
+      opts.steerCalls?.push(text);
+      if (opts.steeringError) throw new Error(opts.steeringError);
+    },
+    async followUp(text: string) {
+      opts.followUpCalls?.push(text);
+      if (opts.steeringError) throw new Error(opts.steeringError);
+    },
     dispose: () => {},
   } as unknown as AgentSession;
 }
@@ -562,6 +663,75 @@ async function runWithEvents(events: AgentSessionEvent[]): Promise<{
   const result = await session.waitForCompletion();
   return { events: emitted, result };
 }
+
+describe("PiMonoSession.deliverSteering", () => {
+  test("steer mode calls the native steer API", async () => {
+    const steerCalls: string[] = [];
+    const session = new PiMonoSession(
+      makeMockAgentSession({ steerCalls }),
+      makeSessionConfig(join(tmpLogDir, "steering-steer.log")),
+      false,
+    );
+
+    await expect(
+      session.deliverSteering({ mode: "steer", text: "Change the implementation approach." }),
+    ).resolves.toEqual({ delivered: true, mode: "steer" });
+    expect(steerCalls).toEqual(["Change the implementation approach."]);
+    await session.waitForCompletion();
+  });
+
+  test("queue mode calls the native followUp API", async () => {
+    const followUpCalls: string[] = [];
+    const session = new PiMonoSession(
+      makeMockAgentSession({ followUpCalls }),
+      makeSessionConfig(join(tmpLogDir, "steering-queue.log")),
+      false,
+    );
+
+    await expect(
+      session.deliverSteering({ mode: "queue", text: "Continue with this additional context." }),
+    ).resolves.toEqual({ delivered: true, mode: "queue" });
+    expect(followUpCalls).toEqual(["Continue with this additional context."]);
+    await session.waitForCompletion();
+  });
+
+  test("returns an undeliverable result when the pi SDK rejects steering", async () => {
+    const session = new PiMonoSession(
+      makeMockAgentSession({ steeringError: "pi steering rejected" }),
+      makeSessionConfig(join(tmpLogDir, "steering-rejected.log")),
+      false,
+    );
+
+    await expect(
+      session.deliverSteering({ mode: "steer", text: "Try a different approach." }),
+    ).resolves.toEqual({
+      delivered: false,
+      reason: "Error: pi steering rejected",
+    });
+    await session.waitForCompletion();
+  });
+
+  test("returns an undeliverable result after the session has completed", async () => {
+    // followUp() on a finished AgentSession enqueues into a dead agent loop
+    // without throwing — the liveness gate must fail closed so the server
+    // promotes the message to a follow-up task instead.
+    const followUpCalls: string[] = [];
+    const session = new PiMonoSession(
+      makeMockAgentSession({ followUpCalls }),
+      makeSessionConfig(join(tmpLogDir, "steering-dead-session.log")),
+      false,
+    );
+    await session.waitForCompletion();
+
+    await expect(
+      session.deliverSteering({ mode: "queue", text: "Too late for this run." }),
+    ).resolves.toEqual({
+      delivered: false,
+      reason: "pi session already completed",
+    });
+    expect(followUpCalls).toEqual([]);
+  });
+});
 
 function findError(events: ProviderEvent[]): Extract<ProviderEvent, { type: "error" }> | undefined {
   return events.find((e) => e.type === "error") as

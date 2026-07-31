@@ -18,8 +18,8 @@ import { getRetrievalsForTask } from "@/be/memory/raters/retrieval";
 import { runServerRaters } from "@/be/memory/raters/run-server-raters";
 import { shouldPersistTaskCompletionMemory } from "@/memory/automatic-task-gate";
 import { createWorkerTaskFollowUp } from "@/tasks/worker-follow-up";
-import { createToolRegistrar } from "@/tools/utils";
-import { AgentTaskSchema, AttachmentInputSchema, isTerminalTaskStatus } from "@/types";
+import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
+import { AgentTaskStatusSchema, AttachmentInputSchema, isTerminalTaskStatus } from "@/types";
 import { validateJsonSchema } from "@/workflows/json-schema-validator";
 
 // Phase 11: the `cost` / `costData` field was removed from this tool's input
@@ -28,6 +28,29 @@ import { validateJsonSchema } from "@/workflows/json-schema-validator";
 // calling `store-progress` rarely knew the real numbers and historically
 // echoed the schema example, producing noise rows keyed `mcp-<taskId>-<ts>`
 // that double-counted alongside the harness's authoritative entry.
+
+export const storeProgressOutputSchema = swarmToolOutputSchema({
+  // Bounded confirmation only. The handler keeps the full task row internally
+  // for completion memory, raters, and follow-up creation, but never echoes it
+  // across the MCP boundary.
+  task: z
+    .looseObject({
+      id: z.string(),
+      status: AgentTaskStatusSchema,
+      finishedAt: z.string().optional(),
+    })
+    .optional(),
+  // Plain string, NOT .uuid(): agents may join with custom IDs (AGENT_ID env /
+  // join-swarm agentId), and a UUID constraint here makes the response fail MCP
+  // output validation after the handler already ran.
+  yourAgentId: z.string().optional(),
+  wasNoOp: z
+    .boolean()
+    .optional()
+    .describe(
+      "True when the call was a no-op because the task was already in a terminal state (completed/failed/cancelled). First-call-wins.",
+    ),
+});
 
 export const registerStoreProgressTool = (server: McpServer) => {
   createToolRegistrar(server)(
@@ -68,18 +91,7 @@ export const registerStoreProgressTool = (server: McpServer) => {
         // runner). If a payload still includes the field, Zod's
         // `unknownKeys` default drops it silently.
       }),
-      outputSchema: z.object({
-        success: z.boolean(),
-        message: z.string(),
-        task: AgentTaskSchema.optional(),
-        yourAgentId: z.string().optional(),
-        wasNoOp: z
-          .boolean()
-          .optional()
-          .describe(
-            "True when the call was a no-op because the task was already in a terminal state (completed/failed/cancelled). First-call-wins.",
-          ),
-      }),
+      outputSchema: storeProgressOutputSchema,
     },
     async (
       { taskId, progress, status, output, failureReason, attachments, persistMemory },
@@ -87,19 +99,7 @@ export const registerStoreProgressTool = (server: McpServer) => {
       _meta,
     ) => {
       if (!requestInfo.agentId) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: 'Agent ID not found. The MCP client should define the "X-Agent-ID" header.',
-            },
-          ],
-          structuredContent: {
-            yourAgentId: requestInfo.agentId,
-            success: false,
-            message: 'Agent ID not found. The MCP client should define the "X-Agent-ID" header.',
-          },
-        };
+        return toolErr('Agent ID not found. The MCP client should define the "X-Agent-ID" header.');
       }
 
       const txn = getDb().transaction(() => {
@@ -466,13 +466,20 @@ export const registerStoreProgressTool = (server: McpServer) => {
         }
       }
 
-      return {
-        content: [{ type: "text", text: result.message }],
-        structuredContent: {
-          yourAgentId: requestInfo.agentId,
-          ...result,
-        },
+      const { success, message } = result;
+      const task = result.task
+        ? {
+            id: result.task.id,
+            status: result.task.status,
+            ...(result.task.finishedAt ? { finishedAt: result.task.finishedAt } : {}),
+          }
+        : undefined;
+      const data = {
+        yourAgentId: requestInfo.agentId,
+        ...(task ? { task } : {}),
+        ...("wasNoOp" in result && result.wasNoOp ? { wasNoOp: true } : {}),
       };
+      return success ? toolOk(message, { data }) : toolErr(message, { data });
     },
   );
 };

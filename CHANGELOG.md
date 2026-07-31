@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.125.0] - 2026-07-31
+
+### Added
+- **Codex tasks now receive queued steering through managed lifecycle hooks** (#1036) — worker images install trusted `SessionStart`, `PostToolUse`, and `Stop` hooks that deliver pending messages at tool-call boundaries instead of immediately promoting them to follow-up tasks.
+
+### Changed
+- **The root test command now reports the file responsible for timeout failures** (#1033) — `bun run test:root` runs test files through an attributable wrapper while preserving the suite's existing timeout budget.
+
+### Fixed
+- **Oversized MCP results stay bounded for agents without starving scripts of data** (#1032, #1037) — model-facing responses spill recoverable full values to private, expiring KV pointers, while `ctx.swarm.*` receives complete scrubbed SDK responses up to a loud 64 MiB safety limit.
+
+## [1.124.0] - 2026-07-30
+
+### Added
+- **MCP tools now return one consistent, machine-checkable result contract** (#1023) — tools use `SwarmToolResult` helpers and loose output schemas so text and structured payload channels agree, while script authors get an explicit args-first entrypoint contract and promotion-safe `ScriptContext` typing.
+- **Anonymous telemetry now measures activation prerequisites without collecting identifiers** (#1024) — events record boolean embedding/notification availability plus allow-listed install method and onboard preset metadata.
+- **The dashboard model picker now follows a live models.dev catalog** (#1022) — the API refreshes a slim provider catalog at boot and every 12 hours, while the UI keeps the bundled snapshot as an in-flight and outage fallback.
+- **Releases now publish distinct full and slim worker images** (#1021) — both variants include every harness, while the slim target omits browser automation, build toolchains, local databases, and other production extras for faster CI and E2B use.
+
+### Fixed
+- **Truncated delegated-task results are delivered before Slack tree cleanup** (#1020) — full output is split into safe Block Kit chunks, marked delivered after success, and retried before the terminal tree is removed.
+- **Workflow run listings are bounded and slim by default** (#1028) — MCP pages default to 20 rows, cap at 100, replace unbounded context payloads with a 400-character trigger summary, and retain explicit full retrieval through `get-workflow-run` or `includeContext`.
+- **Existing installs no longer receive a fabricated install timestamp during telemetry upgrades** (#1026) — installs without a historical anchor omit the field so downstream analysis can use the first observed event.
+- **Post-contract MCP verification gaps are closed** (#1027) — script type diagnostics remain one-per-entry, generated SDK workflow pagination matches the HTTP bridge, and task/tool result paths satisfy the shared result gate.
+
+## [1.123.0] - 2026-07-29
+
+### Added
+- **Running tasks can now receive durable mid-run steering** (#1014) — MCP, HTTP, script, dashboard, and opt-in Slack surfaces can queue context or request an interrupt, with provider capability reporting, auditable delivery states, and a safe degradation ladder to queued input or follow-up tasks.
+- **Operators can tune non-secret swarm settings from the dashboard** (#1017) — Settings → Configuration exposes cataloged feature flags, thresholds, integration toggles, and runtime defaults with type-aware controls, value-source indicators, reset actions, and restart-required guidance.
+
+### Fixed
+- **Devin credential health checks now use the supported v3 API** (#1016) — `cog_` keys are validated against `/v3/self` instead of the deprecated v1 sessions endpoint, preventing valid Devin workers from being benched by a false 403.
+- **Steering documentation now matches opencode's verified queue-only capability** (#1014) — MCP and docs-site references no longer promise an abort-and-re-prompt interrupt that live E2E found undeliverable.
+
+## [1.122.0] - 2026-07-28
+
+### Added
+- **Memory search now enables mature hybrid and graph-linked retrieval by default** (#1002) — reciprocal-rank fusion and one-hop memory-link expansion improve recall out of the box, while `MEMORY_HYBRID_SEARCH=0` and `MEMORY_GRAPH_EXPANSION=0` retain explicit rollback paths.
+- **Agent appearance search now spans hundreds of curated Lucide icons** (#1011) — the dashboard picker supports normalized natural-word search, capped result sets, zero-result feedback, and stable deterministic fallback icons for existing agents.
+- **All OpenRouter consumers now support gateway routing** (#1010) — `OPENROUTER_BASE_URL` consistently routes pi, opencode, Codex/session summarizers, internal AI calls, credential checks, and raw-LLM or validation workflow nodes through an OpenAI-compatible endpoint without changing direct-OpenRouter defaults.
+
 ## [1.121.0] - 2026-07-27
 
 ### Added

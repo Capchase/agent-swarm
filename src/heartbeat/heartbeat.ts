@@ -13,6 +13,7 @@ import {
   getDb,
   getIdleWorkersWithCapacity,
   getLeadAgent,
+  getPendingSteeringForTask,
   getRecentCompletedCount,
   getRecentFailedCount,
   getRecentFailedTasks,
@@ -24,6 +25,7 @@ import {
   getTasksByStatus,
   getUnassignedPoolTasks,
   hasNonTerminalResumeChild,
+  hasPendingSteering,
   isAgentEligibleForTask,
   isPoolAffinityEnforcementEnabled,
   MAX_EMPTY_POLLS,
@@ -34,6 +36,7 @@ import {
   updateAgentStatus,
 } from "../be/db";
 import { repointTrackerSyncBySwarmId } from "../be/db-queries/tracker";
+import { promotePendingSteeringForTask } from "../be/steering";
 import { resolveTemplate } from "../prompts/resolver";
 import {
   createPoolStarvationDecisionTask,
@@ -45,6 +48,7 @@ import {
   REBOOT_RETRY_PIN_TAG,
 } from "../tasks/worker-follow-up";
 import type { AgentTask } from "../types";
+import { scrubSecrets } from "../utils/secret-scrubber";
 import { getExecutorRegistry } from "../workflows";
 import { recoverIncompleteRuns } from "../workflows/recovery";
 // Side-effect import: registers heartbeat event templates in the in-memory registry
@@ -72,23 +76,49 @@ const SKIP_AUTO_RESUME_TYPES = new Set([
 // Configuration (env var overrides)
 // ============================================================================
 
-/** Default heartbeat interval: 90 seconds */
-const DEFAULT_INTERVAL_MS = Number(process.env.HEARTBEAT_INTERVAL_MS) || 90_000;
+/**
+ * Default heartbeat interval: 90 seconds.
+ *
+ * Every value in this block is read DYNAMICALLY (a getter, not a module-load
+ * const). Module-level capture happened before `loadGlobalConfigsIntoEnv()`
+ * hydrated `swarm_config` into `process.env`, so DB-saved thresholds were
+ * silently ignored — even across a restart. Keep these as functions.
+ */
+function defaultIntervalMs(): number {
+  return Number(process.env.HEARTBEAT_INTERVAL_MS) || 90_000;
+}
 
 /** Stall threshold: tasks with fresh worker heartbeat but no task update for this many minutes */
-const STALL_THRESHOLD_MINUTES = Number(process.env.HEARTBEAT_STALL_THRESHOLD_MIN) || 30;
+function stallThresholdMinutes(): number {
+  return Number(process.env.HEARTBEAT_STALL_THRESHOLD_MIN) || 30;
+}
 
 /** Stall threshold: tasks with no active session (worker clearly dead) */
-const STALL_THRESHOLD_NO_SESSION_MIN = Number(process.env.HEARTBEAT_STALL_NO_SESSION_MIN) || 5;
+function stallThresholdNoSessionMin(): number {
+  return Number(process.env.HEARTBEAT_STALL_NO_SESSION_MIN) || 5;
+}
 
 /** Stall threshold: tasks with stale worker heartbeat */
-const STALL_THRESHOLD_STALE_HEARTBEAT_MIN = Number(process.env.HEARTBEAT_STALL_STALE_HB_MIN) || 15;
+function stallThresholdStaleHeartbeatMin(): number {
+  return Number(process.env.HEARTBEAT_STALL_STALE_HB_MIN) || 15;
+}
+
+/** Grace window for a fresh pending steering message before normal stall remediation resumes. */
+export const STEERING_STALL_GRACE_MIN = Number(process.env.HEARTBEAT_STEERING_GRACE_MIN) || 5;
 
 /** Stale resource cleanup threshold (minutes) */
 const STALE_CLEANUP_THRESHOLD_MINUTES = Number(process.env.HEARTBEAT_STALE_CLEANUP_MIN) || 30;
 
 /** Max pool tasks to auto-assign per sweep */
-const MAX_AUTO_ASSIGN_PER_SWEEP = Number(process.env.HEARTBEAT_MAX_AUTO_ASSIGN) || 5;
+function maxAutoAssignPerSweep(): number {
+  const raw = process.env.HEARTBEAT_MAX_AUTO_ASSIGN?.trim();
+  if (!raw) return 5;
+  const n = Number(raw);
+  // 0 is a valid operator choice ("assign nothing this sweep") and the config
+  // validator accepts it — the usual `Number(...) || 5` idiom would silently
+  // turn it back into the default.
+  return Number.isInteger(n) && n >= 0 ? n : 5;
+}
 
 /**
  * Page size for `autoAssignPoolTasks`' paginated pool scan and the hard cap on
@@ -103,7 +133,9 @@ const POOL_SCAN_BATCH_SIZE = Number(process.env.HEARTBEAT_POOL_SCAN_BATCH_SIZE) 
 const POOL_SCAN_CAP = Number(process.env.HEARTBEAT_POOL_SCAN_CAP) || 500;
 
 /** Max crash-recovery resume generations before failing for lead triage */
-export const MAX_RESUME_GENERATIONS = Number(process.env.HEARTBEAT_MAX_RESUME_GENERATIONS) || 3;
+export function maxResumeGenerations(): number {
+  return Number(process.env.HEARTBEAT_MAX_RESUME_GENERATIONS) || 3;
+}
 
 export const RESUME_BUDGET_EXHAUSTED_REASON = "resume_budget_exhausted";
 
@@ -281,17 +313,33 @@ export async function codeLevelTriage(): Promise<HeartbeatFindings> {
  */
 function detectAndRemediateStalledTasks(findings: HeartbeatFindings): void {
   // Use the shortest threshold to catch all potentially stalled tasks
-  const candidates = getStalledInProgressTasks(STALL_THRESHOLD_NO_SESSION_MIN);
+  const candidates = getStalledInProgressTasks(stallThresholdNoSessionMin());
 
   for (const task of candidates) {
     if (!task.agentId) continue; // Unassigned tasks can't be stalled
 
     const session = getActiveSessionForTask(task.id);
     const taskAgeMs = Date.now() - new Date(task.lastUpdatedAt).getTime();
+    const sessionHeartbeatAgeMs = session
+      ? Date.now() - new Date(session.lastHeartbeatAt).getTime()
+      : null;
+    const pendingSteering = hasPendingSteering(task.id) ? getPendingSteeringForTask(task.id) : [];
+    const newestPendingSteeringAt = pendingSteering.reduce<number>(
+      (latest, message) => Math.max(latest, new Date(message.createdAt).getTime()),
+      0,
+    );
+    const pendingSteeringAgeMs = Date.now() - newestPendingSteeringAt;
+
+    if (
+      newestPendingSteeringAt > 0 &&
+      pendingSteeringAgeMs < STEERING_STALL_GRACE_MIN * 60 * 1000
+    ) {
+      continue;
+    }
 
     if (!session) {
       // Case A: No active session — worker is dead
-      if (taskAgeMs >= STALL_THRESHOLD_NO_SESSION_MIN * 60 * 1000) {
+      if (taskAgeMs >= stallThresholdNoSessionMin() * 60 * 1000) {
         remediateCrashedWorkerTask(findings, task, {
           supersedeReason:
             "Auto-superseded by heartbeat: worker session not found (no active session for task)",
@@ -301,13 +349,12 @@ function detectAndRemediateStalledTasks(findings: HeartbeatFindings): void {
         });
       }
     } else {
-      const sessionHeartbeatAgeMs = Date.now() - new Date(session.lastHeartbeatAt).getTime();
       const isStaleHeartbeat =
-        sessionHeartbeatAgeMs >= STALL_THRESHOLD_STALE_HEARTBEAT_MIN * 60 * 1000;
+        sessionHeartbeatAgeMs! >= stallThresholdStaleHeartbeatMin() * 60 * 1000;
 
       if (isStaleHeartbeat) {
         // Case B: Session exists but heartbeat is stale — worker likely crashed
-        if (taskAgeMs >= STALL_THRESHOLD_STALE_HEARTBEAT_MIN * 60 * 1000) {
+        if (taskAgeMs >= stallThresholdStaleHeartbeatMin() * 60 * 1000) {
           remediateCrashedWorkerTask(findings, task, {
             supersedeReason:
               "Auto-superseded by heartbeat: worker session heartbeat is stale (likely crashed)",
@@ -319,7 +366,7 @@ function detectAndRemediateStalledTasks(findings: HeartbeatFindings): void {
         }
       } else {
         // Case C: Session exists and heartbeat is fresh — ambiguous
-        if (taskAgeMs >= STALL_THRESHOLD_MINUTES * 60 * 1000) {
+        if (taskAgeMs >= stallThresholdMinutes() * 60 * 1000) {
           findings.stalledTasks.push(task);
         }
       }
@@ -402,7 +449,7 @@ function remediateCrashedWorkerTask(
   }
 
   const nextResumeGeneration = getNextResumeGeneration(task);
-  if (nextResumeGeneration > MAX_RESUME_GENERATIONS) {
+  if (nextResumeGeneration > maxResumeGenerations()) {
     const failed = failTask(task.id, RESUME_BUDGET_EXHAUSTED_REASON);
     if (failed) {
       findings.autoFailedTasks.push({
@@ -428,6 +475,18 @@ function remediateCrashedWorkerTask(
   });
   if (!superseded) {
     return;
+  }
+
+  try {
+    promotePendingSteeringForTask(
+      task.id,
+      "Task was crash-recovered before steering was delivered",
+    );
+  } catch (error) {
+    console.error(
+      "[Heartbeat] pending steering promotion error:",
+      scrubSecrets(error instanceof Error ? error.message : String(error)),
+    );
   }
 
   const resume = createResumeFollowUp({ parentId: task.id, reason: "crash_recovery" });
@@ -723,12 +782,12 @@ function autoAssignPoolTasks(findings: HeartbeatFindings): void {
     let assignedCount = 0;
     let offset = 0;
 
-    while (assignedCount < MAX_AUTO_ASSIGN_PER_SWEEP && offset < POOL_SCAN_CAP) {
+    while (assignedCount < maxAutoAssignPerSweep() && offset < POOL_SCAN_CAP) {
       const batch = getUnassignedPoolTasks(POOL_SCAN_BATCH_SIZE, offset);
       if (batch.length === 0) break;
 
       for (const task of batch) {
-        if (assignedCount >= MAX_AUTO_ASSIGN_PER_SWEEP) break;
+        if (assignedCount >= maxAutoAssignPerSweep()) break;
 
         const worker = idleWorkers.find(
           (w) => reservedForWorker(w.id) < (w.maxTasks ?? 1) && isAgentEligibleForTask(w, task),
@@ -785,7 +844,7 @@ function escalateUnreclaimedResumes(findings: HeartbeatFindings): void {
     // Lead re-delegation (send-task does not enforce the generation tag, so a
     // flapping task could loop forever). Terminalize and stop. Atomic, so we
     // never kill a resume the agent just reclaimed in the gap.
-    if (getResumeGeneration(resume) >= MAX_RESUME_GENERATIONS) {
+    if (getResumeGeneration(resume) >= maxResumeGenerations()) {
       const failed = failPendingResumeIfUnclaimed(
         resume.id,
         "failed",
@@ -829,7 +888,7 @@ function escalateUnreclaimedResumes(findings: HeartbeatFindings): void {
           original,
           staleResume: resume,
           reason: "crash_recovery",
-          maxGenerations: MAX_RESUME_GENERATIONS,
+          maxGenerations: maxResumeGenerations(),
         });
         if (decision.kind !== "created") {
           throw new Error(`reroute-decision not created: ${decision.reason}`);
@@ -980,7 +1039,7 @@ export function isEffectivelyEmpty(content: string): boolean {
  */
 export function gatherSystemStatus(options?: { isBootTriage?: boolean }): string {
   const stats = getTaskStats();
-  const stalledTasks = getStalledInProgressTasks(STALL_THRESHOLD_MINUTES);
+  const stalledTasks = getStalledInProgressTasks(stallThresholdMinutes());
   const agents = getAllAgents();
   const idleWorkers = getIdleWorkersWithCapacity();
   const poolTasks = getUnassignedPoolTasks(10);
@@ -1278,7 +1337,7 @@ function logFindings(findings: HeartbeatFindings): void {
  * Start the heartbeat polling loop.
  * @param intervalMs Polling interval in milliseconds (default: 90000)
  */
-export function startHeartbeat(intervalMs = DEFAULT_INTERVAL_MS): void {
+export function startHeartbeat(intervalMs = defaultIntervalMs()): void {
   if (heartbeatInterval) {
     console.log("[Heartbeat] Already running");
     return;

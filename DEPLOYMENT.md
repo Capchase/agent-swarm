@@ -171,16 +171,23 @@ Run individual Claude workers in containers.
 
 ```bash
 docker pull ghcr.io/desplega-ai/agent-swarm-worker:latest
+
+# Slim variant for CI/E2E (all four harnesses, no playwright/postgres/redis/glab
+# or dev toolchain — see docs-site "Published Artifacts" for the full matrix)
+docker pull ghcr.io/desplega-ai/agent-swarm-worker:slim
 ```
 
 ### Build Locally
 
 ```bash
-# Build the worker image
+# Build the worker image (full)
 docker build -f Dockerfile.worker -t agent-swarm-worker .
 
 # Or using npm script
 bun run docker:build:worker
+
+# Slim variant (CI/E2E)
+bun run docker:build:worker:slim
 
 # Override the pinned Claude Code version (default: 2.1.220)
 docker build -f Dockerfile.worker --build-arg CLAUDE_CODE_VERSION=2.2.0 -t agent-swarm-worker .
@@ -258,18 +265,19 @@ chmod 666 ./work/.mcp.json
 
 ### Architecture
 
-The Docker worker image uses a multi-stage build:
+The Docker worker image uses a multi-stage build with two publishable targets:
 
 1. **Builder stage**: Compiles `src/cli.tsx` into a standalone binary
-2. **Runtime stage**: Ubuntu 24.04 with full development environment
+2. **`worker-slim` target** (`:slim` tag): Ubuntu 24.04 with all four harness CLIs and the core agent tooling — for CI and E2E
+3. **`worker-full` target** (default, `:latest` tag): adds the full development environment below (build toolchain, Playwright/qa-use, postgres/redis servers, glab)
 
-**Pre-installed tools:**
+**Pre-installed tools** (full image; `:slim` drops build tools, `glab`, `vim`, `fuse3`, Playwright, and the postgres/redis servers):
 
 - **Languages**: Python 3, Node.js 22, Bun
 - **Build tools**: gcc, g++, make, cmake
 - **Process manager**: PM2 (for background services)
 - **CLI tools**: GitHub CLI (`gh`), GitLab CLI (`glab`), sqlite3
-- **Agent tools**: `wts` (git worktree manager), `archil` (FUSE/R2-backed storage)
+- **Agent tools**: `wts` (git worktree manager)
 - **Utilities**: git, git-lfs, vim, nano, jq, curl, wget, ssh, fuse3
 - **Runtime user**: Agent processes run as the non-root `worker` user without
   passwordless sudo. Bake additional system packages into the worker image or
@@ -507,6 +515,28 @@ Worker requirements for this path:
 
 Your laptop can use a public API URL while containers use an internal one, as long as both point to the same swarm API and database.
 
+#### Managed Codex steering hooks
+
+Queued steering for Codex depends on lifecycle hooks installed at image build
+time. The official worker image writes a root-owned
+`/etc/codex/requirements.toml` that enables hooks and registers
+`agent-swarm codex-hook` for `SessionStart`, `PostToolUse`, and `Stop`.
+Requirements-managed hooks are trusted by policy, which avoids an interactive
+hook-trust prompt in headless workers. `PreToolUse` is deliberately omitted
+because Codex does not apply its `additionalContext`.
+
+The hook requires the same `API_KEY`, `MCP_BASE_URL`, and stable `AGENT_ID` as
+the worker, and it is active only when `STEERING_ENABLED=true` (or `1`). It
+polls pending messages, marks each one delivered before injecting it, and
+silently leaves messages pending for a later lifecycle event if the API cannot
+be reached.
+
+If you build your own worker image, rebuild it from the current
+`Dockerfile.worker` or reproduce this managed requirements file. Restarting an
+older container alone does not add the build-time hook configuration; without
+it, Codex queue messages remain pending until the terminal sweep promotes them
+to follow-up tasks.
+
 ---
 
 ## Slack Integration
@@ -544,6 +574,20 @@ SLACK_ALLOWED_USER_IDS=U12345678,U87654321           # Comma-separated user IDs 
 # Optional: Require @mention for thread follow-up routing (default: false)
 # By default, replies to swarm-started thread roots also auto-route as follow-ups.
 # SLACK_THREAD_FOLLOWUP_REQUIRE_MENTION=true
+
+# Optional: steer an in-progress task from buffered Slack thread replies.
+# Values: lead | all. Unset/off preserves normal follow-up task routing.
+# SLACK_THREAD_STEERING=lead
+# SLACK_THREAD_STEERING_MODE=queue  # queue (default) | steer
+
+# Optional: raw Claude queued steering. Unset auto-probes stock Claude >= 2.1.205.
+# 0/false/off/no keeps `-p`; 1/true/on/yes forces stream-json input.
+# CLAUDE_QUEUE_STEERING=off
+
+# Task steering is disabled by default. Set `true`/`1` (API + worker containers)
+# to enable steering MCP/UI surfaces and worker delivery. History reads, in-flight
+# worker callbacks, and terminal promotion work regardless.
+# STEERING_ENABLED=true
 ```
 
 ### User Filtering

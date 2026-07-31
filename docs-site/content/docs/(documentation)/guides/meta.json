@@ -2,6 +2,7 @@
   "title": "Guides",
   "pages": [
     "deployment",
+    "published-artifacts",
     "asset-namespaces",
     "agent-fs-co-deployment",
     "self-hosted-sso",
@@ -11,6 +12,7 @@
     "secrets-encryption",
     "harness-configuration",
     "harness-providers",
+    "task-steering",
     "observability-opentelemetry",
     "performance-resource-sizing",
     "cost-and-context-computation",
