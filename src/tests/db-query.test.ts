@@ -1,5 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { createServer as createHttpServer, type Server } from "node:http";
+import {
+  QUERY_READER_TIMEOUT_HINT,
+  type QueryReader,
+  QueryReaderTimeoutError,
+} from "@desplega/storage";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   __resetSqliteVecExtensionPathCacheForTests,
@@ -8,6 +13,7 @@ import {
   initDb,
   resolveSqliteVecExtensionPath,
 } from "../be/db";
+import * as storageModule from "../be/storage";
 import {
   DbQueryInputSchema,
   executeReadOnlyQueryGated,
@@ -695,6 +701,51 @@ describe("db-query bounded execution (Fix 1)", () => {
     expect(status).toBe(408);
     expect(body.error).toBe("db_query_timeout");
     expect(body.message).toMatch(/150ms budget/);
+    // The SQLite timeout text stays as it was: the Postgres hint is not added.
+    expect(body.message).toBe(
+      "Query exceeded the 150ms budget and was terminated. Filter on an indexed column and add a LIMIT. Aggregates such as COUNT(*), SUM(...) or typeof() over session_logs, agent_log, events or task_context_snapshots read every row in range and cannot be made cheap by chunking on rowid.",
+    );
+    expect(body.message).not.toContain(QUERY_READER_TIMEOUT_HINT);
+  });
+
+  // Review B3 (PR #148): a Postgres reader timeout goes through
+  // runOnQueryReader, which swaps QueryReaderTimeoutError for the route's own
+  // timeout error. The caller must still get the agent_tasks search hint.
+  test("a Postgres reader timeout via the HTTP route returns 408 with the reader hint", async () => {
+    process.env.DB_QUERY_HTTP_BUDGET_MS = "150";
+    const calls: { sql: string; budgetMs: number }[] = [];
+    const reader: QueryReader = {
+      run: async (sql, _params, options) => {
+        calls.push({ sql, budgetMs: options.budgetMs });
+        throw new QueryReaderTimeoutError(options.budgetMs);
+      },
+      close: async () => {},
+    };
+    const real = storageModule.getStorage();
+    const fake = new Proxy(real, {
+      get(target, prop, receiver) {
+        if (prop === "queryReader") return reader;
+        if (prop === "capabilities") {
+          return { ...target.capabilities, dbQuery: true, dbQueryDialect: "postgres" };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const spy = spyOn(storageModule, "getStorage").mockReturnValue(fake);
+    try {
+      const { status, body } = await withDbQueryHttpServer((post) =>
+        post({ sql: "SELECT task FROM agent_tasks WHERE task LIKE '%x%';", params: [] }),
+      );
+      expect(calls).toEqual([
+        { sql: "SELECT task FROM agent_tasks WHERE task LIKE '%x%'", budgetMs: 150 },
+      ]);
+      expect(status).toBe(408);
+      expect(body.error).toBe("db_query_timeout");
+      expect(body.message).toMatch(/150ms budget/);
+      expect(body.message).toContain(QUERY_READER_TIMEOUT_HINT);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   // Hold completion of real query children until the HTTP assertion finishes.
