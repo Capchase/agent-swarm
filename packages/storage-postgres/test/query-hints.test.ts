@@ -162,19 +162,20 @@ describe("dbQueryHint: 42703 undefined_column", () => {
 
   // Review B2: the fallback must never echo a comment, a string or free text.
   test("the fallback never echoes a token from a comment or a string literal", () => {
-    const token = "Sk_Live_AbCdEf0123456789";
+    // Mixed case on purpose: an echo that changes case still fails the check.
+    const marker = "Private_Marker_Text";
     for (const sql of [
-      `SELECT nope FROM agents -- FROM ${token}`,
-      `SELECT nope FROM agents /* JOIN ${token} */`,
-      `SELECT nope FROM agents WHERE name = 'from ${token}'`,
-      `SELECT nope FROM agents WHERE name = E'join ${token}'`,
-      `SELECT nope FROM agents WHERE name = $$from ${token}$$`,
+      `SELECT nope FROM agents -- FROM ${marker}`,
+      `SELECT nope FROM agents /* JOIN ${marker} */`,
+      `SELECT nope FROM agents WHERE name = 'from ${marker}'`,
+      `SELECT nope FROM agents WHERE name = E'join ${marker}'`,
+      `SELECT nope FROM agents WHERE name = $$from ${marker}$$`,
     ]) {
       const hint = dbQueryHint("42703", 'column "nope" does not exist', sql) ?? "";
       expect(hint).toBe(
         "Run SELECT column_name FROM information_schema.columns WHERE table_name = 'agents'",
       );
-      expect(hint.toLowerCase()).not.toContain(token.toLowerCase());
+      expect(hint.toLowerCase()).not.toContain(marker.toLowerCase());
     }
   });
 
