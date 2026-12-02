@@ -95,9 +95,98 @@ describe("dbQueryHint: 42703 undefined_column", () => {
   test("tablesOf reads FROM and JOIN with aliases", () => {
     expect(tablesOf('SELECT 1 FROM "scripts" s LEFT JOIN script_runs AS r ON true WHERE 1=1')).toEqual(
       [
-        { table: "scripts", alias: "s" },
-        { table: "script_runs", alias: "r" },
+        { table: "scripts", alias: "s", written: "scripts" },
+        { table: "script_runs", alias: "r", written: "script_runs" },
       ],
+    );
+  });
+
+  // Review B1: a bare JOIN after a table must not be read as its alias.
+  test("an unaliased JOIN still finds the joined table", () => {
+    expect(
+      dbQueryHint(
+        "42703",
+        'column script_runs.createdat does not exist',
+        "SELECT script_runs.createdat FROM agents JOIN script_runs ON true",
+      ),
+    ).toBe('script_runs has no createdat: use "startedAt" (text that holds an ISO timestamp)');
+    expect(tablesOf("SELECT 1 FROM agents JOIN script_runs ON true").map((t) => t.table)).toEqual([
+      "agents",
+      "script_runs",
+    ]);
+  });
+
+  test("an aliased JOIN finds the joined table through its alias", () => {
+    expect(
+      dbQueryHint(
+        "42703",
+        "column r.createdat does not exist",
+        "SELECT r.createdat FROM agents a JOIN script_runs r ON true",
+      ),
+    ).toBe('script_runs has no createdat: use "startedAt" (text that holds an ISO timestamp)');
+  });
+
+  test("a LEFT JOIN after an unaliased table finds the joined table", () => {
+    expect(
+      dbQueryHint(
+        "42703",
+        "column script_runs.createdat does not exist",
+        "SELECT script_runs.createdat FROM agents LEFT JOIN script_runs ON true",
+      ),
+    ).toBe('script_runs has no createdat: use "startedAt" (text that holds an ISO timestamp)');
+  });
+
+  test("no SQL keyword is taken as an alias", () => {
+    for (const keyword of [
+      "JOIN x",
+      "LEFT JOIN x",
+      "RIGHT JOIN x",
+      "INNER JOIN x",
+      "FULL OUTER JOIN x",
+      "CROSS JOIN x",
+      "NATURAL JOIN x",
+      "WHERE true",
+      "GROUP BY 1",
+      "ORDER BY 1",
+      "LIMIT 1",
+      "OFFSET 1",
+      "UNION SELECT 1",
+    ]) {
+      expect(tablesOf(`SELECT 1 FROM agents ${keyword}`)[0]).toEqual({
+        table: "agents",
+        alias: null,
+        written: "agents",
+      });
+    }
+  });
+
+  // Review B2: the fallback must never echo a comment, a string or free text.
+  test("the fallback never echoes a token from a comment or a string literal", () => {
+    const token = "Sk_Live_AbCdEf0123456789";
+    for (const sql of [
+      `SELECT nope FROM agents -- FROM ${token}`,
+      `SELECT nope FROM agents /* JOIN ${token} */`,
+      `SELECT nope FROM agents WHERE name = 'from ${token}'`,
+      `SELECT nope FROM agents WHERE name = E'join ${token}'`,
+      `SELECT nope FROM agents WHERE name = $$from ${token}$$`,
+    ]) {
+      const hint = dbQueryHint("42703", 'column "nope" does not exist', sql) ?? "";
+      expect(hint).toBe(
+        "Run SELECT column_name FROM information_schema.columns WHERE table_name = 'agents'",
+      );
+      expect(hint.toLowerCase()).not.toContain(token.toLowerCase());
+    }
+  });
+
+  test("the fallback echoes only lower-case identifiers as written", () => {
+    const hint =
+      dbQueryHint(
+        "42703",
+        'column "nope" does not exist',
+        'SELECT nope FROM "Sk_Live_AbCdEf" JOIN SK_LIVE_XYZ ON true',
+      ) ?? "";
+    expect(hint).toBe(
+      "Run SELECT column_name FROM information_schema.columns WHERE table_name = '<table>'",
     );
   });
 });

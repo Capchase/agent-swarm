@@ -103,20 +103,43 @@ function bareName(name: string): string {
   return last.replace(/"/g, "").toLowerCase();
 }
 
+/**
+ * SQL words that can follow a table name. The alias pattern must not take
+ * one as an alias: `FROM agents JOIN script_runs` would then use up `JOIN`
+ * and miss `script_runs`.
+ */
+const NOT_AN_ALIAS =
+  "where|on|using|join|left|right|inner|outer|full|cross|natural|lateral|group|order|limit|offset|having|window|union|intersect|except|fetch|for|returning|tablesample|as";
+
+/** A plain identifier that is safe to quote back to the caller. */
+const SAFE_IDENTIFIER = /^[a-z_][a-z0-9_$]{0,62}$/;
+
+/**
+ * `sql` with comments and string literals replaced by a space, so a name or
+ * a token inside them never reaches a hint. Quoted identifiers stay.
+ */
+export function stripCommentsAndStrings(sql: string): string {
+  return sql.replace(
+    /--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|[eE]?'(?:[^']|'')*(?:'|$)|\$([A-Za-z_]\w*)?\$[\s\S]*?(?:\$\1\$|$)|("(?:[^"]|"")*")/g,
+    (match, _tag, quoted) => (quoted ? match : " "),
+  );
+}
+
 /** The tables after FROM and JOIN in `sql`, with the alias each one has (lower case). */
-export function tablesOf(sql: string): { table: string; alias: string | null }[] {
-  const found: { table: string; alias: string | null }[] = [];
-  const pattern =
-    /\b(?:from|join)\s+((?:"[^"]+"|\w+)(?:\.(?:"[^"]+"|\w+))?)(?:\s+(?:as\s+)?("[^"]+"|\w+))?/gi;
-  for (const match of sql.matchAll(pattern)) {
-    const table = bareName(match[1] ?? "");
-    const rawAlias = match[2] ? bareName(match[2]) : null;
-    const alias =
-      rawAlias && !/^(where|on|join|left|right|inner|outer|cross|full|group|order|limit|union)$/.test(rawAlias)
-        ? rawAlias
-        : null;
+export function tablesOf(
+  sql: string,
+): { table: string; alias: string | null; written: string }[] {
+  const found: { table: string; alias: string | null; written: string }[] = [];
+  const pattern = new RegExp(
+    `\\b(?:from|join)\\s+((?:"[^"]+"|\\w+)(?:\\.(?:"[^"]+"|\\w+))?)(?:\\s+(?:as\\s+)?(?!(?:${NOT_AN_ALIAS})\\b)("[^"]+"|\\w+))?`,
+    "gi",
+  );
+  for (const match of stripCommentsAndStrings(sql).matchAll(pattern)) {
+    const written = (match[1] ?? "").split(".").pop()?.replace(/"/g, "") ?? "";
+    const table = written.toLowerCase();
+    const alias = match[2] ? bareName(match[2]) : null;
     if (table && !found.some((t) => t.table === table && t.alias === alias)) {
-      found.push({ table, alias });
+      found.push({ table, alias, written });
     }
   }
   return found;
@@ -144,7 +167,13 @@ function undefinedColumnHint(message: string, sql: string): string | null {
   }
   if (hints.length > 0) return hints.join("; ");
 
-  const names = [...new Set(tables.map((t) => t.table))];
+  // Quote back only plain lower-case identifiers, as the caller wrote them: a
+  // hint never echoes free text, and never changes the case of what it echoes.
+  const names = [
+    ...new Set(
+      tables.filter((t) => t.written === t.table && SAFE_IDENTIFIER.test(t.table)).map((t) => t.table),
+    ),
+  ];
   const where =
     names.length === 1
       ? `table_name = '${names[0]}'`
