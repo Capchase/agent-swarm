@@ -58,6 +58,7 @@ export {
   type QueryReaderOptions,
   type QueryReaderResult,
   QueryReaderTimeoutError,
+  QUERY_READER_TIMEOUT_HINT,
 } from "./query-reader";
 export * from "./repositories";
 export {

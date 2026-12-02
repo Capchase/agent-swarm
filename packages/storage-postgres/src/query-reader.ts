@@ -7,6 +7,7 @@ import {
   QueryReaderTimeoutError,
 } from "@desplega/storage";
 import { decodeValueRows, type ResultColumn, type TimestampFormats } from "./codec";
+import { dbQueryHint } from "./query-hints";
 
 /**
  * The `db-query` connection of the Postgres engine (decision D10).
@@ -306,6 +307,11 @@ class PostgresQueryReader implements QueryReader {
       if (errno === SQLSTATE_INSUFFICIENT_PRIVILEGE) {
         const tables = deniedTablesOf(message ?? "");
         if (tables.length > 0) throw new QueryReaderDeniedError(tables);
+      }
+      // The real column, table or cast, so the caller does not guess again (SAV-7321).
+      const hint = dbQueryHint(errno, message ?? "", sql);
+      if (hint) {
+        throw Object.assign(new Error(`${message}\nHINT: ${hint}`, { cause: err }), { errno });
       }
       throw err;
     }

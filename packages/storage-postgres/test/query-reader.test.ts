@@ -189,6 +189,19 @@ describe("db-query reader queries", () => {
     expect(row?.n).toBe(2);
   });
 
+  test("a missing table or column error carries a HINT line", async () => {
+    const table = await reader.run(`SELECT * FROM repos`, [], { budgetMs: 5_000 }).catch((e) => e);
+    expect(table).toBeInstanceOf(Error);
+    expect(table.message).toContain('relation "repos" does not exist');
+    expect(table.message).toEndWith("\nHINT: use swarm_repos");
+    const column = await reader
+      .run(`SELECT nope FROM agents`, [], { budgetMs: 5_000 })
+      .catch((e) => e);
+    expect(column.message).toContain(
+      "\nHINT: Run SELECT column_name FROM information_schema.columns WHERE table_name = 'agents'",
+    );
+  });
+
   test("user SQL cannot lift the statement timeout", async () => {
     await expect(
       reader.run(`SELECT set_config('statement_timeout', '0', true), pg_sleep(3)`, [], {

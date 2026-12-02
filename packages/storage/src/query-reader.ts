@@ -50,10 +50,14 @@ export class QueryReaderNotQueryError extends Error {
   }
 }
 
+/** How to search agent_tasks text without a full scan: the timeout message carries it. */
+export const QUERY_READER_TIMEOUT_HINT =
+  "To search agent_tasks text, use the get-tasks search tool or the full-text index in a MATERIALIZED CTE, not task LIKE '%x%'.";
+
 /** The query ran past its budget and the engine cancelled it. */
 export class QueryReaderTimeoutError extends Error {
   constructor(readonly budgetMs: number) {
-    super(`query exceeded its ${budgetMs}ms budget`);
+    super(`query exceeded its ${budgetMs}ms budget. ${QUERY_READER_TIMEOUT_HINT}`);
     this.name = "QueryReaderTimeoutError";
   }
 }

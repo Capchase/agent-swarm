@@ -132,8 +132,8 @@ export async function executeReadOnlyQueryBounded(
   }
 }
 
-export function timeoutError(budgetMs: number): DbQueryTimeoutError {
+export function timeoutError(budgetMs: number, hint?: string): DbQueryTimeoutError {
   return new DbQueryTimeoutError(
-    `Query exceeded the ${budgetMs}ms budget and was terminated. Filter on an indexed column and add a LIMIT. Aggregates such as COUNT(*), SUM(...) or typeof() over session_logs, agent_log, events or task_context_snapshots read every row in range and cannot be made cheap by chunking on rowid.`,
+    `Query exceeded the ${budgetMs}ms budget and was terminated. Filter on an indexed column and add a LIMIT. Aggregates such as COUNT(*), SUM(...) or typeof() over session_logs, agent_log, events or task_context_snapshots read every row in range and cannot be made cheap by chunking on rowid.${hint ? ` ${hint}` : ""}`,
   );
 }
