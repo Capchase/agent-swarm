@@ -1,23 +1,17 @@
 import { findRecentSimilarTasks } from "@/be/db";
 import type { AgentTask } from "@/types";
 
-/**
- * Jaccard similarity on word sets.
- * Tokenizes both strings into lowercase word sets and computes |intersection| / |union|.
- */
-export function jaccardSimilarity(a: string, b: string): number {
-  const tokenize = (s: string) =>
-    new Set(
-      s
-        .toLowerCase()
-        .replace(/[^\w\s]/g, " ")
-        .split(/\s+/)
-        .filter((w) => w.length > 0),
-    );
+function tokenize(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^\w\s]/g, " ")
+      .split(/\s+/)
+      .filter((word) => word.length > 0),
+  );
+}
 
-  const wordsA = tokenize(a);
-  const wordsB = tokenize(b);
-
+function wordSetSimilarity(wordsA: Set<string>, wordsB: Set<string>): number {
   if (wordsA.size === 0 && wordsB.size === 0) return 1;
   if (wordsA.size === 0 || wordsB.size === 0) return 0;
 
@@ -25,8 +19,37 @@ export function jaccardSimilarity(a: string, b: string): number {
   for (const w of wordsA) {
     if (wordsB.has(w)) intersection++;
   }
-  const union = new Set([...wordsA, ...wordsB]).size;
+  const union = wordsA.size + wordsB.size - intersection;
   return intersection / union;
+}
+
+/** Jaccard similarity on normalized word sets. */
+export function jaccardSimilarity(a: string, b: string): number {
+  return wordSetSimilarity(tokenize(a), tokenize(b));
+}
+
+export function taskDedupIdentity({
+  key,
+  tags,
+  vcsRepo,
+  vcsNumber,
+}: {
+  key?: string;
+  tags?: string[];
+  vcsRepo?: string;
+  vcsNumber?: number;
+}): string | undefined {
+  // A repository alone describes the workspace, not a piece of work.
+  if (!key && !tags?.length && !(vcsRepo && vcsNumber !== undefined)) return undefined;
+  const sortedTags = [...new Set(tags)].sort();
+  return Bun.SHA256.hash(JSON.stringify([key, sortedTags, vcsRepo, vcsNumber]), "hex");
+}
+
+function hasDistinctIdentifier(words: Set<string>, other: Set<string>): boolean {
+  for (const word of words) {
+    if (/\d/.test(word) && !other.has(word)) return true;
+  }
+  return false;
 }
 
 /** Similarity above which any two task descriptions are considered duplicates */
@@ -54,9 +77,18 @@ export interface DedupMatch {
  */
 export function matchSimilarTask(
   existing: AgentTask,
-  opts: { taskDescription: string; targetAgentId?: string },
+  opts: { taskDescription: string; targetAgentId?: string; compareIdentifiers?: boolean },
 ): DedupMatch | null {
-  const similarity = jaccardSimilarity(existing.task, opts.taskDescription);
+  const existingWords = tokenize(existing.task);
+  const requestedWords = tokenize(opts.taskDescription);
+  if (
+    opts.compareIdentifiers !== false &&
+    hasDistinctIdentifier(existingWords, requestedWords) &&
+    hasDistinctIdentifier(requestedWords, existingWords)
+  ) {
+    return null;
+  }
+  const similarity = wordSetSimilarity(existingWords, requestedWords);
 
   // Very similar task description: likely duplicate regardless of target
   if (similarity > HIGH_SIMILARITY_THRESHOLD) {
@@ -92,6 +124,7 @@ export async function findDuplicateTask(opts: {
   slackChannelId?: string;
   slackThreadTs?: string;
   windowMinutes?: number;
+  identity?: string;
 }): Promise<DedupMatch | null> {
   const recentTasks = await findRecentSimilarTasks({
     creatorAgentId: opts.creatorAgentId,
@@ -99,7 +132,7 @@ export async function findDuplicateTask(opts: {
     limit: DEDUP_SCAN_LIMIT,
   });
 
-  for (const existing of recentTasks) {
+  for (const { task: existing, dedupIdentity } of recentTasks) {
     // 1. Exact Slack thread match — definitely a duplicate
     if (
       opts.slackChannelId &&
@@ -113,7 +146,10 @@ export async function findDuplicateTask(opts: {
       };
     }
 
-    const match = matchSimilarTask(existing, opts);
+    const hasBothIdentities = Boolean(opts.identity && dedupIdentity);
+    if (hasBothIdentities && opts.identity !== dedupIdentity) continue;
+
+    const match = matchSimilarTask(existing, { ...opts, compareIdentifiers: !hasBothIdentities });
     if (match) return match;
   }
 

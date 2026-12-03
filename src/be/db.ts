@@ -1842,7 +1842,7 @@ export async function findRecentSimilarTasks(opts: {
   creatorAgentId?: string;
   agentId?: string;
   limit?: number;
-}): Promise<AgentTask[]> {
+}): Promise<{ task: AgentTask; dedupIdentity: string | null }[]> {
   const since = new Date(Date.now() - (opts.windowMinutes ?? 10) * 60 * 1000).toISOString();
   // Excludes every terminal status (`TERMINAL_TASK_STATUSES` in src/types.ts).
   const rows = await getStorage().repos.tasks.listRecentSimilarTasks({
@@ -1851,7 +1851,7 @@ export async function findRecentSimilarTasks(opts: {
     agentId: opts.agentId,
     limit: opts.limit ?? 50,
   });
-  return rows.map((row) => rowToAgentTask(row));
+  return rows.map((row) => ({ task: rowToAgentTask(row), dedupIdentity: row.dedup_identity }));
 }
 
 type RoutingDecisionWorkerStatus = {
@@ -1934,8 +1934,9 @@ export async function createTaskExtended(
    * `readCommitted`: run the INSERT transaction at READ COMMITTED on Postgres
    * when it is the outermost transaction (decision D7 opt-down). Only the
    * unkeyed REST create sets it; see the comment at the transaction.
+   * `dedupIdentity`: snapshot of the explicit send-task identity, when supplied.
    */
-  txMode?: { readCommitted?: boolean },
+  insertOptions?: { readCommitted?: boolean; dedupIdentity?: string },
 ): Promise<AgentTask> {
   if (typeof task !== "string" || task.trim().length === 0) {
     throw new Error("createTaskExtended: 'task' must be a non-empty string");
@@ -2367,7 +2368,7 @@ export async function createTaskExtended(
   // locks the parent row first (`FOR UPDATE`), so an in-flight chain move
   // commits before the read. Scenario: stress-task-create.
   const readCommitted =
-    txMode?.readCommitted === true &&
+    insertOptions?.readCommitted === true &&
     !options?.workflowRunStepId &&
     (options?.bypassTrackerContextDedup || !isLinearTrackerContextKey(options?.contextKey));
   const claim = await getStorage().transaction<
@@ -2446,6 +2447,7 @@ export async function createTaskExtended(
         vcsRepo: options?.vcsRepo ?? null,
         vcsEventType: options?.vcsEventType ?? null,
         vcsNumber: options?.vcsNumber ?? null,
+        dedup_identity: insertOptions?.dedupIdentity ?? null,
         vcsCommentId: options?.vcsCommentId ?? null,
         vcsAuthor: options?.vcsAuthor ?? null,
         vcsUrl: options?.vcsUrl ?? null,
