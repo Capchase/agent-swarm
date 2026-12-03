@@ -250,6 +250,7 @@
         "divergence-retention",
         "divergence-db-query-denial",
         "divergence-db-query-json-params",
+        "db-query-error-hints",
         "divergence-list-order",
         "divergence-timestamps",
         "divergence-values",
