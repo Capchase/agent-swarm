@@ -116,6 +116,7 @@ export type TaskRow = {
   vcsRepo: string | null;
   vcsEventType: string | null;
   vcsNumber: number | null;
+  dedup_identity: string | null;
   vcsCommentId: number | null;
   vcsAuthor: string | null;
   vcsUrl: string | null;
@@ -685,6 +686,7 @@ export type NewTaskRow = {
   vcsRepo: string | null;
   vcsEventType: string | null;
   vcsNumber: number | null;
+  dedup_identity?: string | null;
   vcsCommentId: number | null;
   vcsAuthor: string | null;
   vcsUrl: string | null;
@@ -3316,7 +3318,7 @@ export abstract class BaseTasksRepository implements TasksRepository {
         routing_note, "taskType", tags, priority, "dependsOn", "offeredTo", "offeredAt",
         "slackChannelId", "slackThreadTs", "slackTriggerMessageTs", "slackUserId", "slackParticipants",
         "vcsProvider", "vcsRepo", "vcsEventType", "vcsNumber", "vcsCommentId", "vcsAuthor", "vcsUrl",
-        "vcsInstallationId", "vcsNodeId",
+        "vcsInstallationId", "vcsNodeId", dedup_identity,
         "agentmailInboxId", "agentmailMessageId", "agentmailThreadId",
         "mentionMessageId", "mentionChannelId", dir, "parentTaskId", "dispatchedByTaskId", model,
         "modelTier", effort, profile, "modelGroup", "fallbackHops", "scheduleId",
@@ -3330,7 +3332,7 @@ export abstract class BaseTasksRepository implements TasksRepository {
         ${r.slackChannelId}, ${r.slackThreadTs}, ${r.slackTriggerMessageTs}, ${r.slackUserId},
         ${jsonText(r.slackParticipants)},
         ${r.vcsProvider}, ${r.vcsRepo}, ${r.vcsEventType}, ${r.vcsNumber}, ${r.vcsCommentId},
-        ${r.vcsAuthor}, ${r.vcsUrl}, ${r.vcsInstallationId}, ${r.vcsNodeId},
+        ${r.vcsAuthor}, ${r.vcsUrl}, ${r.vcsInstallationId}, ${r.vcsNodeId}, ${r.dedup_identity ?? null},
         ${r.agentmailInboxId}, ${r.agentmailMessageId}, ${r.agentmailThreadId},
         ${r.mentionMessageId}, ${r.mentionChannelId}, ${r.dir}, ${r.parentTaskId},
         ${r.dispatchedByTaskId}, ${r.model}, ${r.modelTier}, ${r.effort}, ${r.profile},
