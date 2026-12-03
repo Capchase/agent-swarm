@@ -82,6 +82,42 @@ export const sendTaskDedup: Scenario = {
       const otherLinkedPr = await send(errorIcon, { ...repo, vcsNumber: 34533 });
       await cancelQuietly(ctx, otherLinkedPr);
       await cancelQuietly(ctx, linkedPr);
+
+      // B1 case 1: shared tags alone do not hide distinct ticket identifiers.
+      const shared = { tags: ["design-system", "icons"] };
+      const sharedChange = "Replace the warning icon in the billing settings";
+      const firstShared = await send(iconTask("SWA-601", sharedChange), shared);
+      const secondShared = await send(iconTask("SWA-602", sharedChange), shared);
+      expect(secondShared !== firstShared, "Shared tags must not hide distinct ticket ids");
+      await reject(iconTask("SWA-601", sharedChange), shared);
+      // Distinct VCS items win over shared tags.
+      const sharedPr = await send(iconTask("SWA-603", sharedChange), {
+        ...shared,
+        ...repo,
+        vcsNumber: 40001,
+      });
+      const otherSharedPr = await send(iconTask("SWA-603", sharedChange), {
+        ...shared,
+        ...repo,
+        vcsNumber: 40002,
+      });
+      await cancelQuietly(ctx, otherSharedPr);
+      await cancelQuietly(ctx, sharedPr);
+      await cancelQuietly(ctx, secondShared);
+      await cancelQuietly(ctx, firstShared);
+
+      // B1 case 2: the same key and intent dedups when optional metadata changes.
+      const keyed = { key: "shared/swa/SWA-610" };
+      const keyedChange = "Replace the info icon in the invoice table";
+      const keyedTask = await send(iconTask("SWA-610", keyedChange), { ...keyed, tags: ["icons"] });
+      await reject(iconTask("SWA-610", keyedChange), {
+        ...keyed,
+        tags: ["icons", "urgent"],
+        ...repo,
+        vcsNumber: 40010,
+      });
+      await reject(iconTask("SWA-610", keyedChange), keyed);
+      await cancelQuietly(ctx, keyedTask);
     });
   },
 };

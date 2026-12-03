@@ -28,6 +28,19 @@ export function jaccardSimilarity(a: string, b: string): number {
   return wordSetSimilarity(tokenize(a), tokenize(b));
 }
 
+/**
+ * The explicit work identity a send-task call declares. Each part is compared
+ * on its own: a combined hash lets shared tags hide distinct tickets and lets a
+ * changed optional field hide a true duplicate.
+ */
+export interface TaskDedupIdentity {
+  key?: string;
+  tags?: string[];
+  /** `<repo>#<number>`; a repository alone describes the workspace, not a piece of work. */
+  vcs?: string;
+}
+
+/** Serializes the explicit identity, or returns undefined when the call declares none. */
 export function taskDedupIdentity({
   key,
   tags,
@@ -39,10 +52,42 @@ export function taskDedupIdentity({
   vcsRepo?: string;
   vcsNumber?: number;
 }): string | undefined {
-  // A repository alone describes the workspace, not a piece of work.
-  if (!key && !tags?.length && !(vcsRepo && vcsNumber !== undefined)) return undefined;
-  const sortedTags = [...new Set(tags)].sort();
-  return Bun.SHA256.hash(JSON.stringify([key, sortedTags, vcsRepo, vcsNumber]), "hex");
+  const identity: TaskDedupIdentity = {};
+  if (key) identity.key = key;
+  if (tags?.length) identity.tags = [...new Set(tags)].sort();
+  if (vcsRepo && vcsNumber !== undefined) identity.vcs = `${vcsRepo}#${vcsNumber}`;
+  return Object.keys(identity).length > 0 ? JSON.stringify(identity) : undefined;
+}
+
+function parseTaskDedupIdentity(raw: string | null | undefined): TaskDedupIdentity | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as TaskDedupIdentity)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * - `distinct`: a VCS item, key, or tag set differs, so the tasks are different work.
+ * - `same`: the same VCS item or key, so text identifiers do not separate the tasks.
+ * - `unknown`: no part decides, so the text match compares identifiers as usual.
+ */
+export function compareTaskDedupIdentity(
+  a: TaskDedupIdentity | null,
+  b: TaskDedupIdentity | null,
+): "distinct" | "same" | "unknown" {
+  if (!a || !b) return "unknown";
+  if (a.vcs && b.vcs && a.vcs !== b.vcs) return "distinct";
+  if (a.key && b.key && a.key !== b.key) return "distinct";
+  if ((a.vcs && a.vcs === b.vcs) || (a.key && a.key === b.key)) return "same";
+  // Tags decide only when neither a key nor a VCS item does. Equal tags are
+  // shared labels, not proof of the same ticket.
+  if (a.tags && b.tags && a.tags.join("\0") !== b.tags.join("\0")) return "distinct";
+  return "unknown";
 }
 
 function hasDistinctIdentifier(words: Set<string>, other: Set<string>): boolean {
@@ -132,6 +177,7 @@ export async function findDuplicateTask(opts: {
     limit: DEDUP_SCAN_LIMIT,
   });
 
+  const requested = parseTaskDedupIdentity(opts.identity);
   for (const { task: existing, dedupIdentity } of recentTasks) {
     // 1. Exact Slack thread match — definitely a duplicate
     if (
@@ -146,10 +192,10 @@ export async function findDuplicateTask(opts: {
       };
     }
 
-    const hasBothIdentities = Boolean(opts.identity && dedupIdentity);
-    if (hasBothIdentities && opts.identity !== dedupIdentity) continue;
+    const identity = compareTaskDedupIdentity(requested, parseTaskDedupIdentity(dedupIdentity));
+    if (identity === "distinct") continue;
 
-    const match = matchSimilarTask(existing, { ...opts, compareIdentifiers: !hasBothIdentities });
+    const match = matchSimilarTask(existing, { ...opts, compareIdentifiers: identity !== "same" });
     if (match) return match;
   }
 
