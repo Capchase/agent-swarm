@@ -394,6 +394,9 @@
     "vcsNodeId": {
       "exempt": "identifier"
     },
+    "dedup_identity": {
+      "exempt": "JSON of the explicit send-task key, tags and VCS item"
+    },
     "swarmVersion": {
       "pending": "unassigned: no batch yet scrubs this writer"
     },

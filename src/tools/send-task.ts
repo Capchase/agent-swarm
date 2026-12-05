@@ -29,7 +29,7 @@ import {
   followUpThreadForSourceTask,
 } from "@/tasks/follow-up-redelegation-guard";
 import { checkSlackRoutingCoherence } from "@/tasks/slack-routing";
-import { findDuplicateTask } from "@/tools/task-dedup";
+import { findDuplicateTask, taskDedupIdentity } from "@/tools/task-dedup";
 import { ownerCtx, type ToolCtx } from "@/tools/task-tool-ctx";
 import {
   createToolRegistrar,
@@ -155,6 +155,12 @@ export const sendTaskInputSchema = z
       .describe(
         "VCS repo identifier (e.g., 'desplega-ai/agent-swarm' for GitHub or 'group/project' for GitLab). Links the task to a registered repo for workspace context.",
       ),
+    vcsNumber: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe("VCS issue or pull request number used with vcsRepo for duplicate detection."),
     model: z
       .string()
       .trim()
@@ -327,6 +333,7 @@ export async function sendTaskHandler(
     parentTaskId,
     startSession,
     vcsRepo,
+    vcsNumber,
     model,
     modelTier,
     allowCustomModel,
@@ -663,6 +670,13 @@ export async function sendTaskHandler(
     return toolErr("A pre.task.create extension cannot change the session's Lead or origin.");
   }
 
+  const dedupIdentity = taskDedupIdentity({
+    key: key === undefined ? undefined : assetKey,
+    tags,
+    vcsRepo,
+    vcsNumber,
+  });
+
   // The three dedup guards are pure reads, so they run twice: once here as a
   // fast path (keeping this tool's existing early-exit responses), and once
   // inside the write transaction below, where the check is authoritative.
@@ -691,6 +705,7 @@ export async function sendTaskHandler(
       const duplicate = await findDuplicateTask({
         taskDescription,
         creatorAgentId: taskOptions.creatorAgentId ?? creatorAgentId,
+        identity: dedupIdentity,
         targetAgentId: taskOptions.agentId ?? taskOptions.offeredTo,
       });
       if (duplicate) {
@@ -758,7 +773,7 @@ export async function sendTaskHandler(
     // If no agentId (and no auto-routed agentId), create an unassigned task for the pool
     const targetAgentId = options.offeredTo ?? options.agentId ?? undefined;
     if (!targetAgentId) {
-      const newTask = await createTaskExtended(taskDescription, options);
+      const newTask = await createTaskExtended(taskDescription, options, { dedupIdentity });
       await transferTrackerSyncToResumeChild({
         parentTaskId: options.parentTaskId,
         taskType: options.taskType,
@@ -815,7 +830,7 @@ export async function sendTaskHandler(
 
     if (options.offeredTo) {
       // Offer the task to the agent (they must accept/reject)
-      const newTask = await createTaskExtended(taskDescription, options);
+      const newTask = await createTaskExtended(taskDescription, options, { dedupIdentity });
       await transferTrackerSyncToResumeChild({
         parentTaskId: options.parentTaskId,
         taskType: options.taskType,
@@ -830,7 +845,7 @@ export async function sendTaskHandler(
     }
 
     // Direct assignment
-    const newTask = await createTaskExtended(taskDescription, options);
+    const newTask = await createTaskExtended(taskDescription, options, { dedupIdentity });
     await transferTrackerSyncToResumeChild({
       parentTaskId: options.parentTaskId,
       taskType: options.taskType,
