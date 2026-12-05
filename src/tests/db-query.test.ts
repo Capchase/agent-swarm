@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { createServer as createHttpServer, type Server } from "node:http";
+import { QUERY_READER_TIMEOUT_HINT } from "@desplega/storage";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   __resetSqliteVecExtensionPathCacheForTests,
@@ -695,6 +696,11 @@ describe("db-query bounded execution (Fix 1)", () => {
     expect(status).toBe(408);
     expect(body.error).toBe("db_query_timeout");
     expect(body.message).toMatch(/150ms budget/);
+    // The SQLite timeout text stays as it was: the Postgres hint is not added.
+    expect(body.message).toBe(
+      "Query exceeded the 150ms budget and was terminated. Filter on an indexed column and add a LIMIT. Aggregates such as COUNT(*), SUM(...) or typeof() over session_logs, agent_log, events or task_context_snapshots read every row in range and cannot be made cheap by chunking on rowid.",
+    );
+    expect(body.message).not.toContain(QUERY_READER_TIMEOUT_HINT);
   });
 
   // Hold completion of real query children until the HTTP assertion finishes.

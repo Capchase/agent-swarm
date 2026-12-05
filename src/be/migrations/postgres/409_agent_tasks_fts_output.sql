@@ -1,0 +1,12 @@
+-- Full-text index on agent_tasks.output (SAV-7321), next to agent_tasks_fts_task
+-- and agent_tasks_fts_title (368). db-query searches of task output (the PR
+-- origin lookup and ad-hoc searches) had only output LIKE '%x%', a full scan.
+-- A query uses the index only with this exact expression:
+--   to_tsvector('simple', fts_words("output")) @@ plainto_tsquery('simple', '...')
+--
+-- The runner applies this file in a transaction, so it cannot use CONCURRENTLY,
+-- and a plain build holds a SHARE lock that blocks writes to agent_tasks while it
+-- runs. On a large table, an operator runs the same statement with CONCURRENTLY
+-- (as the table owner, in a quiet window) before the deploy; this file is then a
+-- no-op.
+CREATE INDEX IF NOT EXISTS "agent_tasks_fts_output" ON "agent_tasks" USING gin ((to_tsvector('simple', fts_words("output"))));

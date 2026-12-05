@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  QUERY_READER_TIMEOUT_HINT,
   type QueryReader,
   QueryReaderDeniedError,
   QueryReaderNotQueryError,
@@ -142,7 +143,9 @@ async function runOnQueryReader(
     return await reader.run(stripTrailingSemicolon(sql), params, { budgetMs, maxRows });
   } catch (err) {
     if (err instanceof QueryReaderDeniedError) throw new DbQueryDeniedTableError(err.tables);
-    if (err instanceof QueryReaderTimeoutError) throw timeoutError(budgetMs);
+    if (err instanceof QueryReaderTimeoutError) {
+      throw timeoutError(budgetMs, QUERY_READER_TIMEOUT_HINT);
+    }
     if (err instanceof QueryReaderNotQueryError) throw new Error(err.message);
     throw err;
   } finally {
