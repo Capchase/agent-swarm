@@ -59,6 +59,7 @@ tools/  # lint plugins and dev tooling, not the API
 src/utils/secret-scrubber.ts  # secret-scrubber rule corpus
 src/utils/secret-rules.generated.ts  # generated secret rules, checked by the corpus
 src/utils/pr-body-leaks.ts  # PR body leak rule corpus
+src/utils/swarm-api-fetch.ts  # laptop CLI fetch path for the optional Cloudflare Access header; the black-box API suite runs no CLI command and cannot sit behind Access
 
 # Migrations: the runner and each SQL file are checked against a scratch DB.
 src/be/migrations/  # migration runner and SQL files
