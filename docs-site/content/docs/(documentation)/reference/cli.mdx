@@ -400,6 +400,20 @@ requirements and is not normally invoked by operators.
 agent-swarm codex-hook
 ```
 
+## API behind Cloudflare Access
+
+When the swarm API sits behind Cloudflare Access, the commands that call it from your machine (`codex-login`, `antigravity-login`, `claude-managed-setup`, `worker-token`, `ui-dev`) can send a personal Access token. Set `AGENT_SWARM_CF_ACCESS_TOKEN` and the CLI sends it in the `cf-access-token` header, only to the `--api-url` origin and never across a redirect.
+
+1. Log in to Access once: `cloudflared access login https://swarm.example.com`
+2. Run the command with the token set:
+
+```bash
+AGENT_SWARM_CF_ACCESS_TOKEN=$(cloudflared access token -app=https://swarm.example.com) \
+  agent-swarm codex-login --api-url https://swarm.example.com
+```
+
+When the variable is not set, the CLI sends no Access header.
+
 ## Development Commands
 
 These are available when developing Agent Swarm locally:
