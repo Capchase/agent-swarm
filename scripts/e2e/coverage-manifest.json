@@ -805,6 +805,7 @@
         "slack-reaction-override",
         "slack-reaction-rate-limit",
         "slack-relay-restart",
+        "slack-blank-relay",
         "slack-task-output-citations",
         "slack-task-tree-toggle",
         "slack-stop-button",
