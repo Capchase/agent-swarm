@@ -46,6 +46,10 @@ export async function slackTaskOutput(
     : output;
 }
 
+export function isBlankCompletion(task: AgentTask): boolean {
+  return task.status === "completed" && !task.output?.trim() && !isDeferredTask(task);
+}
+
 /**
  * A task that ENDED in a deferral. It is stored `completed` — `defer-task`
  * ends the task and books a wake-up — but to a human reading the thread the

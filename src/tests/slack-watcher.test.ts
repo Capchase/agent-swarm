@@ -315,6 +315,23 @@ describe("durable terminal relay", () => {
     expect((await getPendingSlackRelayTasks()).map((pending) => pending.id)).not.toContain(task.id);
   });
 
+  test("settles the relay for a blank completion without posting a card", async () => {
+    const agent = await createAgent({ name: "BlankRelayLead", isLead: true, status: "idle" });
+    const task = await createTaskExtended("silent relay", {
+      agentId: agent.id,
+      source: "slack",
+      slackChannelId: "C_BLANK_RELAY",
+      slackThreadTs: "2121212121.000002",
+    });
+    await completeTask(task.id, " \t\n");
+
+    mockChatPostMessage.mockClear();
+    await processPendingSlackRelays();
+
+    expect(mockChatPostMessage).not.toHaveBeenCalled();
+    expect((await getPendingSlackRelayTasks()).map((pending) => pending.id)).not.toContain(task.id);
+  });
+
   test("keeps the obligation pending when Slack rejects the send", async () => {
     const agent = await createAgent({ name: "DurableRelayRetry", isLead: true, status: "idle" });
     const task = await createTaskExtended("retry durable relay", {

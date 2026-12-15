@@ -36,7 +36,7 @@ import {
 } from "./responses";
 import { startSessionReplyMirror, stopSessionReplyMirror } from "./session-mirror";
 import { getSlackOutputAttachments } from "./task-attachments";
-import { slackTaskOutput } from "./task-output";
+import { isBlankCompletion, slackTaskOutput } from "./task-output";
 
 let watcherInterval: ReturnType<typeof setInterval> | null = null;
 let isProcessing = false;
@@ -608,13 +608,13 @@ export async function processPendingSlackRelays(now = Date.now()): Promise<void>
             slackProgressMessageTs: null,
             slackTreeRootMessageTs: null,
           });
-          sent = await sendTaskResponse(task);
+          sent = isBlankCompletion(task) || (await sendTaskResponse(task));
         } else {
           sent = result === "ok";
           if (sent) taskMessages.delete(task.id);
         }
       } else {
-        sent = await sendTaskResponse(task);
+        sent = isBlankCompletion(task) || (await sendTaskResponse(task));
       }
       if (!sent) throw new Error("Slack did not accept the terminal task response");
       await markSlackRelayDelivered(task.id);
