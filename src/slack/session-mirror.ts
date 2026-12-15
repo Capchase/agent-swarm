@@ -10,7 +10,7 @@ import { getSlackApp } from "./app";
 import { getChannelExternality } from "./external-channel";
 import { slackDelegationOwnsChildCard } from "./render-v2";
 import { sendTaskOutputAsReply, sendTaskResponse } from "./responses";
-import { isDeferredTask } from "./task-output";
+import { isBlankCompletion, isDeferredTask } from "./task-output";
 
 /**
  * Mirrors a Sessions follow-up into the Slack thread its session is bound to,
@@ -173,7 +173,7 @@ export async function mirrorSessionReply(taskId: string): Promise<void> {
     const task = await getTaskById(taskId);
     if (!task || !isPersonSessionFollowUp(task) || task.slackReplySent) return;
     // A deferral posts nothing; its wake-up time is a ceiling, not an estimate.
-    if (isDeferredTask(task)) return;
+    if (isDeferredTask(task) || isBlankCompletion(task)) return;
     const app = getSlackApp();
     if (!app) return;
     if (await slackDelegationOwnsChildCard(task)) return;

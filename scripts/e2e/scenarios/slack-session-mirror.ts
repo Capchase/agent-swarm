@@ -311,6 +311,33 @@ export const slackSessionMirror: Scenario = {
         "Mirrored reply did not mark slackReplySent",
       );
 
+      const blankId = await sessionFollowUp(
+        ctx,
+        bothId,
+        userId,
+        leadId,
+        `mirror blank prompt ${ctx.nonce}`,
+      );
+      await waitForThreadMessage(ctx, threadTs, "mirror blank prompt");
+      await claim(ctx, leadId, blankId);
+      const blankConn = await ctx.connectMcp(leadId);
+      try {
+        expectToolOk(
+          await callTool(blankConn, "store-progress", {
+            taskId: blankId,
+            status: "completed",
+            output: " \n\t",
+            attachments: [
+              { kind: "url", name: "Report", url: "https://example.com/blank-mirror-report" },
+            ],
+          }),
+          "complete the blank Sessions follow-up",
+        );
+      } finally {
+        await blankConn.close();
+      }
+      await waitForOutcomeAbsence(ctx, threadTs, blankId.slice(0, 8));
+
       // A draft withdrawn before promotion (the composer cancels it when its
       // attachment upload fails) was never sent: no prompt, no cancellation card.
       const withdrawnId = await sessionFollowUp(
