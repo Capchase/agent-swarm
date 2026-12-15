@@ -45,7 +45,7 @@ import {
   supersedeTask,
   upsertSwarmConfig,
 } from "../be/db";
-import { getSlackProcessingThreads } from "../be/db/slack-trees";
+import { getSlackProcessingThreads, slackThreadHasOutcomeWork } from "../be/db/slack-trees";
 import { getStorage } from "../be/storage";
 import { upsertTaskCitations } from "../be/task-citations";
 import { upsertTaskUiSpec } from "../be/task-ui-spec";
@@ -4022,6 +4022,55 @@ describe("Slack renderer v2 delegation (SLACK_RENDER_V2_DELEGATION)", () => {
     expect(body).toContain("The final child could not fetch the report.");
     expect(body).not.toContain("[result]");
     expect(await getSlackOutcomeMessage(children[10]!.id)).toBeNull();
+  });
+
+  test("a fresh blank delegated Lead resume settles the thread without a card", async () => {
+    const lead = await createAgent({ name: "Blank Resume Lead", isLead: true, status: "idle" });
+    const { channelId, threadTs } = uniqueSlackAddress("C_BLANK_RESUME");
+    const ask = await createTaskExtended("blank resume ask", {
+      agentId: lead.id,
+      source: "slack",
+      slackChannelId: channelId,
+      slackThreadTs: threadTs,
+    });
+    await startTask(ask.id);
+    const interrupted = await createTaskExtended("work interrupted before completion", {
+      agentId: lead.id,
+      source: "mcp",
+      parentTaskId: ask.id,
+      followUpConfig: { disabled: true },
+    });
+    await startTask(interrupted.id);
+    const resume = await createTaskExtended("resume the Slack work", {
+      agentId: lead.id,
+      source: "system",
+      taskType: "resume",
+      parentTaskId: interrupted.id,
+      followUpConfig: { disabled: true },
+    });
+    await supersedeTask(interrupted.id, { reason: "crash_recovery", resumeTaskId: resume.id });
+    await startTask(resume.id);
+    await completeTask(resume.id, "");
+    await completeTask(ask.id, "");
+    await backdateLastUpdated([ask.id, interrupted.id, resume.id], 60);
+    calls.length = 0;
+
+    await processSlackRenderV2();
+
+    const outcome = await getSlackOutcomeMessage(resume.id);
+    expect(outcome?.deliveryAbandonedAt).toBeTruthy();
+    expect(calls.filter((call) => call.method === "chat.startStream")).toEqual([]);
+    const cutoff = new Date(Date.now() - 5 * 60_000).toISOString();
+    expect(
+      await slackThreadHasOutcomeWork(
+        { channelId, threadTs },
+        {
+          finishedAfter: cutoff,
+          closureActiveAfter: cutoff,
+          delegationEnabled: true,
+        },
+      ),
+    ).toBe(false);
   });
 
   test("flag off: a completed child gets no card, matching today's behavior", async () => {

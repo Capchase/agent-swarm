@@ -2998,7 +2998,7 @@ async function processSlackThread(
     const ownerAsk = askId ? tasks.find((candidate) => candidate.id === askId) : undefined;
     if (!ownerAsk || ownerAsk.createdAt < delegationActivatedAt) continue;
     if (isBlankCompletion(task) && (!card || isPendingSlackMessage(card))) {
-      if (card) await settleOutcomeWithoutCard(task, "blank_output: card not posted");
+      await settleOutcomeWithoutCard(task, "blank_output: card not posted");
       continue;
     }
     if (childCardsThisTick >= CHILD_CARDS_PER_TICK) continue;
