@@ -3982,6 +3982,48 @@ describe("Slack renderer v2 delegation (SLACK_RENDER_V2_DELEGATION)", () => {
     expect(cardedCount).toBe(10);
   });
 
+  test("a blank ask reports a child failure beyond the card limit", async () => {
+    const lead = await createAgent({ name: "Blank Cap Lead", isLead: true, status: "idle" });
+    const worker = await createAgent({ name: "Blank Cap Worker", status: "idle" });
+    const { channelId, threadTs } = uniqueSlackAddress("C_BLANK_CAP");
+    const ask = await createTaskExtended("blank cap ask", {
+      agentId: lead.id,
+      source: "slack",
+      slackChannelId: channelId,
+      slackThreadTs: threadTs,
+    });
+    await startTask(ask.id);
+    const children: AgentTask[] = [];
+    for (let index = 0; index < 11; index++) {
+      const child = await createTaskExtended(`blank cap child ${index}`, {
+        agentId: worker.id,
+        source: "mcp",
+        parentTaskId: ask.id,
+        followUpConfig: { disabled: true },
+      });
+      await startTask(child.id);
+      if (index < 10) await completeTask(child.id, `Already delivered result ${index}.`);
+      else await failTask(child.id, "The final child could not fetch the report.");
+      children.push(child);
+    }
+    await completeTask(ask.id, "");
+    await backdateLastUpdated([ask.id, ...children.map((child) => child.id)], 60);
+    calls.length = 0;
+
+    for (let tick = 0; tick < 4; tick++) await processSlackRenderV2();
+
+    const conclusion = calls.find(
+      (call) =>
+        call.method === "chat.startStream" &&
+        String(call.payload.markdown_text).includes("**Results**"),
+    );
+    const body = String(conclusion?.payload.markdown_text);
+    expect(body).toStartWith("**Results**");
+    expect(body).toContain("The final child could not fetch the report.");
+    expect(body).not.toContain("[result]");
+    expect(await getSlackOutcomeMessage(children[10]!.id)).toBeNull();
+  });
+
   test("flag off: a completed child gets no card, matching today's behavior", async () => {
     process.env.SLACK_RENDER_V2_DELEGATION = "false";
     const lead = await createAgent({ name: "Flag Off Lead", isLead: true, status: "idle" });

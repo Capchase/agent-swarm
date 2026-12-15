@@ -1511,15 +1511,25 @@ async function taskNeedsDirectOutcome(
  * whose status never contributes output (running, superseded, lead
  * control-plane follow-up/reroute-decision tasks) are omitted — a superseded
  * task's resume child is itself a closure member and gets its own line.
+ * A blank ask only needs a conclusion for results still owed to the thread.
  */
-async function conclusionResultsLines(closure: AgentTask[]): Promise<string[]> {
+async function conclusionResultsLines(
+  closure: AgentTask[],
+  undeliveredOnly: boolean,
+): Promise<string[]> {
   const lines: string[] = [];
   for (const member of closure) {
     if (member.taskType === "follow-up" || member.taskType === "reroute-decision") continue;
     if (!isOutcomeStatus(member.status)) continue;
+    const card = await getSlackOutcomeMessage(member.id);
+    if (
+      undeliveredOnly &&
+      (member.slackReplySent || card?.finalizedAt || isBlankCompletion(member))
+    ) {
+      continue;
+    }
     const glyph = await taskStateGlyph(member, new Date());
     const agentName = await agentDisplayNameFor(member);
-    const card = await getSlackOutcomeMessage(member.id);
     if (card?.permalink) {
       lines.push(`↳ ${iconPrefix(glyph)}${agentName} — [result](${card.permalink})`);
       continue;
@@ -1569,15 +1579,17 @@ async function askConclusionContent(
   closure: AgentTask[],
   state: Extract<ClosureState, "settled" | "timedOut">,
   slackReplySent: boolean,
+  blankAsk = false,
 ): Promise<string> {
-  const body =
-    state === "timedOut" && !isOutcomeStatus(task.status)
-      ? "⏳ **Still in progress**"
-      : await outcomeContent(task, slackReplySent);
-  if (closure.length === 0 && state !== "timedOut") return body;
-
-  const resultsLines = await conclusionResultsLines(closure);
-  const sections = [body];
+  const sections: string[] = [];
+  if (!blankAsk) {
+    sections.push(
+      state === "timedOut" && !isOutcomeStatus(task.status)
+        ? "⏳ **Still in progress**"
+        : await outcomeContent(task, slackReplySent),
+    );
+  }
+  const resultsLines = await conclusionResultsLines(closure, blankAsk);
   if (resultsLines.length > 0) sections.push(`**Results**\n${resultsLines.join("\n")}`);
   if (state === "timedOut") {
     sections.unshift("⚠️ **Concluded with unfinished work**");
@@ -3142,14 +3154,17 @@ async function processSlackThread(
     if (state === "open") continue;
     if (!(await checkOutcomeDeliveryGate(task, card, statusTick.budget))) continue;
     try {
-      const silent =
-        state === "settled" && isBlankCompletion(task) && (!card || isPendingSlackMessage(card));
+      const blankConclusion =
+        isBlankCompletion(task) && (!card || isPendingSlackMessage(card))
+          ? await askConclusionContent(task, closure, state, false, true)
+          : undefined;
+      const silent = blankConclusion === "";
       if (silent) await settleOutcomeWithoutCard(task, "blank_output: card not posted");
       const outcome = silent
         ? null
         : await streamOutcomeCard(task, {
-            buildContent: (_t, slackReplySent) =>
-              askConclusionContent(task, closure, state, slackReplySent),
+            buildContent: async (_t, slackReplySent) =>
+              blankConclusion ?? askConclusionContent(task, closure, state, slackReplySent),
             conclusionKind: state === "timedOut" ? "timeout" : "complete",
             statusBudget: statusTick.budget,
           });
