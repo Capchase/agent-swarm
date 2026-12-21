@@ -15,6 +15,7 @@ import { useApiVersion } from "@/api/hooks/use-stats";
 import { useUiTelemetry } from "@/api/hooks/use-ui-telemetry";
 import type { ProviderName, StatusHealth, StatusResponse } from "@/api/types";
 import { AnimatedReveal } from "@/components/shared/animated-reveal";
+import { AppUpdateNotice, usePendingAppUpdate } from "@/components/shared/app-update-prompt";
 import { BorderBeam } from "@/components/shared/border-beam";
 import { StatusIcon, StatusLine } from "@/components/shared/status-icon";
 import { Button } from "@/components/ui/button";
@@ -30,13 +31,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useCurrentUser } from "@/contexts/current-user-context";
 import { useConfig } from "@/hooks/use-config";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
 import { HARNESS_LABEL } from "@/lib/agent-runtime-models";
 import { useCanSeeHref } from "@/lib/command-palette/routes-context";
 import { type FailingCheck, failingChecks } from "@/lib/setup-checks";
-import { useCan } from "@/lib/use-can";
+import { useCan, useCanRequest, useIsAdmin } from "@/lib/use-can";
 import { cn } from "@/lib/utils";
 import {
   WORKER_HARNESSES,
@@ -58,6 +60,21 @@ export const HEALTH_LABEL: Record<StatusHealth, string> = {
   degraded: "Needs attention",
   broken: "Setup required",
 };
+
+export const APP_UPDATE_LABEL = "Dashboard update available";
+/** Orange (`status-warning`), apart from the yellow of degraded health. */
+export const APP_UPDATE_DOT_CLASS = "bg-status-warning";
+
+/**
+ * Dot colour and label for the header. Failing health keeps its colour; a
+ * pending dashboard update turns a healthy dot orange, and the label names the
+ * update so it reads apart from "Needs attention".
+ */
+export function healthDotState(health: StatusHealth, updatePending: boolean) {
+  if (!updatePending) return { dot: HEALTH_DOT_CLASS[health], label: HEALTH_LABEL[health] };
+  if (health === "ok") return { dot: APP_UPDATE_DOT_CLASS, label: APP_UPDATE_LABEL };
+  return { dot: HEALTH_DOT_CLASS[health], label: `${HEALTH_LABEL[health]}, ${APP_UPDATE_LABEL}` };
+}
 
 /** The header polls every 30 s. An open popover polls faster, to catch a new worker. */
 const OPEN_POLL_MS = 3_000;
@@ -84,13 +101,12 @@ export function HealthBadge({
 }) {
   const sendEvent = useUiTelemetry();
   const [open, setOpen] = useState(false);
-  const health = status.health;
+  const { dot, label } = healthDotState(status.health, usePendingAppUpdate() !== null);
 
   const badge = (
     <button
       type="button"
-      aria-label={`Swarm health: ${HEALTH_LABEL[health]}${devMode ? ", dev mode" : ""}`}
-      title={compact ? HEALTH_LABEL[health] : undefined}
+      aria-label={`Swarm health: ${label}${devMode ? ", dev mode" : ""}`}
       className={cn(
         "hit-area flex items-center gap-2 rounded-md px-2 py-1 text-xs",
         "hover:bg-accent transition-colors data-[state=open]:bg-accent",
@@ -98,10 +114,10 @@ export function HealthBadge({
         className,
       )}
     >
-      <span className={cn("size-2 rounded-full", HEALTH_DOT_CLASS[health])} />
+      <span className={cn("size-2 rounded-full", dot)} />
       {/* The connection name and version live in the sidebar swarm
           switcher; the header only carries health. */}
-      {compact ? null : <span className="hidden sm:inline">{HEALTH_LABEL[health]}</span>}
+      {compact ? null : <span className="hidden sm:inline">{label}</span>}
       {devMode ? (
         <span
           className="rounded-sm border border-border px-1 font-mono text-[10px] uppercase leading-4 tracking-wide"
@@ -121,13 +137,53 @@ export function HealthBadge({
         if (next) sendEvent({ event: "feature.used", properties: { feature: "health_popover" } });
       }}
     >
-      <PopoverTrigger asChild>{badge}</PopoverTrigger>
+      {compact ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <PopoverTrigger asChild>{badge}</PopoverTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">{label}</TooltipContent>
+        </Tooltip>
+      ) : (
+        <PopoverTrigger asChild>{badge}</PopoverTrigger>
+      )}
       <PopoverContent
         align="end"
         aria-label="Swarm health"
         className="max-h-(--radix-popover-content-available-height) w-[26rem] max-w-[calc(100vw-1rem)] space-y-3 overflow-y-auto"
       >
         <HealthPopoverBody status={status} onNavigate={() => setOpen(false)} />
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/**
+ * The header dot when `/status` is missing (an older API) while a dashboard
+ * update is pending: orange, and a click opens the update with its Reload.
+ */
+export function AppUpdateBadge({ className }: { className?: string }) {
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label={`Swarm health: ${APP_UPDATE_LABEL}`}
+          className={cn(
+            "hit-area flex items-center rounded-md text-muted-foreground",
+            "hover:bg-accent transition-colors data-[state=open]:bg-accent",
+            className,
+          )}
+        >
+          <span className={cn("size-2 rounded-full", APP_UPDATE_DOT_CLASS)} />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="end"
+        aria-label="Dashboard update"
+        className="w-[26rem] max-w-[calc(100vw-1rem)]"
+      >
+        <AppUpdateNotice />
       </PopoverContent>
     </Popover>
   );
@@ -166,12 +222,17 @@ export function HealthPopoverBody({
   const canSetup = useCan("config.write.any");
   // No link to a page that the caller's role hides.
   const canSeeHref = useCanSeeHref();
+  // Starting a worker needs the operator key or full access. Until a fresh
+  // whoami answers, a role that may have full access sees neither variant.
+  const canStartWorker = useCanRequest();
+  const mayStartWorker = useIsAdmin();
   const newTaskHref = firstTask?.action_url ?? "/tasks?new=true";
   const setupUnfinished =
     canSetup && Boolean(onboarding && !isOnboardingFinished(onboarding.state));
 
   return (
     <>
+      <AppUpdateNotice />
       <div>
         <p className="text-sm font-medium">{HEALTH_LABEL[live.health]}</p>
         {live.health === "broken" ? (
@@ -226,13 +287,15 @@ export function HealthPopoverBody({
         </ul>
       ) : null}
 
-      {needsWorker ? (
+      {needsWorker && canStartWorker ? (
         <StartWorker
           target={target}
           harness={harness}
           onTargetChange={setTarget}
           onHarnessChange={setHarness}
         />
+      ) : needsWorker && !mayStartWorker ? (
+        <p className="text-xs text-muted-foreground">Ask an admin to start a worker.</p>
       ) : registered ? (
         <output className="block space-y-2 rounded-md border p-3">
           <StatusLine tone="success">
@@ -257,7 +320,7 @@ export function HealthPopoverBody({
       <SetupHelp
         health={live.health}
         checks={checks}
-        picks={needsWorker ? { target, harness } : null}
+        picks={needsWorker && canStartWorker ? { target, harness } : null}
       />
     </>
   );

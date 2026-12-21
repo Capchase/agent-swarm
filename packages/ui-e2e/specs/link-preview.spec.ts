@@ -13,7 +13,7 @@ async function taskWithPageLink(
   const task = await api.post<{ id: string }>("/api/tasks", {
     task: `Review the [weekly digest](/pages/${pageId}).`,
     source: "ui",
-    status: "draft",
+    draft: true,
   });
   return task.id;
 }
@@ -33,13 +33,16 @@ for (const width of [1280, 1600]) {
     }) => {
       test.skip(!seed, "remote run without seed");
       const id = await taskWithPageLink(api, seed!.pages.public.id);
+      const digestLink = page
+        .getByRole("link", { name: "weekly digest", exact: true })
+        .filter({ visible: true });
+
       await page.goto(`/tasks/${id}`);
+      // Wait for the task prompt to render before checking the layout.
+      await expect(digestLink).toBeVisible({ timeout: 15_000 });
       await expect(detailsCard(page)).toBeVisible();
 
-      await page
-        .getByRole("link", { name: "weekly digest", exact: true })
-        .filter({ visible: true })
-        .click();
+      await digestLink.click();
       const preview = page.getByTestId("link-preview-panel");
       await expect(preview).toBeVisible();
       // Inline in the page body, not a sheet over it.
@@ -60,10 +63,7 @@ for (const width of [1280, 1600]) {
 
       // A card the user had folded stays folded after a preview.
       await page.getByRole("button", { name: "Hide details" }).click();
-      await page
-        .getByRole("link", { name: "weekly digest", exact: true })
-        .filter({ visible: true })
-        .click();
+      await digestLink.click();
       await page.getByRole("button", { name: "Show details" }).click();
       await expect(detailsCard(page)).toBeVisible();
       await preview.getByRole("button", { name: "Close preview" }).click();

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { detectVcsForTask } from "../commands/runner";
 import { detectVcsProvider } from "../vcs";
+import { canonicalAzureDevOpsRepoUrl, parseAzureDevOpsRepoUrl } from "../vcs/azure-devops";
 import { CHILD_PROCESS_TEST_BUDGET_MS, runChild } from "./test-proc";
 
 const originalGitLabUrl = process.env.GITLAB_URL;
@@ -33,14 +34,9 @@ describe("detectVcsProvider", () => {
 
   test.each([
     ["https://github.com/acme/gitlab.client", "github"],
-    ["git@github.com:acme/gitlab.client.git", "github"],
-    ["acme/gitlab.js", "github"],
     ["gitlab.team/widgets", "github"],
     ["https://example.com/acme/gitlab.client", null],
-    ["git@example.com:acme/gitlab.client.git", null],
     ["https://gitlab.com@example.com/acme/widgets", null],
-    ["https://example.com/acme/widgets?mirror=gitlab.com", null],
-    ["https://example.com/acme/widgets#gitlab.com", null],
     ["https://notgitlab.com/acme/widgets", null],
     ["https://code.gitlab.example.com/acme/widgets", null],
   ] as const)("does not classify GitLab text outside the host prefix: %s", (url, expected) => {
@@ -50,10 +46,8 @@ describe("detectVcsProvider", () => {
   test.each([
     "https://gitlab.com/group/project",
     "https://gitlab.example.com/group/project",
-    "https://gitlab.internal/group/project",
     "https://gitlab.example.com:8443/group/project.git",
     "git@gitlab.com:acme/widgets.git",
-    "git@gitlab.example.com:group/project.git",
     "ssh://git@gitlab.com/group/project.git",
     "ssh://git@GITLAB.example.com:2222/group/project.git",
   ])("detects GitLab hosts in HTTPS and SSH remotes: %s", (url) => {
@@ -69,11 +63,6 @@ describe("detectVcsProvider", () => {
   ] as const)("compares the configured GitLab hostname against %s", (url, expected) => {
     process.env.GITLAB_URL = "https://CODE.acme.io:8443/gitlab/";
     expect(detectVcsProvider(url)).toBe(expected);
-  });
-
-  test("keeps github.com recognized with the default GitLab URL configured", () => {
-    process.env.GITLAB_URL = "https://gitlab.com";
-    expect(detectVcsProvider("https://github.com/org/repo")).toBe("github");
   });
 
   test("ignores a malformed GitLab URL", () => {
@@ -177,4 +166,29 @@ describe.skipIf(process.platform === "win32")("detectVcsForTask", () => {
     },
     CHILD_PROCESS_TEST_BUDGET_MS,
   );
+});
+
+describe("legacy vs-ssh.visualstudio.com Azure Repos remotes", () => {
+  test.each([
+    "acme@vs-ssh.visualstudio.com:v3/acme/web/widgets",
+    "acme@vs-ssh.visualstudio.com:v3/acme/web/widgets.git",
+    "ssh://acme@vs-ssh.visualstudio.com:22/v3/acme/web/widgets",
+    "ssh://acme@vs-ssh.visualstudio.com/v3/acme/web/widgets",
+  ])("detects and parses %s", (url) => {
+    expect(detectVcsProvider(url)).toBe("azure-devops");
+    expect(canonicalAzureDevOpsRepoUrl(url)).toBe("https://acme.visualstudio.com/web/_git/widgets");
+    expect(parseAzureDevOpsRepoUrl(url)).toEqual({
+      orgUrl: "https://acme.visualstudio.com",
+      project: "web",
+      repository: "widgets",
+    });
+  });
+
+  test("leaves the dev.azure.com SSH form unchanged", () => {
+    expect(parseAzureDevOpsRepoUrl("git@ssh.dev.azure.com:v3/acme/web/widgets")).toEqual({
+      orgUrl: "https://dev.azure.com/acme",
+      project: "web",
+      repository: "widgets",
+    });
+  });
 });

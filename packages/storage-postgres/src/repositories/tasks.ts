@@ -12,6 +12,7 @@ import {
   readableSessionRowSql,
   SqlQuery,
   sql,
+  sqlIdent,
   sqlJoin,
   sqlList,
   sqlWhere,
@@ -51,7 +52,7 @@ const TASK_PREVIEW_START = `CASE
     ELSE 1 END`;
 const TASK_PREVIEW_SQL = `substring(${TASK_BYTES} from ${TASK_PREVIEW_START} for ${TASK_PREVIEW_BYTES}) AS task`;
 
-const LIST_COLUMNS: Record<TaskListFields, string> = {
+export const LIST_COLUMNS: Record<TaskListFields, string> = {
   full: "agent_tasks.*",
   slim: `agent_tasks.id, agent_tasks."key", agent_tasks."agentId", agent_tasks."creatorAgentId",
     ${TASK_PREVIEW_SQL}, agent_tasks.title, agent_tasks.status, agent_tasks.source,
@@ -182,6 +183,16 @@ export class PostgresTasksRepository extends BaseTasksRepository {
 
   protected insertionOrder(alias?: string): SqlQuery {
     return raw(alias ? `${alias}."_rowid"` : `"_rowid"`);
+  }
+
+  protected dependenciesSatisfiedCondition(alias = "agent_tasks"): SqlQuery {
+    const col = sql`${sqlIdent(alias)}."dependsOn"`;
+    return sql`(${col} IS NULL OR ${col} = '[]'::jsonb OR NOT EXISTS (
+      SELECT 1
+      FROM ${jsonArrayElements(col)} AS dep(value)
+      LEFT JOIN agent_tasks AS prereq ON prereq.id = dep.value
+      WHERE prereq.id IS NULL OR prereq.status NOT IN ('completed', 'skipped')
+    ))`;
   }
 
   listSupersededWithUnsettledDependents(
@@ -549,6 +560,13 @@ export class PostgresTasksRepository extends BaseTasksRepository {
       UPDATE agent_tasks SET "agentId" = NULL, status = 'unassigned', "lastUpdatedAt" = ${now}
       WHERE id = ${taskId} AND status = 'pending' AND "agentId" = ${agentId} AND pool_wake_at IS NULL
         AND COALESCE(routing_reason, '') != 'human_pinned'`);
+    if (result.changes > 0) {
+      // A plain run, not RETURNING: the runtime-pool-routing test intercepts `run`.
+      this.onTaskTransition(
+        "pending",
+        await this.db.get<TaskRow>(sql`SELECT * FROM agent_tasks WHERE id = ${taskId}`),
+      );
+    }
     return result.changes;
   }
 
@@ -750,7 +768,7 @@ export class PostgresTasksRepository extends BaseTasksRepository {
               SELECT 1
               FROM ${deps("queued")} AS dep(value)
               LEFT JOIN agent_tasks prerequisite ON prerequisite.id = dep.value
-              WHERE prerequisite.id IS NULL OR prerequisite.status != 'completed'
+              WHERE prerequisite.id IS NULL OR prerequisite.status NOT IN ('completed', 'skipped')
             )
         ),
         oldest AS (
@@ -780,13 +798,16 @@ export class PostgresTasksRepository extends BaseTasksRepository {
       throw new Error(`Invalid GitHub host for SQL: ${githubHost}`);
     // Same shape as SQLite: UNION makes rootId unique, so the LEFT JOIN cannot
     // duplicate a root. LIKE folds ASCII case only, as on SQLite (C ctype).
-    const pull = `%${githubHost}/%/pull/%`;
-    const mergeRequest = "%/-/merge_requests/%";
+    // The constant predicates are literals, not parameters: a generic plan of
+    // a prepared statement can only use the partial indexes of migration 434
+    // when the query text repeats their predicates (the host is checked above).
+    const pull = raw(`'%${githubHost}/%/pull/%'`);
+    const mergeRequest = raw("'%/-/merge_requests/%'");
     return this.db.query<AttributionRootRow>(sql`
-      WITH RECURSIVE selected_roots(id, "requestedByUserId", status) AS (
+      WITH RECURSIVE selected_roots(id, "requestedByUserId", status) AS MATERIALIZED (
         SELECT t.id, t."requestedByUserId", t.status
         FROM agent_tasks t
-        ${attributionWhere(window)} AND t."parentTaskId" IS NULL AND t."isHumanFree" = ${false}
+        ${attributionWhere(window)} AND t."parentTaskId" IS NULL AND t."isHumanFree" = false
       ),
       task_tree("rootId", "taskId") AS (
         SELECT id, id FROM selected_roots

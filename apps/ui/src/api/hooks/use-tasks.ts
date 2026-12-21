@@ -23,6 +23,7 @@ import type {
   SteerResult,
   TaskWithLogs,
 } from "../types";
+import { LIVE_POLL_MS } from "./live-poll";
 import {
   type RequestCompositionQueryInput,
   requestCompositionQuery,
@@ -60,8 +61,10 @@ export interface UseTasksOptions {
    * flashes their whole view back to its loading state.
    */
   keepPreviousData?: boolean;
-  /** Override the QueryClient's global poll interval (ms). */
+  /** Poll interval in ms. Defaults to `LIVE_POLL_MS`. */
   refetchInterval?: number;
+  /** Disable the query when the caller does not need task rows. */
+  enabled?: boolean;
 }
 
 export function useTasks(filters?: TaskFilters, opts?: UseTasksOptions) {
@@ -71,25 +74,31 @@ export function useTasks(filters?: TaskFilters, opts?: UseTasksOptions) {
     queryKey: ["tasks", filters],
     queryFn: () => api.fetchTasks(filters),
     select: (data) => ({ tasks: data.tasks, total: data.total }),
+    enabled: opts?.enabled ?? true,
     ...(opts?.keepPreviousData ? { placeholderData: keepPrevious } : {}),
-    ...(opts?.refetchInterval !== undefined ? { refetchInterval: opts.refetchInterval } : {}),
+    refetchInterval: opts?.refetchInterval ?? LIVE_POLL_MS,
   });
 }
 
 export function useTask(
   id: string,
-  opts?: { refetchInterval?: number | false | ((query: Query<TaskWithLogs>) => number | false) },
+  opts?: {
+    enabled?: boolean;
+    refetchInterval?: number | false | ((query: Query<TaskWithLogs>) => number | false);
+  },
 ) {
   return useQuery({
     queryKey: ["task", id],
     queryFn: () => api.fetchTask(id),
-    enabled: !!id,
-    // Only set `refetchInterval` when a caller explicitly opts in. Passing
-    // `refetchInterval: undefined` here would clobber the QueryClient's global
-    // 10s default (object-spread merge keeps the present-but-undefined key),
-    // freezing task status/output until window refocus. Omitting the key lets
-    // the default apply, while an explicit `false`/number still overrides.
-    ...(opts?.refetchInterval !== undefined ? { refetchInterval: opts.refetchInterval } : {}),
+    enabled: !!id && (opts?.enabled ?? true),
+    // A 403 (not shared) or 404 does not change on a retry. Other errors keep
+    // the dashboard's two retries.
+    retry: (failureCount, error) =>
+      (error as { status?: number } | null)?.status !== 403 &&
+      (error as { status?: number } | null)?.status !== 404 &&
+      failureCount < 2,
+    // Live task status and output; an explicit `false` or number overrides.
+    refetchInterval: opts?.refetchInterval ?? LIVE_POLL_MS,
   });
 }
 

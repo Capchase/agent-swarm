@@ -24,7 +24,8 @@ const AREA_DEFINITIONS = {
   memory: { label: "Memory", pages: ["memory"] },
   configuration: {
     label: "Configuration",
-    pages: ["configuration", "ai-providers", "extensions", "repos", "templates", "debug"],
+    // Debug is not listed: its SQL explorer needs a grants-all role, so it is admin-only.
+    pages: ["configuration", "ai-providers", "extensions", "repos", "templates"],
   },
   "usage-budgets": { label: "Usage & budgets", pages: ["usage"] },
 } as const satisfies Record<string, AreaDefinition>;
@@ -91,6 +92,7 @@ export const PERMISSION_AREA_MAP = {
   "agent.lifecycle.manage": { area: "agents-runtime", level: "manage" },
   "runtime_pool.write": { area: "agents-runtime", level: "manage" },
   "runtime_pool.bind": { area: "agents-runtime", level: "manage" },
+  "agent_profile.read": { area: "agents-runtime", level: "view" },
   "runtime_controller.write": { area: "agents-runtime", level: "manage" },
 
   "skill.create.swarm": { area: "skills", level: "manage" },
@@ -117,7 +119,6 @@ export const PERMISSION_AREA_MAP = {
   // A signed-in page session keeps the user principal, and the handler edits as the page agent.
   "memory.edit.any": { area: "memory", level: "manage" },
 
-  "models.groups.write": { area: "configuration", level: "manage" },
   "heartbeat.trigger": { area: "configuration", level: "manage" },
   "prompt-template.write": { area: "configuration", level: "manage" },
   "repo.merge-policy.write": { area: "configuration", level: "manage" },
@@ -139,9 +140,15 @@ export const PERMISSION_AREA_MAP = {
   "repo.exec-config.write": { excluded: "grant-all only" },
   "extension.write": { excluded: "grant-all only" },
   "extension.activate": { excluded: "grant-all only" },
+  // Takes an asset out of its extension's package, like an uninstall of that one asset.
+  "extension.asset.detach": { excluded: "grant-all only" },
+  // A runtime grant widens what extension code may do inside the API process.
+  "extension.grant": { excluded: "grant-all only" },
   // Swarm config holds security switches (RBAC_ENABLED, budget admission, SSRF guards) that the
   // server applies, so a config writer can lift every limit. Admin only.
   "config.write.any": { excluded: "grant-all only" },
+  // Settings > Models is an admin page; a group decides which model every task on it runs.
+  "models.groups.write": { excluded: "grant-all only" },
   "config.delete.any": { excluded: "grant-all only" },
 
   "config.read.secrets": { excluded: "secret read" },
@@ -156,6 +163,7 @@ export const PERMISSION_AREA_MAP = {
   "user.manage": { excluded: "no effect for a user" },
   "agent.context.read.any": { excluded: "no effect for a user" },
   "task.cancel.any": { excluded: "no effect for a user" },
+  "task.reopen.any": { excluded: "no effect for a user" },
   "task.steer.any": { excluded: "no effect for a user" },
   "memory.learning.inject": { excluded: "no effect for a user" },
   // From #3802: checked only through can(), whose legacy rules admit every user.
@@ -164,6 +172,8 @@ export const PERMISSION_AREA_MAP = {
   "memory.index": { excluded: "no effect for a user" },
   // The inline install check uses can(), whose legacy rule admits every user.
   "extension.install.inline": { excluded: "no effect for a user" },
+  // Only an extension principal passes it, from its runtime grants.
+  "extension.runtime": { excluded: "no effect for a user" },
   "channel.delete": { excluded: "no effect for a user" },
   "integration.kapso.manage": { excluded: "no effect for a user" },
   "integration.chat.read": { excluded: "no effect for a user" },
@@ -231,6 +241,16 @@ export const AREAS = (Object.keys(AREA_DEFINITIONS) as AreaId[]).map((id) => {
     manageVerbs.length > 0 ? ["none", "view", "manage"] : ["none", "view"];
   return { id, ...definition, viewVerbs, manageVerbs, levels };
 });
+
+const AREA_PAGES: ReadonlySet<DashboardSectionId> = new Set(AREAS.flatMap((area) => area.pages));
+
+/**
+ * Whether an area lists `page`, so a role can hold it. A page taken out of
+ * every area (Debug) stays in roles stored before; readers drop it with this.
+ */
+export function isAreaPage(page: DashboardSectionId): boolean {
+  return AREA_PAGES.has(page);
+}
 
 export function expandLevels(levels: Partial<Record<AreaId, Level>>): {
   verbs: PermissionVerb[];

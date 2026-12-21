@@ -1,3 +1,4 @@
+import { withoutSenderLine } from "@desplega/extensions/runtime-operations";
 import { findRecentSimilarTasks } from "@/be/db";
 import type { AgentTask } from "@/types";
 
@@ -124,8 +125,9 @@ export function matchSimilarTask(
   existing: AgentTask,
   opts: { taskDescription: string; targetAgentId?: string; compareIdentifiers?: boolean },
 ): DedupMatch | null {
-  const existingWords = tokenize(existing.task);
-  const requestedWords = tokenize(opts.taskDescription);
+  // The fixed sender line of an extension task is the same in every task: compare the rest.
+  const existingWords = tokenize(withoutSenderLine(existing.task));
+  const requestedWords = tokenize(withoutSenderLine(opts.taskDescription));
   if (
     opts.compareIdentifiers !== false &&
     hasDistinctIdentifier(existingWords, requestedWords) &&

@@ -5,7 +5,7 @@ import pkg from "../package.json";
 import { isMcpUserEventsEnabled } from "./be/mcp-events/catalog";
 import { registerUserEvents } from "./be/mcp-events/protocol";
 import { enqueueAdmissionRow } from "./be/rbac-audit";
-import { getUserGrant } from "./be/rbac-roles";
+import { type EffectiveGrant, getUserGrant } from "./be/rbac-roles";
 import {
   runScriptForUser,
   scriptTypesForUser,
@@ -46,7 +46,7 @@ import {
 } from "./tools/steer-task";
 import { userCtx } from "./tools/task-tool-ctx";
 import { createToolRegistrar, type SwarmToolResult, toolErr } from "./tools/utils";
-import { ModelTierSchema, type User } from "./types";
+import { ModelTierSchema, TaskMetadataSchema, type User } from "./types";
 import { isSteeringEnabled } from "./utils/steering-enabled";
 
 type UserToolAdmissionConfig = {
@@ -79,6 +79,9 @@ export const userSendTaskInputSchema = z
       .describe(
         "Optional JSON Schema the assignee's final output must satisfy. store-progress rejects a completion that does not match. Supported keywords: type, required, properties, enum, const, items. An empty object {} means no schema.",
       ),
+    metadata: TaskMetadataSchema.optional().describe(
+      "Optional caller-supplied JSON object for harness-agnostic task metadata.",
+    ),
   })
   .superRefine((data, ctx) => checkOutputSchemaShape(data.outputSchema, ctx));
 
@@ -97,15 +100,15 @@ function permission(verb: PermissionVerb): AdmissionRbac {
   return { permission: verb };
 }
 
-async function maybeDenyUserToolAdmission(
+async function admitUserTool(
   user: User,
   toolName: string,
   config: UserToolAdmissionConfig,
-): Promise<SwarmToolResult | undefined> {
-  if (!isRbacEnabled()) return undefined;
+): Promise<{ denied: SwarmToolResult } | { denied?: undefined; grant?: EffectiveGrant }> {
+  if (!isRbacEnabled()) return {};
 
   const grant = await getUserGrant(user.id);
-  if (grant.grantsAll) return undefined;
+  if (grant.grantsAll) return { grant };
 
   const decision = decideToolAdmission({
     rbac: config.rbac,
@@ -119,9 +122,9 @@ async function maybeDenyUserToolAdmission(
     toolName,
   });
 
-  if (decision.allow) return undefined;
+  if (decision.allow) return { grant };
 
-  return toolErr(`Forbidden: ${decision.reason}`);
+  return { denied: toolErr(`Forbidden: ${decision.reason}`) };
 }
 
 /**
@@ -149,8 +152,8 @@ export function createUserServer(user: User, tokenId?: string): McpServer {
     // Subscribing is a read on the user's own tasks.
     const eventsAdmission = { annotations: { readOnlyHint: true } };
     registerUserEvents(server, user, tokenId, async (method) => {
-      const denied = await maybeDenyUserToolAdmission(user, method, eventsAdmission);
-      return denied === undefined;
+      const admission = await admitUserTool(user, method, eventsAdmission);
+      return admission.denied === undefined;
     });
   }
 
@@ -163,9 +166,9 @@ export function createUserServer(user: User, tokenId?: string): McpServer {
     outputSchema: sendTaskOutputSchema,
   };
   registerTool("send-task", sendTaskConfig, async (args, info, _meta) => {
-    const denied = await maybeDenyUserToolAdmission(user, "send-task", sendTaskConfig);
-    if (denied) return denied;
-    return sendTaskHandler(userCtx(user, info.sessionId), {
+    const admission = await admitUserTool(user, "send-task", sendTaskConfig);
+    if (admission.denied) return admission.denied;
+    return sendTaskHandler(userCtx(user, info.sessionId, admission.grant), {
       ...args,
       offerMode: false,
       leadOnly: false,
@@ -183,9 +186,9 @@ export function createUserServer(user: User, tokenId?: string): McpServer {
     outputSchema: getTasksOutputSchema,
   };
   registerTool("get-tasks", getTasksConfig, async (args, info, _meta) => {
-    const denied = await maybeDenyUserToolAdmission(user, "get-tasks", getTasksConfig);
-    if (denied) return denied;
-    return getTasksHandler(userCtx(user, info.sessionId), args);
+    const admission = await admitUserTool(user, "get-tasks", getTasksConfig);
+    if (admission.denied) return admission.denied;
+    return getTasksHandler(userCtx(user, info.sessionId, admission.grant), args);
   });
 
   const getTaskDetailsConfig = {
@@ -196,9 +199,9 @@ export function createUserServer(user: User, tokenId?: string): McpServer {
     outputSchema: getTaskDetailsOutputSchema,
   };
   registerTool("get-task-details", getTaskDetailsConfig, async (args, info, _meta) => {
-    const denied = await maybeDenyUserToolAdmission(user, "get-task-details", getTaskDetailsConfig);
-    if (denied) return denied;
-    return getTaskDetailsHandler(userCtx(user, info.sessionId), args);
+    const admission = await admitUserTool(user, "get-task-details", getTaskDetailsConfig);
+    if (admission.denied) return admission.denied;
+    return getTaskDetailsHandler(userCtx(user, info.sessionId, admission.grant), args);
   });
 
   const cancelTaskConfig = {
@@ -210,9 +213,9 @@ export function createUserServer(user: User, tokenId?: string): McpServer {
     outputSchema: cancelTaskOutputSchema,
   };
   registerTool("cancel-task", cancelTaskConfig, async (args, info, _meta) => {
-    const denied = await maybeDenyUserToolAdmission(user, "cancel-task", cancelTaskConfig);
-    if (denied) return denied;
-    return cancelTaskHandler(userCtx(user, info.sessionId), args);
+    const admission = await admitUserTool(user, "cancel-task", cancelTaskConfig);
+    if (admission.denied) return admission.denied;
+    return cancelTaskHandler(userCtx(user, info.sessionId, admission.grant), args);
   });
 
   // Code mode: the agent-side script-search / script-query-types / script-run,
@@ -229,8 +232,8 @@ export function createUserServer(user: User, tokenId?: string): McpServer {
     outputSchema: scriptToolOutputSchema,
   };
   registerTool("script-search", scriptSearchConfig, async (args) => {
-    const denied = await maybeDenyUserToolAdmission(user, "script-search", scriptSearchConfig);
-    if (denied) return denied;
+    const admission = await admitUserTool(user, "script-search", scriptSearchConfig);
+    if (admission.denied) return admission.denied;
     return codeModeResult(await searchScriptsForUser(args), {
       successMessage: searchSuccessMessage,
       successDetails: renderSearchResults,
@@ -249,8 +252,8 @@ export function createUserServer(user: User, tokenId?: string): McpServer {
     outputSchema: scriptToolOutputSchema,
   };
   registerTool("script-get-types", scriptGetTypesConfig, async ({ name }) => {
-    const denied = await maybeDenyUserToolAdmission(user, "script-get-types", scriptGetTypesConfig);
-    if (denied) return denied;
+    const admission = await admitUserTool(user, "script-get-types", scriptGetTypesConfig);
+    if (admission.denied) return admission.denied;
     const response = await scriptTypesForUser(name);
     const { stdlibTypes: _types, ...small } = response.body as Record<string, unknown>;
     return codeModeResult(
@@ -280,8 +283,8 @@ export function createUserServer(user: User, tokenId?: string): McpServer {
     outputSchema: scriptToolOutputSchema,
   };
   registerTool("script-run", scriptRunConfig, async (args) => {
-    const denied = await maybeDenyUserToolAdmission(user, "script-run", scriptRunConfig);
-    if (denied) return denied;
+    const admission = await admitUserTool(user, "script-run", scriptRunConfig);
+    if (admission.denied) return admission.denied;
     return codeModeResult(await runScriptForUser({ userId: user.id, ...args }), {
       successMessage: () => "Script run completed.",
       successDetails: renderRunOutput,
@@ -298,9 +301,9 @@ export function createUserServer(user: User, tokenId?: string): McpServer {
       outputSchema: steerTaskOutputSchema,
     };
     registerTool("steer-task", steerTaskConfig, async (args, info, _meta) => {
-      const denied = await maybeDenyUserToolAdmission(user, "steer-task", steerTaskConfig);
-      if (denied) return denied;
-      return steerTaskHandler(userCtx(user, info.sessionId), args);
+      const admission = await admitUserTool(user, "steer-task", steerTaskConfig);
+      if (admission.denied) return admission.denied;
+      return steerTaskHandler(userCtx(user, info.sessionId, admission.grant), args);
     });
   }
 

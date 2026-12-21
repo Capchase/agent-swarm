@@ -78,7 +78,8 @@ export interface CostData {
     | "cursor"
     | "amp"
     | "grok"
-    | "fx";
+    | "fx"
+    | "antigravity";
 }
 
 import type { ProviderName, SteerMode } from "../types";
@@ -155,14 +156,23 @@ export type ProviderEvent =
       contextTotalTokens: number;
     };
 
+/** Private copies of an agent's profile instructions; never profile sync sources. */
+export interface SessionInstructionFiles {
+  claudeMdPath: string;
+  toolsMdPath: string;
+}
+
 /** Configuration passed to a provider adapter to create a session. */
 export interface ProviderSessionConfig {
   prompt: string;
   systemPrompt: string;
+  instructionFiles?: SessionInstructionFiles;
   model: string;
   role: string;
   agentId: string;
   taskId: string;
+  /** Claim epoch stamped by the server when this attempt was claimed or started. */
+  claimEpoch?: number;
   apiUrl: string;
   apiKey: string;
   cwd: string;
@@ -198,6 +208,17 @@ export interface ProviderSessionConfig {
    */
   codexSlot?: number;
   /**
+   * Antigravity OAuth pool slot selected for this task. When set, the
+   * Antigravity adapter loads and materializes that exact slot's token file.
+   */
+  antigravitySlot?: number;
+  /**
+   * Expected 5-character key suffix of the Antigravity account selected for
+   * `antigravitySlot`. Revalidated before launch so an account replacement
+   * between selection and session start never attributes usage to the wrong account.
+   */
+  antigravityKeySuffix?: string;
+  /**
    * Resolved reasoning/effort level for this session (task field, when one
    * exists, → agent-scoped `REASONING_EFFORT_OVERRIDE` → undefined). Resolved
    * independently of `model`/`modelTier` in the runner — see
@@ -220,6 +241,8 @@ export interface ProviderSessionConfig {
    * matching result; other adapters ignore it.
    */
   outputSchema?: Record<string, unknown>;
+  /** Caller-supplied, harness-agnostic task metadata (`task.metadata`). */
+  taskMetadata?: Record<string, unknown>;
 }
 
 export type SteerDelivery = { mode: SteerMode; text: string };
@@ -331,11 +354,30 @@ export interface ProviderTraits {
   steerModes?: SteerMode[];
 }
 
+/** Optional result returned by `ProviderAdapter.resolveTaskMetadata`. */
+export interface TaskMetadataResolution {
+  /** Metadata keys recognized by this adapter. */
+  handledKeys?: string[];
+  /** Non-fatal error or warning messages to log before starting the session. */
+  warnings?: string[];
+}
+
 /** Main contract for a harness provider adapter. */
 export interface ProviderAdapter {
   readonly name: string;
   readonly traits: ProviderTraits;
   createSession(config: ProviderSessionConfig): Promise<ProviderSession>;
+  /** Whether runner prompt preparation should skip checkout-supplied instructions for this task. */
+  skipsRepositoryInstructions?(metadata: ProviderSessionConfig["taskMetadata"]): boolean;
+  /**
+   * Optional. Validate or interpret `task.metadata` before `createSession`.
+   * Adapters that omit this method ignore task metadata; the runner logs an
+   * error and fails safe when unsupported harness hints are present.
+   */
+  resolveTaskMetadata?(
+    metadata: Record<string, unknown>,
+    config: ProviderSessionConfig,
+  ): Promise<TaskMetadataResolution | undefined> | TaskMetadataResolution | undefined;
   canResume(sessionId: string): Promise<boolean>;
   formatCommand(commandName: string): string;
 }

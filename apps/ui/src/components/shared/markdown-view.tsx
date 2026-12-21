@@ -15,6 +15,7 @@ import { cn, normalizeNewlines } from "@/lib/utils";
 import { defineGithubThemes, MONACO_GITHUB_THEME } from "../../lib/monaco-themes";
 import { CopyButton } from "./copy-button";
 import { InAppOrExternalLink } from "./in-app-or-external-link";
+import { MarkdownImage } from "./markdown-image";
 import { SwarmLinkChip, useSwarmLinkPlugins } from "./markdown-link-chip";
 
 // Returns prettified JSON text if `text` parses to an object/array, else null.
@@ -184,6 +185,7 @@ const STREAMDOWN_COMPONENTS = {
     return <>{children}</>;
   },
   a: MarkdownLink,
+  img: MarkdownImage,
   // Links to this swarm render as chips (`useSwarmLinkPlugins`).
   "swarm-link": SwarmLinkChip,
 };
@@ -208,6 +210,11 @@ function MarkdownLink({ children, href }: { children?: ReactNode; href?: string 
     </InAppOrExternalLink>
   );
 }
+
+const noHtmlPluginsCache = new WeakMap<
+  ReturnType<typeof useSwarmLinkPlugins>,
+  ReturnType<typeof useSwarmLinkPlugins>
+>();
 
 /**
  * Markdown renderer used across the app. Wraps Streamdown with:
@@ -251,13 +258,17 @@ export function MarkdownView({
         ? normalizeNewlines(text)
         : text;
   const linkPlugins = useSwarmLinkPlugins();
-  const rehypePlugins = useMemo(
-    () =>
-      html ? linkPlugins : linkPlugins.filter((plugin) => plugin !== defaultRehypePlugins.raw),
-    [html, linkPlugins],
-  );
+  const rehypePlugins = useMemo(() => {
+    if (html) return linkPlugins;
+    let cached = noHtmlPluginsCache.get(linkPlugins);
+    if (!cached) {
+      cached = linkPlugins.filter((plugin) => plugin !== defaultRehypePlugins.raw);
+      noHtmlPluginsCache.set(linkPlugins, cached);
+    }
+    return cached;
+  }, [html, linkPlugins]);
   const markdown = (
-    <Streamdown components={STREAMDOWN_COMPONENTS} rehypePlugins={rehypePlugins}>
+    <Streamdown mode="static" components={STREAMDOWN_COMPONENTS} rehypePlugins={rehypePlugins}>
       {body}
     </Streamdown>
   );

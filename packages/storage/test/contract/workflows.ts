@@ -103,6 +103,7 @@ export function workflowsContract(engine: ContractEngine): void {
         finishedAt: null,
         parentStepId: null,
         parentStepAttempt: 0,
+        scheduleId: null,
       });
       expect(await repo.getRunPrincipal("r1")).toEqual({
         principal: '{"kind":"user"}',
@@ -156,6 +157,15 @@ export function workflowsContract(engine: ContractEngine): void {
       expect(await repo.listRunLineageWorkflowIds("leaf", 32)).toEqual(["w3", "w2", "w1"]);
       expect(await repo.listRunLineageWorkflowIds("leaf", 1)).toEqual(["w3", "w2"]);
       expect(await repo.listRunLineage("missing", 32)).toEqual([]);
+      // A deleted ancestor workflow leaves the top row with a dangling parent link.
+      await repo.deleteStepsOfWorkflow("w1");
+      await repo.deleteRunsOfWorkflow("w1");
+      expect((await repo.listRunLineage("leaf", 32)).at(-1)).toEqual({
+        id: "mid",
+        status: "running",
+        parentStepId: "root-s",
+        depth: 1,
+      });
     });
 
     test("listChildRunIds orders by parent run, step, then attempt", async () => {
@@ -538,7 +548,13 @@ export function workflowsContract(engine: ContractEngine): void {
       expect(await repo.findWorkflowById("missing")).toBeNull();
       const updated = await repo.updateWorkflowColumns(
         "w1",
-        { enabled: true, cooldown: null, vcsRepo: "org/repo", updatedByAgentId: null },
+        {
+          enabled: true,
+          cooldown: null,
+          vcsRepo: "org/repo",
+          updatedByAgentId: null,
+          createdByAgentId: "agent-b",
+        },
         T2,
       );
       expect(updated).toMatchObject({
@@ -546,6 +562,7 @@ export function workflowsContract(engine: ContractEngine): void {
         cooldown: null,
         vcs_repo: "org/repo",
         updatedByAgentId: null,
+        createdByAgentId: "agent-b",
         lastUpdatedAt: T2,
         name: "w1",
       });
@@ -703,6 +720,73 @@ export function workflowsContract(engine: ContractEngine): void {
       expect((await repo.lastSuccessfulRun("w1"))?.id).toBe("r1");
       expect((await repo.lastRunStart("w1"))?.status).not.toBe("skipped");
       expect(await repo.lastSuccessfulRun("missing")).toBeNull();
+
+      // Schedule-filtered listing, pagination, and count isolation (including failed preflight runs).
+      await repo.insertRun({
+        id: "rs1",
+        workflowId: "w1",
+        triggerType: "schedule",
+        startedAt: "2026-11-21T13:00:00.000Z",
+        triggerData: '{"scheduleId":"sched-a"}',
+        createdBy: null,
+        parentStepId: null,
+        parentStepAttempt: 0,
+        triggeredByAgentId: null,
+        definitionHash: null,
+        sourceStepId: null,
+        principal: null,
+        scheduleId: "sched-a",
+      });
+      await repo.updateRunColumns(
+        "rs1",
+        { status: "completed", finishedAt: "2026-11-21T13:01:00.000Z" },
+        "2026-11-21T13:01:00.000Z",
+      );
+      await repo.insertFailedRun({
+        id: "rs2",
+        workflowId: "w1",
+        triggerType: "schedule",
+        triggerData: '{"scheduleId":"sched-a"}',
+        error: "needs_setup: slack",
+        createdBy: null,
+        now: "2026-11-21T14:00:00.000Z",
+        scheduleId: "sched-a",
+      });
+      await repo.insertRun({
+        id: "rs3",
+        workflowId: "w1",
+        triggerType: "schedule",
+        startedAt: "2026-11-21T15:00:00.000Z",
+        triggerData: '{"scheduleId":"sched-b"}',
+        createdBy: null,
+        parentStepId: null,
+        parentStepAttempt: 0,
+        triggeredByAgentId: null,
+        definitionHash: null,
+        sourceStepId: null,
+        principal: null,
+        scheduleId: "sched-b",
+      });
+      const schedARuns = await repo.listRuns("w1", {
+        scheduleId: "sched-a",
+        includeContext: false,
+      });
+      expect(schedARuns.map((r) => [r.id, r.scheduleId])).toEqual([
+        ["rs2", "sched-a"],
+        ["rs1", "sched-a"],
+      ]);
+      expect(await repo.countRuns("w1", undefined, "sched-a")).toBe(2);
+      expect(await repo.countRuns("w1", "failed", "sched-a")).toBe(1);
+      expect(
+        (
+          await repo.listRuns("w1", {
+            scheduleId: "sched-a",
+            limit: 1,
+            offset: 1,
+            includeContext: false,
+          })
+        ).map((r) => r.id),
+      ).toEqual(["rs1"]);
     });
 
     test("listStuckRuns: waiting steps of waiting runs whose task ended, by task creation", async () => {
@@ -1156,6 +1240,50 @@ export function workflowsContract(engine: ContractEngine): void {
       expect(await repo.resolveWaitState("w1", "timeout", null, T2)).toBeNull();
     });
 
+    test("a timer stays pending while its step is running, even on a retry", async () => {
+      await workflow("w1");
+      await run("r1");
+      await step("step-t", "r1", { nodeType: "wait", retryCount: 1 });
+      await repo.insertWaitState(wait("t", { mode: "time", wakeUpAt: PAST }));
+
+      expect(await repo.resolveWaitState("t", "fired", null, T1)).toBeNull();
+      expect(await repo.findWaitStateById("t")).toMatchObject({
+        status: "pending",
+        resolvedAt: null,
+      });
+      expect(await repo.parkRunningStep("r1", "step-t")).toBe(true);
+      expect(await repo.resolveWaitState("t", "fired", null, T2)).toMatchObject({
+        status: "fired",
+        resolvedAt: T2,
+      });
+    });
+
+    test("a running step defers its timer only while its run can still park it", async () => {
+      await workflow("w1");
+      await run("r1", { status: "waiting" });
+      await step("step-t", "r1", { nodeType: "wait" });
+      await repo.insertWaitState(wait("t", { mode: "time", wakeUpAt: PAST }));
+      expect(await repo.resolveWaitState("t", "fired", null, T1)).toBeNull();
+
+      await storage.executor.run(sql`UPDATE workflow_runs SET status = 'failed' WHERE id = 'r1'`);
+      expect(await repo.parkRunningStep("r1", "step-t")).toBe(false);
+      expect(await repo.resolveWaitState("t", "fired", null, T2)).toMatchObject({
+        status: "fired",
+      });
+      expect(await repo.listDueWaitStates()).toHaveLength(0);
+    });
+
+    test("an event arriving before its step parks still records the signal", async () => {
+      await workflow("w1");
+      await run("r1");
+      await step("step-e", "r1", { nodeType: "wait" });
+      await repo.insertWaitState(wait("e", { eventName: "ready" }));
+      expect(await repo.resolveWaitState("e", "fired", '{"ok":true}', T1)).toMatchObject({
+        status: "fired",
+        firedPayload: '{"ok":true}',
+      });
+    });
+
     test("wait scans: due, event names, by event", async () => {
       const future = "2099-01-01T00:00:00.000Z";
       await repo.insertWaitState(wait("t-due", { mode: "time", wakeUpAt: PAST }));
@@ -1259,6 +1387,64 @@ export function workflowsContract(engine: ContractEngine): void {
         await repo.hasOtherSetupFailureRun("wf-a", "r1", start, "2026-11-21T12:00:00.000Z"),
       ).toBe(false);
       expect(await repo.hasOtherSetupFailureRun("wf-b", "x", start, end)).toBe(false);
+
+      // Schedule-scoped setup failure lookup keeps each schedule's failure row separate
+      // while workflow-wide hasOtherSetupFailureRun still detects earlier failures.
+      await repo.insertFailedRun({
+        id: "r-sched-a",
+        workflowId: "wf-a",
+        triggerType: "schedule",
+        triggerData: '{"scheduleId":"sched-a"}',
+        error: "needs_setup: github",
+        createdBy: null,
+        now: "2026-11-21T13:00:00.000Z",
+        scheduleId: "sched-a",
+      });
+      await repo.insertFailedRun({
+        id: "r-sched-b",
+        workflowId: "wf-a",
+        triggerType: "schedule",
+        triggerData: '{"scheduleId":"sched-b"}',
+        error: "needs_setup: github",
+        createdBy: null,
+        now: "2026-11-21T14:00:00.000Z",
+        scheduleId: "sched-b",
+      });
+      expect(await repo.findFirstTopLevelSetupFailureRunId("wf-a", start, end, "sched-a")).toBe(
+        "r-sched-a",
+      );
+      expect(await repo.findFirstTopLevelSetupFailureRunId("wf-a", start, end, "sched-b")).toBe(
+        "r-sched-b",
+      );
+      expect(
+        await repo.findFirstTopLevelSetupFailureRunId("wf-a", start, end, "sched-c"),
+      ).toBeNull();
+      expect(await repo.findFirstTopLevelSetupFailureRunId("wf-a", start, end, null)).toBe("r1");
+      expect(await repo.hasOtherSetupFailureRun("wf-a", "r-sched-b", start, end)).toBe(true);
+    });
+
+    test("listWorkflows filters by implicit scheduleId trigger across enabled and disabled rows", async () => {
+      await workflow("wf-bound-enabled", {
+        enabled: true,
+        triggers: JSON.stringify([
+          { type: "schedule", scheduleId: "sched-bind" },
+          { type: "schedule", scheduleId: "sched-bind" },
+        ]),
+      });
+      await workflow("wf-bound-disabled", {
+        enabled: false,
+        triggers: JSON.stringify([{ type: "schedule", scheduleId: "sched-bind" }]),
+      });
+      await workflow("wf-other", {
+        enabled: true,
+        triggers: JSON.stringify([{ type: "schedule", scheduleId: "sched-other" }]),
+      });
+
+      const bound = await repo.listWorkflows({ scheduleId: "sched-bind" });
+      expect(bound.map((w) => w.id).sort()).toEqual(["wf-bound-disabled", "wf-bound-enabled"]);
+      const enabledOnly = await repo.listWorkflows({ scheduleId: "sched-bind", enabled: true });
+      expect(enabledOnly.map((w) => w.id)).toEqual(["wf-bound-enabled"]);
+      expect(await repo.listWorkflows({ scheduleId: "sched-none" })).toEqual([]);
     });
 
     test("countCompletedRunsAll counts completed runs of every workflow", async () => {

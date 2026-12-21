@@ -43,6 +43,8 @@ import { isRowNavigationSuppressed } from "@/lib/grid-row-click";
 import { matchesSearchTerms, searchText } from "@/lib/list-search";
 import { cn, formatElapsed, formatSmartTime } from "@/lib/utils";
 import { formatUsd } from "@/pages/usage/usage-format";
+import { ManagedByBadge } from "../../components/shared/managed-by-badge";
+import { isManaged } from "../../lib/managed-assets";
 
 function formatDuration(startedAt: string, finishedAt?: string): string {
   if (!finishedAt) return "—";
@@ -77,7 +79,9 @@ export default function WorkflowsPage() {
   }, [savings]);
   const { data: status } = useStatusContext();
   const { data: agents } = useAgents();
-  const { data: allRunsData, isLoading: runsLoading } = useAllWorkflowRuns();
+  const { data: allRunsData, isLoading: runsLoading } = useAllWorkflowRuns({
+    enabled: activeTab === "runs",
+  });
   const allRuns = allRunsData?.runs;
   const updateWorkflow = useUpdateWorkflow();
   const favoriteToggle = useFavoriteToggle("workflow");
@@ -156,9 +160,12 @@ export default function WorkflowsPage() {
         headerName: "Name",
         flex: 1,
         minWidth: 200,
-        cellRenderer: (params: { value: string }) => (
-          <span className="block truncate font-semibold" title={params.value}>
-            {params.value}
+        cellRenderer: (params: ICellRendererParams<WorkflowSummary>) => (
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="max-w-full shrink-0 truncate font-semibold" title={params.value}>
+              {params.value}
+            </span>
+            <ManagedByBadge managedBy={params.data?.managedBy} />
           </span>
         ),
       },
@@ -564,6 +571,9 @@ export default function WorkflowsPage() {
                   meta={[
                     workflow.description,
                     `${workflow.nodeCount ?? 0} ${workflow.nodeCount === 1 ? "node" : "nodes"}`,
+                    isManaged(workflow.managedBy) ? (
+                      <ManagedByBadge key="managed" managedBy={workflow.managedBy} asLink={false} />
+                    ) : null,
                   ]}
                 />
               ))}

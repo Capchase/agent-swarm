@@ -39,6 +39,7 @@ import { botMentionForms, stripBotMention } from "./mentions";
 import { chatMessageText } from "./message-text";
 import { emitChatMessageSent, postChatMessage } from "./outbound";
 import {
+  acknowledgeRocketChat,
   chatAdapterReacts,
   clearChatMessageReactions,
   setChatMessageReaction,
@@ -87,6 +88,15 @@ const AGENT_MESSAGE_TRUNCATE = 500;
 function adapterOf(threadId: string): string {
   const i = threadId.indexOf(":");
   return i === -1 ? threadId : threadId.slice(0, i);
+}
+
+function acknowledgeRocketChatIfApplicable(
+  adapter: string,
+  threadId: string,
+  messageId: string,
+  immediate = false,
+): void {
+  if (adapter === "rocketchat") acknowledgeRocketChat(threadId, messageId, immediate);
 }
 
 /**
@@ -162,6 +172,7 @@ export async function handleChatInbound(
       console.log(
         `[chat-sdk] ${adapter} message steered task ${steering.task.id} (${steering.result.outcome})`,
       );
+      acknowledgeRocketChatIfApplicable(adapter, thread.id, message.id);
       await setChatMessageReaction(adapter, thread.id, message.id, "steered");
       if (!(await wantsChatTextAck(adapter, thread.channelId))) return;
       try {
@@ -194,6 +205,8 @@ export async function handleChatInbound(
     // flush time; it gets typing and a reaction once a task exists (see
     // flushChatThread). A mention, reply to the bot, or DM is acknowledged now.
     const acknowledge = kind !== "subscribed" || isDirectMessage || mentioned || facts.replyToBot;
+    // Read before enqueue: a message joining a waiting batch is `buffered`, the first is `accepted`.
+    const joinsBatch = isChatThreadBuffered(thread.id);
     bufferChatMessage(thread.id, {
       messageId: message.id,
       channelId: thread.channelId,
@@ -209,7 +222,8 @@ export async function handleChatInbound(
     });
     if (acknowledge) {
       startTypingKeepalive(adapter, thread.id);
-      await setChatMessageReaction(adapter, thread.id, message.id, immediate ? "now" : "accepted");
+      const event = immediate ? "now" : joinsBatch ? "buffered" : "accepted";
+      await setChatMessageReaction(adapter, thread.id, message.id, event);
     }
   }
   if (immediate) await instantFlushChat(thread.id);
@@ -268,7 +282,7 @@ async function resolveChatRequester(
 }
 
 /** {@link resolveChatRequester} for a bare sender id; records it as unmapped only when `sample` is set. */
-async function resolveChatSender(
+export async function resolveChatSender(
   adapter: string,
   userId: string,
   sample?: { sampleEventType: string; sampleContext: string },
@@ -496,7 +510,7 @@ export async function flushChatThread(
         },
         {},
         getExecutorRegistry(),
-        { alreadyAuthenticated: true },
+        { alreadyAuthenticated: true, detach: adapter === "rocketchat" },
       );
       if (result.skipped) {
         // Header or body filter, or the events allowlist, dropped the delivery.
@@ -504,8 +518,10 @@ export async function flushChatThread(
         console.warn(`[chat-sdk] ${threadId}: workflow webhook trigger skipped (${result.reason})`);
         return;
       }
+      if (adapter === "rocketchat" && !result.admitted) return;
       console.log(`[chat-sdk] ${threadId}: started workflow run ${result.runId}`);
       await subscribe(thread);
+      acknowledgeRocketChatIfApplicable(adapter, threadId, answered.messageId, immediate);
     } catch (error) {
       console.error(`[chat-sdk] ${threadId}: workflow dispatch failed: ${errorMessage(error)}`);
     }
@@ -619,6 +635,7 @@ export async function flushChatThread(
     await subscribe(thread);
     // Unaddressed subscribed-thread messages start typing only here, once a task exists.
     startTypingKeepalive(adapter, threadId);
+    acknowledgeRocketChatIfApplicable(adapter, threadId, answered.messageId, immediate);
     await clearChatMessageReactions(
       adapter,
       threadId,

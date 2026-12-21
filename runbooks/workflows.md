@@ -968,8 +968,8 @@ The validator (`src/workflows/json-schema-validator.ts`) supports a deliberately
 - `type` — `"object"`, `"string"`, `"number"`, `"boolean"`, `"array"`
 - `required` — array of required property names (objects only)
 - `properties` — map of property name → schema (recursive)
-- `enum` — array of allowed primitive values (strict equality)
-- `const` — a single allowed value (strict equality)
+- `enum` accepts any listed value with the same JSON serialization.
+- `const` accepts a value with the same JSON serialization as the configured constant.
 - `items` — schema applied to every element of an array (recursive)
 
 **All other keywords (`oneOf`, `anyOf`, `$ref`, `pattern`, `format`, `additionalProperties`, …) are silently ignored.** Authoring tools should surface this caveat near the editor, and reviewers should reject schemas that depend on unsupported keywords for correctness.
@@ -1068,6 +1068,8 @@ A `wait` node pauses a workflow until either a duration elapses or a named event
 
 `timeoutMs` accepts integers from `1` to `31_536_000_000` (1 year). Effective resolution is ~5s (poller cadence). Omit it for an unbounded wait (no `timeout` port needed).
 
+For disposable e2e stacks, `AGENT_SWARM_TEST_MODE=true` at API boot changes both the wait and retry poller ticks from 5000 ms to 50 ms. New `mode: "time"` waits use the shorter of `durationMs` and 50 ms. The timer resumes on the next poll after it is due, so 50 ms is not a completion deadline. Workflow definitions, existing timers, event timeouts and retry backoffs keep their original values. The flag is deployment-only and is not for production.
+
 `scope` semantics:
 
 - `scope: run` (default): the listener requires the payload to carry `_runId` or `workflowRunId` matching this run's id. Run-scoped HTTP signals inject `_runId` automatically; built-in lifecycle events (`task.completed` and friends emitted from `src/be/db.ts`) already include `workflowRunId` in their payload, so they correlate naturally.
@@ -1097,7 +1099,7 @@ curl -X POST http://localhost:3013/api/workflow-events \
   -d '{ "name": "release.cut", "payload": { "version": "1.2.3" } }'
 ```
 
-Both routes answer 403 for names only the server emits: provider webhook names (`isReservedProviderEvent`) and every name the extension post-bridge forwards (`isExtensionBridgedEvent` in `src/extensions/post-bridge.ts`: `approval.resolved`, the bridged `task.*` names, `slack.message`, `chat.message.*`, `agentmail.message.received`, `kapso.message.received`, and any `github.` / `gitlab.` / `azure-devops.` / `bitbucket.` name). Wait on those names; do not fire them.
+Both routes answer 403 for names only the server emits: provider webhook names (`isReservedProviderEvent`) and every name the extension post-bridge forwards (`isExtensionBridgedEvent` in `src/extensions/post-bridge.ts`: `approval.resolved`, the bridged `task.*` names, `workflow.run.finished`, `schedule.fired`, `slack.message`, `chat.message.*`, `agentmail.message.received`, `kapso.message.received`, `jira.issue.assigned`, `jira.issue.commented`, `jira.issue.transitioned`, `memory.stored`, `memory.edited`, `memory.moved`, `memory.deleted`, `memory.purged`, `memory.rated`, and any `github.` / `gitlab.` / `azure-devops.` / `bitbucket.` name). Wait on those names; do not fire them.
 
 ### Built-in event names (no extra wiring required)
 

@@ -59,6 +59,28 @@ directory for the profile mirrors, pre-boot backups, `identity-baselines.json`
 and its lock. With the variable unset, workers use the container's `/workspace`
 and keep the baseline file in `/tmp`.
 
+New and resumed local OpenCode tasks build the prompt and private `CLAUDE.md`
+and `TOOLS.md` copies from one `/me` snapshot. The worker keeps the last valid
+snapshot if refresh fails and preserves explicit empty fields. OpenCode reads
+the copies from the paths in the prompt while keeping the task's working
+directory and repository instructions. Native OpenCode child sessions receive
+the same private read paths, including during compaction, rather than losing
+profile instructions when the shared mirrors are filtered. Changes to the copies
+are not synced; use `update-profile` for persistent edits. The worker removes the
+copies when the session ends or fails to start.
+
+Workers that opt in to an isolated native OpenCode directory keep the same
+snapshot paths and working directory. Swarm skips project discovery and filters
+checkout instructions that OpenCode discovers as a side effect of file reads.
+See the [harness provider guide](https://docs.agent-swarm.dev/docs/guides/harness-providers#isolated-native-opencode-configuration).
+
+At boot, explicitly empty instructions also clear and baseline the shared
+mirrors, archiving old content first. A later switch to a mirror-based harness
+therefore cannot sync stale boot instructions over a newer server edit.
+If no profile revision has loaded yet, OpenCode snapshots the persisted mirrors
+instead of treating unknown fields as cleared. Missing fallback files fail
+preparation without launching a session.
+
 ## Worker MCP config
 
 Boot writes `/workspace/.mcp.json` with only the swarm HTTP server (plus the
@@ -282,9 +304,13 @@ none: the runner fails an affected task with installation guidance when `fx` is 
 - **Effort.** Only on the `gateway` route, when fx advertises an `effort`
   option. Custom connections have no reasoning controls.
 
-Not covered: NaN (every model fails with `InconsistentFinishReason` in fx
-0.0.16: NaN's trailing usage chunk has a choice with no `finish_reason`),
-Anthropic keys (no Messages protocol, no custom-header auth), fx's Codex and
+Not covered: NaN and Helmcode. fx 0.0.18 and earlier failed every NaN model
+with `InconsistentFinishReason` (NaN's trailing usage chunk has a choice with
+no `finish_reason`). fx 0.0.19 accepts that chunk shape (a local
+chat-completions SSE replay returns OK; [upstream regression
+test](https://github.com/vercel-labs/fx/blob/v0.0.19/src/gateway/chat_completions_protocol.zig#L2330)),
+but no live NaN or Helmcode model has run on it, so the refusal stays until one
+does. Also not covered: Anthropic keys (no Messages protocol, no custom-header auth), fx's Codex and
 Grok subscription logins, `fx ask`, Ultrafast and `auto` mode. The AI Gateway
 route has not run live.
 
@@ -390,7 +416,7 @@ this retains the native `llm-deepseek` route. The native Flash ID is
 `deepseek-flash` (V4.1 Flash); OpenRouter uses `deepseek/deepseek-v4.1-flash`.
 There is no fallback across providers when the selected route's key is missing.
 
-The full worker image installs `@deepseek-ai/dsh@0.2.3-alpha.3` at build time
+The full worker image installs `@deepseek-ai/dsh@0.3.0-rc.4` at build time
 in `worker-full-base`, alongside the optional tools in `/opt/global-deps-full`.
 The slim image does not include dsh: use `worker-full` or provision the pinned
 package in your custom image before starting a dsh worker. Both the entrypoint
@@ -455,7 +481,7 @@ and the installed CLI's top-level and headless help.
 
 Set `HARNESS_PROVIDER=cursor` and `CURSOR_API_KEY` (a Cursor user or
 service-account key; Team Admin keys do not work). The adapter runs
-`@cursor/sdk` (pinned `1.5.3`) in-process: `Agent.create` with the local
+`@cursor/sdk` (pinned `1.6.1`) in-process: `Agent.create` with the local
 runtime on the task's cwd, then one `agent.send` per run. The agent loop and
 its file and shell tools run in the worker; inference always runs on Cursor's
 hosted models and bills the key's Cursor plan.
@@ -583,9 +609,9 @@ Every built-in ACP target forwards `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` w
 
 OpenCode runs `opencode acp`. Before the first prompt, the adapter applies `MODEL_OVERRIDE` through ACP's advertised `model` config option. It also injects the model into `OPENCODE_CONFIG_CONTENT` before spawn, because the process environment cannot be changed after `session/new`; that startup value is the fallback when the target omits or rejects the protocol option. Missing or rejected options are logged and do not fail the session.
 
-Gemini runs `gemini --acp`. Gemini CLI 0.65.0 advertises no ACP `model` option, so `MODEL_OVERRIDE` reaches it as `GEMINI_MODEL` at spawn. Before spawn, the adapter writes the system prompt to a fresh `mkdtemp` directory outside the task `cwd` and sets `GEMINI_SYSTEM_MD` to that file; an empty prompt keeps Gemini's built-in one. The preset sets `GEMINI_CLI_TRUST_WORKSPACE=true` and uses the environment allowlist in `src/providers/acp-target-catalog.ts`. The full worker image pins the CLI with `GEMINI_CLI_VERSION` in `Dockerfile.worker`.
+Gemini runs `gemini --acp`. Gemini CLI 0.74.1 advertises no ACP `model` config option (its `session/new` returns `models` and `modes` only), so `MODEL_OVERRIDE` reaches it as `GEMINI_MODEL` at spawn. Before spawn, the adapter writes the system prompt to a fresh `mkdtemp` directory outside the task `cwd` and sets `GEMINI_SYSTEM_MD` to that file; an empty prompt keeps Gemini's built-in one. The preset sets `GEMINI_CLI_TRUST_WORKSPACE=true` and uses the environment allowlist in `src/providers/acp-target-catalog.ts`. The full worker image pins the CLI with `GEMINI_CLI_VERSION` in `Dockerfile.worker`.
 
-Copilot runs `copilot --acp` (GitHub Copilot CLI, baked pinned into `worker-full-base` via `COPILOT_CLI_VERSION`; the runner fails an affected task with an install hint when the binary is missing). Copilot advertises no `model` config option, so `MODEL_OVERRIDE` goes to `COPILOT_MODEL` before spawn. The env allowlist is `COPILOT_GITHUB_TOKEN`, the `COPILOT_PROVIDER_*` BYOK keys, `COPILOT_HOME`, `COPILOT_MODEL`, `GH_HOST`, and proxy vars; `GITHUB_TOKEN`/`GH_TOKEN` are deliberately not forwarded. `COPILOT_AUTO_UPDATE=false` is forced. BYOK with a model Copilot does not know needs `COPILOT_PROVIDER_MAX_PROMPT_TOKENS` set to the real window: the first turn is about 150k tokens of tool definitions, and the default budget rejects it. The CLI has no system-prompt flag: the adapter writes the prompt to `.github/instructions/agent-swarm.instructions.md` under a per-task tmp dir and prepends that dir to `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` (verified on 1.0.97: extra dirs load `.github/instructions/*.instructions.md`, not `AGENTS.md`). No file in the task cwd is touched; `cleanupSystemPromptArtifact` removes the dir when the session ends or fails to start.
+Copilot runs `copilot --acp` (GitHub Copilot CLI, baked pinned into `worker-full-base` via `COPILOT_CLI_VERSION`; the runner fails an affected task with an install hint when the binary is missing). Copilot's `session/new` advertises `mode`, `model` and `allow_all` config options (1.0.122 and 1.0.123), so the adapter applies `MODEL_OVERRIDE` through the ACP `model` option before the first prompt; it also sets `COPILOT_MODEL` before spawn as the fallback when the option is missing or rejects the id. The env allowlist is `COPILOT_GITHUB_TOKEN`, the `COPILOT_PROVIDER_*` BYOK keys, `COPILOT_HOME`, `COPILOT_MODEL`, `GH_HOST`, and proxy vars; `GITHUB_TOKEN`/`GH_TOKEN` are deliberately not forwarded. `COPILOT_AUTO_UPDATE=false` is forced. BYOK with a model Copilot does not know needs `COPILOT_PROVIDER_MAX_PROMPT_TOKENS` set to the real window: the first turn is about 150k tokens of tool definitions, and the default budget rejects it. The CLI has no system-prompt flag: the adapter writes the prompt to `.github/instructions/agent-swarm.instructions.md` under a per-task tmp dir and prepends that dir to `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` (verified on 1.0.124: extra dirs load `.github/instructions/*.instructions.md`, not `AGENTS.md`). No file in the task cwd is touched; `cleanupSystemPromptArtifact` removes the dir when the session ends or fails to start.
 
 Qwen Code runs `qwen --acp --auth-type <QWEN_AUTH_TYPE, default openai>` (baked pinned via `QWEN_CODE_VERSION`). A fresh worker has no `~/.qwen/settings.json`, and without an auth type the CLI waits for an interactive `/auth`, so the preset always passes one; `qwen-oauth` is rejected because it needs a browser. The default `openai` type reads `OPENAI_API_KEY` and `OPENAI_BASE_URL` (unset means DashScope, not OpenAI). `MODEL_OVERRIDE` goes on argv as `--model`; the ACP `model` option is skipped because it wants a `<id>(<authType>)` value. Like Gemini, the system prompt goes to a `mkdtemp` file outside the task `cwd` and `QWEN_SYSTEM_MD` points at it (this replaces Qwen's built-in prompt); the file is removed when the session ends. Qwen loads the swarm MCP tools lazily, through its tool search.
 
@@ -622,6 +648,27 @@ On success the pi wrapper also returns the server's `structuredContent` next to 
 **pi tool deferral** (`PI_TOOL_DEFERRAL`, default on): non-core swarm tools and installed MCP servers get `exposure: "deferred"` and the session adds pi's `tool_search`. The adapter's `traits` getter reads the same flag for `hasToolSearch`, so the prompt and the session agree. Keep both reads on `process.env`. Rollback: `PI_TOOL_DEFERRAL=false`.
 
 **pi codemode** (`PI_CODEMODE`, default off): adds `createCodemodeExtension({ mode: "on", models })` (`models` follows `PI_CODEMODE_MODELS`, default off, only with codemode on; the usage of a script's `models.*` calls reaches `getSessionStats()` cost, proven in `src/tests/providers/pi-cost.test.ts`), wrapped by `createBoundedCodemodeExtension` (120 s per-script deadline, 32 nested calls, 4 concurrent), and `+codemode` on every pi session. Never switch to `mode: "only"`: lifecycle tools must stay directly callable.
+
+## Stop after the task closes
+
+After a successful closing call (`store-progress` with status `completed` or `failed`, or `defer-task`) on the session's own task, the model turn that follows only restates the stored output. The harnesses below stop the session at that point, as a normal completion: exit code 0, cost report, session-end work. The rule (`isTaskClosingCall`, `swarmToolSucceeded`) is in `src/utils/task-close.ts`. `store-progress` takes `taskId` as optional, so a call without it counts as the session's own task.
+
+| Provider | Where | How it knows the call succeeded | Next model request |
+|---|---|---|---|
+| `claude` | `PostToolUse` in `src/hooks/hook.ts` prints `{"continue": false}` | `success: true` in the tool result | not sent |
+| `codex` | `item.completed` in `src/providers/codex-adapter.ts` sends `turn/interrupt` | `success: true` in the MCP result | sent, then cancelled |
+| `pi` | `tool_execution_end` in `src/providers/pi-mono-adapter.ts` calls `stopSession()` | the tool result is not an error | not sent |
+| `opencode` | `session.tool.success` in `src/providers/opencode-adapter.ts`, then `interrupt` after the step reports its usage | `metadata.toolCalls[].status === "completed"` | sent, then cancelled |
+
+Facts that the live tests found (2026-12-11), keep them in mind for a new harness:
+
+- Codex 0.177.1 ignores `continue: false` from a `PostToolUse` hook for an MCP tool. Its hook names the tool `mcp__agent_swarm__store_progress` (underscores).
+- OpenCode reaches swarm tools through its `execute` tool, and a refused swarm call arrives as `session.tool.success` with an error text. Only `metadata.toolCalls[].status` tells the two apart.
+- OpenCode reports token usage when a step ends. A stop before that loses the tokens of the step and gives a cost row with zero turns.
+- pi emits `session_shutdown` only from its own runtime, not from `AgentSession.dispose()`. The adapter emits it at session end (`runSessionEnd`), so the handler in `src/providers/pi-mono-extension.ts` runs: final context usage, profile sync, session summary, close. A runner abort (`abort()`) skips that work, because the runner reports an error when a session does not settle soon after its abort. The adapter's own stop uses `stopSession()`, which is not a runner abort.
+- A stop on a refused close ends the session with the task still open. Test a new harness with a task that has an `outputSchema` and a first close that does not match it.
+
+The other providers (`amp`, `cursor`, `antigravity`, `dsh`, `acp`, `claude-managed`, `grok`, `fx`, `devin`) keep the runner backstop: `reconcileActiveTasks` aborts a session whose task is terminal, at most `RUNNER_TASK_RECONCILE_INTERVAL_MS` (30 s) later. pi with `PI_CODEMODE` on and OpenCode with direct tool calls are not covered either.
 
 ## Native tool interception
 
@@ -925,13 +972,15 @@ Internal refactors that don't change observable behavior don't need a doc update
 2. Implement the `ProviderAdapter` in `src/providers/<name>/`.
 3. Add its name to `ProviderNameSchema`, wire `createProviderAdapter`, and keep `traits.steerModes` synchronized with `PROVIDER_STEER_CAPABILITIES`.
 4. Branch in `docker-entrypoint.sh` for credential restoration if the provider needs auth files, and add its executable/SDK check (or explicit no-binary branch) to `src/providers/runtime-dependencies.ts`.
-5. Run `bun run test:root -- src/tests/provider-registration.test.ts src/tests/provider-runtime-dependencies.test.ts`. It iterates `ProviderNameSchema` over every mandatory touch point (credential checkers, the live Test-connection switch, both unknown-provider messages, `PricingProviderSchema`, the pricing seeder, the local-harness lists on server and dashboard, the dashboard's `PROVIDER_NAMES`, the credential-bootstrap chain, and runtime dependency policies) and names the provider and file on a miss. When a touch point should not carry the provider, add it to that touch point's `exempt` map with a one-line reason; an exemption for a provider that is present fails as stale.
+5. Run `bun run test:root -- src/tests/provider-registration.test.ts src/tests/provider-runtime-dependencies.test.ts`.
+   The tests own the registration inventory and report missing touch points. Add a reasoned exemption only when a surface must exclude the provider.
+   Remove an exemption when that surface gains support.
 6. Update the docs-site guide:
    - Add to "Reference implementations" table.
    - Add to "Files to touch" checklist.
 7. Add the new provider to `README.md`'s multi-provider bullet.
 8. Add adapter tests for advertised steering modes and SDK rejection.
-9. Verify the docs build per [docs-site/CLAUDE.md](../docs-site/CLAUDE.md).
+9. Verify the docs build per [the documentation build guide](../docs-site/CONTRIBUTING.md).
 
 A harness that only spawns and returns text is not done. Each item below was
 missed once (dsh, 2026-10-01) and found only by running real tasks; ship them in

@@ -13,11 +13,7 @@ import {
 } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import {
-  renderTaskCitationSources,
-  renderTaskCitations,
-  type TaskCitation,
-} from "../../../../../../src/utils/task-citations";
+import { renderTaskCitations, type TaskCitation } from "../../../../../../src/utils/task-citations";
 import "streamdown/styles.css";
 import { useAgents } from "@/api/hooks/use-agents";
 import { useSessionCosts } from "@/api/hooks/use-costs";
@@ -36,6 +32,7 @@ import type { AgentTask, AgentTaskStatus, TaskWithLogs } from "@/api/types";
 import { useOptionalContextPanel } from "@/components/context-panel/context-panel-state";
 import { useTaskPath } from "@/components/layout/use-task-path";
 import { LinkPreviewDock } from "@/components/link-preview/link-preview-dock";
+import { SessionNoAccess } from "@/components/sessions/session-conversation";
 import { AgentAvatar } from "@/components/shared/agent-avatar";
 import { AnimatedReveal } from "@/components/shared/animated-reveal";
 import { CopyValueButton } from "@/components/shared/copy-value-button";
@@ -50,8 +47,14 @@ import {
 import { SessionLogViewer } from "@/components/shared/session-log-viewer";
 import { ShowMore } from "@/components/shared/show-more";
 import { StatusBadge } from "@/components/shared/status-badge";
+import {
+  TaskCitationSources,
+  TaskVerifiedChecks,
+  verifiedChecks,
+} from "@/components/shared/task-citation-sources";
 import { TaskCitationsSection } from "@/components/shared/task-citations-section";
 import { TaskComposer } from "@/components/shared/task-composer";
+import { useExtensionCreator } from "@/components/shared/task-creator";
 import { TaskStatusIcon } from "@/components/shared/task-status-icon";
 import { TaskUiSpecView } from "@/components/shared/task-ui-spec-view";
 import { TaskTranscript } from "@/components/shared/transcript/task-transcript";
@@ -333,9 +336,10 @@ function StructuredOutputContent({
     return (
       <div className={`text-sm leading-relaxed overflow-auto text-foreground ${maxH}`}>
         <MarkdownView
-          text={linkTaskIds(renderTaskCitations(raw, citations, "markdown"), taskIds)}
+          text={linkTaskIds(renderTaskCitations(raw, citations, "markdown", false), taskIds)}
           sameTabHrefs={taskLinks}
         />
+        <TaskCitationSources text={raw} citations={citations} />
       </div>
     );
   }
@@ -373,9 +377,7 @@ function StructuredOutputContent({
           </div>
         </div>
       )}
-      {citations.length > 0 && (
-        <MarkdownView text={renderTaskCitationSources(raw, citations, "markdown")} />
-      )}
+      <TaskCitationSources text={raw} citations={citations} />
     </div>
   );
 }
@@ -395,7 +397,7 @@ function focusVisibleComposer(wideBox: HTMLElement | null, narrowBar: HTMLElemen
 export default function TaskDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { data: task, isLoading } = useTask(id!);
+  const { data: task, isLoading, error: taskError } = useTask(id!);
   // A finished task's log, context and steering rows are frozen history: read
   // them once, with no poll and no refetch on window focus or reconnect
   // (`staleTime: Infinity`). Until the task itself loads, hold the poll too,
@@ -407,16 +409,25 @@ export default function TaskDetailPage() {
     : task
       ? { refetchInterval: false as const, staleTime: Number.POSITIVE_INFINITY }
       : { refetchInterval: false as const };
-  const { data: sessionLogs, isLoading: sessionLogsLoading } = useTaskSessionLogs(id!, liveReads);
+  // Every other read about the task waits for the task: a task the caller
+  // cannot read (403) or that does not exist sends no further requests.
+  const readId = task ? id! : "";
+  const { data: sessionLogs, isLoading: sessionLogsLoading } = useTaskSessionLogs(
+    readId,
+    liveReads,
+  );
   const { data: agents } = useAgents();
   const { data: users } = useUsers();
-  const { data: costs, isLoading: costsLoading } = useSessionCosts({ taskId: id });
-  const { data: contextData, isLoading: contextLoading } = useTaskContext(id!, liveReads);
+  const { data: costs, isLoading: costsLoading } = useSessionCosts({
+    taskId: id,
+    enabled: !!task,
+  });
+  const { data: contextData, isLoading: contextLoading } = useTaskContext(readId, liveReads);
   // Steering (≥1.122.1), soft-degrade against older API servers, which 404
   // both `/steer` and `/steering-messages`.
   const steerGate = useFeatureGate("1.122.1");
   const { data: steeringEnabled = true } = useSteeringEnabled();
-  const { data: steeringMessages } = useTaskSteeringMessages(id!, {
+  const { data: steeringMessages } = useTaskSteeringMessages(readId, {
     enabled: steerGate.supported && steeringEnabled,
     ...liveReads,
   });
@@ -424,13 +435,13 @@ export default function TaskDetailPage() {
   // every descendant for any task id. Children can join late (a follow-up, a
   // retry), so it keeps its slow poll after the task finishes.
   const sessionsGate = useFeatureGate("1.76.0");
-  const { data: session } = useSession(sessionsGate.supported ? id : undefined);
+  const { data: session } = useSession(sessionsGate.supported && task ? id : undefined);
   // The session this task belongs to: `/sessions/<root id>`, a root task's
   // own. The lineage path is the breadcrumb's fetch (same query key), and
   // its 200 means the caller can read the session. Only an API that serves
   // the sessions v2 view gets the link.
   const sessionsV2Gate = useFeatureGate(SESSIONS_V2_MIN_VERSION);
-  const { data: taskPath } = useTaskPath(id);
+  const { data: taskPath } = useTaskPath(task ? id : undefined);
   const sessionRoot = sessionsV2Gate.supported ? (taskPath?.sessionRoot ?? null) : null;
   // A root task reads its own title live: a rename here shows at once.
   const sessionLink = sessionRoot
@@ -588,6 +599,7 @@ export default function TaskDetailPage() {
     [agents],
   );
   const agentName = task?.agentId ? (agentNames.get(task.agentId) ?? null) : null;
+  const extensionCreator = useExtensionCreator(task?.creatorAgentId);
   // Phase 3: read-only "Requested by" lookup. `useUsers()` is shared cache,
   // the identity boot modal already populated it.
   const requestedByUserName = useMemo(() => {
@@ -663,6 +675,10 @@ export default function TaskDetailPage() {
         <Skeleton className="h-48 w-full" />
       </div>
     );
+  }
+
+  if ((taskError as { status?: number } | null)?.status === 403) {
+    return <SessionNoAccess />;
   }
 
   if (!task || !actions) {
@@ -755,20 +771,23 @@ export default function TaskDetailPage() {
         />
       </ShowMore>
       {task.uiSpec ? <TaskUiSpecView task={task} /> : null}
-      {actions.answer ? (
-        <div className="mt-1 -ml-1.5 flex">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <CopyValueButton
-                value={actions.answer}
-                label="Copy answer"
-                size="icon-xs"
-                // A 44 px touch area on touch screens; the row keeps its height.
-                className="text-muted-foreground hit-area [--hit-size:44px] hover:text-foreground"
-              />
-            </TooltipTrigger>
-            <TooltipContent side="bottom">Copy answer</TooltipContent>
-          </Tooltip>
+      {actions.answer || verifiedChecks(task.citations ?? []).length ? (
+        <div className="mt-1 -ml-1.5 flex items-center">
+          {actions.answer ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <CopyValueButton
+                  value={actions.answer}
+                  label="Copy answer"
+                  size="icon-xs"
+                  // A 44 px touch area on touch screens; the row keeps its height.
+                  className="text-muted-foreground hit-area [--hit-size:44px] hover:text-foreground"
+                />
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Copy answer</TooltipContent>
+            </Tooltip>
+          ) : null}
+          <TaskVerifiedChecks citations={task.citations ?? []} />
         </div>
       ) : null}
     </div>
@@ -882,7 +901,7 @@ export default function TaskDetailPage() {
   const displayEffort = taskDisplayEffort(task);
   const creatorName =
     task.creatorAgentId && task.creatorAgentId !== task.agentId
-      ? (agentNames.get(task.creatorAgentId) ?? null)
+      ? (extensionCreator?.label ?? agentNames.get(task.creatorAgentId) ?? null)
       : null;
 
   // HERO CHIPS: status, model (with the effort icon when the task records one)

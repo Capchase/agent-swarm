@@ -64,7 +64,7 @@ import { runSavedScriptAsAgent } from "../be/scripts/run-saved";
 import { carryUnhandledSteering, promotePendingSteeringForTask } from "../be/steering";
 import { getStorage } from "../be/storage";
 import type { HeartbeatAction, HeartbeatClassification } from "../extensions/contract";
-import { dispatchPre, extensionIdForAgent } from "../extensions/dispatcher";
+import { dispatchPre, extensionCreatorOf, extensionIdForCreator } from "../extensions/dispatcher";
 import { resolveTemplate } from "../prompts/resolver";
 import {
   createPoolStarvationDecisionTask,
@@ -638,7 +638,7 @@ async function detectAndRemediateStalledTasks(findings: HeartbeatFindings): Prom
         taskAgeMs,
         ...(sessionHeartbeatAgeMs === null ? {} : { sessionHeartbeatAgeMs }),
       },
-      { skipExtensionId: extensionIdForAgent(task.creatorAgentId) },
+      { skipExtensionId: extensionIdForCreator(task.creatorAgentId) },
     );
 
     if (dispatched.action === "block") {
@@ -1100,6 +1100,8 @@ export async function runRebootSweep(): Promise<void> {
 
             const retryTask = await createTaskExtended(task.task, {
               parentTaskId: task.id,
+              // The retry runs the extension's text again, so it stays the extension's task.
+              creatorAgentId: extensionCreatorOf(task.creatorAgentId),
               agentId: preferredAgentId,
               routingReason:
                 preferredAgentId === undefined
@@ -1115,6 +1117,7 @@ export async function runRebootSweep(): Promise<void> {
               // The retry re-runs the same work, so it keeps the creator's
               // onCompleted/onFailed.
               inheritParentFollowUpConfig: true,
+              inheritParentMetadata: true,
               routingAffinity,
               // Same work: a task-level model pin must survive the retry.
               ...inheritedModelSelection(task),

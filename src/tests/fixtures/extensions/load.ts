@@ -1,3 +1,5 @@
+import { sql } from "@desplega/storage";
+import { getStorage } from "../../../be/storage";
 import {
   type ExtensionCatalogEntry,
   setExtensionCatalogForTests,
@@ -13,7 +15,7 @@ export async function loadBundleFixture(name: string): Promise<BundleFixture> {
     new URL("manifest.json", directory),
   ).json()) as ExtensionManifest;
   const paths = [
-    manifest.assets.hooks,
+    ...(manifest.assets.hooks === undefined ? [] : [manifest.assets.hooks]),
     ...(Array.isArray(manifest.assets.scripts)
       ? manifest.assets.scripts.map((script) => script.file)
       : []),
@@ -55,4 +57,14 @@ export async function useFixtureCatalog(
 
 export function resetFixtureCatalog(): void {
   setExtensionCatalogForTests(null);
+}
+
+/**
+ * Make an installation a legacy one, as every installation from before migration 463 is: it
+ * acts through its `ext:<name>` agent with Lead equivalence. A new install is in principal mode.
+ */
+export async function markLegacyInstallation(id: string): Promise<void> {
+  await getStorage().executor.run(
+    sql`UPDATE extensions SET "identityMode" = 'legacy' WHERE id = ${id}`,
+  );
 }

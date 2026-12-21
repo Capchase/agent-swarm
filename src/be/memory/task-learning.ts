@@ -128,7 +128,7 @@ export async function storeTaskLearning(params: {
     // Outside the write transaction: the embedding call goes over the network.
     const duplicate = await findNearDuplicate({ agentId, isLead, text });
     if (duplicate) {
-      await rateDuplicate(duplicate, task.id);
+      await rateDuplicate(duplicate, task.id, agentId);
       return duplicate;
     }
     // One write transaction for the replay check and the insert, so two
@@ -250,6 +250,7 @@ async function findNearDuplicate(params: {
 async function rateDuplicate(
   duplicate: Extract<TaskLearningResult, { status: "duplicate" }>,
   taskId: string,
+  actorAgentId: string,
 ): Promise<void> {
   try {
     await applyRating(
@@ -262,7 +263,7 @@ async function rateDuplicate(
           reasoning: `store-progress learning matched at cosine ${duplicate.similarity}`,
         },
       ],
-      { taskId },
+      { taskId, actorAgentId },
     );
   } catch (err) {
     console.warn(
@@ -306,6 +307,7 @@ async function insertLearning(params: {
         tags: ["learning", ...tags],
         intent: "store-progress learning",
         key,
+        actorAgentId: agentId,
         writer: { principal: { kind: "agent", agentId, isLead }, source: "mcp" },
       });
       return { status: "stored", memoryId: result.memoryIds[0]!, key, workstream };

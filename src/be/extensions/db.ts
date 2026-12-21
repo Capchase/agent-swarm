@@ -1,3 +1,4 @@
+import { bundleContentHash, canonicalFiles, computeContentHash } from "@desplega/extensions/hashes";
 import type { ExtensionRow } from "@desplega/storage";
 import type {
   Extension,
@@ -6,7 +7,6 @@ import type {
   ExtensionStatus,
   ExtensionVersion,
 } from "../../types";
-import { computeContentHash } from "../db";
 import { getStorage } from "../storage";
 
 const repo = () => getStorage().repos.extensions;
@@ -40,14 +40,6 @@ function rowToExtension(row: ExtensionRow): Extension {
     agentId: row.agentId ?? null,
     createdByAgentId: row.createdByAgentId ?? null,
   } as Extension;
-}
-
-function canonicalFiles(files: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(files).sort(([a], [b]) => a.localeCompare(b)));
-}
-
-function bundleContentHash(manifest: ExtensionManifest, files: Record<string, string>): string {
-  return computeContentHash(JSON.stringify({ manifest, files: canonicalFiles(files) }));
 }
 
 export async function installExtension(
@@ -120,6 +112,7 @@ export async function installExtension(
         changedByAgentId: args.agentId ?? null,
         changedAt: now,
         changeReason: args.changeReason ?? "Initial installation",
+        identityMode: row.identityMode,
         actor,
       });
 
@@ -127,10 +120,17 @@ export async function installExtension(
     }
 
     if (existing.contentHash === contentHash) {
+      // The row holds the content of the newest version, or of the active one after a
+      // rollback. Activate the newest version only when it holds this content: else this
+      // content is already active, and the newest version (other code) must not take its place.
+      const newest = args.activate
+        ? await extensions.getVersion(existing.id, existing.version)
+        : null;
       const row = await extensions.updateMetadata(existing.id, {
         priority: args.priority ?? existing.priority,
         configJson: args.config === undefined ? existing.configJson : JSON.stringify(args.config),
-        activeVersion: args.activate ? existing.version : existing.activeVersion,
+        activeVersion:
+          newest?.contentHash === contentHash ? existing.version : existing.activeVersion,
         actor,
         now,
       });
@@ -139,6 +139,23 @@ export async function installExtension(
     }
 
     const newVersion = existing.version + 1;
+    // Store the snapshot before the row names it active: the repository reads its
+    // identityMode to move a legacy installation to principal mode.
+    await extensions.insertVersion({
+      id: crypto.randomUUID(),
+      extensionId: existing.id,
+      version: newVersion,
+      manifestJson,
+      filesJson,
+      contentHash,
+      changedByAgentId: args.agentId ?? null,
+      changedAt: now,
+      changeReason: args.changeReason ?? null,
+      // A version stored now runs as the extension: activating it moves a legacy installation
+      // to principal mode.
+      identityMode: "principal",
+      actor,
+    });
     const row = await extensions.updateContent(existing.id, {
       description: args.manifest.description,
       runtime: args.manifest.runtime,
@@ -155,18 +172,6 @@ export async function installExtension(
 
     await extensions.deleteFiles(existing.id);
     await insertFiles(existing.id);
-    await extensions.insertVersion({
-      id: crypto.randomUUID(),
-      extensionId: existing.id,
-      version: newVersion,
-      manifestJson,
-      filesJson,
-      contentHash,
-      changedByAgentId: args.agentId ?? null,
-      changedAt: now,
-      changeReason: args.changeReason ?? null,
-      actor,
-    });
 
     return { extension: rowToExtension(row), isNew: false, contentDeduped: false };
   });
@@ -302,13 +307,16 @@ export async function setExtensionState(
   return row ? rowToExtension(row) : null;
 }
 
+/** Null when the extension is gone or `activeVersion` is no longer active: nothing counts then. */
 export async function recordExtensionFailure(
   id: string,
+  activeVersion: number,
   lastError: string,
   maxConsecutiveFailures: number,
 ): Promise<Extension | null> {
   const row = await repo().recordFailure(
     id,
+    activeVersion,
     lastError,
     maxConsecutiveFailures,
     new Date().toISOString(),

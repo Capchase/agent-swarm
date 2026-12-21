@@ -8,9 +8,11 @@
 #      apps/ui when it changed
 #   5. drift: only the generators whose inputs changed (CI's trigger filters);
 #      fails when regenerating changes a checked-in output
-#   6. test:root on the tests nearest to the change (scripts/pre-push-tests.sh
+#   6. no new unit tests outside scripts/unit-test-allowlist.txt
+#      (`bun run check:unit-test-allowlist`, as Merge Gate runs it)
+#   7. test:root on the tests nearest to the change (scripts/pre-push-tests.sh
 #      scoping; PRE_PUSH_FULL=1 runs the full suite)
-#   7. E2E Contract on the scenarios the change reaches (scripts/e2e/scope.ts);
+#   8. E2E Contract on the scenarios the change reaches (scripts/e2e/scope.ts);
 #      the full suite when the diff cannot be scoped, nothing when it reaches
 #      neither the API nor the runner. `--skip-e2e` skips it.
 #
@@ -37,7 +39,7 @@ for arg in "$@"; do
 done
 
 # Directories CI runs Biome on: root `bun run lint` plus apps/ui's own lint.
-BIOME_SCOPE='^(src/|apps/evals/|apps/ui/|packages/ui-e2e/|packages/model-routing/|packages/agent-swarm-sdk/)'
+BIOME_SCOPE='^(src/|apps/evals/|apps/ui/|packages/ui-e2e/|packages/extensions/|packages/model-routing/|packages/agent-swarm-sdk/)'
 
 # Wall time per step: each step() closes the one before it; the EXIT trap closes
 # the last one (also on failure) and prints the table.
@@ -100,10 +102,18 @@ drift() {
   fi
 }
 
+# Every step judges the diff since this merge-base. Falling back to HEAD would
+# leave committed changes out of the diff, so the checks would pass unjudged.
+if ! base=$(git merge-base origin/main HEAD 2>/dev/null); then
+  echo "[check] no merge-base with origin/main, so committed changes cannot be judged." >&2
+  echo "[check] Fetch it, then rerun: git fetch origin +refs/heads/main:refs/remotes/origin/main" >&2
+  echo "[check] (a shallow clone also needs: git fetch --unshallow origin)" >&2
+  exit 1
+fi
+
 step "bun install --frozen-lockfile"
 bun install --frozen-lockfile
 
-base=$(git merge-base origin/main HEAD 2>/dev/null || git rev-parse HEAD)
 changed=$(
   {
     git diff --name-only --diff-filter=d "$base"
@@ -129,6 +139,11 @@ bun run lint:slop
 step "bun check (root)"
 bun run tsc:check
 
+if grep -q '^packages/extensions/' <<<"$touched"; then
+  step "tsc (packages/extensions)"
+  bun run --cwd packages/extensions tsc
+fi
+
 if grep -q '^apps/ui/' <<<"$changed"; then
   step "bun check -b (apps/ui)"
   (cd apps/ui && bun check -b)
@@ -142,7 +157,7 @@ drift "script SDK types" \
   "src/scripts-runtime/types/ src/extensions/contract-types.generated.ts" \
   bash -c 'bun run build:script-types && bun run build:extension-types'
 drift "openapi" \
-  '^(src/http/|src/types\.ts$|scripts/generate-openapi\.ts$|openapi\.json$|docs-site/content/docs/api-reference/|package\.json$)' \
+  '^(src/http/|src/types\.ts$|packages/extensions/src/|scripts/generate-openapi\.ts$|openapi\.json$|docs-site/content/docs/api-reference/|package\.json$)' \
   "openapi.json docs-site/content/docs/api-reference/ docs-site/public/openapi.d.ts" \
   bun run docs:openapi
 drift "pi-skills" \
@@ -154,7 +169,7 @@ drift "seeded skill files and SKILL.md" \
   "templates/skills/ src/be/seed-skills/bundled-files.generated.json" \
   bash -c 'bun run build:skill-md && bun run build:seed-skill-files'
 drift "extension catalog and manifest schema" \
-  '^(templates/extensions/|src/types\.ts$|src/extensions/|scripts/build-extension-(catalog|manifest-schema)\.ts$)' \
+  '^(templates/extensions/|src/types\.ts$|src/extensions/|packages/extensions/src/|scripts/build-extension-(catalog|manifest-schema)\.ts$)' \
   "src/extensions/catalog.generated.json templates/extensions/manifest.schema.json" \
   bash -c 'bun run build:extension-catalog && bun run build:extension-schema'
 
@@ -162,6 +177,11 @@ if grep -q '^scripts/e2e/scenarios/' <<<"$changed"; then
   step "e2e scenario orders (vs origin/main and open PRs)"
   bun scripts/check-scenario-orders.ts --open-prs
 fi
+
+# Same rule as Merge Gate's "Check no new unit tests outside the allowlist";
+# CI diffs against the PR base, here the merge-base with origin/main.
+step "unit-test allowlist (new tests import only allowlisted code)"
+bun run check:unit-test-allowlist --base "$base"
 
 step "test:root (affected tests)"
 PRE_PUSH_TESTS_INCLUDE_WORKTREE=1 bash scripts/pre-push-tests.sh

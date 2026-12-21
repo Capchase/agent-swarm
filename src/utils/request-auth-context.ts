@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { IncomingMessage } from "node:http";
+import type { AdmissionGrant } from "../rbac/admission";
 import type { User } from "../types";
 
 /** Provenance carried by a script run's credential. */
@@ -17,7 +18,7 @@ export type HttpRequestAuth = (
    * for a page session. Credential and identity writes recheck it in their
    * write transaction (`assertMayActOnOperatorGrantedTarget`).
    */
-  | { kind: "user"; userId: string; user: User; tokenId?: string }
+  | { kind: "user"; userId: string; user: User; tokenId?: string; grant?: AdmissionGrant }
   /** Password-page viewer with no user identity. Least privilege: every gate denies it. */
   | { kind: "guest" }
   | { kind: "controller"; controllerId: string; tokenId: string; expiresAt: string }
@@ -113,11 +114,31 @@ export function getCurrentRequestUserId(): string | undefined {
  */
 export function getCurrentRunProvenance(): ScriptRunProvenance | null {
   const auth = getCurrentRequestAuth();
-  if (auth?.kind !== "agent") return null;
+  // An extension's script run calls with no request auth (runWithExtensionRunProvenance).
+  if (!auth) return extensionRunProvenance.getStore() ?? null;
+  if (auth.kind !== "agent") return null;
   const { sourceStepId, sourceScriptRunId, objectChain, depth } = auth;
   return sourceStepId || sourceScriptRunId || objectChain !== undefined || depth
     ? { sourceStepId, sourceScriptRunId, objectChain, depth }
     : null;
+}
+
+const extensionRunProvenance = new AsyncLocalStorage<ScriptRunProvenance>();
+
+/**
+ * Run `fn` for a `/api/mcp-bridge` call of a principal-mode extension's scheduled or workflow
+ * script (src/extensions/principal.ts). Its credential is no request auth, so this is how the
+ * rows the call creates point back at the schedule's script run or the workflow step, as with a
+ * script run token's provenance. Call it outside any request-auth frame.
+ */
+export function runWithExtensionRunProvenance<T>(
+  provenance: ScriptRunProvenance | undefined,
+  fn: () => T,
+): T {
+  return provenance &&
+    (provenance.sourceStepId || provenance.sourceScriptRunId || provenance.objectChain)
+    ? extensionRunProvenance.run(provenance, fn)
+    : fn();
 }
 
 const bridgedScriptRun = new AsyncLocalStorage<string>();

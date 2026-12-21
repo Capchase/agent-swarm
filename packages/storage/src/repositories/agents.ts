@@ -14,6 +14,22 @@ import { readableSessionSql } from "./tasks";
 export const AGENT_STATUSES = ["idle", "busy", "offline", "waiting_for_credentials"] as const;
 export type AgentStatus = (typeof AGENT_STATUSES)[number];
 
+/** Inline non-markdown columns read by hot auth, poll, ping, and capacity paths. */
+export type AgentHeaderRow = Pick<
+  AgentRow,
+  | "id"
+  | "name"
+  | "isLead"
+  | "status"
+  | "role"
+  | "capabilities"
+  | "maxTasks"
+  | "emptyPollCount"
+  | "provider"
+  | "harness_provider"
+  | "lastUpdatedAt"
+>;
+
 export type AgentRow = {
   id: string;
   name: string;
@@ -42,6 +58,9 @@ export type AgentRow = {
   runtime_pool_id: string | null;
   runtime_provision_attempts: number;
   runtime_provision_retry_at: string | null;
+  /** The agent profile this worker was created from. Kept after the profile goes. */
+  sourceAgentProfileId: string | null;
+  sourceAgentProfileRevision: number | null;
 };
 
 export type NewAgent = {
@@ -52,6 +71,10 @@ export type NewAgent = {
   maxTasks: number;
   provider: string | null;
   harnessProvider: string | null;
+  description?: string | null;
+  role?: string | null;
+  /** JSON text; absent stores `[]`. */
+  capabilities?: string | null;
 };
 
 /** Profile columns an update may set. `undefined`/`null` keeps the stored value. */
@@ -206,6 +229,10 @@ const notExtension = sql`COALESCE(role, '') != ${EXTENSION_ROLE}`;
 export interface AgentsRepository {
   // ---- agents ----
   findAgentById(id: string): Promise<AgentRow | null>;
+  /** Record the agent profile revision a new worker copied. Changes no other column. */
+  setWorkerSource(agentId: string, profileId: string, revision: number): Promise<void>;
+  /** The identity columns only: no profile markdown, for per-request auth checks. */
+  findAgentHeaderById(id: string): Promise<AgentHeaderRow | null>;
   /** The full row as a plain record (an agent_history snapshot). */
   findAgentSnapshot(id: string): Promise<Record<string, unknown> | null>;
   /** An agent named `name` other than `exceptId` (any agent when omitted). */
@@ -236,7 +263,11 @@ export interface AgentsRepository {
   touchAgentUpdatedAt(id: string): Promise<string | null>;
   /** Returns the new count, or null for an unknown agent. */
   incrementEmptyPollCount(id: string): Promise<number | null>;
-  resetEmptyPollCount(id: string): Promise<void>;
+  /**
+   * With `touchedSince`, a row already at 0 whose `lastUpdatedAt` is at or
+   * after it is left alone (no write).
+   */
+  resetEmptyPollCount(id: string, touchedSince?: string): Promise<void>;
   deleteAgent(id: string): Promise<number>;
   /** Rows of other tables that refuse deleting the agent. */
   countDeleteBlockers(
@@ -348,7 +379,11 @@ export interface AgentsRepository {
   findActiveSessionById(id: string): Promise<ActiveSessionRow | null>;
   findActiveSessionByTask(taskId: string): Promise<ActiveSessionRow | null>;
   /** With `agentId`, every active-session write below touches only that agent's rows. */
-  deleteActiveSessionByTask(taskId: string, agentId?: string): Promise<number>;
+  deleteActiveSessionByTask(
+    taskId: string,
+    agentId?: string,
+    runnerSessionId?: string,
+  ): Promise<number>;
   deleteActiveSessionById(id: string, agentId?: string): Promise<number>;
   deleteActiveSessionsByAgent(agentId: string): Promise<number>;
   deleteActiveSessionsBefore(cutoff: string): Promise<number>;
@@ -402,6 +437,8 @@ export interface AgentsRepository {
   listAgentNames(): Promise<(string | null)[]>;
   /** The earliest agent `createdAt`, or null with no agent. */
   firstAgentCreatedAt(): Promise<string | null>;
+  /** `id` and `name` of the agents among `ids`. Ordered by id. */
+  listAgentNamesByIds(ids: readonly string[]): Promise<{ id: string; name: string }[]>;
   /** `isLead`, `provider`, `harness_provider` of the agents among `ids`. Ordered by id. */
   listSteeringFieldsByIds(
     ids: readonly string[],
@@ -455,6 +492,19 @@ export abstract class BaseAgentsRepository implements AgentsRepository {
 
   findAgentById(id: string): Promise<AgentRow | null> {
     return this.db.get<AgentRow>(sql`SELECT * FROM agents WHERE id = ${id}`);
+  }
+
+  async setWorkerSource(agentId: string, profileId: string, revision: number): Promise<void> {
+    await this.db.run(sql`
+      UPDATE agents SET "sourceAgentProfileId" = ${profileId},
+        "sourceAgentProfileRevision" = ${revision}
+      WHERE id = ${agentId}`);
+  }
+
+  findAgentHeaderById(id: string): Promise<AgentHeaderRow | null> {
+    return this.db.get<AgentHeaderRow>(
+      sql`SELECT id, name, "isLead", status, role, capabilities, "maxTasks", "emptyPollCount", provider, harness_provider, "lastUpdatedAt" FROM agents WHERE id = ${id}`,
+    );
   }
 
   findAgentSnapshot(id: string): Promise<Record<string, unknown> | null> {
@@ -538,9 +588,11 @@ export abstract class BaseAgentsRepository implements AgentsRepository {
   insertAgent(a: NewAgent): Promise<AgentRow | null> {
     return this.db.get<AgentRow>(sql`
       INSERT INTO agents (
-        id, name, "isLead", status, "maxTasks", provider, harness_provider, "createdAt", "lastUpdatedAt"
+        id, name, "isLead", status, "maxTasks", provider, harness_provider, description, role,
+        capabilities, "createdAt", "lastUpdatedAt"
       ) VALUES (
         ${a.id}, ${a.name}, ${a.isLead}, ${a.status}, ${a.maxTasks}, ${a.provider}, ${a.harnessProvider},
+        ${a.description ?? null}, ${a.role ?? null}, ${jsonText(a.capabilities ?? "[]")},
         ${nowIso}, ${nowIso}
       ) RETURNING *`);
   }
@@ -608,9 +660,12 @@ export abstract class BaseAgentsRepository implements AgentsRepository {
     return row ? row.emptyPollCount : null;
   }
 
-  async resetEmptyPollCount(id: string): Promise<void> {
+  async resetEmptyPollCount(id: string, touchedSince?: string): Promise<void> {
+    const changes = touchedSince
+      ? sql` AND ("emptyPollCount" IS DISTINCT FROM 0 OR "lastUpdatedAt" < ${touchedSince})`
+      : EMPTY;
     await this.db.run(sql`
-      UPDATE agents SET "emptyPollCount" = 0, "lastUpdatedAt" = ${nowIso} WHERE id = ${id}`);
+      UPDATE agents SET "emptyPollCount" = 0, "lastUpdatedAt" = ${nowIso} WHERE id = ${id}${changes}`);
   }
 
   async deleteAgent(id: string): Promise<number> {
@@ -893,10 +948,15 @@ export abstract class BaseAgentsRepository implements AgentsRepository {
     );
   }
 
-  async deleteActiveSessionByTask(taskId: string, agentId?: string): Promise<number> {
+  async deleteActiveSessionByTask(
+    taskId: string,
+    agentId?: string,
+    runnerSessionId?: string,
+  ): Promise<number> {
+    const sessionGuard = runnerSessionId ? sql` AND "runnerSessionId" = ${runnerSessionId}` : sql``;
     return (
       await this.db.run(
-        sql`DELETE FROM active_sessions WHERE "taskId" = ${taskId}${ownedBy(agentId)}`,
+        sql`DELETE FROM active_sessions WHERE "taskId" = ${taskId}${ownedBy(agentId)}${sessionGuard}`,
       )
     ).changes;
   }
@@ -1014,6 +1074,13 @@ export abstract class BaseAgentsRepository implements AgentsRepository {
       sql`SELECT MIN("createdAt") AS first FROM agents`,
     );
     return row?.first ?? null;
+  }
+
+  async listAgentNamesByIds(ids: readonly string[]): Promise<{ id: string; name: string }[]> {
+    if (ids.length === 0) return [];
+    return this.db.query<{ id: string; name: string }>(
+      sql`SELECT id, name FROM agents WHERE id IN (${sqlList(ids)}) ORDER BY id`,
+    );
   }
 
   async listSteeringFieldsByIds(

@@ -62,6 +62,9 @@ import {
  */
 const MAX_PAGE_BODY_BYTES = 5 * 1024 * 1024;
 
+/** Per-request cap for page feedback bodies. */
+const MAX_PAGE_FEEDBACK_BYTES = 256 * 1024;
+
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 /**
@@ -155,6 +158,7 @@ const createPageRoute = route({
     needsCredentials: z.array(z.string()).optional(),
     ...pageDesignBodyFields,
   }),
+  maxBodyBytes: MAX_PAGE_BODY_BYTES,
   responses: {
     201: {
       description: "Page created",
@@ -195,6 +199,21 @@ const getPageRoute = route({
   params: z.object({ id: z.string() }),
   responses: {
     200: { description: "Page row", schema: PageWithShareUrlsSchema },
+    404: { description: "Page not found" },
+  },
+});
+
+const getPageMetaRoute = route({
+  method: "get",
+  path: "/api/pages/{id}/meta",
+  pattern: ["api", "pages", null, "meta"],
+  summary: "Get a page's metadata by ID",
+  description:
+    "The `/api/pages` list row of one page: title, slug, key, timestamps and share URLs, WITHOUT the `body`, `passwordHash` and design fields. For views that show a page's name, not the page.",
+  tags: ["Pages"],
+  params: z.object({ id: z.string() }),
+  responses: {
+    200: { description: "Page list row", schema: PageListItemSchema },
     404: { description: "Page not found" },
   },
 });
@@ -271,6 +290,7 @@ const updatePageRoute = route({
     needsCredentials: z.array(z.string()).nullable().optional(),
     ...pageDesignBodyFields,
   }),
+  maxBodyBytes: MAX_PAGE_BODY_BYTES,
   responses: {
     200: {
       description: "Page updated",
@@ -340,6 +360,7 @@ const pageFeedbackRoute = route({
     /** Requester hint, same rules as `POST /api/tasks` (TRUST_BODY_REQUESTED_BY_USER_ID). */
     requestedByUserId: z.string().optional(),
   }),
+  maxBodyBytes: MAX_PAGE_FEEDBACK_BYTES,
   responses: {
     201: {
       description: "Feedback task created",
@@ -360,8 +381,6 @@ const pageFeedbackRoute = route({
       "creates a lead task, same posture as POST /api/tasks; guest page sessions are refused by the page proxy",
   },
 });
-
-const MAX_PAGE_FEEDBACK_BYTES = 256 * 1024;
 
 const deletePageRoute = route({
   method: "delete",
@@ -818,6 +837,39 @@ export async function handlePages(
     }
     const versions = await getPageVersions(parsed.params.id);
     listPageVersionsRoute.respond(res, 200, { versions });
+    return true;
+  }
+
+  if (getPageMetaRoute.match(req.method, pathSegments)) {
+    const parsed = await getPageMetaRoute.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+    const full = await getPage(parsed.params.id);
+    if (!full) {
+      res.writeHead(404);
+      res.end();
+      return true;
+    }
+    // The list row: no body, password hash or design fields.
+    const {
+      body: _body,
+      passwordHash: _passwordHash,
+      theme: _theme,
+      themeTokens: _themeTokens,
+      designVersion: _designVersion,
+      ...page
+    } = full;
+    // Same object-level rule as GET /api/pages/:id.
+    if (myAgentId && page.agentId !== myAgentId) {
+      jsonError(res, "Page belongs to another agent", 403);
+      return true;
+    }
+    const favoriteScope = (await resolveHttpFavoriteOwner(req, myAgentId))?.scope;
+    const [decorated] = await withFavoriteFlags([page], { favoriteScope, itemType: "page" });
+    getPageMetaRoute.respond(
+      res,
+      200,
+      withShareUrls({ ...page, favorite: decorated?.favorite ?? false }),
+    );
     return true;
   }
 

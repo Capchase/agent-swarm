@@ -110,20 +110,40 @@ async function checkGitLabSenders(ctx: ScenarioContext, token: string): Promise<
     "no user is created for an email no user owns",
   );
 
-  // A mention opens a task only for a linked (or allowed) sender. The SUT keeps the default bot name.
-  const mention = "@agent-swarm-bot please look";
+  // A mention opens a task only for a linked (or allowed) sender.
+  const mention = "@swarm.bot please look";
   const strangerMention = await note(5, stranger, `${stranger}@example.test`, mention);
   expectStatus(strangerMention, [200], "gitlab mention, unknown sender");
   expect(
     asRecord(strangerMention.json).created === false,
     "a mention from an unknown sender creates no task",
   );
-  const linkedMention = await note(6, real, `${real}@example.test`, mention);
-  expectStatus(linkedMention, [200], "gitlab mention, linked sender");
-  expect(
-    asRecord(linkedMention.json).created === true,
-    "a mention from a linked sender creates a task",
-  );
+  for (const [id, text, context] of [
+    [6, mention, "please look"],
+    [7, "@swarm.bot-two please look", null],
+    [8, "@swarmXbot please look", null],
+    [9, "@swarm.bot, please look", ", please look"],
+    [10, "@swarm.bot: please look", ": please look"],
+    [
+      11,
+      "@SWARM.BOT ask @swarm.bot-two and @swarmXbot to help @swarm.bot",
+      "ask @swarm.bot-two and @swarmXbot to help",
+    ],
+  ] as const) {
+    const response = await note(id, real, `${real}@example.test`, text);
+    expectStatus(response, [200], `gitlab note: ${text}`);
+    const { created, taskId } = asRecord(response.json);
+    expect(created === (context !== null), `unexpected task creation for ${text}: ${created}`);
+    if (context !== null) {
+      const task = ctx.db.get<{ task: string }>(
+        sql`SELECT task FROM agent_tasks WHERE id = ${String(taskId)}`,
+      );
+      expect(
+        task?.task.includes(`\nComment:\n${context}\n`) === true,
+        `expected comment: ${context}`,
+      );
+    }
+  }
 
   const first = `gl-redacted-a-${ctx.nonce}`;
   const second = `gl-redacted-b-${ctx.nonce}`;
@@ -286,6 +306,7 @@ export const platformWebhooks: Scenario = {
 
       const agentmailSecret = `whsec_${Buffer.from(`e2e-agentmail-secret-${ctx.nonce}`).toString("base64")}`;
       await set("GITLAB_WEBHOOK_SECRET", secret("gitlab"), true);
+      await set("GITLAB_BOT_NAME", "swarm.bot");
       await set("BITBUCKET_WEBHOOK_SECRET", secret("bitbucket"), true);
       await set("AZURE_DEVOPS_WEBHOOK_SECRET", secret("azure"), true);
       await set("GITHUB_DISABLE", "false");
@@ -439,6 +460,104 @@ export const platformWebhooks: Scenario = {
         [200],
         "dismiss the bot login",
       );
+      // A review request on a head that a live task already reviews opens no lead task.
+      // Workflow review tasks open their brief with the PR and its full head SHA but carry
+      // no vcsNumber, so only that header ties them to it. A new head still opens one.
+      const reviewRepo = `e2e/review-${ctx.nonce}`;
+      const repoCreated = await ctx.api("POST", "/api/repos", {
+        body: { url: reviewRepo, name: `review-${ctx.nonce}` },
+      });
+      expectStatus(repoCreated, [201], "register the review repo");
+      const repoId = String(asRecord(repoCreated.json).id);
+      cleanup.add(`delete repo ${repoId}`, async () => {
+        await ctx.api("DELETE", `/api/repos/${repoId}`);
+      });
+      const head = (fill: string) => fill.repeat(40);
+      const header = (prNumber: number, sha: string) =>
+        `PR review, pipeline mode: ${reviewRepo}#${prNumber} at head \`${sha}\``;
+      const reviewTask = async (
+        task: string,
+        link?: { vcsProvider: "github" | "gitlab"; vcsNumber: number },
+      ) => {
+        const created = await ctx.api("POST", "/api/tasks", {
+          body: { task, vcsRepo: reviewRepo },
+        });
+        expectStatus(created, [201], `create the task "${task.slice(0, 80)}"`);
+        const id = String(asRecord(created.json).id);
+        cleanup.add(`cancel ${id}`, async () => {
+          await ctx.api("POST", `/api/tasks/${id}/cancel`, { body: {} });
+        });
+        if (link) {
+          expectStatus(
+            await ctx.api("PATCH", `/api/tasks/${id}/vcs`, {
+              body: {
+                ...link,
+                vcsRepo: reviewRepo,
+                vcsUrl: `https://github.com/${reviewRepo}/pull/${link.vcsNumber}`,
+              },
+            }),
+            [200],
+            `link task ${id} to #${link.vcsNumber}`,
+          );
+        }
+      };
+      const requestReview = async (prNumber: number, sha: string) => {
+        const body = JSON.stringify({
+          action: "review_requested",
+          pull_request: {
+            number: prNumber,
+            title: "e2e review",
+            body: null,
+            html_url: `https://github.com/${reviewRepo}/pull/${prNumber}`,
+            user: { login: memberLogin },
+            head: { ref: "feature", sha },
+            base: { ref: "main" },
+          },
+          requested_reviewer: { login: botName, id: 1 },
+          repository: { full_name: reviewRepo, html_url: `https://github.com/${reviewRepo}` },
+          sender: { login: memberLogin },
+        });
+        const response = await github(body, {
+          "X-GitHub-Event": "pull_request",
+          "X-Hub-Signature-256": githubSig(body),
+        });
+        expectStatus(response, [200], `review_requested on #${prNumber}`);
+        const { created, taskId } = asRecord(response.json);
+        if (typeof taskId === "string") {
+          cleanup.add(`cancel ${taskId}`, async () => {
+            await ctx.api("POST", `/api/tasks/${taskId}/cancel`, { body: {} });
+          });
+        }
+        return created === true;
+      };
+      await reviewTask(header(2, head("a")));
+      await reviewTask(header(3, head("a")));
+      expect(
+        !(await requestReview(2, head("a"))),
+        "a review request on a head a live task reviews opens no task",
+      );
+      expect(
+        await requestReview(3, head("b")),
+        "a review request on a new head still opens a task",
+      );
+      expect(
+        await requestReview(4, head("a")),
+        "a review task of another PR on the same head does not cover this PR",
+      );
+      // Only the exact header counts: a longer PR number, a "#7" later in another
+      // PR's brief, a header quoted after other text, a task bound to another PR,
+      // and a task of another provider all leave the request to open its own task.
+      await reviewTask(header(50, head("c")));
+      expect(await requestReview(5, head("c")), "a review of #50 does not cover #5");
+      await reviewTask(`${header(8, head("d"))}. Title: depends on #7`);
+      expect(await requestReview(7, head("d")), "a brief naming #7 later does not cover #7");
+      await reviewTask(`Title: ${header(10, head("e"))}`);
+      expect(await requestReview(10, head("e")), "a header quoted mid-brief does not count");
+      await reviewTask(header(11, head("f")), { vcsProvider: "github", vcsNumber: 12 });
+      expect(await requestReview(11, head("f")), "a task bound to #12 does not cover #11");
+      await reviewTask(header(6, head("1")), { vcsProvider: "gitlab", vcsNumber: 6 });
+      expect(await requestReview(6, head("1")), "a gitlab task does not cover a github PR");
+
       for (const login of [strangerLogin, memberLogin]) {
         await ctx.api("DELETE", `/api/kv/_/integration:unmapped:github/${login}:meta`);
         await ctx.api("DELETE", `/api/kv/_/integration:unmapped:github/${login}:count`);

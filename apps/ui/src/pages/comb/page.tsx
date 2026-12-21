@@ -1,10 +1,13 @@
-import { FolderOpen, HardDrive, Unplug } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { FileX, FolderOpen, HardDrive, Unplug } from "lucide-react";
 import { type ReactNode, useMemo } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router-dom";
+import { useAgentFsAccess } from "@/api/hooks/use-agent-fs";
 import { CombAccountMenu } from "@/components/comb/account-menu";
 import { CombBreadcrumbs } from "@/components/comb/breadcrumbs";
 import { CombLayoutProvider, useCombLayout } from "@/components/comb/comb-layout";
 import { ConnectCard } from "@/components/comb/connect-card";
+import { DriveCommentsButton } from "@/components/comb/drive-comments-modal";
 import { OpenInAgentFsButton } from "@/components/comb/file-actions";
 import { FileActions, FileSubtitle, FileTitle } from "@/components/comb/file-header";
 import { FileDialogsProvider } from "@/components/comb/file-menu";
@@ -12,7 +15,6 @@ import { FileView } from "@/components/comb/file-view";
 import { FolderView } from "@/components/comb/folder-view";
 import { CombPresenceProvider } from "@/components/comb/presence-context";
 import { CombSearchButton } from "@/components/comb/search-dialog";
-import { SendTrayButton } from "@/components/comb/send-tray";
 import { FullWidthButton, LeftPanel, LeftPanelSheet } from "@/components/comb/side-panels";
 import { EmptyState } from "@/components/shared/empty-state";
 import { PageSkeleton } from "@/components/shared/page-skeleton";
@@ -20,8 +22,14 @@ import { Button } from "@/components/ui/button";
 import { useAgentFs } from "@/contexts/agent-fs-context";
 import { useConfig } from "@/hooks/use-config";
 import { useMediaQuery } from "@/hooks/use-media-query";
-import { fileRedirectPath } from "@/lib/agent-fs/state";
-import { type CombLocation, parseCombSplat } from "@/lib/comb/paths";
+import {
+  fileRedirectPath,
+  misroutedFileCandidates,
+  misroutedLinkDecision,
+  misroutedLinkQuery,
+} from "@/lib/agent-fs/state";
+import { type CombLocation, combPath, parseCombSplat } from "@/lib/comb/paths";
+import { useCanSee } from "@/lib/use-can";
 import { cn } from "@/lib/utils";
 
 /** Comb: the swarm's agent-fs drive, read with the human's own agent-fs key. */
@@ -29,6 +37,8 @@ export default function CombPage() {
   const agentFs = useAgentFs();
   const { orgId: routeOrgId } = useParams();
   const { search } = useLocation();
+  // A role without the Configuration page would bounce off its link.
+  const canConfigure = useCanSee("configuration");
 
   const redirect = fileRedirectPath(routeOrgId, agentFs);
   // Keep the query of a deep link.
@@ -45,9 +55,11 @@ export default function CombPage() {
           description="Files shows the swarm's agent-fs drive here. It turns on by itself once agent-fs is set up (AGENT_FS_API_URL). COMB_ENABLED=false in Settings, Configuration turns it off."
           action={
             <>
-              <Button asChild size="sm">
-                <Link to="/settings/configuration?search=COMB_ENABLED">Open Configuration</Link>
-              </Button>
+              {canConfigure ? (
+                <Button asChild size="sm">
+                  <Link to="/settings/configuration?search=COMB_ENABLED">Open Configuration</Link>
+                </Button>
+              ) : null}
               <RouteOpenInAgentFs />
             </>
           }
@@ -101,11 +113,54 @@ function RouteOpenInAgentFs() {
 
 function ConnectedView() {
   const { orgId, driveId, "*": splat } = useParams();
+  const { search, hash } = useLocation();
+  const agentFs = useAgentFs();
   const { apiUrl } = useConfig().config;
   const location = useMemo(
     () => (orgId && driveId ? parseCombSplat({ orgId, driveId, splat }) : null),
     [orgId, driveId, splat],
   );
+  // A link outside the swarm drive (guessed ids) opens the file it means on it.
+  const candidates = useMemo(
+    () =>
+      orgId && driveId
+        ? misroutedFileCandidates(
+            { orgId, driveId, splat },
+            { orgId: agentFs.orgId, driveId: agentFs.driveId },
+          )
+        : null,
+    [orgId, driveId, splat, agentFs.orgId, agentFs.driveId],
+  );
+  const access = useAgentFsAccess();
+  const probe = misroutedLinkQuery(access, location, candidates);
+  const misrouted = useQuery(probe);
+  const decision = misroutedLinkDecision(probe.enabled === true, misrouted);
+
+  if (decision === "wait") return <PageSkeleton />;
+  if (decision === "missing" && candidates?.[0]) {
+    // A UI state, not an HTTP 404: the SPA answers every `/file` route with 200.
+    return (
+      <div className="flex min-h-0 flex-1 flex-col gap-3">
+        <CombHeader title={null} />
+        <EmptyState
+          icon={FileX}
+          title="File not found"
+          description={`${candidates[0].path} is not in the swarm drive. It may have moved or been deleted.`}
+          action={
+            <Button asChild size="sm">
+              <Link to={combPath({ ...candidates[0], path: "/" })}>Open Files</Link>
+            </Button>
+          }
+          fullPage
+        />
+      </div>
+    );
+  }
+  // The canonical URL replaces the guessed one (no extra history entry).
+  if (typeof decision === "object") {
+    return <Navigate to={`${decision.to}${search}${hash}`} replace />;
+  }
+  // "stay": the original link opens, or shows its own error.
 
   if (!location) {
     return (
@@ -154,7 +209,7 @@ function CombWorkspace({ location }: { location: CombLocation }) {
         actions={file ? <FileActions file={file} /> : null}
         search={
           <>
-            <SendTrayButton drive={location} />
+            <DriveCommentsButton location={location} />
             <FullWidthButton />
             <CombSearchButton drive={location} />
           </>

@@ -18,9 +18,11 @@ export const SDK_TOOL_NAME_MAP = {
   task_defer: "defer-task",
   task_poll: "poll-task",
   task_send: "send-task",
+  task_createPlan: "create-task-plan",
   task_cancel: "cancel-task", // destructive
   task_steer: "steer-task", // destructive
   task_action: "task-action",
+  task_actionRun: "task-action-run", // destructive
 
   // ── kv ──
   kv_get: "kv-get",
@@ -91,6 +93,7 @@ export const SDK_TOOL_NAME_MAP = {
   extension_enable: "extension-enable",
   extension_disable: "extension-disable",
   extension_activate_version: "extension-activate-version",
+  extension_asset_detach: "extension-asset-detach",
   extension_catalog: "extension-catalog",
   extension_install: "extension-install",
   extension_list: "extension-list",
@@ -226,6 +229,7 @@ export const SDK_TOOL_NAME_MAP = {
   app_rows_delete: "app-rows-delete",
   app_rollback: "app-rollback",
   app_sync: "app-sync",
+  app_actionRun: "app-action-run",
   app_upsert: "app-upsert",
   page_create: "create_page",
   page_delete: "delete-page", // destructive

@@ -141,7 +141,7 @@ function isCloudHostname(hostname: string): boolean {
  * E2B automatically exposes `E2B_SANDBOX_ID` inside every sandbox.
  * Exported for tests; not part of the public API.
  */
-export function _isE2bSandbox(): boolean {
+function _isE2bSandbox(): boolean {
   return typeof process.env.E2B_SANDBOX_ID === "string" && process.env.E2B_SANDBOX_ID.length > 0;
 }
 
@@ -158,7 +158,7 @@ export function _isE2bSandbox(): boolean {
  *
  * Exported for tests; not part of the public API.
  */
-export function _resolveCloudMode(mcpBaseUrl: string | undefined | null): {
+function _resolveCloudMode(mcpBaseUrl: string | undefined | null): {
   isCloud: boolean;
 } {
   if (!mcpBaseUrl) return { isCloud: false };
@@ -187,7 +187,7 @@ const KNOWN_INSTALL_METHODS = new Set(["onboard_interactive", "onboard_nonintera
  *
  * Exported for tests; not part of the public API.
  */
-export function _resolveInstallMethod(raw: string | undefined | null, isE2b: boolean): string {
+function _resolveInstallMethod(raw: string | undefined | null, isE2b: boolean): string {
   const normalized = raw?.trim();
   if (normalized && KNOWN_INSTALL_METHODS.has(normalized)) return normalized;
   if (isE2b) return "e2b";
@@ -342,7 +342,7 @@ export function _resolveInstallPreset(raw: string | undefined | null): string | 
  *
  * Exported for tests; not part of the public API.
  */
-export function _hasEmbeddingKey(env: NodeJS.ProcessEnv = process.env): boolean {
+function _hasEmbeddingKey(env: NodeJS.ProcessEnv = process.env): boolean {
   return !!(env.EMBEDDING_API_KEY || env.OPENAI_API_KEY);
 }
 
@@ -354,7 +354,7 @@ export function _hasEmbeddingKey(env: NodeJS.ProcessEnv = process.env): boolean 
  *
  * Exported for tests; not part of the public API.
  */
-export function _hasSlackChannel(env: NodeJS.ProcessEnv = process.env): boolean {
+function _hasSlackChannel(env: NodeJS.ProcessEnv = process.env): boolean {
   return isSlackConfigured(env);
 }
 
@@ -365,7 +365,7 @@ export function _hasSlackChannel(env: NodeJS.ProcessEnv = process.env): boolean 
  *
  * Exported for tests; not part of the public API.
  */
-export function _hasEmailChannel(env: NodeJS.ProcessEnv = process.env): boolean {
+function _hasEmailChannel(env: NodeJS.ProcessEnv = process.env): boolean {
   return !!env.AGENTMAIL_WEBHOOK_SECRET && !isEnvFlagEnabled("AGENTMAIL_DISABLE", false, env);
 }
 
@@ -633,7 +633,7 @@ function isCloudDeployment(): boolean {
 
 let cachedIsGitCheckout: boolean | undefined;
 
-export function getTelemetryEnvironment(packageRoot = new URL("../", import.meta.url)): string {
+function getTelemetryEnvironment(packageRoot = new URL("../", import.meta.url)): string {
   const explicit = process.env.DESPLEGA_TELEMETRY_ENV?.trim();
   if (explicit) return explicit;
 
@@ -681,7 +681,14 @@ export function trackRelayed(
   emit(event, properties, undefined, options.actor, options.emitter);
 }
 
-/** The untyped sender behind `track` and the typed `telemetry.*` wrappers. */
+/**
+ * The untyped sender behind `track` and the typed `telemetry.*` wrappers.
+ *
+ * `retryWithout` names properties the receiver may not know yet. When the
+ * proxy answers 400 `unknown_property`, the event is sent once more without
+ * them, so an emitter that ships before its catalog change still delivers the
+ * fields the receiver already accepts.
+ */
 function emit(
   event: string,
   properties: Record<string, unknown>,
@@ -689,6 +696,7 @@ function emit(
   actor?: TelemetryActor,
   emitter: string = source,
   identity?: { orgName: string; orgWebsite: string },
+  retryWithout?: readonly string[],
 ): void {
   if (!isTelemetryEnabled() || !installationId) return;
   maybeRefreshOrgIdentity();
@@ -773,13 +781,23 @@ function emit(
         ...metadata,
       },
     };
-    fetch(TELEMETRY_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    })
-      .then((response) => {
+    const post = (body: typeof payload) =>
+      fetch(TELEMETRY_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+    post(payload)
+      .then(async (first) => {
+        let response = first;
+        if (!response.ok && retryWithout?.length && response.status === 400) {
+          const problem = (await response.json().catch(() => null)) as { code?: unknown } | null;
+          if (problem?.code !== "unknown_property") return;
+          const properties = { ...payload.properties };
+          for (const key of retryWithout) delete properties[key];
+          response = await post({ ...payload, properties });
+        }
         if (response.ok) ingestObserver?.({ installationId: sentFor, occurredAt });
       })
       .catch(() => {});
@@ -909,8 +927,20 @@ export const telemetry = {
     );
   },
 
-  org<S extends EventSuffix<"org">>(event: S, props: FamilyProps<"org", S>): void {
-    emit(`org.${event}`, props as Record<string, unknown>, undefined);
+  org<S extends EventSuffix<"org">>(
+    event: S,
+    props: FamilyProps<"org", S>,
+    options?: { retryWithout?: readonly (keyof FamilyProps<"org", S> & string)[] },
+  ): void {
+    emit(
+      `org.${event}`,
+      props as Record<string, unknown>,
+      undefined,
+      undefined,
+      source,
+      undefined,
+      options?.retryWithout,
+    );
   },
 
   integration(

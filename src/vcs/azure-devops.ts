@@ -3,6 +3,9 @@
  * the worker (no DB imports).
  */
 
+const SCHEMELESS_AZURE_DEVOPS_URL =
+  /^(?:(?:ssh\.)?dev\.azure\.com|[\w.-]+\.visualstudio\.com)(\/|$)/i;
+
 /**
  * True when the URL's host is Azure Repos: `dev.azure.com`,
  * `ssh.dev.azure.com`, or a legacy `*.visualstudio.com` host. Only the host
@@ -16,8 +19,7 @@ export function isAzureDevOpsUrl(url: string): boolean {
   try {
     return isAzureDevOpsHost(new URL(trimmed).hostname);
   } catch {
-    // Scheme-less `dev.azure.com/org/project`
-    return /^(?:ssh\.)?dev\.azure\.com(\/|$)|^[\w.-]+\.visualstudio\.com(\/|$)/i.test(trimmed);
+    return SCHEMELESS_AZURE_DEVOPS_URL.test(trimmed);
   }
 }
 
@@ -42,13 +44,19 @@ export function canonicalAzureDevOpsRepoUrl(url: string): string {
     /^(?:ssh:\/\/)?[^@]+@ssh\.dev\.azure\.com[:/]v3\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/,
   );
   if (ssh) return `https://dev.azure.com/${ssh[1]}/${ssh[2]}/_git/${ssh[3]}`;
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return trimmed;
+  // Legacy SSH: {org}@vs-ssh.visualstudio.com:v3/{org}/{project}/{repo}, also
+  // ssh://{org}@vs-ssh.visualstudio.com:22/v3/... Keep the visualstudio.com host family.
+  const legacySsh = trimmed.match(
+    /^(?:ssh:\/\/)?[^@]+@vs-ssh\.visualstudio\.com(?::22\/|[:/])v3\/([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i,
+  );
+  if (legacySsh) {
+    return `https://${legacySsh[1]}.visualstudio.com/${legacySsh[2]}/_git/${legacySsh[3]}`;
   }
+
+  const parsed = URL.parse(
+    SCHEMELESS_AZURE_DEVOPS_URL.test(trimmed) ? `https://${trimmed}` : trimmed,
+  );
+  if (!parsed) return trimmed;
   parsed.username = "";
   parsed.password = "";
   parsed.search = "";
@@ -93,9 +101,16 @@ export function parseAzureDevOpsRepoUrl(
   const collectionOnly = parts[gitIndex - 1]?.toLowerCase() === "defaultcollection";
   const project = collectionOnly ? repository : (parts[gitIndex - 1] as string);
   const orgPath = parts.slice(0, collectionOnly ? gitIndex : gitIndex - 1).join("/");
-  return {
-    orgUrl: orgPath ? `${parsed.origin}/${orgPath}` : parsed.origin,
-    project: decodeURIComponent(project),
-    repository: decodeURIComponent(repository),
-  };
+  try {
+    return {
+      orgUrl: orgPath ? `${parsed.origin}/${orgPath}` : parsed.origin,
+      project: decodeURIComponent(project),
+      repository: decodeURIComponent(repository),
+    };
+  } catch (err) {
+    if (err instanceof URIError) {
+      return null;
+    }
+    throw err;
+  }
 }

@@ -45,7 +45,10 @@ export interface IdempotencyKeyRequest {
  * that key, so this keeps their keys apart (it is not an access boundary; the
  * swarm key may act as any agent). A guest page session has no identity.
  */
-function idempotencyPrincipal(req: IncomingMessage, myAgentId: string | undefined): string | null {
+export function idempotencyPrincipal(
+  req: IncomingMessage,
+  myAgentId: string | undefined,
+): string | null {
   const auth = getRequestAuth(req);
   switch (auth?.kind) {
     case "user":
@@ -64,12 +67,14 @@ function idempotencyPrincipal(req: IncomingMessage, myAgentId: string | undefine
 /**
  * Read the `Idempotency-Key` header. Undefined when none was sent; null when
  * it is malformed or the caller has no identity to scope it to, after writing
- * the 400.
+ * the 400. `scope` replaces the identity a caller without request auth would get,
+ * for example an extension credential on the MCP bridge.
  */
 export function readIdempotencyKey(
   req: IncomingMessage,
   res: ServerResponse,
   myAgentId: string | undefined,
+  scope?: string,
 ): IdempotencyKeyRequest | null | undefined {
   const raw = req.headers["idempotency-key"];
   if (raw === undefined) return undefined;
@@ -78,7 +83,7 @@ export function readIdempotencyKey(
     jsonError(res, "Idempotency-Key must be 1-255 visible ASCII characters", 400);
     return null;
   }
-  const principal = idempotencyPrincipal(req, myAgentId);
+  const principal = scope ?? idempotencyPrincipal(req, myAgentId);
   if (!principal) {
     jsonError(res, "Idempotency-Key needs an identified caller", 400);
     return null;

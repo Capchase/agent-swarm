@@ -1,13 +1,13 @@
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isSafeBundlePath } from "@desplega/extensions/bundle-path";
 import type { z } from "zod";
 import { insertExtensionRun, setExtensionState } from "../be/extensions/db";
 import { writeBareImportShim } from "../scripts-runtime/executors/native";
 import type { Extension, ExtensionManifest } from "../types";
 import { ExtensionManifestSchema } from "../types";
 import { scrubSecrets } from "../utils/secret-scrubber";
-import { isSafeBundlePath } from "./bundle-path";
 import type { ApiCtx, ExtensionApi, HooksModule, SwarmEventMap } from "./contract";
 
 const EXTENSIONS_TMP_PARENT = `${tmpdir()}/swarm-extensions`;
@@ -120,8 +120,11 @@ export async function removeExtensionTmpRoot(): Promise<void> {
   successfulDirectoryByName.clear();
 }
 
+/** Import the hooks file of a package that has one. A package without hooks is never loaded. */
 export async function loadExtension(input: LoadableExtension): Promise<LoadedExtension> {
   const { record } = input;
+  const hooksFile = input.manifest.assets.hooks;
+  if (hooksFile === undefined) throw new Error(`Extension ${record.name} has no hooks file`);
   const directory = resolve(EXTENSIONS_TMP_ROOT, record.name, record.contentHash);
 
   try {
@@ -138,7 +141,7 @@ export async function loadExtension(input: LoadableExtension): Promise<LoadedExt
       }
       return filePath;
     };
-    const sourcePath = bundlePath(input.manifest.assets.hooks);
+    const sourcePath = bundlePath(hooksFile);
     const files = Object.entries(input.files).map(
       ([path, content]) => [bundlePath(path), content] as const,
     );

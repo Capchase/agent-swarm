@@ -18,6 +18,7 @@ import type {
   AgentTaskStatus,
   AgentTaskSummary,
   AgentTaskTimelineItem,
+  DeferredWait,
   FallbackHop,
   FollowUpConfig,
   ProviderName,
@@ -25,6 +26,7 @@ import type {
   RoutingAffinity,
   RoutingReason,
   RoutingSource,
+  TaskDependencyFailurePolicy,
   TaskSlackParticipants,
   TaskStatusKind,
 } from "../../../types";
@@ -47,7 +49,6 @@ import { getStorage } from "../../storage";
 import { getAgentById } from "../agents";
 
 type TaskReadDependencies = {
-  checkDependencies: (taskId: string) => Promise<{ ready: boolean; blockedBy: string[] }>;
   assetKeyPrefixPattern: (input: string) => string;
   previewText: (text: string | null | undefined, maxChars: number) => string;
 };
@@ -73,6 +74,17 @@ const enumColumnsMatch: [
   SameValues<TaskRoutingSource, RoutingSource>,
 ] = [true, true, true, true];
 void enumColumnsMatch;
+
+function parseTaskMetadata(raw: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function toTask(row: TaskRow): AgentTask {
   return rowToAgentTask(row);
@@ -172,6 +184,11 @@ function taskPreview(task: TaskPreviewSource["task"]): string {
   return dependencies.previewText(text, TASK_PREVIEW_LENGTH);
 }
 
+/** Unknown or NULL policy reads as the default "cascade". */
+function parseOnDependencyFailed(value: string | null | undefined): TaskDependencyFailurePolicy {
+  return value === "hold" ? "hold" : "cascade";
+}
+
 /** A kind this build does not know (written by a newer one) reads as unknown. */
 function parseStatusKind(value: string | null | undefined): TaskStatusKind | undefined {
   const parsed = TaskStatusKindSchema.safeParse(value);
@@ -195,6 +212,22 @@ function parseFallbackHops(value: string | null | undefined): FallbackHop[] | un
 }
 
 /** The stored participants; a value that does not parse reads as unset. */
+/** Stored JSON to `DeferredWait`; a migration backfill may hold a null repo or number. */
+function parseDeferredWait(value: string | null | undefined): DeferredWait | undefined {
+  if (!value) return undefined;
+  const wait = JSON.parse(value) as Record<string, unknown>;
+  if (wait.kind === "tasks") return { kind: "tasks" };
+  if (wait.kind !== "event" || typeof wait.source !== "string" || typeof wait.event !== "string")
+    return undefined;
+  return {
+    kind: "event",
+    source: wait.source,
+    event: wait.event,
+    ...(typeof wait.repo === "string" ? { repo: wait.repo } : {}),
+    ...(Number.isInteger(wait.number) ? { number: wait.number as number } : {}),
+  };
+}
+
 function parseSlackParticipants(
   value: string | null | undefined,
 ): TaskSlackParticipants | undefined {
@@ -269,6 +302,9 @@ export function rowToAgentTask(row: AgentTaskRow): AgentTask {
     tags: row.tags ? JSON.parse(row.tags) : [],
     priority: row.priority ?? 50,
     dependsOn: row.dependsOn ? JSON.parse(row.dependsOn) : [],
+    onDependencyFailed: parseOnDependencyFailed(row.onDependencyFailed),
+    claimEpoch: row.claimEpoch ?? 0,
+    reopenCount: row.reopenCount ?? 0,
     offeredTo: row.offeredTo ?? undefined,
     offeredAt: row.offeredAt ?? undefined,
     acceptedAt: row.acceptedAt ?? undefined,
@@ -324,6 +360,7 @@ export function rowToAgentTask(row: AgentTaskRow): AgentTask {
       ? normalizeOutputSchema(JSON.parse(row.outputSchema))
       : undefined,
     followUpConfig,
+    metadata: row.metadata ? parseTaskMetadata(row.metadata) : undefined,
     contextKey: row.contextKey ?? undefined,
     compactionCount: row.compactionCount ?? undefined,
     peakContextPercent: row.peakContextPercent ?? undefined,
@@ -340,6 +377,7 @@ export function rowToAgentTask(row: AgentTaskRow): AgentTask {
     wasPaused: !!row.was_paused,
     deferredAt: row.deferredAt ?? undefined,
     deferredUntil: row.deferredUntil ?? undefined,
+    deferredWait: parseDeferredWait(row.deferredWait),
     credentialKeySuffix: row.credentialKeySuffix ?? undefined,
     credentialKeyType: row.credentialKeyType ?? undefined,
     requestedByUserId: row.requestedByUserId ?? undefined,
@@ -674,6 +712,31 @@ export async function findActiveTasksByVcs(
   return rows.map(toTask);
 }
 
+/**
+ * Newest active GitHub (or legacy no-provider) task of `vcsRepo` whose brief
+ * opens with the PR review pipeline header for `#vcsNumber` at the full
+ * `headSha`. Workflow review tasks carry `vcsRepo` and that header but no
+ * `vcsNumber`, so `findTaskByVcs` misses them. The match is anchored at the
+ * start of the brief, so PR titles and bodies quoted later in any brief cannot
+ * forge it, and a task bound to another PR number never matches. Anything but
+ * a full 40-character hex SHA returns null.
+ */
+export async function findActiveTaskNamingPrHead(
+  vcsRepo: string,
+  vcsNumber: number,
+  headSha: string,
+): Promise<AgentTask | null> {
+  if (!/^[0-9a-f]{40}$/i.test(headSha)) return null;
+  // If the pipeline's header wording changes this stops matching, and the request
+  // opens a lead task as before this guard existed.
+  const header = `PR review, pipeline mode: ${vcsRepo}#${vcsNumber} at head \`${headSha.toLowerCase()}\``;
+  const row = await tasksRepo().findActiveRepoTaskStartingWith(
+    { repo: vcsRepo, number: vcsNumber, provider: "github", includeNullProvider: true },
+    header,
+  );
+  return row ? toTask(row) : null;
+}
+
 /** @deprecated Use findTaskByVcs instead */
 export const findTaskByGitHub = findTaskByVcs;
 
@@ -749,6 +812,7 @@ function toListFilters(filters: TaskFilters | undefined): TaskListFilters {
     search: filters?.search,
     unassigned: filters?.unassigned,
     offeredTo: filters?.offeredTo,
+    readyOnly: filters?.readyOnly,
     taskType: filters?.taskType,
     tags: filters?.tags,
     scheduleId: filters?.scheduleId,
@@ -796,43 +860,23 @@ export async function getAllTasks(
     return rows.map(rowToAgentTaskTimelineItem);
   }
 
-  // Filter for ready tasks (dependencies met) if requested. Both the full and
-  // the slim row shapes carry `id` + `dependsOn`, so the same predicate works.
-  const filterReady = async <T extends { id: string; dependsOn: string[] }>(
-    items: T[],
-  ): Promise<T[]> => {
-    const readyFlags = await Promise.all(
-      items.map(async (task) => {
-        if (!task.dependsOn || task.dependsOn.length === 0) return true;
-        return (await dependencies.checkDependencies(task.id)).ready;
-      }),
-    );
-    return items.filter((_, i) => readyFlags[i]);
-  };
-
   if (opts?.slim) {
     const rows = await tasksRepo().listTasks(listFilters, page, "slim");
-    let tasks = rows.map((row) => ({
+    return rows.map((row) => ({
       ...rowToAgentTaskSummary(row),
       runModel: row.runModel ?? undefined,
     }));
-    if (filters?.readyOnly) tasks = await filterReady(tasks);
-    return tasks;
   }
 
   const rows = await tasksRepo().listTasks(listFilters, page, "full");
-  let tasks = rows.map(rowToAgentTask);
-  if (filters?.readyOnly) tasks = await filterReady(tasks);
-  return tasks;
+  return rows.map(rowToAgentTask);
 }
 
 /**
  * Get total count of tasks matching the given filters (ignoring limit).
  * Used alongside getAllTasks to display accurate total counts in UI.
  */
-export async function getTasksCount(
-  filters?: Omit<TaskFilters, "limit" | "readyOnly">,
-): Promise<number> {
+export async function getTasksCount(filters?: Omit<TaskFilters, "limit">): Promise<number> {
   return tasksRepo().countTasks(toListFilters(filters));
 }
 
@@ -933,6 +977,14 @@ export async function getPendingChatRelayTasks(
     createdAt: row.relay_created_at,
     lastError: row.relay_last_error,
   }));
+}
+
+/**
+ * Relay a task to its Chat SDK thread once it is terminal, for a task type the
+ * relay triggers do not cover (decision D9: no new trigger rules). Idempotent.
+ */
+export async function enqueueChatRelay(taskId: string): Promise<boolean> {
+  return (await getStorage().repos.messaging.enqueueChatRelay(taskId)) > 0;
 }
 
 /**
@@ -1094,11 +1146,14 @@ export function isLinearTrackerContextKey(
  * Active means any non-terminal task. A completed task with persisted VCS PR/MR
  * metadata is also treated as existing work because the task can be complete
  * while the PR is still awaiting review/merge. Delegation excludes the tracker
- * root and all its descendants from both lookups.
+ * root and all its descendants from both lookups. `followUpOfTaskId` (a new
+ * task continuing that finished task) excludes its lineage from the linked-PR
+ * lookup only: any live task, a descendant of it included, still counts.
  */
 export async function findExistingLinearTrackerContextWork(
   contextKey: string | null | undefined,
   delegatingParentTaskId?: string,
+  followUpOfTaskId?: string,
 ): Promise<ExistingTrackerContextWork | null> {
   if (!isLinearTrackerContextKey(contextKey)) return null;
   const parent = delegatingParentTaskId ?? null;
@@ -1108,7 +1163,11 @@ export async function findExistingLinearTrackerContextWork(
     return { task: toTask(activeRow), reason: "active_task" };
   }
 
-  const linkedPrRow = await tasksRepo().findTrackerContextTask(contextKey, parent, "linkedPr");
+  const linkedPrRow = await tasksRepo().findTrackerContextTask(
+    contextKey,
+    delegatingParentTaskId ?? followUpOfTaskId ?? null,
+    "linkedPr",
+  );
   if (linkedPrRow) {
     return { task: toTask(linkedPrRow), reason: "linked_open_pr" };
   }

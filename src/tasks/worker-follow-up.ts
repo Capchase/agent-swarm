@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { LEAD_SESSION_TASK_TYPE } from "../assets/source-key";
 import {
   buildRoutingAffinityFromAgent,
   createLogEntry,
@@ -16,11 +17,18 @@ import {
 } from "../be/db";
 import { getModelProfileByName, hasUnreadableCredentialAllowlist } from "../be/db/model-profiles";
 import { repointTrackerSyncBySwarmId } from "../be/db-queries/tracker";
-import { firstFailingCheck, resolveGroupForAgent } from "../be/model-group-resolution";
+import {
+  firstFailingCheck,
+  type GroupMemberSkip,
+  modelGroupMemberHarnesses,
+  resolveGroupForAgent,
+} from "../be/model-group-resolution";
 import { checkProfileForAgent, configPools } from "../be/model-profile-check";
 import { isAgentReachable } from "../be/runtime-pools/reachability";
+import { hasPoolWorkerFor } from "../be/runtime-pools/routing";
+import { getSessionRoot } from "../be/session-shares";
 import { carryUnhandledSteering } from "../be/steering";
-import { dispatchPre } from "../extensions/dispatcher";
+import { dispatchPre, extensionCreatorOf } from "../extensions/dispatcher";
 import { resolveTemplate } from "../prompts/resolver";
 import {
   DEFERRED_WAIT_WOKE_EVENT,
@@ -61,6 +69,7 @@ const TaskFollowUpModifySchema = CreateTaskOptionsSchema.pick({
   agentId: true,
   priority: true,
   followUpConfig: true,
+  metadata: true,
 })
   .partial()
   .extend({ description: z.string().trim().min(1).optional() })
@@ -236,6 +245,9 @@ const KEY_SCOPED_ERRORS: ReadonlySet<ProviderErrorClass> = new Set(["rate_limit"
 
 type FallbackParent = Pick<
   AgentTask,
+  | "id"
+  | "parentTaskId"
+  | "createdAt"
   | "agentId"
   | "resolvedProfile"
   | "resolvedModel"
@@ -336,16 +348,22 @@ async function keyPoolOf(
  * `fallbackGroupOf`) the group order is the chain instead: the members
  * after the current one that run on this agent's harness, minus the profiles
  * the work already ran on. Member fallbacks are ignored, so the one order the
- * group shows decides every hop.
+ * group shows decides every hop. Once those are used up, the next member on
+ * another harness (`crossHarnessMember`), whose resume goes to the pool.
  *
- * The pick is judged against this agent only, so the resume is always pinned
+ * Every other pick is judged against this agent only, so its resume is pinned
  * to it (`createResumeFollowUp`). Lead-only work on an agent that cannot hold
- * a lead-only pin would be rerouted to another agent, so it never hops.
+ * a lead-only pin would be rerouted to another agent, so it never hops, and
+ * lead-only work never takes a cross-harness hop.
  */
 export async function nextFallback(
   parent: FallbackParent,
   errorClass: ProviderErrorClass,
-  options: { includeRepoSecrets?: boolean } = {},
+  options: {
+    includeRepoSecrets?: boolean;
+    /** The worker's workspace report (`POST /supersede`); a cross-harness hop needs it. */
+    workspace?: { latestChangeAt: string | null };
+  } = {},
 ): Promise<FallbackPick> {
   const current = parent.resolvedProfile;
   if (!current || !parent.agentId) return { kind: "none", message: null };
@@ -423,6 +441,29 @@ export async function nextFallback(
       configured = true;
       skipped.push(...resolution.skipped);
     }
+    if (resolution.kind !== "missing" && !parent.routingAffinity?.leadOnly) {
+      const cross = await crossHarnessMember(parent, group, visited, options.workspace);
+      if (cross.profile) {
+        return {
+          kind: "picked",
+          profile: cross.profile,
+          hop: {
+            from: current,
+            profile: cross.profile,
+            errorClass,
+            at: new Date().toISOString(),
+            crossHarness: true,
+            ...(skipped.length + cross.skipped.length > 0
+              ? { skipped: [...skipped, ...cross.skipped] }
+              : {}),
+          },
+        };
+      }
+      if (cross.skipped.length > 0) {
+        configured = true;
+        skipped.push(...cross.skipped);
+      }
+    }
   }
   for (let i = path.length - 1; !group && i >= 0; i--) {
     const profile = await getModelProfileByName(path[i]!);
@@ -469,6 +510,128 @@ export async function nextFallback(
   };
 }
 
+/** Clock skew allowed between the worker's file times and the API's task times. */
+const WORKSPACE_CLOCK_SKEW_MS = 5 * 60_000;
+
+/** Ancestors read back to find where the work began; a longer history refuses the hop. */
+const WORK_HISTORY_LIMIT = 50;
+
+/**
+ * When this agent started the work: the oldest task on the agent among the
+ * parent and its ancestors (resumes, retries, follow-ups). Any unsaved change
+ * on the agent from then on may be this work's. Null when the history is
+ * longer than `WORK_HISTORY_LIMIT` or an ancestor is gone: the start is then
+ * unknown.
+ */
+async function workStartedOnAgent(parent: FallbackParent): Promise<number | null> {
+  let started = Date.parse(parent.createdAt);
+  let next = parent.parentTaskId;
+  for (let depth = 0; next; depth++) {
+    if (depth === WORK_HISTORY_LIMIT) return null;
+    const ancestor = await getTaskById(next);
+    if (!ancestor) return null;
+    if (ancestor.agentId === parent.agentId) {
+      started = Math.min(started, Date.parse(ancestor.createdAt));
+    }
+    next = ancestor.parentTaskId;
+  }
+  return started;
+}
+
+/**
+ * A cross-harness resume's routing affinity: only the capabilities the task's
+ * creator declared, never a failed worker's role or capability snapshot.
+ * No worker on another harness shares that worker's identity (on a fresh
+ * install no worker has a role at all), so a snapshot would strand the hop.
+ * A resume or retry carries a snapshot instead of the declared affinity, so
+ * this reads back past snapshots to the nearest declared one (none: no
+ * requirement). Null when that history is too long, an ancestor is gone or
+ * the oldest task holds a snapshot too: the requirement is then unknown and
+ * the work must not leave the agent.
+ */
+async function crossHarnessAffinity(
+  parent: Pick<AgentTask, "parentTaskId" | "routingAffinity">,
+): Promise<RoutingAffinity | null> {
+  let task: Pick<AgentTask, "parentTaskId" | "routingAffinity"> = parent;
+  for (let depth = 0; ; depth++) {
+    const affinity = task.routingAffinity;
+    if (!affinity) return { capabilities: [] };
+    if (!affinity.sourceAgentId && !affinity.role) return { capabilities: affinity.capabilities };
+    if (!task.parentTaskId || depth === WORK_HISTORY_LIMIT) return null;
+    const ancestor = await getTaskById(task.parentTaskId);
+    if (!ancestor) return null;
+    task = ancestor;
+  }
+}
+
+/**
+ * The next group member on another harness, once the members on the agent's
+ * own harness are used up. The resume then leaves this agent's disk, so the
+ * hop needs the worker's report that no unsaved git change was made since the
+ * work began here (older ones belong to other work and stay on that disk).
+ * A member wins when a worker the pool router hands tasks to fits the resume
+ * (`hasPoolWorkerFor`: declared capabilities, harness, profile check on each of its
+ * runtimes' config views; its harness known to be the member's), so the pool
+ * resume has a claimer. Members the work already ran on are passed over.
+ */
+async function crossHarnessMember(
+  parent: FallbackParent,
+  group: string,
+  visited: ReadonlySet<string>,
+  workspace: { latestChangeAt: string | null } | undefined,
+): Promise<{ profile?: string; skipped: GroupMemberSkip[] }> {
+  const agentId = parent.agentId as string;
+  const agent = await getAgentById(agentId);
+  const harness = agent?.harnessProvider ?? agent?.provider ?? null;
+  const members = ((await modelGroupMemberHarnesses(group)) ?? []).filter(
+    (member) => member.harness !== harness && !visited.has(member.profile),
+  );
+  if (members.length === 0) return { skipped: [] };
+  let blocked: string | null = null;
+  if (!workspace) {
+    blocked = "the worker sent no workspace report";
+  } else if (workspace.latestChangeAt !== null) {
+    const started = await workStartedOnAgent(parent);
+    if (started === null) {
+      blocked = `unsaved changes (last at ${workspace.latestChangeAt}) on agent ${agentId}, and the work's start there is unknown (history over ${WORK_HISTORY_LIMIT} tasks or an ancestor gone)`;
+    } else if (Date.parse(workspace.latestChangeAt) >= started - WORKSPACE_CLOCK_SKEW_MS) {
+      blocked = `unsaved changes (uncommitted or unpushed, last at ${workspace.latestChangeAt}) on agent ${agentId}`;
+    }
+  }
+  if (blocked) {
+    return {
+      skipped: members.map((m) => ({ profile: m.profile, reason: `other harness: ${blocked}` })),
+    };
+  }
+  // The resume as `createResumeFollowUp` writes it: the member as `profile`.
+  const routingAffinity = await crossHarnessAffinity(parent);
+  if (!routingAffinity) {
+    return {
+      skipped: members.map((m) => ({
+        profile: m.profile,
+        reason: `other harness: the task's required capabilities are unknown (no declared affinity within ${WORK_HISTORY_LIMIT} ancestors)`,
+      })),
+    };
+  }
+  const skipped: GroupMemberSkip[] = [];
+  for (const member of members) {
+    const resume = {
+      routingAffinity,
+      routingAffinityInvalid: parent.routingAffinityInvalid,
+      profile: member.profile,
+      modelGroup: group,
+      vcsRepo: parent.vcsRepo,
+    };
+    if (await hasPoolWorkerFor(resume, { harness: member.harness }))
+      return { profile: member.profile, skipped };
+    skipped.push({
+      profile: member.profile,
+      reason: `other harness: no ${member.harness} worker the pool routes to can take the resume`,
+    });
+  }
+  return { skipped };
+}
+
 function attachmentPointer(a: TaskAttachment): string {
   return taskAttachmentDisplayUrl(a);
 }
@@ -494,20 +657,50 @@ type DeferredWake = { scheduleId: string; waiterTaskId: string | null; wakeTaskI
  * the event-bus listener claims first, its commit is visible here because our
  * reconcile only returns after its own claim attempt lost to that commit.
  */
-async function findDeferredWakeFor(taskId: string, agentId: string): Promise<DeferredWake | null> {
+async function findDeferredWakeFor(task: AgentTask, agentId: string): Promise<DeferredWake | null> {
+  const taskId = task.id;
   try {
     await reconcileDeferredTaskWaits(taskId);
+    const reopenLogs = await getLogsByTaskIdAndEventType(taskId, "task_reopened");
+    let latestReopenAt: string | null = null;
+    for (const reopenLog of reopenLogs) {
+      if (!latestReopenAt || reopenLog.createdAt > latestReopenAt) {
+        latestReopenAt = reopenLog.createdAt;
+      }
+    }
+    const currentFinishedAt = task.finishedAt ?? null;
+    const currentClaimEpoch = task.claimEpoch ?? null;
+
     for (const log of await getLogsByTaskIdAndEventType(taskId, DEFERRED_WAIT_WOKE_EVENT)) {
       const meta = JSON.parse(log.metadata ?? "{}") as Partial<DeferredWake> & {
         wakeAgentId?: string | null;
+        triggerFinishedAt?: string | null;
+        triggerClaimEpoch?: number | null;
       };
-      if (meta.wakeAgentId === agentId && meta.scheduleId && meta.wakeTaskId) {
-        return {
-          scheduleId: meta.scheduleId,
-          waiterTaskId: meta.waiterTaskId ?? null,
-          wakeTaskId: meta.wakeTaskId,
-        };
+      if (meta.wakeAgentId !== agentId || !meta.scheduleId || !meta.wakeTaskId) continue;
+
+      // Match the wake record to the current settlement so a prior attempt's
+      // wake (retained in agent_log history) does not suppress a reopened retry's follow-up.
+      if (meta.triggerFinishedAt !== undefined && meta.triggerFinishedAt !== null) {
+        if (currentFinishedAt !== null && meta.triggerFinishedAt !== currentFinishedAt) continue;
       }
+      if (
+        meta.triggerClaimEpoch !== undefined &&
+        meta.triggerClaimEpoch !== null &&
+        currentClaimEpoch !== null &&
+        meta.triggerClaimEpoch !== currentClaimEpoch
+      ) {
+        continue;
+      }
+      if (latestReopenAt && log.createdAt < latestReopenAt) {
+        continue;
+      }
+
+      return {
+        scheduleId: meta.scheduleId,
+        waiterTaskId: meta.waiterTaskId ?? null,
+        wakeTaskId: meta.wakeTaskId,
+      };
     }
   } catch (err) {
     // Fail open: a broken lookup must never drop the follow-up.
@@ -516,6 +709,55 @@ async function findDeferredWakeFor(taskId: string, agentId: string): Promise<Def
     );
   }
   return null;
+}
+
+/** Context-key families (`task:<family>:…`) where a person reads the Lead follow-up as the answer. */
+const CONVERSATION_KEY_FAMILIES = new Set(["slack", "agentmail", "chat-sdk", "ui"]);
+
+/**
+ * A worker hand-off to the Lead keeps a clean completion's follow-up: output
+ * such as "Follow-ups for Lead:" or "Lead should change that line", or a brief
+ * that says "Lead owns every downstream step". Plain phrase match, no parsing.
+ */
+const LEAD_HANDOFF_IN_OUTPUT = /follow-ups? for (the )?lead\b|\blead should\b/i;
+const LEAD_OWNS_DOWNSTREAM_IN_BRIEF = /\blead owns every downstream step/i;
+/**
+ * A result that waits on a person keeps the follow-up, so the Lead tells them:
+ * "awaiting Eze's approval", "for Taras Yarema to approve", "needs human
+ * approval", "pending approval". A review or decision needs a named or human
+ * waiter, so "awaiting review" on a PR and a reviewer's APPROVE verdict still
+ * skip. Names may be up to three words and carry any Unicode letter. A name
+ * word is never a preposition, a time word or "review", so "awaiting review of
+ * yesterday's decision" is a PR status, not a person.
+ */
+const NAME_STOP_WORDS =
+  "no|not|of|from|on|for|by|with|about|in|to|at|review|reviews|approval|decision|sign-?off|today|yesterday|tomorrow|tonight";
+const NAME_WORD = String.raw`(?!(?:${NAME_STOP_WORDS})(?![\p{L}\p{M}-]))[\p{L}\p{M}-]+`;
+const PERSON_NAME = String.raw`${NAME_WORD}(?:\s+${NAME_WORD}){0,2}`;
+const HUMAN_APPROVAL_IN_OUTPUT = new RegExp(
+  String.raw`\b(?:await(?:s|ing)?|wait(?:s|ing)? (?:on|for)|pending|needs?)\s+(?:(?:human|manual|your|${PERSON_NAME}['’]s?)\s+(?:approval|sign-?off|review|decision)|approval|sign-?off)\b|\b(?:(?:await(?:s|ing)?|wait(?:s|ing)?|ready)\s+)?for ${PERSON_NAME} to (?:approve|sign off|decide)\b`,
+  "giu",
+);
+/**
+ * Only a negation directly before the phrase skips it: "No pending approval",
+ * "does not need approval". A negation further away ("No workflow run is
+ * awaiting approval") still wakes the Lead on purpose: a false wake costs one
+ * closable follow-up, a miss drops a person's approval ask.
+ */
+const NEGATION_BEFORE_APPROVAL = /(?:\b(?:no|not|nothing|without)|n['’]t)\s+$/i;
+
+/**
+ * True when some approval phrase in the output is not negated. Each phrase is
+ * judged alone, so "No pending approval on the PR. Awaiting Eze's approval."
+ * still waits on a person.
+ */
+function waitsOnHumanApproval(output: string): boolean {
+  for (const match of output.matchAll(HUMAN_APPROVAL_IN_OUTPUT)) {
+    if (!NEGATION_BEFORE_APPROVAL.test(output.slice(Math.max(0, match.index - 40), match.index))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -531,6 +773,13 @@ async function findDeferredWakeFor(taskId: string, agentId: string): Promise<Def
  * A `followUpConfig.onCompleted` / `onFailed` instruction for this status also
  * keeps the follow-up, because the wake-up task does not carry that text. A
  * rejected `chainedTaskId` keeps it for the same reason.
+ *
+ * A clean completion creates no follow-up: no instructions, no rejected
+ * chain, no extension `modify`, no hand-off to the Lead in the output or
+ * brief, no output that waits on a person's approval, no schedule on the task
+ * or the work it resumes, and no conversation (Slack, email, chat, dashboard
+ * session) a person reads the result in.
+ * Failures always create one.
  *
  * With `FOLLOW_UP_GATE_MODE=shadow`, a gated scheduled run also records a
  * verifier's would-skip decision after commit; the follow-up is never skipped.
@@ -709,7 +958,7 @@ export async function createWorkerTaskFollowUp(args: {
   // wake-up task does not carry the rejected id or the reason.
   const wake =
     followUpAgentId && !instructions && !chainRejection
-      ? await findDeferredWakeFor(task.id, followUpAgentId)
+      ? await findDeferredWakeFor(task, followUpAgentId)
       : null;
   if (wake) {
     try {
@@ -731,6 +980,34 @@ export async function createWorkerTaskFollowUp(args: {
     );
     return null;
   }
+  const chatContextKey = await deferredWorkChatContextKey(task);
+  // A clean completion asks nothing of the Lead. A person waiting in a
+  // conversation reads the follow-up's answer, and the follow-up gate owns scheduled runs.
+  if (
+    status === "completed" &&
+    !instructions &&
+    !chainRejection &&
+    preFollowUp.action !== "modify" &&
+    !LEAD_HANDOFF_IN_OUTPUT.test(output ?? "") &&
+    !waitsOnHumanApproval(output ?? "") &&
+    !LEAD_OWNS_DOWNSTREAM_IN_BRIEF.test(task.task) &&
+    !(task.slackChannelId && task.slackThreadTs) &&
+    !CONVERSATION_KEY_FAMILIES.has(task.contextKey?.split(":")[1] ?? "") &&
+    !chatContextKey &&
+    // Resume and defer wake-up tasks carry no scheduleId of their own.
+    !(await findOnContinuationChain(task, (t) => t.scheduleId || undefined)) &&
+    !(await inDashboardSession(task))
+  ) {
+    try {
+      await createLogEntry({
+        eventType: "task_follow_up_suppressed",
+        taskId: task.id,
+        agentId: followUpAgentId ?? undefined,
+        metadata: { reason: "clean_completion", status },
+      });
+    } catch {}
+    return null;
+  }
   const createFollowUp = async () =>
     createTaskWithSiblingAwareness(
       changes.description ?? followUpDescription,
@@ -738,15 +1015,18 @@ export async function createWorkerTaskFollowUp(args: {
         agentId: followUpAgentId,
         routingReason: followUpAgentId ? "skill" : undefined,
         routingSource: followUpAgentId ? "engine_default" : undefined,
+        // It quotes an extension's task, so it stays the extension's task.
+        creatorAgentId: extensionCreatorOf(task.creatorAgentId),
         source: "system",
         taskType: "follow-up",
         priority: changes.priority,
         parentTaskId: task.id,
-        contextKey: await deferredWorkChatContextKey(task),
+        contextKey: chatContextKey,
         slackChannelId: task.slackChannelId,
         slackThreadTs: task.slackThreadTs,
         slackUserId: task.slackUserId,
         followUpConfig: changes.followUpConfig,
+        metadata: changes.metadata,
         // The Lead reviews the worker's result here; it is not producing the
         // worker's structured output, so it must not inherit that contract.
         inheritParentOutputSchema: false,
@@ -845,7 +1125,19 @@ async function checkChainedTask(
   return { ok: true, child };
 }
 
-/** Hop cap for `deferredWorkChatContextKey`; a defer/resume chain is short. */
+/**
+ * True when the task sits in a dashboard session a person reads: its session
+ * root came from the Sessions UI (`source: "ui"`, which carries no context
+ * key) or a Lead `startSession`. Delegations inherit only the parent chain.
+ */
+async function inDashboardSession(task: AgentTask): Promise<boolean> {
+  const root = await getSessionRoot(task.id);
+  if (!root) return false;
+  const rootTask = root.id === task.id ? task : await getTaskById(root.id);
+  return rootTask?.source === "ui" || rootTask?.taskType === LEAD_SESSION_TASK_TYPE;
+}
+
+/** Hop cap for `findOnContinuationChain`; a defer/resume chain is short. */
 const MAX_CONTINUATION_HOPS = 32;
 
 /**
@@ -859,10 +1151,25 @@ const MAX_CONTINUATION_HOPS = 32;
  */
 async function deferredWorkChatContextKey(task: AgentTask): Promise<string | undefined> {
   if (chatThreadOfContextKey(task.contextKey)) return undefined;
+  return findOnContinuationChain(task, (t) =>
+    chatThreadOfContextKey(t.contextKey) ? t.contextKey : undefined,
+  );
+}
+
+/**
+ * The first value `pick` returns for the task or, walking back through its
+ * defer wake-up (`schedule/deferred`) and resume (`system/resume`) parents,
+ * for the work it continues.
+ */
+async function findOnContinuationChain<T>(
+  task: AgentTask,
+  pick: (task: AgentTask) => T | undefined,
+): Promise<T | undefined> {
   const seen = new Set<string>();
   let current: AgentTask | null = task;
   while (current && !seen.has(current.id) && seen.size < MAX_CONTINUATION_HOPS) {
-    if (chatThreadOfContextKey(current.contextKey)) return current.contextKey;
+    const found = pick(current);
+    if (found !== undefined) return found;
     const continuation =
       (current.source === "schedule" && current.taskType === "deferred") ||
       (current.source === "system" && current.taskType === "resume");
@@ -947,14 +1254,20 @@ export async function createResumeFollowUp(args: {
   // leaves it: not for a full slot (another claim can take the parent's freed
   // one first), and not for a stale status, since the agent that asked for
   // the fallback is alive. The pending pin waits for a free slot.
+  // A cross-harness group hop goes to the pool: the picked profile only runs
+  // on another harness, so claim routes it to an agent of that harness.
+  const crossHarness = args.fallback?.hop.crossHarness === true;
   const fallbackPin =
-    args.reason === "provider_fallback" && args.fallback !== undefined && parent.agentId
+    args.reason === "provider_fallback" &&
+    args.fallback !== undefined &&
+    !crossHarness &&
+    parent.agentId
       ? parent.agentId
       : undefined;
   if (fallbackPin) {
     preferredAgentId = fallbackPin;
     if (leadOnly) authorizationDecision = "source_lead_pin";
-  } else if (parent.agentId) {
+  } else if (parent.agentId && !crossHarness) {
     const candidate = await getPinCandidateAgent(parent.agentId);
     if (candidate) {
       const lastActivity = candidate.lastActivityAt ? Date.parse(candidate.lastActivityAt) : 0;
@@ -1061,7 +1374,10 @@ export async function createResumeFollowUp(args: {
         capabilities: parent.routingAffinity?.capabilities ?? [],
         leadOnly: true,
       }
-    : sourceAffinity;
+    : crossHarness
+      ? // Unknown only if the history changed since the hop was picked: keep the snapshot gate.
+        ((await crossHarnessAffinity(parent)) ?? sourceAffinity)
+      : sourceAffinity;
   const created = await createTaskExtended(followUpDescription, {
     agentId: preferredAgentId,
     routingReason:
@@ -1080,6 +1396,7 @@ export async function createResumeFollowUp(args: {
     // Same work, new session: the creator's onCompleted/onFailed must still
     // fire when this resume finishes.
     inheritParentFollowUpConfig: true,
+    inheritParentMetadata: true,
     routingAffinity,
     ...resumeModelSelection(parent, args.fallback),
   });

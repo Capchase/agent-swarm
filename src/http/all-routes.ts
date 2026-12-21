@@ -10,6 +10,7 @@
  */
 import "./active-sessions";
 import "./agent-lifecycle";
+import "./agent-profiles";
 import "./agents";
 import "./approval-requests";
 import "./apps";
@@ -19,6 +20,8 @@ import "./codex-oauth-device";
 import "./codex-oauth-accounts";
 import "./codex-oauth-keep-warm";
 import "./codex-oauth-slots";
+import "./antigravity-oauth-auth";
+import "./antigravity-oauth-accounts";
 import "./comb";
 import "./config";
 import "./pool-keys";
@@ -90,6 +93,7 @@ import "./improvements";
 import "./fleet-benchmark";
 import "./user-roles";
 import "./users";
+import "./vcs-link-states";
 import "./webhooks";
 import "./workflow-events";
 import "./workflows";

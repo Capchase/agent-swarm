@@ -47,6 +47,7 @@ import {
   threadPromptSql,
   threadRootsSql,
 } from "./session-tree";
+import { LIST_COLUMNS } from "./tasks";
 
 type SumRow = { total: number };
 
@@ -86,10 +87,16 @@ function costWhere(filter: SessionCostSummaryFilter): SqlQuery {
 const subscription = (filter: SessionCostSummaryFilter) =>
   sql`${CREDENTIAL_TYPE} IN (${sqlList(filter.subscriptionKeyTypes)})`;
 
+const SLIM_ROOT_COLUMNS = new SqlQuery([LIST_COLUMNS.slim.replaceAll("agent_tasks.", "r.")], []);
+
 export class SqliteSessionsRepository extends BaseSessionsRepository {
   /** CROSS JOIN pins the loop order: page rows outer, the root primary key inner. */
   protected override sessionPageJoin(): SqlQuery {
     return sql`CROSS JOIN`;
+  }
+
+  protected slimRootColumns(): SqlQuery {
+    return SLIM_ROOT_COLUMNS;
   }
 
   // ---- session_logs ----
@@ -147,6 +154,18 @@ export class SqliteSessionsRepository extends BaseSessionsRepository {
         (SELECT SUM("totalCostUsd") FROM session_costs WHERE session_costs."taskId" = t.id) AS "totalCostUsd"
       FROM chain
       CROSS JOIN agent_tasks t ON t.id = chain.id
+      ORDER BY t."createdAt", t.rowid`);
+  }
+
+  listRootChainWithCosts(rootTaskId: string): Promise<TaskChainRow[]> {
+    // Top-level roots (`parentTaskId IS NULL`) have their whole chain indexed
+    // in `session_members` (migration 253); CROSS JOIN pins the loop order.
+    return this.db.query(sql`
+      SELECT t.*,
+        (SELECT SUM("totalCostUsd") FROM session_costs WHERE session_costs."taskId" = t.id) AS "totalCostUsd"
+      FROM session_members m
+      CROSS JOIN agent_tasks t ON t.id = m."taskId"
+      WHERE m."rootId" = ${rootTaskId}
       ORDER BY t."createdAt", t.rowid`);
   }
 

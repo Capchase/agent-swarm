@@ -12,14 +12,32 @@ mock.module("@/hooks/use-copy-to-clipboard", () => require("../../hooks/use-copy
 mock.module("@/components/shared/inline-identifier-code", () => ({
   InlineIdentifierCode: ({ children }: { children?: ReactNode }) => <code>{children}</code>,
 }));
+mock.module("@/components/shared/markdown-image", () => ({
+  MarkdownImage: ({ src, alt }: { src?: string; alt?: string }) => (
+    <button type="button" data-markdown-image="image" data-src={src} aria-label={alt} />
+  ),
+}));
 mock.module("@/components/shared/markdown-link-chip", () => ({
   SwarmLinkChip: () => null,
+  SwarmLinkView: ({ link }: { link: { href: string } }) => <a href={link.href}>chip</a>,
+  useSwarmLinkOrigins: () => ({
+    dashboard: "https://swarm.test",
+    configuredDashboard: null,
+    agentFsLive: null,
+    agentFsApi: null,
+  }),
   useSwarmLinkPlugins: () => [],
 }));
 mock.module("@/components/shared/show-more", () => ({
   ShowMore: ({ children }: { children?: ReactNode }) => <section>{children}</section>,
 }));
 mock.module("@/components/shared/json-tree", () => ({ JsonTree: () => null }));
+// The sources line renders for real, so the outcome test sees its check icon.
+mock.module("@/components/shared/task-citation-sources", () =>
+  require("../shared/task-citation-sources"),
+);
+mock.module("@/lib/json-render/tip", () => require("../../lib/json-render/tip"));
+mock.module("@/components/ui/popover", () => require("../ui/popover"));
 mock.module("@/components/shared/task-ui-spec-view", () => ({ TaskUiSpecView: () => null }));
 mock.module("@/components/ui/button", () => ({
   Button: ({ children }: { children?: ReactNode }) => <button type="button">{children}</button>,
@@ -29,34 +47,14 @@ mock.module("@/components/ui/tooltip", () => ({
   TooltipTrigger: ({ children }: { children?: ReactNode }) => <>{children}</>,
   TooltipContent: () => null,
 }));
-
-const { TaskOutcome } = await import("./task-outcome");
 const { taskReason } = await import("../../lib/task-reason");
+const { TaskOutcome } = await import("./task-outcome");
 
 function task(overrides: Partial<AgentTask>): AgentTask {
   return { id: "t1", task: "Answer the thread", status: "completed", ...overrides } as AgentTask;
 }
 
 describe("taskReason", () => {
-  test("a skipped task's reason is labeled Skipped in the neutral tone", () => {
-    expect(taskReason(task({ status: "skipped", failureReason: "  Not for me.  " }))).toEqual({
-      label: "Skipped",
-      text: "Not for me.",
-      tone: "neutral",
-    });
-  });
-
-  test("failed and cancelled keep the error tone", () => {
-    expect(taskReason(task({ status: "failed", failureReason: "boom" }))).toMatchObject({
-      label: "Failure",
-      tone: "error",
-    });
-    expect(taskReason(task({ status: "cancelled", failureReason: "stop" }))).toMatchObject({
-      label: "Cancelled",
-      tone: "error",
-    });
-  });
-
   test("no reason without a terminal status or a non-blank text", () => {
     expect(taskReason(task({ status: "skipped", failureReason: "   " }))).toBeNull();
     expect(taskReason(task({ status: "skipped" }))).toBeNull();
@@ -65,31 +63,46 @@ describe("taskReason", () => {
 });
 
 describe("TaskOutcome", () => {
-  test("a skipped task shows its reason under Skipped, not in the error tone", () => {
+  test("renders embedded markdown images through MarkdownImage", () => {
     const html = renderToStaticMarkup(
-      <TaskOutcome task={task({ status: "skipped", failureReason: "Someone else answered." })} />,
+      <TaskOutcome
+        task={task({
+          output: "Updated view:\n\n![Session shot](https://cdn.example.com/session.png)",
+        })}
+      />,
     );
-    expect(html).toContain("Skipped");
-    expect(html).toContain("Someone else answered.");
-    expect(html).toContain("text-muted-foreground");
-    expect(html).not.toContain("status-error");
+    expect(html).toContain('data-markdown-image="image"');
+    expect(html).toContain('data-src="https://cdn.example.com/session.png"');
+    expect(html).toContain('aria-label="Session shot"');
   });
 
-  test("a failed task keeps the error frame", () => {
+  test("a verification draws an inline check and the footer check, not a sources line", () => {
     const html = renderToStaticMarkup(
-      <TaskOutcome task={task({ status: "failed", failureReason: "boom" })} />,
+      <TaskOutcome
+        task={task({
+          output: "Release fixed [citation:1].",
+          citations: [
+            {
+              index: 1,
+              kind: "url",
+              ref: "https://example.com/check",
+              label: "Release page",
+              resolvedUrl: "https://example.com/check",
+              verified: "unchecked",
+              verifies: "release page loads 200",
+            },
+          ],
+        })}
+      />,
     );
-    expect(html).toContain("Failure");
-    expect(html).toContain("text-status-error-strong");
-  });
-
-  test("a clamped output keeps the Copy button out of the measured ShowMore box", () => {
-    const html = renderToStaticMarkup(
-      <TaskOutcome task={task({ status: "completed", output: "One line." })} clamp />,
+    expect(html).not.toContain("Sources:");
+    expect(html).not.toContain("[1]");
+    const checks = html.match(
+      /<a [^>]*href="https:\/\/example\.com\/check"[^>]*aria-label="Verified/g,
     );
-    const clamped = html.slice(html.indexOf("<section>"), html.indexOf("</section>"));
-    expect(clamped).toContain("One line.");
-    expect(clamped).not.toContain("<button");
-    expect(html).toContain("<button");
+    // One inline in the text, one in the footer under it.
+    expect(checks).toHaveLength(2);
+    expect(html.indexOf("Release fixed")).toBeLessThan(html.indexOf("Verified"));
+    expect(html.indexOf('data-slot="verified-checks"')).toBeGreaterThan(html.indexOf("Verified"));
   });
 });

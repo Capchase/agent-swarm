@@ -22,7 +22,7 @@ Workers learn the server's enabled capabilities at registration (`POST /api/agen
 
 All MCP tools have structured annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) to improve Claude Code's Tool Search discoverability. Tools are split into two tiers:
 
-- **Core tools** — 25 tools classified for immediate availability when their capabilities are enabled. These cover task lifecycle, memory, swarm awareness, and recurring operations: `script-run`, `db-query`, `kv-get`, `script-query-types`, `get-repos`, `accept-steer`, `memory-edit`, `script-search`, `steer-task`, `kv-list`, and `get-config`. With `TASK_TOOL_PRELOAD_ENABLED=true` (the default), each new Claude Code agent MCP session preloads the available core tools, plus any task-specific tools from `TASK_TOOL_MANIFESTS`.
+- **Core tools** — 25 tools classified for immediate availability when their capabilities are enabled. These cover task lifecycle, memory, swarm awareness, and recurring operations: `script-run`, `db-query`, `kv-get`, `script-query-types`, `get-repos`, `accept-steer`, `memory-edit`, `script-search`, `steer-task`, `kv-list`, and `get-config`. With `TASK_TOOL_PRELOAD_ENABLED=true` (the default), each new Claude Code agent MCP session preloads the frequently used core tools (`PRELOADED_CORE_TOOLS` in `src/tools/tool-config.ts`), plus any task-specific tools from `TASK_TOOL_MANIFESTS`. Pi keeps all core tools declared.
 - **Deferred tools** — Discovered on demand via Claude Code's Tool Search, including scheduling, configuration writes, skills, workflows, MCP servers, Slack, and user identity.
 
 Loading recurring operations upfront avoids repeated discovery while leaving less frequent tools out of the initial context.
@@ -43,7 +43,10 @@ channel carries the same as a `truncation` object.
 `kv-get` without view arguments returns the complete stored value, although the
 active harness may still apply its own display limit. Pass `path` (a dot path
 such as `outcome.data.rows`), `offset`, and `limit` for a bounded page of the
-value instead; `view.nextOffset` says where the next page starts. For filtering
+value instead; `view.nextOffset` says where the next page starts, or is `null` at
+the end. When one entry alone exceeds the cap, `nextOffset` is `null` and
+`view.oversized` gives a narrower `narrowPath` to fetch (when addressable) and the `resumeOffset` of the
+next entry, so pagination never repeats the same page. For filtering
 or aggregation, fetch the value inside a script with `ctx.swarm.kv_get` (same
 arguments) and return only the derived answer. Script-internal `ctx.swarm.*` responses are not subject to the 10 KB
 model-context ceiling; see [Scripts runtime](/docs/guides/scripts-runtime) for
@@ -162,10 +165,12 @@ The authenticated user MCP exposes only task content and model controls. It assi
 | `routingReason` | string | With `agentId` | Why this agent was selected: `skill`, `continuity`, `overflow`, `human_pinned`, or `reroute_fault`. Omit for pool routing |
 | `routingNote` | string | With `agentId` | Why this worker fits the task: at least 10 characters after trimming whitespace, at most 200 characters |
 | `offerMode` | boolean | No | Offer instead of direct assign |
+| `status` | string | No | Initial status. `backlog` parks the task with no owner: no agent can claim it from the pool until `task-action` `from_backlog` moves it there. Omit `agentId` and `offerMode`; the task does not auto-route to the parent's worker. `POST /api/tasks` accepts the same field |
 | `priority` | number | No | Priority 0-100 (default: 50) |
 | `tags` | array | No | Tags for filtering |
 | `taskType` | string | No | Task type classification |
-| `dependsOn` | array | No | Task IDs this depends on |
+| `dependsOn` | array | No | Task IDs this depends on (max 100 unique IDs) |
+| `onDependencyFailed` | string | No | Policy when a dependency fails or is cancelled: `cascade` (default) cascade-fails this task; `hold` leaves it open so reopening and completing the failed dependency can unblock it |
 | `requiredCapabilities` | array | No | Capabilities required for task routing |
 | `leadOnly` | boolean | No | Structured authorization constraint for privileged work. Only Lead agents may be assigned, offered, or claim the task; the platform never infers this from task text. |
 | `parentTaskId` | uuid | No | Parent task for session continuity |
@@ -183,10 +188,23 @@ The authenticated user MCP exposes only task content and model controls. It assi
 | `slackUserId` | string | No | Slack user ID of the original requester (auto-inherited if omitted) |
 | `overrideSlackContext` | boolean | No | Set with both channel and thread fields for an intentional audited cross-channel handoff. Without it, routes conflicting with the parent or Slack context key are rejected. |
 | `requestedByUserId` | uuid | No | ID of the human user who originally requested this task chain. Auto-inherited from the caller's current task so attribution flows through multi-hop delegation (lead → worker → child tasks). Only lead agents can name a user other than the requester of their current task. |
-| `followUpConfig` | object | No | Control the lead follow-up created when this task finishes. Use `disabled: true` to suppress it, or `onCompleted` / `onFailed` to inject outcome-specific instructions for long-running flows. |
+| `followUpConfig` | object | No | Control the lead follow-up created when this task finishes. A failure creates one unless `disabled: true` is set. A clean completion creates one only in a conversation (Slack, email, chat, dashboard session), on a schedule, or when `onCompleted` is set, so set `onCompleted` whenever a next step depends on the result. `onFailed` adds failure instructions; `disabled: true` suppresses every follow-up. |
 | `outputSchema` | object | No | JSON Schema the assignee's final output must satisfy. `store-progress` rejects a completion that doesn't match. Supported keywords: `type`, `required`, `properties`, `enum`, `const`, `items`; every nested schema under `properties`/`items` must itself be a plain object, or `send-task` rejects it at ingress. |
+| `metadata` | object | No | Caller-supplied, harness-agnostic task metadata. `{ nativeAgent: "<id>" }` runs a prepared native agent on harnesses that support it (today `opencode`); other harnesses log the hint and run the default persona. Planned tasks keep their metadata, and resumes and deferred wake-ups inherit it. |
 
 Slack metadata and `requestedByUserId` are auto-inherited from the creator's current task via the `X-Source-Task-Id` header. Slack channel/thread fields inherit as one route: explicit values that conflict with the parent or Slack context key are rejected unless both fields are provided with `overrideSlackContext: true` for an intentional audited handoff.
+
+### create-task-plan
+
+Create 1-50 dependent tasks atomically in one transaction. Either every task is created or none is. The same operation is available over HTTP as `POST /api/tasks/batch`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `tasks` | array | Yes | Ordered list of task specs forming a DAG (1-50). Each item takes the `send-task` fields, plus an optional symbolic `key` (unique within the plan) that siblings reference with `dependsOn: [{ key }]`. `dependsOn` also accepts existing task UUIDs. Omit `agentId` on an item to place it in the unassigned pool |
+| `idempotencyKey` | string | No | Plan-level idempotency key (1-255 visible ASCII chars). Re-submitting the same key with the same payload returns the created tasks without duplicates; a different payload fails with a conflict error |
+| `parentTaskId` | uuid | No | Default `parentTaskId` for items that omit one. Falls back to the calling task |
+
+Unknown keys and dependency cycles reject the whole plan. The result maps each plan `key` to its created task ID (`keyMap`).
 
 ### list-model-profiles
 
@@ -224,13 +242,14 @@ Store task progress, or mark a task as completed, failed, or skipped. Use `skipp
 | `status` | string | No | `completed` or `failed` finish the task. `skipped` ends a task that is not yours to handle: it posts nothing to the thread, creates no follow-up, and needs a one-line reason in `failureReason`. `in_progress` and `pending` store progress only |
 | `output` | string | No | Output (for completion). Validated against `outputSchema` if the task defines one |
 | `failureReason` | string | No | Reason for failure, or the one-line reason for a skip (required with `skipped`) |
-| `attachments` | array | No | Pointer-based artifacts to attach to the task (max 20 per call). Each entry is one of: `{kind: "agent-fs", path, name, orgId?, driveId?, ...}`, `{kind: "url", url, name, ...}`, `{kind: "shared-fs", path, name, ...}`, `{kind: "page", pageId, name, ...}`. Agent-fs pointers are verified before task state changes using the explicit org/drive pair or the registering agent's configured defaults. May be sent on any call (progress or completion); accumulates across calls; deduped by `sha256` when present, else by `(kind, pointer, name)`. No inline file data — upload to agent-fs first and attach by path. |
-| `citations` | array | No | Claim sources, upserted by index across calls. Use only for factual claims the reader cannot already see in the thread or task tree, 1-2 sources; none on delegation, routing, acks, or status replies. Reference each in `output` with `[citation:N]`, or set `general: true` for a source that backs the whole answer. Kinds: `task`, `memory`, `github`, `slack`, `agent-fs`, `page`, `script-run`, `url`. The first completing call is refused (the task stays in progress) if a marker has no entry, a citation fails validation, or a non-general citation is unreferenced; after one refusal, completion proceeds and those markers are dropped. At most 50 per call/task. |
+| `attachments` | array | No | Pointer-based artifacts to attach to the task (max 20 per call). Each entry is one of: `{kind: "agent-fs", path, name, orgId?, driveId?, ...}`, `{kind: "url", url, name, ...}`, `{kind: "shared-fs", path, name, ...}`, `{kind: "page", pageId, name, ...}`. Agent-fs pointers are verified before task state changes using the explicit org/drive pair or the registering agent's configured defaults. A `shared-fs` pointer is a worker-volume path people cannot open: it is stored with a warning and rendered as a plain `shared-fs:<path>` label, never a drive link. Upload the file with `agent-fs write <path> --file <local>` and attach it as kind `agent-fs` instead. May be sent on any call (progress or completion); accumulates across calls; deduped by `sha256` when present, else by `(kind, pointer, name)`. No inline file data — upload to agent-fs first and attach by path. |
+| `citations` | array | No | Claim sources, upserted by index across calls. Use only for factual claims the reader cannot already see in the thread or task tree, 1-2 sources; none on delegation, routing, acks, or status replies. Reference each in `output` with `[citation:N]`, or set `general: true` for a source that backs the whole answer. Kinds: `task`, `memory`, `github`, `slack`, `agent-fs`, `page`, `script-run`, `url`. An `agent-fs` citation ref must be a drive path that exists (never a worker-disk path); otherwise the call is refused with an upload hint. The first completing call is refused (the task stays in progress) if a marker has no entry, a citation fails validation, or a non-general citation is unreferenced; after one refusal, completion proceeds and those markers are dropped. Set `verifies` on a citation to the claim a check proves (CI run on the head SHA, HTTP fetch, screenshot); a verification needs no `[citation:N]` marker. While `CITATION_VERIFIES_ENABLED` is on, a completion whose output claims done, fixed or live work with no such citation is refused once, in the same refusal as the citation check. At most 50 per call/task. |
 | `learning` | string \| object | No | A lesson worth keeping: a gotcha, a dead end, a pattern that worked. Stored as a swarm memory at `/learnings/<workstream>/<slug>`, tagged `learning` and tied to the task. Pass a string, or `{text, tags?, workstream?}` with at most 5 kebab-case tags; `workstream` defaults to the task's repo name, else `general`. Line 1 is the title and line 2 the rule ("When X, do Y"), evidence after: recall shows only the first 300 characters. The memory expires 30 days after it is written. Text under 80 characters, or text contained in the same call's `progress` or `output`, is not stored: the result has status `failed` with `noiseFloor` `too-short` or `repeats-progress`. Send it on or before the completing call. A learning that repeats an existing swarm memory under `/learnings/` or `/longterm/` (raw cosine 0.80 or higher) is not stored: the result has status `duplicate` with that memory's id, and the existing memory gets a positive rating. The check scores the newest 10,000 rows under each prefix, so it is exact while a prefix holds at most 10,000 rows; past that, an older twin is missed. A failed write is reported in the result and never blocks the progress update. |
 | `uiSpec` | object | No | Optional rich card for the result: `{spec, actions?}`, where `spec` is a json-render spec for the chat catalog with a `Card` root. Rendered in the Slack outcome card, the session view and Chat SDK channels; `output` stays the prose answer. Stored only with `status: "completed"` and only while `UI_SPEC_ENABLED` is on (the default; ignored when it is `false`); an invalid spec refuses the first completion. `actions` (follow-up prompts or `script` actions named by `Button` ids) need `UI_SPEC_ACTIONS_ENABLED` on (the default); a `script` action also needs its script pinned in `UI_SPEC_SCRIPT_ACTIONS`. |
 | `persistMemory` | boolean | No | Opt in to task-completion memory persistence for automatic or recurring tasks. Manual tasks persist by default; scheduled, system, heartbeat, monitor, and digest tasks are skipped unless this is `true`. |
 | `chainedTaskId` | uuid | No | With `status: "completed"` only: a live child task you created (`parentTaskId` set to this task) that carries the result forward. No lead follow-up is created for this completion. See [Chained completions](/docs/concepts/task-lifecycle#chained-completions). |
 | `force` | boolean | No | On an already-terminal task, replace only the explicitly supplied `output` and/or `failureReason`. Status, `finishedAt`, completion events, memories, follow-ups, and capacity updates are preserved rather than replayed. |
+| `claimEpoch` | number | No | Claim epoch from task dispatch (or the `X-Task-Claim-Epoch` header). Rejects stale progress or settlement writes from an earlier attempt after the task was reopened. |
 
 Terminal results are first-call-wins. Repeating the same result succeeds as an idempotent no-op; a different result is rejected and reported as discarded unless `force: true` is explicit. Forced corrections still validate `outputSchema` and return `wasForcedOverwrite: true` on success.
 
@@ -244,6 +263,15 @@ Cancel a task that is pending or in progress. Only the lead or task creator can 
 |-----------|------|----------|-------------|
 | `taskId` | uuid | Yes | Task ID |
 | `reason` | string | No | Cancellation reason |
+
+### task-action-run
+
+Run a built-in action on a swarm task: `swarm:task.cancel` (input `{task, reason?}`) or `swarm:task.reopen` (input `{task, agentId?, unassign?}`). Only the lead or the task's creator may. Reopen records the caller's origin chain on the task, so a workflow that reopened it does not start again on its next failure. Input keys the action does not declare are refused. Scripts call it as `ctx.swarm.task_actionRun`; extensions cannot.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `action` | `"swarm:task.cancel"` \| `"swarm:task.reopen"` | Yes | Built-in action |
+| `input` | object | Yes | The action's input |
 
 ### submit-improvement
 
@@ -452,7 +480,16 @@ Archive a Slack channel. Already-archived channels are a successful no-op, while
 
 ### slack-list-channels
 
-List Slack channels the bot is a member of.
+List channels visible to the bot. Use `name` to find a channel ID by exact name, ignoring case and an optional leading `#`.
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `types` | array | Filter by public, private, dm, or mpim. Defaults to all types. |
+| `limit` | integer | Channels to scan per invocation. Defaults to 100, maximum 1000. |
+| `name` | string | Return only the matching channel. |
+| `cursor` | string | Resume from a previous `nextCursor`. |
+
+The result includes `channels` and `nextCursor`. Each channel preserves Slack’s explicit membership value. When Slack omits it, public and private channels report `isMember: false`, and DMs and group DMs omit `isMember`. An empty cursor after a successful listing means the last page was reached. If Slack interrupts pagination, the tool returns the partial result and the cursor for the failed page.
 
 ### slack-upload-file
 
@@ -592,12 +629,17 @@ costs), count right on both engines.
 
 ### task-action
 
-Manage tasks in the pool: create, claim, release, accept, reject, or move to/from backlog.
+Manage tasks in the pool: create, claim, release, accept, reject, move to/from backlog, or reopen a failed task in place.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `action` | string | Yes | `create`, `claim`, `release`, `accept`, `reject`, `to_backlog`, `from_backlog` |
-| `taskId` | uuid | Varies | Required for claim/release/accept/reject |
+| `action` | string | Yes | `create`, `claim`, `release`, `accept`, `reject`, `to_backlog`, `from_backlog`, `reopen`. `reopen` moves a failed non-workflow task back to `pending` or `unassigned`, keeping its ID |
+| `taskId` | uuid | Varies | Required for claim/release/accept/reject/to_backlog/from_backlog/reopen |
+| `reason` | string | No | Optional note for `reject` or `reopen` (recorded in task logs) |
+| `agentId` | string | No | For `reopen`: assign the reopened task to this agent (status becomes `pending`). Mutually exclusive with `unassign` |
+| `unassign` | boolean | No | For `reopen`: clear the assignment and return the task to the unassigned pool. Mutually exclusive with `agentId` |
+| `dependsOn` | array | No | Task IDs the created task depends on (max 100 unique IDs; only used with `create` action) |
+| `onDependencyFailed` | string | No | `cascade` (default) or `hold` (only used with `create` action) |
 | `task` | string | Varies | Required for create |
 | `priority` | number | No | Priority 0-100 |
 | `tags` | array | No | Tags for filtering |
@@ -693,7 +735,7 @@ Complete the current task now and wake up later to continue it. Use it when the 
 
 Pass `taskId`, one of `delayMs` or `runAt`, a `summary` of what you did and where things stand, a `note` that says what is pending, and optional `checks` to verify on wake-up. The task reaches its final state (`completed`) on this call and receives a `deferred` tag. A one-off schedule targets you, and its child task carries the deferred task as `parentTaskId` so the wake-up run receives the prior context. Use this tool instead of creating a continuation schedule by hand.
 
-- **Early wake-up:** optionally pass `wakeOn: { event: "settled", taskId: "<watched-task-id>" }`, or use `taskIds: ["<first-id>", "<second-id>"]` instead of `taskId`. `mode` defaults to `all` (every member must match); use `mode: "any"` for the first match. Events are `task.completed`, `task.failed`, or `settled` (completed, failed, cancelled, or skipped). Cancellation does not match either named event. IDs must be unique, exist, be nonterminal, and differ from the task being deferred. Any invalid or already-terminal member rejects the entire call without completing the task or creating a schedule. One `delayMs` or `runAt` deadline is still required for the whole set; events and the deadline share a single wake-up so racing triggers do not create duplicate children. Pending waits survive API restarts. The member whose settlement wakes you creates no separate lead follow-up for your agent unless its `followUpConfig` sets `onCompleted`/`onFailed`; an `all`-mode member that settles while others are pending still does.
+- **Early wake-up:** optionally pass `wakeOn: { event: "settled", taskId: "<watched-task-id>" }`, or use `taskIds: ["<first-id>", "<second-id>"]` instead of `taskId`. `mode` defaults to `all` (every member must match); use `mode: "any"` for the first match. Events are `task.completed`, `task.failed`, or `settled` (completed, failed, cancelled, or skipped). Cancellation does not match either named event. IDs must be unique, exist, not have settled yet, and differ from the task being deferred (a superseded member awaiting its resume, or one whose own deferral has not fired, has not settled). Any invalid or already-settled member rejects the entire call without completing the task or creating a schedule. One `delayMs` or `runAt` deadline is still required for the whole set; events and the deadline share a single wake-up so racing triggers do not create duplicate children. Pending waits survive API restarts. The member whose settlement wakes you creates no separate lead follow-up for your agent unless its `followUpConfig` sets `onCompleted`/`onFailed`; an `all`-mode member that settles while others are pending still does.
 - **Wake on an external event:** pass `wakeOn: { event: "vcs.pr.merged", source: "github", match: { repo: "owner/name", number: 123 } }` instead of task IDs. Use `event: "vcs.pr.checks_done"` with the same match to wake when every required check of the base branch ruleset finished on the PR head (any conclusion; the wake-up lists them). The webhook is only a candidate; where the provider adapter can read, the server confirms with the provider before waking you. Rejected when the event already happened, the provider is unreadable or its integration is off, or you hold 20 pending external waits. The `delayMs`/`runAt` ceiling still applies.
 - **Structured output:** if the task has an `outputSchema`, pass `output` as a JSON string matching it. The tool stores that string verbatim as terminal output and puts the summary and deferral details in the task log. Missing or invalid output is rejected before creating a schedule. Without a schema, terminal output says when the agent will check back, or names the agents it is waiting on and the latest wake-up time; `output` is ignored. The time uses the requester's stored timezone, falling back to a labeled UTC time when none is set. Full summary, checks, and schedule details remain in the task log.
 
@@ -702,6 +744,18 @@ See [deferring until another task finishes](/docs/concepts/scheduling#deferring-
 If a watched member defers, that completion does not count as a match. The member follows its resume task across further deferrals without changing the set's ceiling. Disabling or deleting a successor schedule before it runs makes the parent's completion eligible on the next reconciliation; a wait for `task.failed` still falls back to its ceiling.
 
 Superseded members follow their `resume` children without waking or extending the ceiling, regardless of whether supersession or child creation happens first. If no resume child exists, the wait holds to its original ceiling. Supersession itself never matches an event.
+
+### await-tasks
+
+Wait for delegated tasks from inside the task that needs their results. Use it instead of calling `get-task-details` in a loop.
+
+Pass `taskIds` (1 to 20), an optional `mode` (`all` by default, or `any`), `waitSeconds` (at most 25, the default), and an optional `note`, `ceilingMs` (default 2 hours) and `output`. The call must come from the caller's own in-progress task.
+
+- If the tasks settle within the hold, it returns their status and output and the task keeps running.
+- Otherwise it defers the calling task with `defer-task` and `wakeOn: { event: "settled" }` on the open tasks, and returns `deferred: true`. One wake-up task resumes the caller when they settle, or at the ceiling. Stop working after a deferred result.
+- Each task's own lead follow-up still fires, so a result returned here can also arrive as a follow-up. A cancelled call or a dropped session stops the wait without deferring the caller.
+
+Reading the same running task of another agent with `get-task-details` three times from one task returns a `STOP POLLING` notice that points to `await-tasks`. The read still succeeds.
 
 ## Workflow Tools
 
@@ -976,7 +1030,7 @@ Describe what an app page may contain, from the catalog the server validates aga
 
 ### app-action-run
 
-Run a declared app action as an agent. A script or task action returns `run` with `settled`; `waitSeconds` (up to 25) waits for every run the action's script launched or called. Scripts and extensions cannot invoke this tool.
+Run a declared app action as an agent. Input is checked against the action's `params` and `validate` first. A script or task action returns `run` with `settled`; `waitSeconds` (up to 25) waits for every run the action's script launched or called. Scripts call it as `ctx.swarm.app_actionRun` and run as their owner; an action already in the script run's origin chain is refused. Extensions cannot invoke this tool.
 
 ### app-action-status
 
@@ -1350,6 +1404,7 @@ List durable script workflow runs, optionally filtered by status or agent ID.
 |-----------|------|----------|-------------|
 | `status` | string | No | Optional script run status filter |
 | `agentId` | string | No | Optional agent ID filter |
+| `source` | string | No | `workflow` (rows of workflow `swarm-script` steps) or `direct` (every other run) |
 | `limit` | number | No | Maximum runs to return (default: 50) |
 | `offset` | number | No | Pagination offset |
 
@@ -1410,8 +1465,14 @@ Extensions execute inside the API process without host isolation.
 |------|---------------------|----------|
 | `extension-enable` | `id` (UUID) | Load and enable an installed extension |
 | `extension-disable` | `id` (UUID) | Disable an extension and remove its registered hooks |
-| `extension-activate-version` | `id` (UUID), `version` (positive integer) | Activate a stored version, reloading it if enabled |
+| `extension-activate-version` | `id` (UUID), `version` (positive integer), `force` (optional boolean) | Activate a stored version, reloading it if enabled. Refused while the version would run without a grant for operations its code uses, unless `force` is true |
 | `extension-delete` | `id` (UUID) | Delete a disabled extension and its stored history; disable it first |
+| `extension-asset-detach` | `kind` (`script` \| `schedule` \| `workflow` \| `skill`), `id` | Detach one managed asset from its extension. Idempotent; deletes and copies nothing |
+
+The package fields of an extension-managed asset are read-only: a write to one fails with
+reason `managed_by_extension`. `extension-asset-detach` makes the asset freely editable, and
+later extension upgrades skip it. It requires the agent that installed the extension, a
+lead, the operator, or a dashboard user.
 
 Get the installed `id` from `extension-list`. The script SDK exposes these tools with
 underscores, for example `ctx.swarm.extension_enable({ id })`.
@@ -1601,6 +1662,20 @@ Create, update, delete, or list user profiles in the user registry. Lead-only. I
 | `avatar` | object or null | No | Custom avatar, one of: `{ type: "lucide", icon: "<kebab-case-name>", color?: "#RRGGBB" }`; `{ type: "url", url: "https://…" }` (https only, no credentials); `{ type: "agent-fs", path: "/users/<id>/avatar.png", orgId?, driveId? }` (both IDs or neither for the swarm drive). Pass `null` to reset to initials. |
 
 > **Migration note (2026-05)**: the old top-level identity fields (`slackUserId`, `linearUserId`, `githubUsername`, `gitlabUsername`) were removed. Pass identities through the `identities` array instead.
+
+### user-roles
+
+Read-only view of user roles (RBAC). Lead-only. `catalog` lists every role with its sections, areas and holders, plus the default role for new people. `user` shows one person's grants. `explain` says which roles hold a permission verb and why a user lacks it.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `action` | `catalog \| user \| explain \| task` | Yes | List roles, inspect a user, explain a verb, or inspect the people of a task |
+| `userId` | string | No | User ID for `user` or `explain` (or pass `email`) |
+| `email` | string | No | User email for `user` or `explain` |
+| `verb` | string | No | Permission verb for `explain` |
+| `taskId` | string | No | Task ID for `task`. Defaults to the task the lead is working on |
+
+`task` lists the people of a task: the people of its Slack thread, else the people of its shared session, else its requester. Each person carries their roles and a level per permission area, with `missing` for the view permissions that the level does not carry. `common` gives what every listed person may do, over the people who can read the conversation now. The task prompt shows the same roles in the Requester Profile and the participants block.
 
 ## Repository Tools
 

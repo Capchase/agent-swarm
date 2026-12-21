@@ -12,6 +12,7 @@
  */
 
 import { isEnvFlagEnabled } from "../utils/env-flag";
+import { isRbacEnabled } from "./admission";
 import { hasLeadEquivalence } from "./elevated-agents";
 import type { PermissionVerb } from "./permissions";
 import type { RbacResource, RbacRulePrincipal } from "./types";
@@ -96,6 +97,18 @@ const extensionWrite: LegacyRule = {
       (resource.extensionId === undefined || resource.createdByAgentId === principal.agentId)
     );
   },
+};
+
+/**
+ * A person, never an agent. With RBAC on, the operator key is refused too: the change must name
+ * the admin user who made it (the verb is grant-all only, so only admin users reach this rule).
+ * With RBAC off, the operator key keeps working for swarms without user accounts.
+ */
+const adminUser: LegacyRule = {
+  name: "admin-user",
+  denyReason: "requires an admin user",
+  evaluate: (principal) =>
+    principal.kind === "user" || (principal.kind === "operator" && !isRbacEnabled()),
 };
 
 // Deployment-only: agents cannot reset this through swarm_config.
@@ -275,6 +288,7 @@ export const LEGACY_POLICY = {
   "agent.act.any": leadOnly,
   "agent.context.read.any": leadOnly,
   "task.cancel.any": leadOrTaskCreator,
+  "task.reopen.any": leadOrTaskCreator,
   "approval.cancel.any": humanOrLeadOrResourceOwner,
   "approval.respond": operatorOrUser,
   "improvement.submit": anyAuthenticated,
@@ -394,6 +408,8 @@ export const LEGACY_POLICY = {
   // may make them. The lead may only place agents into operator-made pools.
   "runtime_pool.write": operatorOrUser,
   "runtime_pool.bind": leadOrOperatorOrUser,
+  // Profiles are read to create workers, so the same callers as runtime_pool.bind.
+  "agent_profile.read": leadOrOperatorOrUser,
   "runtime_controller.write": operatorOrUser,
   // A worker token stands in for the swarm API key on a worker, so only humans mint it.
   "agent.token.manage": operatorOrUser,
@@ -403,5 +419,17 @@ export const LEGACY_POLICY = {
   "user.role.manage": operatorOrUser,
   "extension.write": extensionWrite,
   "extension.activate": extensionActivation,
+  // The extension's owner or an elevated writer, like extension.write: a detach takes an asset
+  // out of the package.
+  "extension.asset.detach": extensionWrite,
   "extension.install.inline": leadOrOperatorOrUser,
+  // A runtime grant lets extension code act beyond its own state, so no agent (a Lead or an
+  // extension's own agent included) may grant one.
+  "extension.grant": adminUser,
+  // Decided only for an extension principal, from its grants (src/rbac/can.ts). Nobody else.
+  "extension.runtime": {
+    name: "extension-principal-only",
+    denyReason: "only an extension principal runs extension runtime operations",
+    evaluate: () => false,
+  },
 } as const satisfies Record<PermissionVerb, LegacyRule>;

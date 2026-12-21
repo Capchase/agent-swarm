@@ -5,41 +5,7 @@ import {
   ControllerClientMessageSchema,
   ControllerCommandSchema,
 } from "../runtime-providers/controller-protocol";
-
-async function applyUpTo(db: Database, last: number): Promise<void> {
-  db.exec(
-    "CREATE TABLE _migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL, checksum TEXT NOT NULL)",
-  );
-  for (const file of [...new Bun.Glob("*.sql").scanSync("src/be/migrations")]
-    .sort()
-    .filter((file) => Number(file.split("_")[0]) <= last)) {
-    const sql = await Bun.file(`src/be/migrations/${file}`).text();
-    db.transaction(() => {
-      db.exec(sql);
-      db.run("INSERT INTO _migrations VALUES (?, ?, ?, ?)", [
-        Number(file.split("_")[0]),
-        file.replace(".sql", ""),
-        new Date().toISOString(),
-        new Bun.CryptoHasher("sha256").update(sql).digest("hex"),
-      ]);
-    }).immediate();
-  }
-}
-
-test("migration 322 adds nullable workspace columns to a fresh database", () => {
-  const db = new Database(":memory:");
-  try {
-    runMigrations(db);
-    expect(db.query("PRAGMA table_info(runtime_pools)").all()).toContainEqual(
-      expect.objectContaining({ name: "workspace", type: "TEXT", notnull: 0 }),
-    );
-    expect(db.query("PRAGMA table_info(runtime_instances)").all()).toContainEqual(
-      expect.objectContaining({ name: "workspace_slot", type: "INTEGER", notnull: 0 }),
-    );
-  } finally {
-    db.close();
-  }
-});
+import { applyUpTo } from "./migration-test-utils";
 
 test("migration 322 keeps existing rows ephemeral and fences one live runtime per slot", async () => {
   const db = new Database(":memory:");

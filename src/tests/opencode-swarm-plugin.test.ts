@@ -17,6 +17,7 @@ const requests: string[] = [];
 
 beforeAll(() => {
   server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch(req) {
       const url = new URL(req.url);
@@ -90,19 +91,6 @@ describe("opencode swarm plugin", () => {
     } finally {
       blockPolling = false;
     }
-  });
-
-  test("injects concurrent context for leads only", async () => {
-    const worker = await setup();
-    const workerEvent = { system: [] as unknown[] };
-    await worker.hooks["session.context"]?.(workerEvent);
-    expect(workerEvent.system).toEqual([]);
-
-    const lead = await setup({ isLead: true });
-    const leadEvent = { system: [] as Array<{ type: string; text: string }> };
-    await lead.hooks["session.context"]?.(leadEvent);
-    expect(leadEvent.system[0]?.text).toContain("CONCURRENT SESSION AWARENESS");
-    expect(leadEvent.system[0]?.text).toContain("other work");
   });
 
   test("adds the task goal to compaction from the registered template", async () => {

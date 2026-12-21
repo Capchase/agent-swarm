@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { claimsExtensionActor } from "@desplega/extensions/runtime-operations";
 import { SerializationFailureError } from "@desplega/storage";
 import { z } from "zod";
 import { getStorage } from "@/be/storage";
@@ -11,13 +12,16 @@ import {
   resetAzureDevOpsBotIdCache,
   teardownAzureDevOpsOutbound,
 } from "../azure-devops";
+import { AGENT_TOUCH_MIN_INTERVAL_MS } from "../be/api-drain";
 import {
   getAgentById,
+  getAgentHeader,
   getInboxSummary,
   getInjectableGlobalConfigs,
+  getRecentlyCancelledTaskIdsForAgent,
   getRecentlyCancelledTasksForAgent,
   getTaskById,
-  shouldBlockPolling,
+  MAX_EMPTY_POLLS,
   updateAgentStatus,
 } from "../be/db";
 import {
@@ -36,6 +40,12 @@ import {
   resetBitbucket,
   resetBitbucketBotCache,
 } from "../bitbucket";
+import {
+  extensionCredentialBinding,
+  isExtensionBearer,
+  resolveExtensionPrincipal,
+  setExtensionRequestPrincipal,
+} from "../extensions/principal";
 import { initGitHub, resetGitHub } from "../github";
 import { initGitLab, isGitLabEnabled, resetGitLab } from "../gitlab";
 import { restartChatSdkIfConfigChanged } from "../integrations/chat-sdk/runtime";
@@ -54,7 +64,7 @@ import {
   setRequestAuth,
 } from "../utils/request-auth-context";
 import { refreshSecretScrubberCache, registerSensitiveKeyName } from "../utils/secret-scrubber";
-import { resolveHttpRequestAuth } from "./auth";
+import { extractBearer, resolveHttpRequestAuth } from "./auth";
 import { generateOpenApiSpec, SCALAR_HTML } from "./openapi";
 import { findRoute, isPublicRoute, route, runtimeInstanceHeader } from "./route-def";
 import {
@@ -71,6 +81,7 @@ import {
   getPathSegments,
   jsonError,
   parseQueryParams,
+  writeJsonBody,
 } from "./utils";
 
 /**
@@ -417,6 +428,11 @@ const RUNTIME_HEADER_DOC =
   "Workers may send `X-Runtime-Instance-ID`, the per-boot identifier of the calling process. " +
   "It is ignored unless MULTI_RUNTIME_ENABLED is set.";
 
+function isFreshPing(lastUpdatedAt: string, now: number = Date.now()): boolean {
+  const age = now - Date.parse(lastUpdatedAt);
+  return age >= 0 && age < AGENT_TOUCH_MIN_INTERVAL_MS;
+}
+
 const pingRoute = route({
   method: "post",
   path: "/ping",
@@ -488,6 +504,36 @@ export async function handleCore(
     return true;
   }
 
+  // An extension credential (src/extensions/principal.ts) reaches only the MCP bridge, which
+  // checks each call against the extension's runtime grants. No agent identity rides along.
+  if (!auth) {
+    const bearer = extractBearer(req);
+    if (isExtensionBearer(bearer)) {
+      setRequestAuth(req, null);
+      const binding = await extensionCredentialBinding(bearer);
+      if (!binding) {
+        jsonError(res, "Unauthorized", 401);
+        return true;
+      }
+      if (req.method !== "POST" || getPathSegments(req.url || "").join("/") !== "api/mcp-bridge") {
+        jsonError(res, "Extension credentials can only call POST /api/mcp-bridge", 403);
+        return true;
+      }
+      const principal = await resolveExtensionPrincipal(binding);
+      if (!principal) {
+        jsonError(
+          res,
+          "Forbidden: the extension version this credential belongs to is not the enabled, active version",
+          403,
+        );
+        return true;
+      }
+      setExtensionRequestPrincipal(req, principal, binding.provenance);
+      delete req.headers["x-agent-id"];
+      return false;
+    }
+  }
+
   // Handle preflight
   if (req.method === "OPTIONS") {
     res.writeHead(204);
@@ -515,9 +561,7 @@ export async function handleCore(
 
   if (req.url === "/openapi.json") {
     const version = (await Bun.file("package.json").json()).version;
-    const spec = generateOpenApiSpec({ version });
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(spec);
+    writeJsonBody(res, 200, generateOpenApiSpec({ version }), true);
     return true;
   }
 
@@ -604,7 +648,7 @@ export async function handleCore(
         query.get("resolveSecrets") === "true" ||
         query.get("includeSecrets") === "true")
     ) {
-      const agent = await getAgentById(auth.agentId);
+      const agent = await getAgentHeader(auth.agentId);
       if (
         !can({
           principal: { kind: "agent", agentId: auth.agentId, isLead: agent?.isLead ?? false },
@@ -619,9 +663,20 @@ export async function handleCore(
     }
   }
 
+  // `extension:` is an extension's actor ID (extensionActorId), which its scope rules trust. Only
+  // the extension principal writes it, so no other caller may present it as an agent ID.
+  if ([req.headers["x-agent-id"] ?? []].flat().some(claimsExtensionActor)) {
+    jsonError(res, "X-Agent-ID cannot name an extension", 403);
+    return true;
+  }
+
   const userId = authUserId(auth);
   if (userId && isRbacEnabled()) {
     const grant = await getUserGrant(userId);
+    if (auth?.kind === "user") {
+      auth = { ...auth, grant };
+      setRequestAuth(req, auth);
+    }
     if (!grant.grantsAll) {
       const def = routeDef;
       const decision = decideAdmission({
@@ -681,6 +736,33 @@ export async function handleCore(
       return true;
     }
 
+    const queryParams = parseQueryParams(req.url || "");
+    const includeInbox = queryParams.get("include") === "inbox";
+    const fieldsHeader = queryParams.get("fields") === "header";
+
+    if (fieldsHeader) {
+      const agent = await getAgentHeader(myAgentId);
+      if (!agent) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Agent not found" }));
+        return true;
+      }
+
+      const headerResponse = {
+        ...agent,
+        shouldBlockPolling: (agent.emptyPollCount ?? 0) >= MAX_EMPTY_POLLS,
+      };
+      if (includeInbox) {
+        const inbox = await getInboxSummary(myAgentId);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ...headerResponse, inbox }));
+        return true;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(headerResponse));
+      return true;
+    }
+
     const agent = await getAgentById(myAgentId);
 
     if (!agent) {
@@ -689,13 +771,10 @@ export async function handleCore(
       return true;
     }
 
-    // Check for ?include=inbox query param
-    const includeInbox = parseQueryParams(req.url || "").get("include") === "inbox";
-
     // Add capacity info and polling limit check to agent response
     const agentResponse = {
       ...(await agentWithCapacity(agent)),
-      shouldBlockPolling: await shouldBlockPolling(myAgentId),
+      shouldBlockPolling: (agent.emptyPollCount ?? 0) >= MAX_EMPTY_POLLS,
     };
 
     if (includeInbox) {
@@ -722,7 +801,7 @@ export async function handleCore(
       return true;
     }
 
-    const agent = await getAgentById(myAgentId);
+    const agent = await getAgentHeader(myAgentId);
     if (!agent) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Agent not found" }));
@@ -764,6 +843,14 @@ export async function handleCore(
       return true;
     }
 
+    // `fields=id`: the runner polls every loop and reads only IDs, so skip the task bodies.
+    if (queryParams.get("fields") === "id") {
+      const ids = await getRecentlyCancelledTaskIdsForAgent(myAgentId, readableByFor(sessionActor));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ cancelled: ids.map((id) => ({ id })) }));
+      return true;
+    }
+
     // No taskId - return all recently cancelled tasks for this agent
     const cancelledTasks = await getRecentlyCancelledTasksForAgent(
       myAgentId,
@@ -787,7 +874,7 @@ export async function handleCore(
     let found: boolean;
     try {
       found = await getStorage().transaction(async () => {
-        const agent = await getAgentById(myAgentId);
+        const agent = await getAgentHeader(myAgentId);
 
         if (!agent) {
           return false;
@@ -816,8 +903,13 @@ export async function handleCore(
           status = "waiting_for_credentials";
         }
 
-        // An unchanged status only bumps `lastUpdatedAt`: no re-read, no agent_log row.
-        await updateAgentStatus(agent.id, status, { previous: agent });
+        // An unchanged status only bumps `lastUpdatedAt`: no re-read, no agent_log row,
+        // and no write at all while the last bump is still fresh.
+        if (status !== agent.status) {
+          await updateAgentStatus(agent.id, status);
+        } else if (!isFreshPing(agent.lastUpdatedAt)) {
+          await getStorage().repos.agents.touchAgentUpdatedAt(agent.id);
+        }
 
         return true;
       });
@@ -871,7 +963,7 @@ export async function handleCore(
     if (!parsed) return true;
 
     const found = await getStorage().transaction(async () => {
-      const agent = await getAgentById(myAgentId);
+      const agent = await getAgentHeader(myAgentId);
 
       if (!agent) {
         return false;

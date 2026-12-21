@@ -55,7 +55,7 @@ Follow the [Kubernetes and Helm guide](https://docs.agent-swarm.dev/docs/guides/
 | Pool StatefulSets | yes | One per entry in `.Values.pools`. Each pod persists its `AGENT_ID` to its personal PVC on first boot — scaling up just bumps `replicas`. |
 | API Service | yes | ClusterIP by default. |
 | Auth Secret | conditional | Created from `auth.*` inline values, or skipped when `auth.existingSecret` is set. |
-| ServiceAccount | conditional | `serviceAccount.create: true` by default. |
+| ServiceAccounts | conditional | `serviceAccount` (API and agent-fs) and `poolServiceAccount` (every pool pod), both `create: true` by default. Put workload identity annotations on the one whose pods need the cloud role. |
 | Ingress | opt-in | `ingress.enabled: true`. Standard `networking.k8s.io/v1` Ingress. |
 | Litestream sidecar | opt-in | `litestream.enabled: true`. Streams the SQLite WAL to S3-compatible object storage. |
 | agent-fs | opt-in | `agentFs.enabled: true`. Cross-agent searchable filesystem service. |
@@ -107,7 +107,7 @@ Deploys the [agent-fs](https://github.com/desplega-ai/agent-fs) HTTP service alo
 agentFs:
   enabled: true
   image:
-    tag: 0.18.44
+    tag: 0.18.56
   bucket: my-agent-fs-bucket
   # Optional. When blank, the API boot seeder registers a service user with
   # agent-fs and stores the generated bootstrap key in encrypted swarm_config.
@@ -242,6 +242,18 @@ Kubernetes' native pod spec has no per-pod pids field — `resources.limits` onl
    Empty (the default) sets no `runtimeClassName` — zero behavior change from before this field existed.
 
 Docker Compose deployments get `pids_limit` directly on the `api` service — see the sizing arithmetic in `docker-compose.example.yml`'s `api.pids_limit` comment. That number was derived from process/thread measurements in a container, not validated against a live compose stack under real load; treat it as a documented starting point and tune it against your own traffic.
+
+### Linux capabilities for dropped-privilege scripts
+
+When the API container runs as `root` (`euid=0`), `setpriv` drops native script and durable script-workflow subprocesses to `nobody:nogroup` (`65534:65534`). If you harden the API container with `securityContext.capabilities.drop: [ALL]`, add back `KILL` alongside the privilege-drop and run-dir ownership capabilities so the API can terminate timed-out or aborted children (`SIGTERM`/`SIGKILL`) instead of hitting `EPERM`:
+
+```yaml
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+    add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER, KILL]
+```
 
 ## Configuration
 

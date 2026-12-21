@@ -9,6 +9,7 @@ import { chunkContent } from "@/be/chunking";
 import { getEmbeddingProvider, getMemoryStore } from "@/be/memory";
 import { assertKeyWritable, type MemoryKeyWriter } from "@/be/memory/key-guard";
 import { refreshLinks, storeLinks } from "@/be/memory/link-resolver";
+import { getStorage } from "@/be/storage";
 import type { AgentMemoryScope, AgentMemorySource } from "@/types";
 import { scrubSecrets } from "@/utils/secret-scrubber";
 
@@ -43,6 +44,12 @@ export interface IndexMemoryContentParams {
    * failing on the unique key index. A re-write may change the chunk count.
    */
   replaceExisting?: boolean;
+  /**
+   * The agent making the write, announced on `memory.*` events. It can differ
+   * from `agentId`, the owner (a lead writing a worker's memory). Left out for
+   * a write the server makes on its own: the event then names no actor.
+   */
+  actorAgentId?: string | null;
 }
 
 export interface IndexMemoryContentResult {
@@ -103,6 +110,7 @@ export async function indexMemoryContent(
         content: contentChunks[0]!.content,
         intent: "re-index memory source path",
         changedByAgentId: agentId,
+        actorAgentId: params.actorAgentId ?? null,
       });
       const embedding = await provider.embed(result.memory.content, { kind: "document" });
       if (embedding) await store.updateEmbedding(result.memory.id, embedding, provider.name);
@@ -120,9 +128,9 @@ export async function indexMemoryContent(
   }
 
   // Dedup multi-chunk or ambiguous source paths via the existing lossy path.
-  if (sourcePath && agentId) {
-    await store.deleteBySourcePath(sourcePath, agentId);
-  }
+  // The batch below is then a rewrite of that document, not a first index.
+  const replacedSourcePath =
+    sourcePath && agentId ? (await store.deleteBySourcePath(sourcePath, agentId)) > 0 : false;
 
   // Atomic batch insert: all chunks or none
   const inputs = contentChunks.map((chunk) => ({
@@ -140,13 +148,15 @@ export async function indexMemoryContent(
     intent: params.intent ?? "index memory content",
     key: rowKey,
   }));
+  const actorAgentId = params.actorAgentId ?? null;
   const memories =
     params.replaceExisting && params.key
       ? await store.replaceDocument(
           { key: params.key, scope, agentId: agentId || null, source },
           inputs,
+          { actorAgentId },
         )
-      : await store.storeBatch(inputs);
+      : await store.storeBatch(inputs, { actorAgentId, replaced: replacedSourcePath });
 
   // Resolve and store deterministic links (wikilinks, PR refs, agent-fs paths)
   if (agentId) {
@@ -159,25 +169,29 @@ export async function indexMemoryContent(
     }
   }
 
-  // Async batch embed (fire and forget)
-  (async () => {
-    try {
-      const embeddings = await provider.embedBatch(
-        memories.map((m) => m.content),
-        { kind: "document" },
-      );
-      for (let i = 0; i < embeddings.length; i++) {
-        if (embeddings[i]) {
-          await store.updateEmbedding(memories[i]!.id, embeddings[i]!, provider.name);
+  // Async batch embed (fire and forget), after COMMIT: a caller inside a
+  // transaction (task-learning) must not start the HTTP call for rows that a
+  // retry or a rollback drops. With no transaction open it runs on the next turn.
+  getStorage().afterCommit(() =>
+    (async () => {
+      try {
+        const embeddings = await provider.embedBatch(
+          memories.map((m) => m.content),
+          { kind: "document" },
+        );
+        for (let i = 0; i < embeddings.length; i++) {
+          if (embeddings[i]) {
+            await store.updateEmbedding(memories[i]!.id, embeddings[i]!, provider.name);
+          }
         }
+      } catch (err) {
+        console.error("[memory] Batch embedding failed:", (err as Error).message);
       }
-    } catch (err) {
-      console.error("[memory] Batch embedding failed:", (err as Error).message);
-    }
-  })().catch((err) =>
-    console.error(
-      "[memory] batch embed failed:",
-      scrubSecrets(err instanceof Error ? err.message : String(err)),
+    })().catch((err) =>
+      console.error(
+        "[memory] batch embed failed:",
+        scrubSecrets(err instanceof Error ? err.message : String(err)),
+      ),
     ),
   );
 

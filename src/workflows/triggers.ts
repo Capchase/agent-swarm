@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import {
+  getCachedWorkflowsByEventName,
   getWorkflow,
   getWorkflowsByEventName,
   getWorkflowsByScheduleId,
@@ -12,12 +13,20 @@ import {
   type WorkflowIdempotencyClaim,
   workflowRequestFingerprint,
 } from "../be/db/workflow-idempotency";
-import type { ScheduledTask, TriggerConfig } from "../types";
+import {
+  isOntologyEventName,
+  type ScheduledTask,
+  type TriggerConfig,
+  type Workflow,
+} from "../types";
 import { scrubSecrets } from "../utils/secret-scrubber";
 import { startWorkflowExecution } from "./engine";
 import { workflowEventTriggerMatches } from "./event-trigger-match";
 import type { ExecutorRegistry } from "./executors/registry";
 import { resolveInputValue } from "./input";
+import { ontologyDeliveryReadError } from "./ontology-access";
+import type { OntologyEventPayload } from "./ontology-dispatch";
+import { checkOrigin, overEventRateCap, RATE_CAP_ERROR } from "./origin-guard";
 import { decideWebhookDelivery, type WebhookDeliverySkip } from "./webhook-filter";
 
 type WebhookTriggerConfig = Extract<TriggerConfig, { type: "webhook" }>;
@@ -170,9 +179,12 @@ export async function verifyWebhookRequest(
   }
 }
 
-/** Outcome of a webhook delivery: a started run, or a delivery the trigger filter dropped. */
+/** Internal dispatch outcome. A run ID can refer to a rejected setup record;
+ * admitted records whether execution passed initial setup/readiness/inputs,
+ * independently of the run's eventual success or failure.
+ */
 export type WebhookTriggerResult =
-  | { runId: string; skipped?: undefined }
+  | { runId: string; skipped?: undefined; admitted: boolean }
   | (WebhookDeliverySkip & { runId?: undefined });
 
 export interface HandleWebhookTriggerOptions {
@@ -187,6 +199,8 @@ export interface HandleWebhookTriggerOptions {
   alreadyAuthenticated?: boolean;
   /** Canonical user resolved by an authenticated integration ingress. */
   requestedByUserId?: string;
+  /** Return after admission; let the engine supervise the graph walk in background. */
+  detach?: boolean;
 }
 
 /**
@@ -262,11 +276,16 @@ export async function handleWebhookTrigger(
     if (decision.action === "skip") return decision.skip;
   }
 
+  let admitted = false;
   const runId = await startWorkflowExecution(workflow, triggerData, registry, {
     triggerType: "event",
     requestedByUserId: options.requestedByUserId,
+    detach: options.detach,
+    accept: async (result) => {
+      admitted = result.admitted;
+    },
   });
-  return { runId };
+  return { runId, admitted };
 }
 
 /**
@@ -328,12 +347,27 @@ export async function handleEventTrigger(
   payload: unknown,
   registry: ExecutorRegistry,
 ): Promise<string[]> {
-  const workflows = await getWorkflowsByEventName(eventName);
+  const ontology = isOntologyEventName(eventName);
+  const workflows = ontology
+    ? await getCachedWorkflowsByEventName(eventName)
+    : await getWorkflowsByEventName(eventName);
   const deliveryId = eventDeliveryId(payload);
 
   const runIds: string[] = [];
   for (const workflow of workflows) {
-    if (!workflowEventTriggerMatches(workflow, eventName, payload)) continue;
+    if (!(await workflowEventTriggerMatches(workflow, eventName, payload))) continue;
+    let originChain: string[] | undefined;
+    if (ontology) {
+      const event = payload as OntologyEventPayload;
+      const skip = await ontologySkipReason(workflow, eventName, event);
+      if (skip) {
+        console.log(
+          `[workflows] ${eventName} ${event.rowId}: skipped workflow ${workflow.id}: ${skip}`,
+        );
+        continue;
+      }
+      originChain = [...(event.origin?.chain ?? []), `workflow:${workflow.id}`];
+    }
     const claim: WorkflowIdempotencyClaim | undefined = deliveryId
       ? {
           principal: `event:${eventName}`,
@@ -352,6 +386,7 @@ export async function handleEventTrigger(
       }
       const runId = await startWorkflowExecution(workflow, payload, registry, {
         triggerType: "event",
+        ...(originChain ? { originChain, rateCap: true } : {}),
         accept: claim
           ? async (run) => {
               await recordAcceptedWorkflowOperation(claim, {
@@ -374,6 +409,25 @@ export async function handleEventTrigger(
     }
   }
   return runIds;
+}
+
+/**
+ * Why a row or task event must not start this workflow: its creator can no
+ * longer read the record, the workflow is already in the event's origin chain
+ * (or the chain is full), or it hit the per-minute cap. The cap here is the
+ * fast path; `startWorkflowExecution` rechecks it inside the run transaction.
+ */
+async function ontologySkipReason(
+  workflow: Workflow,
+  eventName: string,
+  event: OntologyEventPayload,
+): Promise<string | null> {
+  const denied = await ontologyDeliveryReadError(workflow, eventName, event);
+  if (denied) return `creator cannot read it (${denied})`;
+  const origin = checkOrigin(event.origin?.chain ?? [], `workflow:${workflow.id}`);
+  if (!origin.ok) return origin.reason;
+  if (await overEventRateCap(workflow.id)) return RATE_CAP_ERROR;
+  return null;
 }
 
 function eventDeliveryId(payload: unknown): string | undefined {
@@ -408,6 +462,7 @@ export async function handleScheduleTrigger(
         triggerType: "schedule",
         triggeredByAgentId: schedule.createdByAgentId,
         requestedByUserId: schedule.createdBy,
+        scheduleId,
       });
       runIds.push(runId);
       console.log(

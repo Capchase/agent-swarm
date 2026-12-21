@@ -190,6 +190,11 @@ const stackProps = z.object({
    * to build a viewport-height layout with no page scroll.
    */
   fill: z.boolean().optional(),
+  /**
+   * Caps the width (px, or a token: sm 384, md 448, lg 512, xl 576, 2xl 672)
+   * and centers the Stack horizontally, e.g. a centered composer column.
+   */
+  maxWidth: z.union([z.number().int().min(1), z.enum(["sm", "md", "lg", "xl", "2xl"])]).optional(),
 });
 
 /** Grid tracks are capped at 6 — beyond that a page is a table, not a layout. */
@@ -249,6 +254,8 @@ const tabsProps = z.object({
   defaultTab: z.string().optional(),
   /** `line` (default) is the tab strip; `segmented` is a compact segmented control. */
   variant: z.enum(["line", "segmented"]).optional(),
+  /** Same `fill` contract as `Stack.fill`: the active panel grows to the remaining height. */
+  fill: z.boolean().optional(),
 });
 
 const accordionItemSchema = z.object({
@@ -320,7 +327,7 @@ const selectProps = z.object({
   placeholder: z.string().optional(),
   label: z.string().optional(),
   clearable: z.boolean().optional(),
-  /** Type-to-filter list. On by default once there are more than 8 options. */
+  /** Type-to-filter list with fuzzy matching. On by default; `false` gives a plain dropdown. */
   searchable: z.boolean().optional(),
   /** Pick several: the value is a string array instead of one string. */
   multiple: z.boolean().optional(),
@@ -382,6 +389,8 @@ const objectEmbedProps = z.object({
   objectId: z.string().uuid(),
   /** Height in CSS pixels (default 480). */
   height: z.number().int().min(160).max(1200).optional(),
+  /** Grow to the remaining height of a `fill`-aware parent (same contract as `Stack.fill`); `height` is then the minimum. */
+  fill: z.boolean().optional(),
   /** View only: no cell edits, the board opens in view mode. */
   readOnly: z.boolean().optional(),
   /** Sheet tab to open first. */
@@ -507,6 +516,11 @@ const markdownProps = z.object({
 const cardProps = z.object({
   title: z.string().optional(),
   description: z.string().optional(),
+  /**
+   * Desktop: the card stays in view while its page scrolls, and scrolls its own
+   * content past the viewport height (a side panel beside a long table).
+   */
+  sticky: z.boolean().optional(),
 });
 
 const headingProps = z.object({
@@ -980,14 +994,7 @@ const tableRowActionSchema = z.object({
   variant: z
     .enum(["default", "secondary", "outline", "ghost", "destructive", "destructive-outline"])
     .optional(),
-  /**
-   * Gate the action behind an `AlertDialog` (apps/ui/CLAUDE.md: destructive actions
-   * MUST confirm — no click-again patterns). Omitted → confirmation is implied
-   * for `destructive` / `destructive-outline` variants and skipped otherwise,
-   * so a JSON author cannot accidentally ship a one-click delete. `false`
-   * opts a destructive-looking-but-reversible action out — but never a chain
-   * containing `app.mutate` with `op: "delete"`: row deletes are unrecoverable,
-   * so they always confirm.
+  /** Destructive variants request confirmation by default. A row deletion always requires confirmation.
    */
   confirm: z
     .union([
@@ -1093,7 +1100,7 @@ const tableProps = z.object({
    * auto-enabling past 200 rows; set `false` to force the scroll region.
    */
   pagination: z.boolean().optional(),
-  /** Row density — `compact` tightens row height for dense readouts. */
+  /** Row height: 38px by default, `compact` 32px, `comfortable` the dashboard's 42px. */
   density: z.enum(["comfortable", "compact"]).optional(),
   /** Row field holding the stable row id. Defaults to `id`. */
   rowId: z.string().optional(),
@@ -1149,6 +1156,18 @@ const formFieldSchema = z.object({
   multiple: z.boolean().optional(),
   /** `kind: "file"` — `upload` (default) a new file, `pick` an existing one, or `both`. */
   source: z.enum(["upload", "pick", "both"]).optional(),
+  /**
+   * Desktop layout: the form is two columns. `text` and `file` fields span the
+   * row by default, every other kind takes one column. `span` overrides that.
+   */
+  span: z.enum(["half", "full"]).optional(),
+  /** `kind: "text"` — minimum height in lines; the box still grows with longer text. */
+  rows: z.number().int().min(1).max(20).optional(),
+  /**
+   * `kind: "text"` — height cap in lines: the box grows with its text up to it,
+   * then scrolls inside. `rows` equal to `maxRows` gives a fixed height.
+   */
+  maxRows: z.number().int().min(1).max(20).optional(),
 });
 
 const formProps = z.object({
@@ -1157,6 +1176,18 @@ const formProps = z.object({
   title: z.string().optional(),
   fields: z.array(formFieldSchema),
   submitLabel: z.string().optional(),
+  /**
+   * Submit button placement: `start` (default) left on its own row, `end`
+   * right-aligned on its own row, `inline` inside the bottom-right corner of
+   * the last field's box when that field is `kind: "text"` (a chat-style send
+   * button; any other last field falls back to `end`).
+   */
+  submitAlign: z.enum(["start", "end", "inline"]).optional(),
+  /**
+   * Chat-box keys: Enter in a `text` field submits, Shift+Enter adds a new line.
+   * Off by default (Enter adds a new line).
+   */
+  submitOnEnter: z.boolean().optional(),
   /**
    * Prefill: `{ <field>: value }`, usually bound to a row (`{ "$state": "/queries/q/data/0" }`).
    * Written into the fields on mount; a later change re-seeds only fields the user has not
@@ -1522,7 +1553,7 @@ export const swarmCatalogSpec = {
       props: stackProps,
       slots: ["default"],
       description:
-        "THE primary layout primitive \u2014 a flex column (default) or row of its children. `gap`/`padding` use the shared spacing scale (none|xs|sm|md|lg|xl, default gap md); `align` is the cross axis, `justify` the main axis, `wrap` lets a row reflow. For rows, set `collapseBelow` (sm|md|lg) so the row stacks vertically on narrow viewports \u2014 filter bars should always set it. `motion` (rise|fade|none, default rise) is the entrance of the direct children on first paint: a 200ms fade plus a 4px rise, staggered 30ms; it never replays on data polls, nested Stacks inherit the parent's entrance, and reduced-motion viewers get a short fade. Use this as the page root and for every section; `Container` is the legacy 2-prop alias kept for older pages. `fill: true` makes this Stack grow to fill the remaining height of a `fill`-aware parent instead of sizing to content — chain it from the page root down to a scrolling leaf to build a viewport-height layout with no page scroll; a non-`fill` sibling keeps its natural height and the `fill` sibling absorbs whatever is left.",
+        "THE primary layout primitive \u2014 a flex column (default) or row of its children. `gap`/`padding` use the shared spacing scale (none|xs|sm|md|lg|xl, default gap md); `align` is the cross axis, `justify` the main axis, `wrap` lets a row reflow. For rows, set `collapseBelow` (sm|md|lg) so the row stacks vertically on narrow viewports \u2014 filter bars should always set it. `motion` (rise|fade|none, default rise) is the entrance of the direct children on first paint: a 200ms fade plus a 4px rise, staggered 30ms; it never replays on data polls, nested Stacks inherit the parent's entrance, and reduced-motion viewers get a short fade. Use this as the page root and for every section; `Container` is the legacy 2-prop alias kept for older pages. `fill: true` makes this Stack grow to fill the remaining height of a `fill`-aware parent instead of sizing to content — chain it from the page root down to a scrolling leaf to build a viewport-height layout with no page scroll; a non-`fill` sibling keeps its natural height and the `fill` sibling absorbs whatever is left. `maxWidth` (px, or sm|md|lg|xl|2xl) caps the width and centers the Stack, e.g. a centered prompt column.",
     },
     Grid: {
       props: gridProps,
@@ -1551,7 +1582,7 @@ export const swarmCatalogSpec = {
       props: tabsProps,
       slots: ["default"],
       description:
-        'Tabbed sections. POSITIONAL children: children[i] is the body of tabs[i], so declare exactly as many children as tabs, in the same order. Only the active tab is visible but every child stays mounted, so polled Tables in background tabs keep their data warm. The active key is mirrored into state at `/ui/<id>/tab`, so other components can bind `{ "$state": "/ui/<id>/tab" }`. `defaultTab` picks the initial key (defaults to the first tab). Tab entries take an optional `icon` and `count` (a small count pill; a literal or a bound number). `variant: "segmented"` renders a compact segmented control instead of the tab strip (same state and warm panels).',
+        'Tabbed sections. POSITIONAL children: children[i] is the body of tabs[i], so declare exactly as many children as tabs, in the same order. Only the active tab is visible but every child stays mounted, so polled Tables in background tabs keep their data warm. The active key is mirrored into state at `/ui/<id>/tab`, so other components can bind `{ "$state": "/ui/<id>/tab" }`. `defaultTab` picks the initial key (defaults to the first tab). Tab entries take an optional `icon` and `count` (a small count pill; a literal or a bound number). `variant: "segmented"` renders a compact segmented control instead of the tab strip (same state and warm panels). `fill: true` makes Tabs grow to the remaining height of a `fill`-aware parent and passes that height to the active panel, so a `fill` child (e.g. an ObjectEmbed) fills it.',
     },
     Container: {
       props: containerProps,
@@ -1562,7 +1593,8 @@ export const swarmCatalogSpec = {
     Card: {
       props: cardProps,
       slots: ["default"],
-      description: "Bordered card with optional title and description.",
+      description:
+        "Bordered card with optional title and description. `sticky: true` keeps it in view while the page scrolls (desktop only; it scrolls its own content past the viewport height): use it for a side panel next to a long table or list, in a `Grid` or row `Stack` column.",
     },
     Heading: {
       props: headingProps,
@@ -1585,7 +1617,7 @@ export const swarmCatalogSpec = {
     Select: {
       props: selectProps,
       description:
-        'Dropdown filter/picker. `options` are plain strings or `{ value, label?, icon?, hint? }` objects. Writes the chosen value into state at `/ui/<id>/value` (clearing writes `null`); bind it into a Table with `"filters": { "<column>": { "$state": "/ui/<id>/value" } }`. `clearable` (default true) shows a clear button. `searchable` adds a type-to-filter field (on by default past 8 options; `searchPlaceholder` sets its hint). `multiple` picks several: the value is a string array (empty = nothing picked), which a Table filter reads as "cell is one of". `defaultValue` seeds `/ui/<id>/value` the first time it is read, before any interaction (a one-entry array with `multiple`).',
+        'Dropdown filter/picker. `options` are plain strings or `{ value, label?, icon?, hint? }` objects. Writes the chosen value into state at `/ui/<id>/value` (clearing writes `null`); bind it into a Table with `"filters": { "<column>": { "$state": "/ui/<id>/value" } }`. `clearable` (default true) shows a clear button. `searchable` (default true) shows a type-to-filter field with fuzzy matching; `false` gives a plain dropdown; `searchPlaceholder` sets its hint. `multiple` picks several: the value is a string array (empty = nothing picked), which a Table filter reads as "cell is one of". `defaultValue` seeds `/ui/<id>/value` the first time it is read, before any interaction (a one-entry array with `multiple`).',
     },
     NumberInput: {
       props: numberInputProps,
@@ -1605,7 +1637,7 @@ export const swarmCatalogSpec = {
     Metric: {
       props: metricProps,
       description:
-        'Stat tile (the dashboard `StatPanel`): label, value, optional `detail` line and `trend: { direction: "up"|"down"|"flat", label }` (arrow plus success/error/muted text). `icon` adds a tile tinted by `tone` (neutral|success|active|error|info|pending|warning|paused); `info` is a one-sentence explanation in a tooltip next to the label. Bind `loading` to the backing query (`{ "$state": "/queries/<name>/loading" }`) to show a skeleton instead of a blank value while it loads; an empty value renders an em dash. `sparkline` draws a small trend line under the value, in the `tone` color: an array of numbers (`null` is a gap), or rows (bind `{ "$state": "/queries/<name>/data" }`) read through `sparklineKey`. Fewer than two points draws nothing. `format` number | currency (`currency`, ISO code, default USD) | percent (values are ratios, 0.42 = 42%) formats a numeric `value`, the same contract as Chart; a string value shows as is.',
+        'Stat tile (the dashboard `StatPanel`): label, value, optional `detail` line and `trend: { direction: "up"|"down"|"flat", label }` (arrow plus success/error/muted text). Both stay on one line: with a `trend`, `detail` shows in the trend\'s tooltip; alone it ellipsizes, so keep it short. `icon` adds a tile tinted by `tone` (neutral|success|active|error|info|pending|warning|paused); `info` is a one-sentence explanation in a tooltip next to the label. Bind `loading` to the backing query (`{ "$state": "/queries/<name>/loading" }`) to show a skeleton instead of a blank value while it loads; an empty value renders an em dash. `sparkline` draws a small trend line under the value, in the `tone` color: an array of numbers (`null` is a gap), or rows (bind `{ "$state": "/queries/<name>/data" }`) read through `sparklineKey`. Fewer than two points draws nothing. `format` number | currency (`currency`, ISO code, default USD) | percent (values are ratios, 0.42 = 42%) formats a numeric `value`, the same contract as Chart; a string value shows as is.',
     },
     Chart: {
       props: chartProps,
@@ -1681,12 +1713,12 @@ export const swarmCatalogSpec = {
     Table: {
       props: tableProps,
       description:
-        'Data table. Bind `data`/`loading`/`error` to a named query (`/queries/<name>/...`); also bind `refreshing` to `/queries/<name>/fetching` so a poll or `app.refresh` over loaded rows shows a slim progress bar (`loading` alone is the first-load skeleton). `rowActions` chains receive `{ "$row": "<col>" }` (or `{ "$row": "" }` for the whole row) and `{ "$rowIndex": true }`. Destructive row actions always confirm via a dialog; override the copy with `confirm: { title, description, confirmLabel }`. `search` (case-insensitive substring across every listed column) and `filters` (per-column equality, `null`/`""` disables one; an array means "one of", which is what a multiple `Chips` writes, and an empty array disables it) narrow the polled rows client-side — bind them to a `SearchInput` / `Select` via `/ui/<id>/value`, or pin a constant (e.g. `"filters": { "pinned": true }`). Columns take `pinned: "left"|"right"` to survive horizontal scroll; `pagination` pages large row sets (auto past 200 rows); `density: "compact"` tightens row height. Column kinds: `status` (lifecycle values like pending/in_progress/completed/failed get the dashboard status icon, anything else a `tones` pill), `user` / `agent` (avatar + name), `relative` (smart time with the exact time on hover), `duration` (ms → 1m 23s), `progress` (bar, `max` default 100), `copy` (value + copy button), `switch` / `checkbox` (run the column\'s `onChange` chain with `$row` set to the new value; read-only without it), `link` (a smart link: a GitHub PR, issue, commit or repo URL or `owner/repo#N`, a dashboard task / agent / session / app URL or an agent-fs file renders as a chip with an icon and a short label; any other http(s) URL opens in a new tab as plain text), `json` (compact single-line `JSON.stringify` preview, truncated), `currency` (a number as money, ISO 4217 `currency`, default USD: `$1,234.50`) and `percent` (a ratio as a percent, 0.42 = 42%). Columns also take `align`, `truncate: "middle"` (ids, paths), a header `icon`, a header `hint` (a tooltip on the header; a label cut by the column width also shows in full on hover) and `tooltip` (a row field shown in a tooltip on the cell), and `format` — a `{{field}}` template (e.g. `"{{name}} · v{{version}}"`) that combines several row fields into one cell and overrides `key`/`kind` rendering on desktop and in the phone list (placeholder names match `[w.]+`, no hyphens or spaces; sorting uses the composed text; `search` and `filters` still read the column\'s `key`). `href` (a row field holding a URL) makes the cell a link to that URL while it shows its own text or `format` (`{ key: "number", format: "{{repo}}#{{number}}", href: "url" }`), and `linkLabel` (a `{{field}}` template) replaces the derived label of a link. `popover: { title?, fields, trigger? }` opens a popover from the cell on hover or focus (`trigger: "click"` for a click) that lists several fields of the row with the DetailList field shape (up to 12); on a cell with its own controls (link, copy, switch) a click popover opens from a separate Details button beside the content. In the phone list a link column renders as a chip under the row and a popover column gets a Details button (tap to open, whatever its `trigger`). `onRowClick` runs a chain with `$row` when a row is clicked — pair it with `app.navigate` + a Drawer and bind `selectedId` to the drawer param to highlight the open row. `rowId` names the id field (default `id`). Below 768px the table renders as a phone list (`mobile: "list"`, fields picked by `mobileFields: { title, subtitle?, meta?, status? }`); `mobile: "scroll"` keeps the grid. `emptyState: { icon?, title, body? }` replaces the empty message. Row actions take `icon` and `placement: "menu"` (collected into a More menu). `selectable: true` + `id` adds a leading checkbox column (select-all header over the rows left after `search`/`filters`, shift-click for a range); the selection is client state at `{ "$state": "/ui/<id>/selected" }` (an array of row ids by `rowId`), never a model write. `bulkActions` (same shape as `rowActions`, no `placement`, implies `selectable`) show a bar with the count, the buttons and Clear while rows are selected; chains have no `$row`, read the ids from that `$state` path, and the selection clears after the chain succeeds.',
+        'Data table. Bind `data`/`loading`/`error` to a named query (`/queries/<name>/...`); also bind `refreshing` to `/queries/<name>/fetching` so a poll or `app.refresh` over loaded rows shows a slim progress bar (`loading` alone is the first-load skeleton). `rowActions` chains receive `{ "$row": "<col>" }` (or `{ "$row": "" }` for the whole row) and `{ "$rowIndex": true }`. Destructive row actions always confirm via a dialog; override the copy with `confirm: { title, description, confirmLabel }`. `search` (case-insensitive substring across every listed column) and `filters` (per-column equality, `null`/`""` disables one; an array means "one of", which is what a multiple `Chips` writes, and an empty array disables it) narrow the polled rows client-side — bind them to a `SearchInput` / `Select` via `/ui/<id>/value`, or pin a constant (e.g. `"filters": { "pinned": true }`). Columns take `pinned: "left"|"right"` to survive horizontal scroll; `pagination` pages large row sets (auto past 200 rows); rows are 38px by default; `density: "compact"` makes them 32px and `"comfortable"` 42px. Column kinds: `status` (lifecycle values like pending/in_progress/completed/failed get the dashboard status icon, anything else a `tones` pill), `user` / `agent` (avatar + name), `relative` (smart time with the exact time on hover), `duration` (ms → 1m 23s), `progress` (bar, `max` default 100), `copy` (value + copy button), `switch` / `checkbox` (run the column\'s `onChange` chain with `$row` set to the new value; read-only without it), `link` (a smart link: a GitHub PR, issue, commit or repo URL or `owner/repo#N`, a dashboard task / agent / session / app URL or an agent-fs file renders as a chip with an icon and a short label; any other http(s) URL opens in a new tab as plain text), `json` (compact single-line `JSON.stringify` preview, truncated), `currency` (a number as money, ISO 4217 `currency`, default USD: `$1,234.50`) and `percent` (a ratio as a percent, 0.42 = 42%). Columns also take `align`, `truncate: "middle"` (ids, paths), a header `icon`, a header `hint` (a tooltip on the header; a label cut by the column width also shows in full on hover) and `tooltip` (a row field shown in a tooltip on the cell), and `format` — a `{{field}}` template (e.g. `"{{name}} · v{{version}}"`) that combines several row fields into one cell and overrides `key`/`kind` rendering on desktop and in the phone list (placeholder names match `[w.]+`, no hyphens or spaces; sorting uses the composed text; `search` and `filters` still read the column\'s `key`). `href` (a row field holding a URL) makes the cell a link to that URL while it shows its own text or `format` (`{ key: "number", format: "{{repo}}#{{number}}", href: "url" }`), and `linkLabel` (a `{{field}}` template) replaces the derived label of a link. `popover: { title?, fields, trigger? }` opens a popover from the cell on hover or focus (`trigger: "click"` for a click) that lists several fields of the row with the DetailList field shape (up to 12); on a cell with its own controls (link, copy, switch) a click popover opens from a separate Details button beside the content. In the phone list a link column renders as a chip under the row and a popover column gets a Details button (tap to open, whatever its `trigger`). `onRowClick` runs a chain with `$row` when a row is clicked — pair it with `app.navigate` + a Drawer and bind `selectedId` to the drawer param to highlight the open row. `rowId` names the id field (default `id`). Below 768px the table renders as a phone list (`mobile: "list"`, fields picked by `mobileFields: { title, subtitle?, meta?, status? }`); `mobile: "scroll"` keeps the grid. `emptyState: { icon?, title, body? }` replaces the empty message. Row actions take `icon` and `placement: "menu"` (collected into a More menu). `selectable: true` + `id` adds a leading checkbox column (select-all header over the rows left after `search`/`filters`, shift-click for a range); the selection is client state at `{ "$state": "/ui/<id>/selected" }` (an array of row ids by `rowId`), never a model write. `bulkActions` (same shape as `rowActions`, no `placement`, implies `selectable`) show a bar with the count, the buttons and Clear while rows are selected; chains have no `$row`, read the ids from that `$state` path, and the selection clears after the chain succeeds.',
     },
     Form: {
       props: formProps,
       description:
-        'Field form. Values live in state under `/forms/<id>/<field>`; `onSubmit` chains receive `$form` (all collected values) and `$form: "<field>"` for one. `app.mutate` failures in the chain surface inline under the fields (not the page banner), and the submit button shows a pending spinner while the chain runs. `kind: "file"` attaches agent-fs files with the VIEWER\'s own agent-fs key (swarm default drive): `source: "upload"` (default) picks local files and uploads them on submit, before the chain, to `<dir>/<timestamp>-<id>-<n>-<name>` (unique per file, across fields and submits); `"pick"` opens a browser of `dir` (or `/`) to attach a file that already exists; `"both"` offers both. `$form.<name>` is the path, or an array of paths with `multiple: true`. `accept` filters the file picker. An upload failure stops the chain and keeps the values. After an `app.mutate` create step, later steps read the new row\'s id as `{ "$chain": "createdRowId" }` (to open it, or as an `app.action` session key); before one runs the key is null and its param is dropped. Use it, not `$state`: the renderer resolves a chain\'s `$state` reads when the form renders. Without an agent-fs connection the field shows a "Connect agent-fs" card, and a required file field disables submit.',
+        'Field form. Two columns on desktop: short fields (string, number, date, enum, boolean) pair up, `text` and `file` fields span the row, and `span: "half" | "full"` on a field overrides that; order fields so related pairs sit side by side. `enum` fields are searchable. Values live in state under `/forms/<id>/<field>`; `onSubmit` chains receive `$form` (all collected values) and `$form: "<field>"` for one. `app.mutate` failures in the chain surface inline under the fields (not the page banner), and the submit button shows a pending spinner while the chain runs. `kind: "file"` attaches agent-fs files with the VIEWER\'s own agent-fs key (swarm default drive): `source: "upload"` (default) picks local files and uploads them on submit, before the chain, to `<dir>/<timestamp>-<id>-<n>-<name>` (unique per file, across fields and submits); `"pick"` opens a browser of `dir` (or `/`) to attach a file that already exists; `"both"` offers both. `$form.<name>` is the path, or an array of paths with `multiple: true`. `accept` filters the file picker. An upload failure stops the chain and keeps the values. After an `app.mutate` create step, later steps read the new row\'s id as `{ "$chain": "createdRowId" }` (to open it, or as an `app.action` session key); before one runs the key is null and its param is dropped. Use it, not `$state`: the renderer resolves a chain\'s `$state` reads when the form renders. Without an agent-fs connection the field shows a "Connect agent-fs" card, and a required file field disables submit. `submitAlign`: `start` (default), `end` (right on its own row) or `inline` (inside the bottom-right corner of a last `text` field, chat-style). `rows` on a `text` field sets its minimum height in lines and `maxRows` its cap (it grows with its text up to it, then scrolls; equal values fix the height). `submitOnEnter: true` makes Enter in a `text` field submit and Shift+Enter add a new line.',
     },
     Dialog: {
       props: dialogProps,
@@ -1748,7 +1780,7 @@ export const swarmCatalogSpec = {
     ObjectEmbed: {
       props: objectEmbedProps,
       description:
-        "One board (Excalidraw) or sheet (formula grid) by `objectId`, editable in place by the viewer. Create the object with `ctx.boards.create` / `ctx.sheets.create` (or the board-* / sheet-* tools) on the swarm's shared drive and put its id here. Sheet edits and TSV pastes go to the server, which recalculates formulas; a formula cell shows its result and edits as its formula. A board autosaves 1.5 s after the last edit, and when someone else saved first it offers Keep mine / Take theirs. Both views poll every 4 s, so agent writes show up. `height` 160-1200 px (default 480); `readOnly` disables edits; `tab` opens a sheet tab; `range` (e.g. `Tasks!B2:F20`) shows only that window. A missing object, or one off the shared drive, shows an error with a copy-id button.",
+        "One board (Excalidraw) or sheet (formula grid) by `objectId`, editable in place by the viewer. Create the object with `ctx.boards.create` / `ctx.sheets.create` (or the board-* / sheet-* tools) on the swarm's shared drive and put its id here. Sheet edits and TSV pastes go to the server, which recalculates formulas; a formula cell shows its result and edits as its formula. A board autosaves 1.5 s after the last edit, and when someone else saved first it offers Keep mine / Take theirs. Both views poll every 4 s, so agent writes show up. A board opens zoomed to fit its whole content (never above 100%). `height` 160-1200 px (default 480); `fill: true` grows the embed to the remaining height of a `fill`-aware parent, with `height` as the minimum; `readOnly` disables edits; `tab` opens a sheet tab; `range` (e.g. `Tasks!B2:F20`) shows only that window. A missing object, or one off the shared drive, shows an error with a copy-id button.",
     },
     DateRange: {
       props: dateRangeProps,

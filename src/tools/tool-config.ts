@@ -16,6 +16,7 @@ export const CORE_TOOLS = new Set([
   "send-task", // delegate subtasks
   "get-tasks", // list/filter tasks
   "defer-task", // complete now, wake up later to continue
+  "await-tasks", // wait for delegated results, defer on timeout
 
   // Memory (used at session start)
   "memory-search", // recall relevant context
@@ -41,6 +42,35 @@ export const CORE_TOOLS = new Set([
   "kv-list", // discover durable task data
   "get-config", // inspect configuration
 ]);
+
+/**
+ * Core tools that Claude Code sessions do not preload. Each schema rides in
+ * every API call when preloaded, and production sessions call these rarely
+ * (2.4% of sessions or less, 2026-11-29 to 2026-12-10). Agents load them
+ * through Tool Search when needed. Pi still exposes all of CORE_TOOLS.
+ */
+const PRELOAD_EXCLUDED_CORE_TOOLS = new Set([
+  "join-swarm",
+  "my-agent-info",
+  "poll-task",
+  "task-action",
+  "memory-store",
+  "memory-delete",
+  "memory-edit",
+  "get-swarm",
+  "data-query",
+  "script-query-types",
+  "get-repos",
+  "accept-steer",
+  "script-search",
+  "kv-list",
+  "get-config",
+]);
+
+/** Core tools that Claude Code preloads when TASK_TOOL_PRELOAD_ENABLED is on. */
+export const PRELOADED_CORE_TOOLS = new Set(
+  [...CORE_TOOLS].filter((name) => !PRELOAD_EXCLUDED_CORE_TOOLS.has(name)),
+);
 
 /** Tools that can be discovered via Tool Search on demand */
 export const DEFERRED_TOOLS = new Set([
@@ -179,9 +209,10 @@ export const DEFERRED_TOOLS = new Set([
   "mcp-server-uninstall",
   "mcp-server-update",
 
-  // User Identity (2)
+  // User Identity (3)
   "resolve-user",
   "manage-user",
+  "user-roles",
 
   // Pages and apps (11)
   "app-catalog",
@@ -243,7 +274,7 @@ export const DEFERRED_TOOLS = new Set([
   "board-update-elements",
   "board-remove-elements",
 
-  // Reusable scripts and extensions (13)
+  // Reusable scripts and extensions (14)
   "script-upsert",
   "script-delete",
   "script-apis",
@@ -254,6 +285,7 @@ export const DEFERRED_TOOLS = new Set([
   "extension-enable",
   "extension-disable",
   "extension-activate-version",
+  "extension-asset-detach",
   "extension-catalog",
   "extension-install",
   "extension-list",
@@ -267,8 +299,10 @@ export const DEFERRED_TOOLS = new Set([
   // External command routes (1)
   "swarm_x",
 
-  // Other (3)
+  // Other (5)
+  "create-task-plan",
   "cancel-task",
+  "task-action-run",
   "inject-learning",
   "get-metrics",
 ]);

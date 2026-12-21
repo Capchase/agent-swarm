@@ -48,7 +48,6 @@ import {
 } from "./auth";
 import {
   authorizeAzureDevOpsActor,
-  detectMention,
   escapeRegExp,
   findLeadAgent,
   renderAzureDevOpsIdentity,
@@ -168,7 +167,7 @@ function inspectMention(
   }
   let text = htmlToText(withoutPicker);
   const plain = plainMentionPatterns(bot);
-  if (plain.some((re) => re.test(text)) || detectMention(text, null)) {
+  if (plain.some((re) => re.test(text))) {
     mentioned = true;
   }
   for (const re of plain) text = text.replace(re, "");
@@ -592,7 +591,8 @@ export async function handleWorkItemUpdated(event: WorkItemUpdatedEvent): Promis
     workflowEventBus.emit("azure-devops.work_item.assigned", {
       work_item_id: update.workItemId,
       title: update.revision.fields["System.Title"],
-      project: update.revision.fields["System.TeamProject"],
+      project:
+        update.revision.fields["System.TeamProject"] ?? event.resourceContainers?.project?.id,
       action: "assigned",
       assigned_to: change.newValue,
       previous_assignee: change.oldValue,
@@ -651,7 +651,8 @@ export async function handleWorkItemCommented(
       workflowEventBus.emit("azure-devops.work_item.commented", {
         work_item_id: item.id,
         title: item.fields["System.Title"],
-        project: item.fields["System.TeamProject"],
+        // A sparse payload omits System.TeamProject; the project container still names it by id.
+        project: item.fields["System.TeamProject"] ?? event.resourceContainers?.project?.id,
         action: "commented",
         comment: item.fields["System.History"],
         user_login: item.fields["System.ChangedBy"],

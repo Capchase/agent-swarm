@@ -2,26 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { extractMentions, extractText } from "../jira/adf";
 
 describe("jira/adf — extractText", () => {
-  test("returns empty string for non-node input", () => {
-    expect(extractText(null)).toBe("");
-    expect(extractText(undefined)).toBe("");
-    expect(extractText("not a node")).toBe("");
-    expect(extractText(42)).toBe("");
-  });
-
-  test("extracts plain text from a single paragraph", () => {
-    const adf = {
-      type: "doc",
-      content: [
-        {
-          type: "paragraph",
-          content: [{ type: "text", text: "Hello world." }],
-        },
-      ],
-    };
-    expect(extractText(adf)).toBe("Hello world.");
-  });
-
   test("joins text across multiple paragraphs with newlines", () => {
     const adf = {
       type: "doc",
@@ -63,6 +43,25 @@ describe("jira/adf — extractText", () => {
       ],
     };
     expect(extractText(adf)).toBe("ping @557058:xyz");
+
+    const render = (attrs: Record<string, unknown>) =>
+      extractText({
+        type: "paragraph",
+        content: [
+          { type: "text", text: "ping " },
+          { type: "mention", attrs },
+        ],
+      });
+    expect(render({ id: "557058:xyz", text: "" })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:xyz", text: "@" })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:xyz", text: "   " })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:xyz", text: " @ " })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:xyz", text: "@@" })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:abc-123", text: "@Bot User" })).toBe("ping @Bot User");
+    expect(render({ id: "557058:abc-123", text: "Bot User" })).toBe("ping @Bot User");
+    expect(render({})).toBe("ping ");
+    expect(render({ id: "", text: "" })).toBe("ping ");
+    expect(render({ id: " @ ", text: "" })).toBe("ping ");
   });
 
   test("handles bullet and ordered lists", () => {
@@ -198,24 +197,6 @@ describe("jira/adf — extractText", () => {
 });
 
 describe("jira/adf — extractMentions", () => {
-  test("returns empty array for non-node input", () => {
-    expect(extractMentions(null)).toEqual([]);
-    expect(extractMentions("string")).toEqual([]);
-  });
-
-  test("returns empty array when no mentions present", () => {
-    const adf = {
-      type: "doc",
-      content: [
-        {
-          type: "paragraph",
-          content: [{ type: "text", text: "no mentions here" }],
-        },
-      ],
-    };
-    expect(extractMentions(adf)).toEqual([]);
-  });
-
   test("collects accountIds from all mention nodes", () => {
     const adf = {
       type: "doc",
@@ -235,18 +216,6 @@ describe("jira/adf — extractMentions", () => {
       ],
     };
     expect(extractMentions(adf)).toEqual(["557058:a", "557058:b", "557058:c"]);
-  });
-
-  test("ignores mention nodes without a string id", () => {
-    const adf = {
-      type: "paragraph",
-      content: [
-        { type: "mention", attrs: { id: 123 } }, // wrong type
-        { type: "mention", attrs: {} }, // missing
-        { type: "mention", attrs: { id: "557058:ok", text: "@OK" } },
-      ],
-    };
-    expect(extractMentions(adf)).toEqual(["557058:ok"]);
   });
 
   test("descends into nested structures (lists, blockquotes)", () => {

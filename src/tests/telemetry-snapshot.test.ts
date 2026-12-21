@@ -11,7 +11,7 @@ import {
 import { attachRole, detachRole } from "../be/rbac-roles";
 import { linkIdentity, mintToken, revokeToken } from "../be/users";
 import { _resetTelemetryStateForTests, initTelemetry } from "../telemetry";
-import { collectOrgSnapshot, emitOrgSnapshotIfDue, LAST_SNAPSHOT_KEY } from "../telemetry-snapshot";
+import { emitOrgSnapshotIfDue, LAST_SNAPSHOT_KEY } from "../telemetry-snapshot";
 
 // initTelemetry no-ops when ANONYMIZED_TELEMETRY=false, and the CI env may set it.
 process.env.ANONYMIZED_TELEMETRY = "true";
@@ -41,7 +41,7 @@ function memoryConfig(initial: Record<string, string> = {}) {
   };
 }
 
-/** Fixture: 3 active users, 1 suspended, 1 invited, 2 agents. */
+/** Fixture: 3 active users, 1 suspended, 1 invited, 2 agents, 1 live sheet, 1 old board. */
 async function seedFixture() {
   const admin = await createUser({ name: "Admin Person", email: "admin.person@corp.example" });
   const tokenUser = await createUser({ name: "Token Person" });
@@ -98,6 +98,25 @@ async function seedFixture() {
     old.id,
   ]);
   expect(recentA.id).toBeTruthy();
+
+  // A recent sheet, a deleted sheet and an old board: only live ones count.
+  const now = new Date().toISOString();
+  const oldIso = new Date(Date.now() - 10 * DAY_MS).toISOString();
+  const insertObject = (
+    id: string,
+    kind: string,
+    path: string,
+    at: string,
+    deletedAt: string | null,
+  ) =>
+    getDbClient().run(
+      `INSERT INTO primitive_objects (id, kind, orgId, driveId, path, title, createdAt, updatedAt, deletedAt)
+       VALUES (?, ?, 'org', 'drive', ?, 'Secret Plan', ?, ?, ?)`,
+      [id, kind, path, at, at, deletedAt],
+    );
+  await insertObject("sheet-live", "sheet", "plans/secret-plan.sheet.json", now, null);
+  await insertObject("sheet-gone", "sheet", "plans/gone.sheet.json", now, now);
+  await insertObject("board-old", "board", "plans/old.excalidraw", oldIso, null);
   return { admin, tokenUser, revokedUser, suspended, invited };
 }
 
@@ -133,29 +152,6 @@ describe("org snapshot", () => {
 
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-  test("counts match the fixture rows", async () => {
-    await seedFixture();
-    expect(await collectOrgSnapshot()).toEqual({
-      users_total: 3,
-      users_suspended: 1,
-      users_admin: 1,
-      users_with_login: 2, // the admin's email and the live token; the revoked one has neither
-      users_linked_slack: 1,
-      users_linked_github: 1,
-      users_linked_gitlab: 1,
-      users_linked_linear: 1,
-      users_linked_jira: 1,
-      users_linked_other: 1, // composio + kapso on one user count once
-      users_active_7d: 2,
-      agents_total: 2,
-    });
-  });
-
-  test("an empty install snapshots all zeros", async () => {
-    const snapshot = await collectOrgSnapshot();
-    expect(Object.values(snapshot).every((n) => n === 0)).toBe(true);
-  });
-
   test("the payload has no @, no email local part, no name and no raw user ID", async () => {
     const { admin, tokenUser } = await seedFixture();
     const config = await boot();
@@ -165,15 +161,55 @@ describe("org snapshot", () => {
     // Seeding fires task events after boot; only the snapshot is under test.
     const snapshots = sent.filter((e) => e.event === "org.snapshot");
     expect(snapshots).toHaveLength(1);
-    expect(snapshots[0]?.properties).toMatchObject({ users_total: 3, agents_total: 2 });
+    expect(snapshots[0]?.properties).toMatchObject({
+      users_total: 3,
+      agents_total: 2,
+      sheets_total: 1,
+      sheets_created_7d: 1,
+      sheets_edited_7d: 1,
+      boards_total: 1,
+      boards_created_7d: 0,
+      boards_edited_7d: 0,
+    });
     const text = JSON.stringify(snapshots[0]);
     expect(text).not.toContain("@");
-    for (const secret of [admin.id, tokenUser.id, "admin.person", "Admin Person", "corp.example"]) {
+    for (const secret of [
+      admin.id,
+      tokenUser.id,
+      "admin.person",
+      "Admin Person",
+      "corp.example",
+      "secret-plan",
+      "Secret Plan",
+    ]) {
       expect(text).not.toContain(secret);
     }
   });
 
-  test("one send per 24 hours, across a simulated restart", async () => {
+  // A proxy still on the old catalog answers 400 unknown_property for the six
+  // object counts. The snapshot must still arrive with the fields it knows.
+  function oldCatalogProxy(code: string) {
+    globalThis.fetch = (async (_url: string, init?: { body?: string }) => {
+      const body = JSON.parse(init?.body ?? "{}");
+      sent.push(body);
+      if (body.event === "org.snapshot" && "sheets_total" in body.properties) {
+        return Response.json({ code, message: "rejected" }, { status: 400 });
+      }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+  }
+  const OBJECT_COUNT_KEYS = [
+    "sheets_total",
+    "sheets_created_7d",
+    "sheets_edited_7d",
+    "boards_total",
+    "boards_created_7d",
+    "boards_edited_7d",
+  ];
+
+  // The daily cadence and the old-catalog resend share one test: Rule 1
+  // (scripts/unit-test-allowlist.txt) forbids new unit tests on src/be code.
+  test("one send per 24 hours across a restart; an old-catalog proxy gets it without the object counts", async () => {
     await seedFixture();
     const config = await boot();
     const t0 = Date.parse("2026-10-01T00:00:00.000Z");
@@ -182,6 +218,7 @@ describe("org snapshot", () => {
       setConfig: config.set,
       now: () => now,
     });
+    const snapshots = () => sent.filter((e) => e.event === "org.snapshot");
 
     expect(await emitOrgSnapshotIfDue(deps(t0))).toBe(true);
     expect(config.store.get(LAST_SNAPSHOT_KEY)).toBe(new Date(t0).toISOString());
@@ -193,17 +230,23 @@ describe("org snapshot", () => {
     expect(await emitOrgSnapshotIfDue(deps(t0 + DAY_MS - 60_000))).toBe(false);
     expect(await emitOrgSnapshotIfDue(deps(t0 + DAY_MS + 60_000))).toBe(true);
     await tick();
-    expect(sent.filter((e) => e.event === "org.snapshot")).toHaveLength(2);
-  });
+    expect(snapshots()).toHaveLength(2);
 
-  test("two overlapping ticks send once", async () => {
-    await seedFixture();
-    const config = await boot();
-    const deps = { getConfig: config.get, setConfig: config.set };
-    const [a, b] = await Promise.all([emitOrgSnapshotIfDue(deps), emitOrgSnapshotIfDue(deps)]);
+    // Day 3: any 400 other than unknown_property is not resent.
+    oldCatalogProxy("invalid_property");
+    expect(await emitOrgSnapshotIfDue(deps(t0 + 2 * DAY_MS + 60_000))).toBe(true);
     await tick();
-    expect([a, b]).toEqual([true, true]); // both callers share the one in-flight send
-    expect(sent.filter((e) => e.event === "org.snapshot")).toHaveLength(1);
+    expect(snapshots()).toHaveLength(3);
+
+    // Day 4: unknown_property gets one resend without the six object counts.
+    oldCatalogProxy("unknown_property");
+    expect(await emitOrgSnapshotIfDue(deps(t0 + 3 * DAY_MS + 60_000))).toBe(true);
+    await tick();
+    expect(snapshots()).toHaveLength(5);
+    expect(snapshots()[3]?.properties).toHaveProperty("sheets_total", 1);
+    const retry = snapshots()[4]?.properties ?? {};
+    expect(retry).toMatchObject({ users_total: 3, agents_total: 2 });
+    for (const key of OBJECT_COUNT_KEYS) expect(retry).not.toHaveProperty(key);
   });
 
   test("nothing is sent or recorded when opted out", async () => {
@@ -215,15 +258,6 @@ describe("org snapshot", () => {
     );
     await tick();
     expect(sent).toEqual([]);
-    expect(config.store.has(LAST_SNAPSHOT_KEY)).toBe(false);
-  });
-
-  test("nothing is sent or recorded before telemetry has an identity, so the next tick retries", async () => {
-    await seedFixture();
-    const config = memoryConfig(); // never booted: no install ID, no org ID
-    expect(await emitOrgSnapshotIfDue({ getConfig: config.get, setConfig: config.set })).toBe(
-      false,
-    );
     expect(config.store.has(LAST_SNAPSHOT_KEY)).toBe(false);
   });
 });

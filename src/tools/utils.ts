@@ -20,12 +20,19 @@ import type {
 import * as z from "zod";
 import { upsertKv } from "../be/db";
 import { bindLoopPath } from "../be/event-loop-lag";
+import {
+  DETACH_TOOL,
+  ResourceForbiddenError,
+  ResourceManagedError,
+  ResourceNotFoundError,
+} from "../be/resources/errors";
 import { getStorage } from "../be/storage";
 import { MCP_OVERFLOW_NAMESPACE, mcpOverflowNamespace } from "../kv-overflow";
 import { joinKvPath, type KvShapeEntry, splitKvPath, summarizeKvShape } from "../kv-view";
 import { withSpan } from "../otel";
 import { COLOR_LITERAL_THRESHOLD } from "../pages/color-literals";
 import type { PermissionVerb } from "../rbac/permissions";
+import type { ExtensionPrincipal } from "../rbac/types";
 import { SCRIPT_LONG_TIMEOUT_HINT_MS } from "../scripts-runtime/executors/types";
 import {
   DEFAULT_MODEL_TIER_MAP,
@@ -44,14 +51,20 @@ type Meta = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
 const scriptSdkRequestOrigins = new WeakSet<object>();
 const extensionRequestOrigins = new WeakSet<object>();
+const extensionRequestPrincipals = new WeakMap<object, ExtensionPrincipal>();
 
 export function markScriptSdkRequestOrigin<T extends object>(meta: T): T {
   scriptSdkRequestOrigins.add(meta);
   return meta;
 }
 
-export function markExtensionRequestOrigin<T extends object>(meta: T): T {
+/** `principal`: the extension acts as itself (principal mode); absent for a legacy `ext:` agent. */
+export function markExtensionRequestOrigin<T extends object>(
+  meta: T,
+  principal?: ExtensionPrincipal,
+): T {
   extensionRequestOrigins.add(meta);
+  if (principal) extensionRequestPrincipals.set(meta, principal);
   return meta;
 }
 
@@ -61,6 +74,8 @@ export type RequestInfo = {
   /** Calling worker process, when multi-runtime mode is on. */
   runtimeInstanceId: string | undefined;
   sourceTaskId: string | undefined;
+  /** Claim epoch stamped on the worker's MCP session headers (`X-Task-Claim-Epoch`). */
+  taskClaimEpoch?: number;
   /**
    * Task for audit attribution only: `sourceTaskId`, else the
    * `X-Audit-Source-Task-Id` header script `ctx.swarm` calls send. Use it only
@@ -75,9 +90,41 @@ export type RequestInfo = {
   harness?: string;
 };
 
+const requestInfoExtensions = new WeakMap<RequestInfo, ExtensionPrincipal>();
+
+/**
+ * The extension principal of a call from a principal-mode extension (src/extensions/principal.ts),
+ * or undefined. Such a call has no `agentId`: a tool that checks its caller asks `can()` with
+ * this principal. Kept off `RequestInfo` itself, so a hook payload never carries it; a copy of
+ * the object has none and is refused like any call without an agent.
+ */
+export function requestExtension(info: RequestInfo): ExtensionPrincipal | undefined {
+  return requestInfoExtensions.get(info);
+}
+
+/**
+ * The request info of a call that the server makes on its own for a principal-mode extension,
+ * for example the task of its agent-task schedule: no agent, no session, and the extension as
+ * the caller (`requestExtension`).
+ */
+export function extensionRequestInfo(extension: ExtensionPrincipal): RequestInfo {
+  const info: RequestInfo = {
+    sessionId: undefined,
+    agentId: undefined,
+    runtimeInstanceId: undefined,
+    sourceTaskId: undefined,
+    auditSourceTaskId: undefined,
+    contextKey: undefined,
+    callOrigin: "extension",
+  };
+  requestInfoExtensions.set(info, extension);
+  return info;
+}
+
 export const getRequestInfo = (req: Meta): RequestInfo => {
   const agentIdHeader = req.requestInfo?.headers?.["x-agent-id"];
   const sourceTaskIdHeader = req.requestInfo?.headers?.["x-source-task-id"];
+  const taskClaimEpochHeader = req.requestInfo?.headers?.["x-task-claim-epoch"];
   const auditSourceTaskIdHeader = req.requestInfo?.headers?.["x-audit-source-task-id"];
   const contextKeyHeader = req.requestInfo?.headers?.["x-context-key"];
   const runtimeHeader = req.requestInfo?.headers?.["x-runtime-instance-id"];
@@ -104,11 +151,23 @@ export const getRequestInfo = (req: Meta): RequestInfo => {
     contextKey = contextKeyHeader;
   }
 
-  return {
+  let taskClaimEpoch: number | undefined;
+  const rawClaimEpoch = Array.isArray(taskClaimEpochHeader)
+    ? taskClaimEpochHeader[0]
+    : taskClaimEpochHeader;
+  if (typeof rawClaimEpoch === "string" && /^\d+$/.test(rawClaimEpoch.trim())) {
+    const parsedEpoch = Number(rawClaimEpoch.trim());
+    if (Number.isSafeInteger(parsedEpoch) && parsedEpoch >= 0) {
+      taskClaimEpoch = parsedEpoch;
+    }
+  }
+
+  const info: RequestInfo = {
     sessionId: req.sessionId || undefined,
     agentId,
     runtimeInstanceId: typeof runtimeInstanceId === "string" ? runtimeInstanceId : undefined,
     sourceTaskId,
+    taskClaimEpoch,
     auditSourceTaskId:
       sourceTaskId ??
       (Array.isArray(auditSourceTaskIdHeader)
@@ -123,6 +182,9 @@ export const getRequestInfo = (req: Meta): RequestInfo => {
         ? "script-sdk"
         : "mcp",
   };
+  const extension = extensionRequestPrincipals.get(req);
+  if (extension) requestInfoExtensions.set(info, extension);
+  return info;
 };
 
 const PREVIEW_LIMIT = 500;
@@ -198,7 +260,9 @@ export type SwarmToolResult<TData extends SwarmToolData = SwarmToolData> = {
    * Keeps `details` out of structuredContent when that channel already
    * carries `data` verbatim. ctx-control sets it when the duplicate rendering
    * is what pushes a result over the size budget; a tool may set it when its
-   * `details` is only the compact JSON of `data`. The text channel keeps `details`.
+   * `details` is derived from `data` only (Claude Code sends the model only the
+   * structured channel of a success). The text channel keeps `details`, and
+   * script and extension callers keep it in both channels.
    */
   omitStructuredDetails?: boolean;
   /**
@@ -216,10 +280,84 @@ export const toolOk = <TData extends SwarmToolData = SwarmToolData>(
   extras: Omit<SwarmToolResult<TData>, "ok" | "message"> = {},
 ): SwarmToolResult<TData> => ({ ok: true, message, ...extras });
 
+/**
+ * `notes` as a result's `details`, after the JSON of `data`. A `details` string
+ * replaces the text channel's data fallback, so without the JSON a text-only
+ * harness would lose the receipt (ids, task status) behind a warning.
+ */
+export function detailsWithData(
+  data: SwarmToolData | undefined,
+  notes: string[],
+): string | undefined {
+  if (notes.length === 0) return undefined;
+  const json = data && Object.keys(data).length > 0 ? JSON.stringify(data, null, 2) : "";
+  return [json, notes.join("\n")].filter(Boolean).join("\n\n");
+}
+
 export const toolErr = <TData extends SwarmToolData = SwarmToolData>(
   message: string,
   extras: Omit<SwarmToolResult<TData>, "ok" | "message"> = {},
 ): SwarmToolResult<TData> => ({ ok: false, message, ...extras });
+
+/**
+ * The tool error of a refused resource operation (src/be/resources), or null
+ * when `error` is not one of its refusals. A RESTRICT_WORKER_WRITES refusal
+ * carries `data` and `reason: "worker_write_restricted"`. A managed-lock refusal
+ * carries `data` and `reason: "managed_by_extension"`.
+ */
+export function resourceErrorToToolErr(
+  error: unknown,
+  data: SwarmToolData = {},
+): SwarmToolResult | null {
+  if (error instanceof ResourceManagedError) return managedToolErr(managedRefusal(error), data);
+  if (error instanceof ResourceNotFoundError) return toolErr(error.toolMessage);
+  if (!(error instanceof ResourceForbiddenError)) return null;
+  return toolErr(
+    error.toolMessage,
+    error.restricted ? { data: { ...data, reason: "worker_write_restricted" } } : undefined,
+  );
+}
+
+/** A managed-lock refusal: a ResourceManagedError, or the 409 body of the HTTP API. */
+export type ManagedRefusal = {
+  message: string;
+  code: string;
+  kind: string;
+  id: string;
+  extensionId: string;
+  extensionName: string;
+  fields: readonly string[];
+};
+
+/** The refusal record of an in-process ResourceManagedError. */
+export function managedRefusal(error: ResourceManagedError): ManagedRefusal {
+  return {
+    message: error.message,
+    code: error.code,
+    kind: error.kind,
+    id: error.asset.id,
+    extensionId: error.extension.id,
+    extensionName: error.extension.name,
+    fields: error.fields,
+  };
+}
+
+/** The tool error of a managed-lock refusal: the message names the detach tool. */
+export function managedToolErr(refusal: ManagedRefusal, data: SwarmToolData = {}): SwarmToolResult {
+  return toolErr(refusal.message, {
+    data: {
+      ...data,
+      reason: refusal.code,
+      kind: refusal.kind,
+      id: refusal.id,
+      extensionId: refusal.extensionId,
+      extensionName: refusal.extensionName,
+      // A copy: the result serializer prints a second reference to one array as "[Circular]".
+      fields: [...refusal.fields],
+      detachTool: DETACH_TOOL,
+    },
+  });
+}
 
 /**
  * Envelope keys the registrar writes into structuredContent for every tool.
@@ -258,9 +396,9 @@ export const swarmToolEnvelopeShape = {
 export const swarmToolOutputSchema = <S extends z.ZodRawShape>(dataShape?: S) =>
   z.looseObject({ ...swarmToolEnvelopeShape, ...(dataShape ?? ({} as S)) });
 
-export const SCRIPT_AUTHORING_NUDGE =
+const SCRIPT_AUTHORING_NUDGE =
   "Scripts must `export default async function (args, ctx)` — args FIRST, ctx second; run script-query-types (no name) for the full ctx/SDK type surface, and see the `swarm-scripts` skill for authoring patterns.";
-export const SCRIPT_RUN_TIMEOUT_NUDGE =
+const SCRIPT_RUN_TIMEOUT_NUDGE =
   "This one-off script timed out; use `launch-script-run` with bounded journaled steps for a durable run instead.";
 export const WORKFLOW_LONG_SCRIPT_TIMEOUT_NUDGE =
   "This workflow keeps a script node blocking for over two minutes; use `launch-script-run` with bounded journaled steps for durable one-off work instead.";
@@ -1021,9 +1159,18 @@ const ctxControlMiddleware: FinalizeMiddleware = async (result, ctx) => {
   return fillPreviewToBudget(json, (preview) => spilled(`JSON payload head:\n${preview}`));
 };
 
+// omitStructuredDetails saves model context only. Script and extension callers
+// read structuredContent as data, so they keep `details` there.
+const keepDetailsForCodeCallersMiddleware: FinalizeMiddleware = (result, ctx) =>
+  result.omitStructuredDetails &&
+  (ctx.callOrigin === "script-sdk" || ctx.callOrigin === "extension")
+    ? { ...result, omitStructuredDetails: false }
+    : result;
+
 // Ordered and security-sensitive: ctx-control runs only after the result and
 // any dynamic nudge have been scrubbed, and before the final wire transform.
 const FINALIZE_PIPELINE: FinalizeMiddleware[] = [
+  keepDetailsForCodeCallersMiddleware,
   scrubMiddleware,
   nudgeMiddleware,
   ctxControlMiddleware,

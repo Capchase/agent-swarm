@@ -6,6 +6,382 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.21.1] - 2026-12-20
+
+### Added
+- Extensions: extension-managed scripts, schedules, workflows and skills are locked against package-field writes (`managed_by_extension`), and the new `extension-asset-detach` tool frees one asset from its extension (#4310).
+- OpenCode: native tasks can use an isolated, read-only worker config directory via `OPENCODE_NATIVE_CONFIG_DIR`, `OPENCODE_NATIVE_SKILLS_DIR` and `OPENCODE_NATIVE_SUBAGENT_DEPTH` (#4296).
+
+### Changed
+- Resources: skill writes (create, update, delete, files, install, uninstall, remote install and sync) go through one resource operation (#4286).
+- Worker image: claude-code, anthropic sdk, fx, grok, kiro, copilot, antigravity and amp (#4306); amp (#4309).
+- Docs: TLA+ heartbeat and workflow specs synced with main (#4305).
+
+### Fixed
+- Attachments: a `shared-fs` attachment renders as a plain worker-volume path instead of a broken drive link, and `store-progress` refuses an `agent-fs` citation whose path is not in the drive (#4300).
+- Chat SDK: `[citation:N]` markers render in Chat SDK answers and replies instead of showing raw (#4308).
+- Apps: the app shell sidebar toggle has its own accessible name (#4301).
+- Tests: the Slack mode lifecycle boot skips the script catalog seed (#4307).
+
+## [2.21.0] - 2026-12-19
+
+### Added
+- Tasks: `send-task` and `POST /api/tasks` accept `status: "backlog"` to create an ownerless task straight into the backlog (#4267).
+- Apps: typed action params with a validate filter, `app_actionRun` and `task_actionRun` from scripts, and the built-in `swarm:task.cancel` and `swarm:task.reopen` actions via `task-action-run` (#4268); the app shell sidebar collapses from a header toggle (#4287).
+- Extensions: the `@desplega/extensions` contract package (#4269); admin runtime grants and visible permission denials (#4288); extension asset ownership state and merged operator settings (#4298).
+- Runtime pools: a pool can select its Kubernetes ServiceAccount (#4156).
+- Chat SDK: card Charts and Tables are sent as PNG photos on Telegram (#4234).
+- Dreaming: the six audit scripts are seeded and run as workflow nodes before gather (#4282).
+
+### Changed
+- Resources: schedule (#4270), workflow (#4283) and script (#4285) writes go through one resource operation each; `src/` uses `@desplega/extensions` instead of local copies (#4284).
+- Docs site: search runs in the browser instead of a serverless function (#4293).
+- Worker image: claude-code, codex, opencode, cursor, gemini, qwen, goose, kiro, amp and antigravity (#4279); opencode and amp (#4295).
+- Skills: vendored ai-toolbox skills synced to v3.3.1 (#4281); code-quality adds a design gate before code (#4277).
+- Docs: TLA+ specs synced with main (#4280).
+
+### Fixed
+- Tasks: a resumed paused task bumps its `claimEpoch`, so a pre-pause session can no longer write to it (#4299).
+- UI: the tasks Status filter lists Backlog and the board keeps its column (#4294).
+- Messaging: `read-messages` keeps messages that arrive during the read unread (#4276) and returns the newest mentions when a limit applies (#4274).
+- Chat SDK: `CHAT_SDK_TELEGRAM_TASK_TAG_ENABLED=false` also hides the tag on Telegram drafts, and hitl follow-up answers are relayed (#4289).
+- Tests: deflaked the memory.rated hook test (#4297) and the app-update UI e2e nav click (#4278).
+
+## [2.20.0] - 2026-12-18
+
+### Added
+- Workflows: row and task event triggers, with an origin guard against self-triggering loops (#4260).
+- Apps: ref columns with `onDelete`, expand and backlinks (#4258).
+- Sessions: a Slack-thread session is auto-shared with its registered posters (#4263).
+- Chat SDK: configurable Telegram answer format and reactions (#4262); live Telegram progress drafts in private chats behind `TELEGRAM_NATIVE_STREAMING_ENABLED` (#4261); task card Button actions run on Telegram and other Chat SDK channels (#4232); `request-human-input` cards post in the Telegram thread (#4233).
+- UI: boards open zoomed to fit, and ObjectEmbed and Tabs can fill the page height (#4264); "An AI assistant" asks which assistant and what was asked (#4257); the header health dot shows a pending dashboard update (#4252); the task page shows task metadata (#4247); session tabs gain close-others and close-all (#4248).
+
+### Changed
+- agent-fs pins bumped 0.18.54 -> 0.18.55.
+- Citations: verifications are on by default (`CITATION_VERIFIES_ENABLED=true`) and skip negatives and list headers (#4244).
+- Claude: the sub-agent prompt cache TTL defaults to 5m (#4246).
+- Sessions: session switches no longer wait on API waterfalls (#4250).
+- Worker image: claude-code, qwen, kiro and amp (#4242); opencode, dsh and amp (#4256).
+- Dependencies: vulnerable docs-site dependencies bumped (#4245).
+- Docs: architecture invariants in REVIEW.md and contributor body sections (#4266); ontology row events plan (#4255); TLA+ specs synced with main (#4243).
+
+### Fixed
+- Storage (Postgres): the start fails when a fence poll dies with its lock session (#4265).
+- Workflows: sibling validation failures are reported after a leaf retry (#4236).
+- Schedules: an unchanged interval keeps the next run (#4238), and a blank cron is rejected when no interval remains (#4240).
+- Citations: agents are told to use kind `url` for a web link under a typed kind (#4253).
+- Sheets: the xlsx export link uses the dashboard file link (#4254).
+- UI: focus stays on the main pane after closing the split from its tab menu (#4249); UI e2e waits for the model picker to close before saving a profile (#4259).
+
+## [2.19.6] - 2026-12-17
+
+### Added
+- Tasks: `send-task` and `create-task-plan` accept a caller-supplied `metadata` object; `metadata.nativeAgent` runs a prepared native OpenCode agent, optionally limited by `OPENCODE_ALLOWED_AGENTS`. Resumes and deferred wake-ups inherit the metadata, and `pre.task.create` handlers can modify it (#4231).
+- Extensions: a `pre.memory.write` handler can veto deliberate memory writes (#4211), and `post.memory.changed` announces expiry purges and ratings (#4210).
+- Workflows: time waits are capped at 50 ms in test mode (#4218).
+
+### Changed
+- agent-fs pins bumped 0.18.53 -> 0.18.54.
+- Worker image: claude-code, codex, gemini, qwen, kiro and amp (#4220); dsh, copilot, amp and antigravity (#4229).
+- CI: the Postgres service image pull retries and falls back to a mirror (#4219).
+- Tests: UI tests wait for agent summary reads to settle (#4223) and the Agents rows to draw (#4225).
+- Docs: TLA+ heartbeat and workflows specs synced with main (#4222).
+
+### Fixed
+- Scripts: hardened EPERM teardown, warm harness stdin is closed, and capabilities are documented (#4230).
+- UI: the Agents table paints without waiting on the models snapshot (#4224).
+
+## [2.19.5] - 2026-12-16
+
+### Added
+- Extensions: a `pre.schedule.fire` handler can block a schedule before it dispatches (#4209).
+- Claude: opt-in dynamic prompt cache TTL per session with `CLAUDE_PROMPT_CACHE_TTL_DYNAMIC`: `5m` when the agent was active in the last 4 minutes, `1h` otherwise (#4123).
+- Integrations: SigNoz, so agents can investigate errors and latency (#4196).
+
+### Changed
+- agent-fs pins bumped 0.18.52 -> 0.18.53.
+- Scripts: smaller connection descriptors and a reused redaction matcher (#4207).
+- Worker image: claude-code, anthropic sdk, copilot, qwen, kiro, antigravity, dsh and amp (#4198); copilot, qwen and amp (#4208); agent-browser 0.45.1 (#4204).
+- Dependencies: minor-and-patch group, 51 updates (#4214).
+- Tests: e2e coverage for `post.schedule.fired` and `post.memory.changed` with a real extension (#4212); UI e2e citation specs wait for a cold first reply (#4216).
+- Docs: TLA+ heartbeat spec synced with #3897 (#4203).
+
+### Fixed
+- Scripts runtime: quickjs `ctx.fs` reaches a private agent-fs origin set by the operator (#4201).
+- Docker: the glab config directory belongs to the worker user again (#4213).
+- Workflows: expired timers defer until their steps enter waiting (#4205), and a parallel join waits for intermediate steps (#4167).
+- Script runs: a late process start no longer overwrites a pause (#4200).
+- Jira: emoji, status and date nodes stay in ADF text (#4194).
+
+## [2.19.4] - 2026-12-15
+
+### Changed
+- agent-fs pins bumped 0.18.50 -> 0.18.51 (#4197), then 0.18.51 -> 0.18.52.
+- Models: the codex `ultra` tier default moves to `gpt-6.3-astra`; untouched seeded profiles follow (#4189).
+- Worker image: amp and qwen-code (#4187).
+- Docs: amp `--model` and `--effort` CLI flags documented (#4177); TLA+ heartbeat and workflows specs synced with main (#4188); `kv-get` oversized-entry paging documented.
+
+### Fixed
+- KV: `kv-get` paging no longer repeats the same page when one entry exceeds the cap; `view.nextOffset` is `null` and `view.oversized` names the narrower path and the resume offset (#4195).
+- opencode: the parent session stays alive while native background descendants finish (#4127), and profile instructions are snapshotted per task, including on paused-task resume (#3897).
+- Scripts: `extractScriptSignature` resolves named default function exports (#4182).
+- Chat SDK: Rocket.Chat answers stay in their request threads (#4032).
+- Azure DevOps: legacy `vs-ssh.visualstudio.com` SSH remotes are parsed (#4193).
+
+## [2.19.3] - 2026-12-14
+
+### Changed
+- Worker image: codex, grok and amp (#4171); amp (#4176). pi stays held at 1.9.1 until its test fake supports pi 1.10.0.
+- Docs: TLA+ heartbeat spec synced with #4163 (#4172); the amp effort comment corrected (#4178); scripts-only mode guide points `wait-for-task` callers at `await-tasks`.
+- Evals: benchmark 1.0 published from the 2026-12-13 weekly run (#4173).
+
+### Fixed
+- Tasks: Lead waits on delegated tasks with the bounded `await-tasks` tool (holds up to 25 s, then defers with one settled wake-up) instead of polling `get-task-details` until the loop guard ends the session (#4175).
+- Workflows: a queued retry no longer restarts a run that a sibling step already failed (#4169).
+- Jira: an empty or bare `@` mention falls back to the accountId (#4183).
+- Azure DevOps: hyphenated handles no longer match the bot name in mentions (#4184).
+
+## [2.19.2] - 2026-12-13
+
+### Added
+- CLI: `AGENT_SWARM_API_HEADERS` sends extra headers to the swarm API from `codex-login`, `antigravity-login`, `claude-managed-setup`, `worker-token` and `ui-dev`, so they can pass an identity proxy. Failed API reads in `codex-login` and `claude-managed-setup` now stop the command instead of reading as empty (#4149).
+
+### Changed
+- agent-fs pins bumped 0.18.49 -> 0.18.50.
+- Worker image: claude-code, codex, ACP SDK, cursor, copilot and amp (#4159); qwen, dsh, amp and antigravity (#4161). pi stays at 1.9.1.
+- Docs: TLA+ heartbeat and workflows specs synced with main (#4160).
+
+### Fixed
+- Schedules: a nonpositive interval or delay is rejected before the schedule is created (#4165).
+- Tasks: a single task creation rejects a superseded dependency (#4163).
+
+## [2.19.1] - 2026-12-12
+
+### Added
+- Slack: verified checks render inline with one deduped caption line (#4139), with one check per claim across a reply and clickable proofs kept in the caption (#4141).
+- Sessions: verification citations render as an inline check (#4136).
+- Retention: the hourly sweep prunes dead session tokens through `SESSION_TOKENS_RETENTION_DAYS` (7 days on a new install) (#4135).
+
+### Changed
+- agent-fs pins bumped 0.18.48 -> 0.18.49.
+- Harnesses: Claude, Codex, pi and OpenCode sessions stop after their task closes (#4118).
+- Postgres: agent-row narrow reads on KV, poll, ping and `/me` (#4137); no per-search IDF probes and fewer FTS `ts_rank` branches (#4133); an index for the channel @mention lookup (#4134).
+- Prompts: the work-on-task turn prompt stays small (#4121).
+- agent-fs: shared provisioning is serialized through a bounded queue (#4124).
+- Worker image: pi, codex, cursor, amp, qwen, goose, kiro and anthropic-sdk (#4128); dsh, amp and antigravity (#4151).
+- Docs: prompt cache TTL and auto-compact env vars for Claude (#4150); TLA+ heartbeat and workflows specs synced with main (#4129).
+
+### Fixed
+- Replies: a warning when a reply links a PR or issue it does not mean (#4147).
+- Slack: citations render in mirrored Sessions replies (#4145).
+- Costs: a zero turn count is stored as unknown (#4144).
+- pi: the session-end handler runs in worker sessions (#4146).
+- Dashboard: multiple footer verified checks collapse into one popover (#4140) that opens on touch (#4142) and scrolls for multi-source checks (#4143).
+- Scheduler: Lord_Howe crons stay alive across the 30-minute fall-back (#4132).
+- Scrubber: a secret straddling a longer prefix-related match is redacted (#4131).
+- KV: a string page ends cleanly on a lone high surrogate (#4130).
+- Tests: the page-proxy-authed server boot retries when its port is taken (#4157).
+
+## [2.19.0] - 2026-12-11
+
+### Added
+- Citations: a citation can set `verifies` to the claim a check proves. Behind `CITATION_VERIFIES_ENABLED` (default off), a completion claiming done, fixed or live work without one is refused once, and verified sources show a check in Sessions and Slack (#4116).
+- Import: an npm source that imports a pinned package version (#4103).
+- Linear: Agent Sessions are native in Linear Workbench (#4100).
+- Extensions: `post.schedule.fired` announces schedule fires (#4089), `post.memory.changed` forwards memory writes (#4091), and `post.jira.issue` forwards Jira issue events (#4079).
+- RBAC: the task prompt shows the access roles of a task's people (#4093).
+- Antigravity: subscription quota windows are reported from `agy` usage (#4115).
+- Dashboard: live PR/MR and issue state on VCS link chips for any provider (#4110), live status icons on swarm link chips (#4117), CI and merge wait icons with PR links in Sessions (#4108), and a full-size preview for embedded markdown images (#4112).
+- Telemetry: the daily `org.snapshot` counts sheets and boards (#4098).
+- Deployment: the agent-env full-stack bundle (swarm + agent-fs) is documented (#4096).
+
+### Changed
+- Tools: smaller per-call tool payloads for Claude agents (#4097), and slimmer `get-task-details` and `send-task` results (#4120).
+- Postgres: new indexes, query rewrites and HNSW memory search from the query audit (#4119).
+- Slack: old uncarded follow-ups and wakes are no longer re-judged on every render pass (#4099).
+- Worker image: claude-code, acp sdk, amp and antigravity (#4109); opencode, anthropic-sdk, amp, fx, qwen and kiro (#4082); pi harness 1.9.0 (#4083).
+- Docs: README and release-2 OG images refreshed (#4094); TLA+ heartbeat and workflows specs synced with main (#4084).
+- Checks: `check:local` runs the unit-test allowlist check (#4088).
+
+### Fixed
+- Follow-ups: the Lead follow-up is kept when a result waits on a person's approval (#4111).
+- agent-fs: file links render real ids and guessed links open (#4102); fs routes retry provisioning and local-fs uploads are refused (#4107).
+- HTTP: body caps apply to chunked uploads, not only to `Content-Length` (#4086).
+- Defer: external-event wait labels are humanized in the UI and Slack (#4104).
+- Workflows: installation params render when a run resumes (#4081).
+- RBAC: the worker's own-scope secret-read probe is no longer audited (#4092).
+- Dashboard: Wrapped no longer shows its header button or auto-opens on swarms whose first task is under a week old (#4095).
+- CI: Docker images rebuild cold when the GHCR cache read fails (#4125); the db facade guard test is selected when `db.ts` changes (#4122); the Swarm Cloud image-release callback retries on transient 5xx (#4090).
+- Tests: the core-agent-tools e2e scenario seeds an admin keeper (#4105); the migration 112 rebuild fixture runs on an in-memory DB (#4106).
+
+## [2.18.1] - 2026-12-10
+
+### Added
+- Extensions: `post.task.skipped`, `post.task.reopened` and `post.task.unassigned` hooks (#4075); `post.workflow.run.finished` fires when a workflow run turns terminal (#4076); Azure DevOps work items are forwarded on `post.vcs.event` (#4063).
+- Evals: lead-rule evals run nightly against the live Lead profile (#4065).
+- Apps: prompt-box props for Form, text fields and Stack (#4070); dense desktop scale, app-named sidebar shell and framed full screen (#4045).
+- Dashboard: target-specific Runs tab and redesigned schedule detail layout (#4066).
+- Skills: anti-slop bans and hard values in the taste baseline, with four gate checks (#4068).
+
+### Changed
+- Follow-ups: a clean completion creates a lead follow-up only in a conversation, on a schedule, or with `followUpConfig.onCompleted` set; the default prompts drop forced re-runs and mandates (#4053).
+- Slack: a deferral posts no message; the wake-up's answer is the first one. Linear and Jira deferrals post no completion comment, and the wake-up posts the answer (#4061).
+- Worker image: codex 0.175.0, opencode 2.5.0, cursor, amp, fx, agy, gemini, copilot, qwen and kiro bumped (#4057); amp, copilot and node bumped (#4071).
+- Specs: TLA+ heartbeat and workflows specs synced with main (#4060).
+
+### Fixed
+- Dashboard: onboarding recovers from a failed first task (#4056); deferrals show a live countdown and a resumed wait folds into the next answer (#4072).
+- VCS: scheme-less Bitbucket and Azure Repos URLs parse (#4005).
+- Memory: SQLite memories expire on time, not at the next UTC day (#4059).
+- Dreaming: the soft skill line cap is ported and bundled skill files are verified (#4069).
+- E2E: the Telegram approver gets an admin role (#4077) and waits for the stored card id (#4074); the voice-note STT stub ignores stray requests (#4062).
+
+### Removed
+- `SLACK_DEFAULT_TIMEZONE`: it only fed the deferral wake-up time in Slack, which no longer posts (#4061).
+
+## [2.18.0] - 2026-12-09
+
+### Added
+- MCP: a lead-only, read-only `user-roles` tool (`catalog`, `user`, `explain`) and a roles skill for the lead (#4049).
+- RBAC: new people default to the requester role on fresh installs (#4039).
+- Models: a model group task hops to another harness on a provider error when no unsaved work stays behind (#4018).
+- Dashboard: pick a model group or profile on schedules and workflow agent-task nodes (#4017).
+- Dashboard: compact workflow detail header with a collapsible inspector (#4041); chrome, table, number formatting and settings header polish (#4044); unified Drive comments modal (#4043); Claude transport merged into the Harness dropdown on the agent profile (#4042).
+- Extensions: GitHub check runs are forwarded on `post.vcs.event` (#4037).
+- Scripts: `pr-review-prep` gathers a PR review's inputs in one call; dreaming itemizes rejected procmem clusters (#4034).
+- Skills: content taste rules for pages and apps, plus three taste-gate checks (#4052).
+- Examples: threads, authors, resolve and agent replies in the video review tool (#4046).
+- Providers: typed `Result` with `withRetry`/`withTimeout` at the harness adapter boundary (#4015).
+
+### Changed
+- Worker image: opencode, acp-sdk, anthropic-sdk, amp, grok, qwen, goose, kiro and agy bumped (#4024, #4035).
+- Dependencies: 33 minor and patch updates (#4051); `actions/setup-node` bumped (#4050).
+- E2E: opt-in fast polling for disposable stacks (#4013).
+- Docs: heartbeat spec synced with the test cuts (#4026); `user-roles` added to the MCP tools reference.
+
+### Fixed
+- RBAC: user role grants are evaluated inside `can()` (#4036).
+- Tasks: a cross-harness group hop can land on a worker of any role (#4038).
+- Schedules: enabled recurring schedules keep their next run (#4023).
+- `pr-review-prep`: a COMMENTED review counts as a verdict only with a verdict marker (#4040).
+- Link previews: quoted `>` in `<meta>`, common HTML entities and non-UTF-8 pages are read correctly (#4019).
+- agent-fs: a non-ASCII version message is percent-encoded (#4027).
+- GitLab: bot mentions match exactly (#4006).
+- Scripts runtime: GraphQL errors throw when `data` is null (#3980).
+- Dashboard: the session composer target stays within the session parent chain (#4029).
+- CI: shard timings and JUnit uploads no longer fail the gate (#4048).
+
+## [2.17.4] - 2026-12-08
+
+### Added
+- Dashboard: choosing "Other" in the Home card or the feedback popup asks "Where?" (optional, 120 characters), stored in `SWARM_ORG_ACQUISITION_DETAIL` like the setup step (#4010).
+
+### Changed
+- Worker image: amp and antigravity bumped (#4000); amp, gemini and copilot bumped (#4016).
+- Docs site: dompurify pinned to 3.5.0 to clear two Dependabot alerts (#4004).
+- Specs: TLA+ heartbeat and workflows specs synced with main (#4001).
+- Tests: about 7,600 low-value unit and evals tests removed (test cuts 1-5); symbols only those tests used are no longer exported (#4007, #4008, #4009, #4011, #4012, #4014).
+
+### Fixed
+- Dashboard e2e: T13 waits for the composer's focus before opening the palette (#3999).
+
+## [2.17.3] - 2026-12-07
+
+### Added
+- Chat SDK: Telegram approval cards with inline buttons, answered through the same approval path as Slack (#3208).
+- Dashboard: model groups editor in Settings > Models (create, reorder, edit, reset, delete); group writes are admin-only (#3961).
+- Dreaming: a `procmem` node feeds the week's measured tool-call clusters into the scriptify lane (#3992).
+- Usage: Google AI Ultra 5x and Gemini Enterprise plans for Antigravity (#3975).
+- Skills: taste baseline for pages and apps, plus a browser gate before handoff (#3968).
+- Telemetry: hourly `org.activity` rollup of script runs, HITL requests and workflow steps (#3661).
+
+### Changed
+- API: coalesced worker reads, skipped no-op writes, gzipped JSON, cached preflights and static assets (#3991).
+- Database: the session list reads slim task columns and the Slack thread tree batches agent names (#3993).
+- Dashboard: no app-wide 10 s poll; only live views poll, and idle tabs stop re-fetching large Page bodies (#3995).
+- Scripts runtime: `SWARM_SCRIPT_WARM_DEPTH` sets the `native` executor's warm harness pool depth (default 3, `0` disables) (#3988).
+- Worker image: pi and amp bumped (#3973); amp and qwen bumped (#3979).
+- Tests: faster, isolated local unit runs, route statement and byte budgets, and 2,624 low-value dashboard unit tests removed (#3988, #3994, #3996).
+
+### Fixed
+- Dashboard: follows role changes in an open tab, Debug is admin-only, and role specs cover the flows (#3911).
+- Dashboard: Swarm Wrapped is disabled in demo mode (#3989).
+- Antigravity: OAuth subject shown in usage, model mismatch guarded, harness reconciled before spawn (#3969).
+- GitLab: active tasks are scoped to the issue or merge request (#3983).
+- Telemetry: every trigger-cancelled approval is counted and the ticker starts at runtime (#3661).
+- Tests: bare filename filters locked and the pre-push selector made Bash 3.2-safe (#3990).
+
+## [2.17.2] - 2026-12-06
+
+### Added
+- Tasks: atomic batch DAG task creation. `POST /api/tasks/batch` and the `create-task-plan` MCP tool create 1-50 dependent tasks in one transaction, with symbolic plan keys, cycle validation and plan-level idempotency (#3952).
+- Tasks: `task-action` `reopen` moves a failed non-workflow task back to `pending` or `unassigned` in place, and `onDependencyFailed: "hold"` keeps a dependent task open so a reopened dependency can still unblock it (#3951).
+- Harnesses: `antigravity`, a native adapter for Google Antigravity's `agy` CLI, with OAuth or CLI auth (`antigravity-login`) and dashboard setup (#3948).
+- Chat SDK: Rocket.Chat requests get lifecycle reactions as acknowledgements (#3949).
+
+### Changed
+- Worker image: agent-fs pins bumped 0.18.46 -> 0.18.47 (#3965), then 0.18.47 -> 0.18.48 (Dockerfile, compose files, Helm chart, onboarding, docs).
+- Worker image: claude-code, opencode, cursor, amp, copilot and grok bumped (#3958); dsh and amp bumped (#3962).
+- Skills: vendored ai-toolbox skills synced to desplega v3.3.0 (#3953).
+
+### Fixed
+- Tasks: `dependsOn` is enforced across pool claiming, routing, creation and `readyOnly` SQL pagination, and `task-action` can accept or reject reviewing offers (#3950).
+- Tasks: a fast reopen clears stale active sessions, stale claim epochs are rejected (`store-progress` `claimEpoch`), and batch plans accept `onDependencyFailed` (#3964).
+- Workflows: a task step resumes only when its bound task row is already in the matching terminal status (#3955).
+- Seed scripts: schedule-health counts runs from the database instead of reporting zero for every schedule (#3959).
+- Dashboard: Streamdown popup close buttons stay clear of headers (#3960).
+- Tests: the Claude keepalive and UI link-preview tests wait for their conditions instead of racing (#3963, #3966).
+
+## [2.17.1] - 2026-12-05
+
+### Changed
+- Worker image: agent-fs pins bumped 0.18.45 -> 0.18.46 (Dockerfile, compose files, Helm chart, onboarding, docs).
+- Worker image: amp bumped to 0.0.1796389827-ge331e4 (#3946).
+- Repository: contributor instructions trimmed and repository rules enforced by new checks (`check:test-ports`, `check:business-use`, boot-transaction and API-key-boundary checks) (#3944).
+
+### Fixed
+- Amp: ultra mode runs and is priced on Claude Fable 5.2 (#3947).
+- Storage: statements after an aborted transaction are rejected (#3940).
+- CI: the test-timings download retries once on a runner network error (#3954); the page-guest-session test retries its server boot when another server owns its port (#3945).
+
+## [2.17.0] - 2026-12-04
+
+### Added
+- Dashboard: Swarm Wrapped, a year in review of the swarm and of each person, with a receipt and profile card to share. It shows for people who may run `db-query`, from the header from December 1 to January 7 and under Settings > Fun stuff all year. On PostgreSQL it needs `DATABASE_QUERY_URL` (#3941).
+- Dashboard: TV mode for the activity view at `/activity/tv`, a full-screen wall display with controls that fade (#3938, #3939).
+- Workflows: each `swarm-script` step records a `script_runs` row, and `GET /api/script-runs` and `list-script-runs` take `source=workflow|direct` (#3925).
+- Helm chart: pool pods run under their own ServiceAccount (`poolServiceAccount`), so workload identity annotations for the API or agent-fs no longer reach workers (#3926).
+
+### Changed
+- Worker image: claude-code, codex, opencode, cursor, amp, copilot, qwen and kiro bumped (#3935).
+- Docs: TLA+ specs synced with main (#3934); seeded skill patches for code-quality and apps (#3933).
+
+### Fixed
+- Memory: tasks from untrusted senders (external or unknown Slack senders, unresolved email or chat senders) no longer store completion memory (#3936).
+- Slack: channel discovery reads every page of the channel list (#3921).
+- Metrics: updates on PostgreSQL keep the metric definition (#3930).
+- Release: the MCP Registry publish waits until npm lists the version (#3932).
+
+## [2.16.7] - 2026-12-04
+
+### Added
+- Extensions: `pre.credential.select` hook filters and reorders the pooled keys a worker may draw (#3927).
+- Approvals: `allowOther` on single-select and multi-select questions adds an Other choice with a free-text answer, in the dashboard and on Slack cards (#3919).
+- Workflows: `OPENAI_DECISIONS_BASE_URL` points OpenAI Decisions requests at a custom https gateway (#3904).
+- Onboarding: an optional "Found us" setup step and Home card store `SWARM_ORG_ACQUISITION_SOURCE` (#3928).
+
+### Changed
+- agent-fs pins bumped 0.18.44 -> 0.18.45.
+- Worker image: Bun comes from the pinned image and the NodeSource apt source is added directly (#3909); claude-code, grok, qwen, amp and the ACP SDK bumped (#3916, #3923).
+- Dependencies: vulnerable docs-site dependencies bumped (#3918).
+- Docs: TLA+ specs synced with main (#3915); the Kubernetes guide notes that workers drop API-only keys.
+
+### Fixed
+- Worker: the entrypoint unsets API-only keys (`SECRETS_ENCRYPTION_KEY`, integration signing secrets) shared through one Secret or env file (#3922); worker-owned dirs stay off the entrypoint's root PATH (#3917).
+- RBAC: the last active admin cannot be suspended or deleted, role writes re-check access inside the write, open realtime sockets re-check access on role changes, and every route is swept by role (#3907).
+- agent-fs proxy: public pages default to a sandbox CSP and `nosniff` (#3929).
+- Workflows: wait filters tell arrays from objects (#3914).
+
 ## [2.16.6] - 2026-12-03
 
 ### Changed

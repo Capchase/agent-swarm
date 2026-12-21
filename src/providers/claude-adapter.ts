@@ -577,6 +577,7 @@ export function mergeMcpConfig(
   contextKey?: string,
   runtimeInstanceId?: string,
   traceHeaders?: Record<string, string>,
+  claimEpoch?: number,
 ): { mcpServers: Record<string, unknown> } {
   const config: { mcpServers: Record<string, unknown> } = {
     mcpServers: { ...(baseConfig?.mcpServers ?? {}) },
@@ -602,6 +603,9 @@ export function mergeMcpConfig(
     const server = config.mcpServers[serverKey] as Record<string, unknown>;
     if (!server.headers) server.headers = {};
     (server.headers as Record<string, string>)["X-Source-Task-Id"] = taskId;
+    if (claimEpoch !== undefined) {
+      (server.headers as Record<string, string>)["X-Task-Claim-Epoch"] = String(claimEpoch);
+    }
     if (contextKey) {
       (server.headers as Record<string, string>)["X-Context-Key"] = contextKey;
     }
@@ -609,6 +613,22 @@ export function mergeMcpConfig(
       (server.headers as Record<string, string>)["X-Runtime-Instance-ID"] = runtimeInstanceId;
     }
     Object.assign(server.headers as Record<string, string>, traceHeaders);
+  }
+
+  // Third-party servers stay behind tool search, even tools their authors mark
+  // to load upfront: each upfront schema rides in every API call. An explicit
+  // alwaysLoad wins, also from the .mcp.json entry that a refreshed server
+  // replaces. Every swarm server keeps its own per-tool preloads.
+  const baseServers = (baseConfig?.mcpServers ?? {}) as Record<string, unknown>;
+  for (const [name, entry] of Object.entries(config.mcpServers)) {
+    if (!entry || typeof entry !== "object" || "alwaysLoad" in entry) continue;
+    const headers = (entry as { headers?: Record<string, unknown> }).headers;
+    if (name === serverKey || name === "agent-swarm" || headers?.["X-Agent-ID"]) continue;
+    const basePin = (baseServers[name] as { alwaysLoad?: unknown } | undefined)?.alwaysLoad;
+    config.mcpServers[name] = {
+      ...entry,
+      alwaysLoad: typeof basePin === "boolean" ? basePin : false,
+    };
   }
 
   return config;
@@ -629,6 +649,7 @@ export async function createSessionMcpConfig(
   installedServers?: Record<string, Record<string, unknown>> | null,
   contextKey?: string,
   traceHeaders?: Record<string, string>,
+  claimEpoch?: number,
 ): Promise<string | null> {
   // Collect every .mcp.json from cwd up to filesystem root. Stopping at the first
   // match silently drops the swarm-managed /workspace/.mcp.json when the cloned
@@ -669,8 +690,12 @@ export async function createSessionMcpConfig(
       contextKey,
       swarmRuntimeInstanceId(),
       traceHeaders,
+      claimEpoch,
     );
-    const sessionConfigPath = `/tmp/mcp-${taskId}.json`;
+    const sessionConfigPath =
+      claimEpoch !== undefined
+        ? `/tmp/mcp-${taskId}-${claimEpoch}.json`
+        : `/tmp/mcp-${taskId}.json`;
     await writeFile(sessionConfigPath, JSON.stringify(config, null, 2));
     return sessionConfigPath;
   } catch (err) {
@@ -739,7 +764,7 @@ export function buildClaudeCodeOtelEnv(
  * separate from our Claude Code OTel export path, which is controlled by
  * buildClaudeCodeOtelEnv.
  */
-export function buildClaudeCodeRuntimeEnv(
+function buildClaudeCodeRuntimeEnv(
   _sourceEnv: Record<string, string | undefined>,
 ): Record<string, string> {
   return {
@@ -780,6 +805,34 @@ export function claudeOpenRouterAttributionEnv(env: Record<string, string | unde
   return { ANTHROPIC_CUSTOM_HEADERS: [...kept, ...ours].join("\n") };
 }
 
+/**
+ * Opt-in (`CLAUDE_PROMPT_CACHE_TTL_DYNAMIC`): ask the API which main-thread
+ * prompt cache TTL fits a session that starts now. Claude Code reads the TTL
+ * at session start only. An explicit TTL in the env beats the rule, and a
+ * failed call changes nothing: the session keeps `ENABLE_PROMPT_CACHING_1H`.
+ */
+export async function resolveDynamicPromptCacheTtl(
+  config: Pick<ProviderSessionConfig, "apiUrl" | "apiKey" | "agentId" | "taskId">,
+  env: Record<string, string | undefined>,
+): Promise<"5m" | "1h" | undefined> {
+  if (!isEnvFlagEnabled("CLAUDE_PROMPT_CACHE_TTL_DYNAMIC", false, env)) return undefined;
+  if (env.CLAUDE_CODE_PROMPT_CACHE_TTL || env.FORCE_PROMPT_CACHING_5M) return undefined;
+  try {
+    const response = await fetch(
+      `${config.apiUrl}/api/agents/${encodeURIComponent(config.agentId)}/prompt-cache-ttl?taskId=${encodeURIComponent(config.taskId)}`,
+      {
+        headers: { Authorization: `Bearer ${config.apiKey}`, "X-Agent-ID": config.agentId },
+        signal: AbortSignal.timeout(5_000),
+      },
+    );
+    if (!response.ok) return undefined;
+    const { ttl } = (await response.json()) as { ttl?: unknown };
+    return ttl === "5m" || ttl === "1h" ? ttl : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function buildClaudeSessionEnvironment(
   config: ProviderSessionConfig,
   model: string,
@@ -792,6 +845,8 @@ export function buildClaudeSessionEnvironment(
   return {
     env: {
       ENABLE_PROMPT_CACHING_1H: "1",
+      // Sub-agent calls run in short bursts, so the cheaper 5m write pays off; env or swarm_config wins.
+      CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "5m",
       ...sourceEnv,
       ...claudeOpenRouterAttributionEnv(sourceEnv),
       ...buildClaudeCodeRuntimeEnv(sourceEnv),
@@ -1375,9 +1430,21 @@ export class ClaudeAdapter implements ProviderAdapter {
 
     const model = config.model || "opus";
 
+    const cacheTtl = await resolveDynamicPromptCacheTtl(config, config.env || process.env);
+    if (cacheTtl) {
+      console.log(`\x1b[2m[claude]\x1b[0m Prompt cache TTL for this session: ${cacheTtl}`);
+    }
     const sourceEnv = withClaudeRouteEnv(config.env || process.env);
     const sessionConfig: ProviderSessionConfig = {
       ...config,
+      ...(cacheTtl
+        ? {
+            env: {
+              ...(config.env || process.env),
+              CLAUDE_CODE_PROMPT_CACHE_TTL: cacheTtl,
+            } as Record<string, string>,
+          }
+        : {}),
       prompt: await resolveClaudePrompt(
         config.prompt,
         process.env.HOME ?? homedir(),
@@ -1505,6 +1572,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       installedServers,
       config.contextKey,
       config.traceHeaders,
+      config.claimEpoch,
     );
 
     // Stage the system prompt on disk so it can be passed as a file path

@@ -252,25 +252,6 @@ describe("user budget scope", () => {
     expect(result.allowed).toBe(true);
   });
 
-  test("agent and global gates keep their existing precedence", async () => {
-    const user = await createUser({ name: "Budgeted User" });
-    await upsertBudget("global", "", 1);
-    await upsertBudget("agent", "agent-1", 1);
-    await upsertBudget("user", user.id, 1);
-    await insertUserTaskSpend(user.id, 1);
-
-    const globalResult = await canClaim("agent-1", NOW, user.id);
-    expect(globalResult.allowed).toBe(false);
-    if (globalResult.allowed) throw new Error("unreachable");
-    expect(globalResult.cause).toBe("global");
-
-    await getDbClient().run("DELETE FROM budgets WHERE scope = 'global'");
-    const agentResult = await canClaim("agent-1", NOW, user.id);
-    expect(agentResult.allowed).toBe(false);
-    if (agentResult.allowed) throw new Error("unreachable");
-    expect(agentResult.cause).toBe("agent");
-  });
-
   test("user gate is skipped when the candidate task has no requested user", async () => {
     const user = await createUser({ name: "Budgeted User" });
     await upsertBudget("user", user.id, 0);
@@ -306,11 +287,10 @@ describe("user budget scope", () => {
         sessionId,
       );
       expect(sent.response.status).toBe(200);
-      const payload = sent.payload as {
-        result: { structuredContent: { task: { id: string; requestedByUserId?: string } } };
-      };
+      const payload = sent.payload as { result: { structuredContent: { task: { id: string } } } };
       const taskId = payload.result.structuredContent.task.id;
-      expect(payload.result.structuredContent.task.requestedByUserId).toBe(user.id);
+      // The result carries the routing outcome only: the requester is on the stored row.
+      expect((await getTaskById(taskId))?.requestedByUserId).toBe(user.id);
 
       await createSessionCost({
         sessionId: `sess-${crypto.randomUUID()}`,

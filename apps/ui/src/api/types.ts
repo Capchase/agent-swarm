@@ -536,6 +536,11 @@ export interface FallbackHop {
   skipped?: { profile: string; reason: string }[];
 }
 
+/** Mirrors `DeferredWaitSchema` in `src/types.ts`. */
+export type DeferredWait =
+  | { kind: "event"; source: string; event: string; repo?: string; number?: number }
+  | { kind: "tasks" };
+
 export interface AgentTask {
   id: string;
   key: string;
@@ -551,6 +556,11 @@ export interface AgentTask {
   deferredAt?: string;
   /** The deferral's wake-up ceiling (ISO); the awaited event can resume it sooner. */
   deferredUntil?: string;
+  /**
+   * What the deferral waits on, from the wait it booked (`GET /api/sessions/:rootTaskId`).
+   * Absent for time-only deferrals and on older servers.
+   */
+  deferredWait?: DeferredWait;
   routingNote?: string;
   taskType?: string;
   tags: string[];
@@ -611,7 +621,11 @@ export interface AgentTask {
   credentialKeyType?: string;
   swarmVersion?: string;
   provider?: ProviderName;
-  providerMeta?: DevinProviderMeta | ClaudeProviderMeta | Record<string, never>;
+  providerMeta?:
+    | DevinProviderMeta
+    | ClaudeProviderMeta
+    | OpencodeProviderMeta
+    | Record<string, never>;
   harnessVariant?: string;
   harnessVariantMeta?: { version?: string; failureArtifact?: string };
   peakContextPercent?: number;
@@ -625,8 +639,12 @@ export interface AgentTask {
   contextKey?: string;
   /** Pointer-based artifacts attached to the task, when included by the API response. */
   attachments?: TaskAttachment[];
+  /** Steering messages attached to the task, when batched on `GET /api/sessions/:rootTaskId`. */
+  steeringMessages?: SteeringMessage[];
   citations?: TaskCitation[];
   uiSpec?: TaskUiSpec | null;
+  /** Caller-supplied JSON object, set at task creation. Absent when the caller sent none. */
+  metadata?: Record<string, unknown>;
   /**
    * Steering (≥1.122.1), derived server-side: true when the assigned agent is
    * the Lead. Only present on task *read* responses (`GET /api/tasks/:id`,
@@ -656,6 +674,7 @@ export const PROVIDER_NAMES = [
   "cursor",
   "grok",
   "fx",
+  "antigravity",
 ] as const;
 export type ProviderName = (typeof PROVIDER_NAMES)[number];
 export function isProviderName(value: string | null | undefined): value is ProviderName {
@@ -669,6 +688,10 @@ export type DevinProviderMeta = {
 /** Persisted by the worker at session init (`providerMeta.transport`). */
 export type ClaudeProviderMeta = {
   transport?: ClaudeTransport;
+};
+/** Persisted by the worker at session init: the native agent OpenCode ran, when the task named one. */
+export type OpencodeProviderMeta = {
+  nativeAgent?: string;
 };
 
 // ============================================================================
@@ -1453,6 +1476,8 @@ export interface SessionDetailResponse {
   readState?: SessionReadState;
   /** Newest chain activity: the read cursor that "mark read" writes. With `readState`. */
   lastActivityAt?: string;
+  /** Active shares for owners, batched on `GET /api/sessions/:rootTaskId`. */
+  shares?: SessionShares;
 }
 
 /** What the caller may do in a session: `owner` and `write` can post, `read` can only view. */
@@ -1838,6 +1863,8 @@ export type AutomationIntegrationId =
   | "agentfs";
 
 export interface ScheduledTask {
+  /** The extension that owns it. Absent when no extension owns it, or on an older API. */
+  managedBy?: ManagedBy;
   id: string;
   key: string;
   name: string;
@@ -1852,10 +1879,17 @@ export interface ScheduledTask {
   enabled: boolean;
   lastRunAt?: string;
   nextRunAt?: string;
+  consecutiveErrors?: number;
+  lastErrorAt?: string;
+  lastErrorMessage?: string;
   createdByAgentId?: string;
   timezone: string;
   model?: string;
   modelTier?: ModelTier;
+  /** Model profile name; exclusive with `model`, `modelTier` and `modelGroup`. */
+  profile?: string | null;
+  /** Model group name; exclusive with `model`, `modelTier` and `profile`. */
+  modelGroup?: string | null;
   scheduleType?: "recurring" | "one_time";
   targetType?: ScheduledTaskTargetType;
   workflowId?: string;
@@ -2024,6 +2058,8 @@ export interface CooldownConfig {
 }
 
 export interface Workflow {
+  /** The extension that owns it. Absent when no extension owns it, or on an older API. */
+  managedBy?: ManagedBy;
   id: string;
   key: string;
   name: string;
@@ -2062,6 +2098,8 @@ export interface WorkflowRun {
   finishedAt?: string;
   /** The `sub-workflow` step that started this run. Unset on a top-level run. */
   parentStepId?: string;
+  /** The schedule that triggered this run. */
+  scheduleId?: string;
 }
 
 /** The run and `sub-workflow` step that started a child run. */
@@ -2194,6 +2232,11 @@ export interface ScriptRun {
   objectScriptId?: string;
   objectId?: string;
   objectMethod?: string;
+  /** Set on a workflow swarm-script step's row: its run and step (output stays on the step). */
+  workflowRunId?: string;
+  sourceStepId?: string;
+  /** Set when this script run was triggered by a schedule. */
+  scheduleId?: string;
 }
 
 export type ScriptRunListItem = Omit<ScriptRun, "source" | "args" | "output">;
@@ -2237,6 +2280,8 @@ export type ScriptFsMode = "none" | "workspace-rw";
 
 /** Lean projection served by `GET /api/scripts` — omits `source` and raw JSON blobs. */
 export interface ScriptListItem {
+  /** The extension that owns it. Absent when no extension owns it, or on an older API. */
+  managedBy?: ManagedBy;
   id: string;
   name: string;
   scope: ScriptScope;
@@ -2304,6 +2349,44 @@ export interface ScriptsResponse {
 
 // Extensions (`extensions` table — mirrors Extension/ExtensionVersion/ExtensionRun in src/types.ts)
 
+/** The asset kinds an extension manages. Mirrors `ExtensionAssetKindSchema` in src/types.ts. */
+export type ExtensionAssetKind = "script" | "schedule" | "workflow" | "skill" | "app";
+
+/**
+ * The extension that owns an asset. Mirrors `ManagedBySchema` in src/types.ts.
+ * `managed`: the extension owns the package fields and upgrades update them.
+ * `replaced`: the asset was detached, edited or renamed. It is the user's, and
+ * upgrades skip it.
+ */
+export interface ManagedBy {
+  extensionId: string;
+  extensionName: string;
+  state: "managed" | "replaced";
+}
+
+/**
+ * The kinds in an extension's asset list. An agent profile has no page and no edit form of its
+ * own here, so it is not an `ExtensionAssetKind`.
+ */
+export type ExtensionLiveAssetKind = ExtensionAssetKind | "agent-profile";
+
+/** One live asset of an extension, from `GET /api/extensions/{id}`. */
+export interface ExtensionLiveAsset {
+  kind: ExtensionLiveAssetKind;
+  id: string;
+  name: string;
+  state: "managed" | "replaced";
+}
+
+/** `POST /api/assets/{kind}/{id}/detach`. `detached` is false when it was detached already. */
+export interface AssetDetachResult {
+  kind: ExtensionAssetKind;
+  id: string;
+  name: string;
+  detached: boolean;
+  managedBy: ManagedBy;
+}
+
 export type ExtensionRuntime = "api" | "worker";
 
 export type ExtensionStatus = "disabled" | "enabled" | "error" | "auto-disabled";
@@ -2339,7 +2422,8 @@ export interface ExtensionManifest {
   version: string;
   runtime: ExtensionRuntime;
   assets: {
-    hooks: string;
+    /** Absent when the bundle ships only assets. */
+    hooks?: string;
     scripts?: ExtensionScriptAsset[];
     schedules?: ExtensionScheduleAsset[];
     /** Each skill ships as a directory holding SKILL.md and optional files/. */
@@ -2386,7 +2470,15 @@ export interface Extension {
   createdByAgentId: string | null;
   createdAt: string;
   updatedAt: string;
+  /**
+   * `principal`: it runs as the extension itself, with the runtime grants of
+   * its active version. `legacy`: it acts through its `ext:<name>` agent.
+   * Absent on an older API.
+   */
+  identityMode?: ExtensionIdentityMode;
 }
+
+export type ExtensionIdentityMode = "legacy" | "principal";
 
 /** Row served by `GET /api/extensions/{id}/versions`. */
 export interface ExtensionVersion {
@@ -2399,6 +2491,44 @@ export interface ExtensionVersion {
   changedByAgentId: string | null;
   changedAt: string;
   changeReason: string | null;
+  /** How the installation runs once this version is active. Absent on an older API. */
+  identityMode?: ExtensionIdentityMode;
+}
+
+/** What one stored version's code uses and is granted (`ExtensionVersionRuntimeOperations`). */
+export interface ExtensionVersionRuntimeOperations {
+  version: number;
+  contentHash: string;
+  /** Grantable operations that the code names (a scan of its source). */
+  used: string[];
+  /** Operations granted to this version and content hash. */
+  granted: string[];
+  /** Used operations without a grant. */
+  ungranted: string[];
+  /** Operations the code names that no grant allows. */
+  unsupported: string[];
+}
+
+/** `GET`/`PUT /api/extensions/{id}/runtime-grants`. */
+export interface ExtensionRuntimeGrants {
+  extensionId: string;
+  activeVersion: number;
+  activeContentHash: string | null;
+  operations: string[];
+  grantedBy: string | null;
+  grantedAt: string | null;
+  staged?: { version: number; contentHash: string; operations: string[] } | null;
+}
+
+/**
+ * `PATCH /api/extensions/{id}/runtime-grants` body: operations to add to and remove from the
+ * grants of one stored version. A grant that it does not name stays as it is.
+ */
+export interface ExtensionRuntimeGrantsChange {
+  version: number;
+  contentHash: string;
+  add?: string[];
+  remove?: string[];
 }
 
 export type ExtensionRunAction =
@@ -2428,6 +2558,13 @@ export interface ExtensionBundle {
   extension: Extension;
   manifest: ExtensionManifest;
   files: Record<string, string>;
+  /** The live assets it tracks. Absent on an older API. */
+  assets?: ExtensionLiveAsset[];
+  /** What the active and a staged version use and are granted. Absent on an older API. */
+  runtimeOperations?: {
+    active: ExtensionVersionRuntimeOperations | null;
+    staged: ExtensionVersionRuntimeOperations | null;
+  };
 }
 
 /**
@@ -2455,6 +2592,26 @@ export interface ExtensionInstallResult {
   /** True when the template matched the stored content, so no new version was staged. */
   contentDeduped: boolean;
   assets?: ExtensionInstallAssets;
+  /** What the newest stored version uses and is granted. Absent on an older API. */
+  runtimeOperations?: ExtensionVersionRuntimeOperations | null;
+  /**
+   * The operations that this install granted, sorted. Install is consent: a caller who may
+   * grant, or catalog content of this image, grants what the code uses. Absent on an older API.
+   */
+  autoGranted?: string[];
+  /** Why the install granted nothing although someone consents (the grant limit), or null. */
+  autoGrantSkipped?: string | null;
+}
+
+/** `POST /api/extensions/{id}/activate-version` response. */
+export interface ExtensionActivateResult {
+  extension: Extension;
+  /** What the activated version uses and is granted. Absent on an older API. */
+  runtimeOperations?: ExtensionVersionRuntimeOperations | null;
+  /** The operations that this activation granted, sorted. Absent on an older API. */
+  autoGranted?: string[];
+  /** Why the activation granted nothing although someone consents, or null. */
+  autoGrantSkipped?: string | null;
 }
 
 /** `DELETE /api/extensions/{id}` response. */
@@ -2999,6 +3156,8 @@ export interface ApprovalQuestion {
   required?: boolean;
   placeholder?: string;
   multiline?: boolean;
+  /** Text questions: the input's native `maxLength`. UI-only, the server schema has no such field. */
+  maxLength?: number;
   options?: Array<{ value: string; label: string; description?: string }>;
   minSelections?: number;
   maxSelections?: number;
@@ -3089,6 +3248,8 @@ export type SkillType = "remote" | "personal";
 export type SkillScope = "global" | "swarm" | "agent";
 
 export interface Skill {
+  /** The extension that owns it. Absent when no extension owns it, or on an older API. */
+  managedBy?: ManagedBy;
   id: string;
   name: string;
   description: string;
@@ -3411,7 +3572,7 @@ export interface RateLimitWindow {
     Record<"durationMins" | "resetsAt" | "label" | "normalModelSlug", string>
   >;
   durationMins?: number;
-  source?: "claude" | "codex";
+  source?: "claude" | "codex" | "antigravity";
   limitId?: string;
   label?: string;
   /** Display metadata only: it does not prove which models the quota charges. */
@@ -4173,6 +4334,14 @@ export interface LinkPreview {
   siteName: string | null;
 }
 
+/** One answer of `POST /api/vcs/link-states`. `unknown`: no token, no support, or a failed read. */
+export interface VcsLinkState {
+  kind: "pull" | "issue" | "unknown";
+  state: "open" | "draft" | "merged" | "closed" | "unknown";
+  /** Set for an open or draft PR/MR. */
+  ci: "pending" | "pass" | "fail" | "none" | "unknown";
+}
+
 export interface PageListItem {
   id: string;
   key: string;
@@ -4389,7 +4558,7 @@ export interface SwarmMetrics {
 // ─── Swarm apps (spike) ─────────────────────────────────────────────────────
 // Mirrors the frozen `AppDefinition` contract served by `/api/apps/*`.
 
-export type AppColumnKind = "string" | "number" | "boolean" | "date" | "enum" | "json";
+export type AppColumnKind = "string" | "number" | "boolean" | "date" | "enum" | "json" | "ref";
 
 export type JsonDef = Record<string, unknown> | unknown[];
 
@@ -4399,6 +4568,9 @@ export interface AppColumnDef {
   enum?: string[];
   index?: boolean;
   default?: string | number | boolean | JsonDef;
+  /** `ref` only: a model of the same app, or `swarm:task`. The value is a row (or task) id. */
+  to?: string;
+  onDelete?: "restrict" | "nullify";
 }
 
 export interface AppModelDef {
@@ -4448,6 +4620,8 @@ export interface AppPageDef {
   description?: string;
   /** Sidebar layout: element key rendered in the sticky header's actions slot. */
   headerActions?: string;
+  /** Sidebar layout: element key pinned to the bottom of the sidebar (desktop). */
+  sidebarFooter?: string;
   /** Sidebar layout: `false` leaves the page out of the sidebar. */
   nav?: boolean;
   /** Page-local state: initial values, read and written at `/local/<name>`. */
@@ -4563,6 +4737,8 @@ export interface AppListItem {
 
 export interface AppDetail extends AppListItem {
   definition: AppDefinition;
+  /** Set when an extension installed the app. Set on the detail, not on the list. */
+  managedBy?: ManagedBy;
 }
 
 /** A row from `app/<appId>/<model>/row/<rowId>`. */
@@ -4578,6 +4754,7 @@ export type AppRow = Record<string, unknown> & {
 export type OnboardingStepId =
   | "connect"
   | "name"
+  | "source"
   | "ai"
   | "agents"
   | "memory"
@@ -4709,6 +4886,7 @@ export type OnboardingAction =
   | { action: "view"; step: OnboardingStepId }
   | { action: "complete"; step: "connect"; method: "api_key" }
   | { action: "complete"; step: "name"; method: "custom_name" | "default_name" }
+  | { action: "complete"; step: "source"; method: AcquisitionSource }
   | { action: "complete"; step: "ai"; method: OnboardingAiMethod }
   | { action: "complete"; step: "agents"; method: OnboardingAgentsMethod }
   | { action: "complete"; step: "integrations"; method: OnboardingIntegrationMethod }
@@ -4827,6 +5005,38 @@ export interface CodexAccount {
 export interface CodexAccountsResponse {
   /** Sorted by slot. */
   accounts: CodexAccount[];
+}
+
+// ─── Antigravity Google OAuth (`/api/antigravity-oauth/*`) ──────────────────
+
+export interface AntigravityAuthStartResponse {
+  flowId: string;
+  authorizationUrl: string;
+  expiresAt: string;
+  mode: "cli" | "direct";
+}
+
+export interface AntigravityAuthCompleteResponse {
+  status: "complete" | "failed" | "expired";
+  slot?: number;
+  email?: string | null;
+  error?: string;
+}
+
+export type AntigravityAccountStatus = "ok" | "needs_login" | "unchecked";
+
+export interface AntigravityAccount {
+  slot: number;
+  configKey: string;
+  suffix: string | null;
+  email: string | null;
+  authMethod: "consumer" | "enterprise" | null;
+  tier: string | null;
+  status: AntigravityAccountStatus;
+}
+
+export interface AntigravityAccountsResponse {
+  accounts: AntigravityAccount[];
 }
 
 // ─── Fleet benchmark (`GET /api/fleet-benchmark`) ───────────────────────────

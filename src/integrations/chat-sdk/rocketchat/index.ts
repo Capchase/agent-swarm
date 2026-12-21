@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   AdapterRateLimitError,
@@ -65,7 +66,11 @@ const EMOJI_PLACEHOLDER_REGEX = /\{\{emoji:([a-z0-9_]+)\}\}/gi;
 interface RequestOptions {
   body?: unknown;
   query?: Record<string, string | number | undefined>;
+  signal?: AbortSignal;
+  suppressErrorDetails?: boolean;
 }
+
+class InvalidInboundTargetError extends ValidationError {}
 
 /**
  * Rocket.Chat adapter for Chat SDK.
@@ -98,6 +103,16 @@ export class RocketChatAdapter implements Adapter<RocketChatThreadId, RocketChat
   protected chat: ChatInstance | null = null;
   protected _botUserId: string;
   protected _userName: string;
+  // Chat SDK calls isDM synchronously during asynchronous dispatch. Keep the
+  // authenticated room fact scoped to this delivery, never in a persistent cache.
+  private readonly inboundRoom = new AsyncLocalStorage<{ roomId: string; isDM: boolean }>();
+  private readonly ingressChains = new Map<string, Promise<void>>();
+  private generation = 0;
+
+  isDM(threadId: string): boolean {
+    const room = this.inboundRoom.getStore();
+    return room?.roomId === this.decodeThreadId(threadId).roomId && room.isDM;
+  }
 
   /** Bot username used for @-mention detection. */
   get userName(): string {
@@ -148,7 +163,15 @@ export class RocketChatAdapter implements Adapter<RocketChatThreadId, RocketChat
   }
 
   async initialize(chat: ChatInstance): Promise<void> {
+    this.generation++;
+    this.ingressChains.clear();
     this.chat = chat;
+  }
+
+  async disconnect(): Promise<void> {
+    this.generation++;
+    this.ingressChains.clear();
+    this.chat = null;
   }
 
   /**
@@ -200,7 +223,13 @@ export class RocketChatAdapter implements Adapter<RocketChatThreadId, RocketChat
       // Refuse redirects. `fetch` drops only `Authorization` on a
       // cross-origin redirect, so a followed redirect would carry
       // `x-auth-token` to whatever host the instance points at.
-      response = await fetch(url, { method, headers, body, redirect: "error" });
+      response = await fetch(url, {
+        method,
+        headers,
+        body,
+        redirect: "error",
+        signal: options.signal,
+      });
     } catch (error) {
       throw new NetworkError(
         "rocketchat",
@@ -210,6 +239,15 @@ export class RocketChatAdapter implements Adapter<RocketChatThreadId, RocketChat
     }
 
     if (!response.ok) {
+      // Reaction failures are diagnostics only: never log or forward protected
+      // platform bodies, which may echo credentials or a user's text.
+      if (options.suppressErrorDetails || path === "/chat.react") {
+        await response.body?.cancel();
+        throw new NetworkError(
+          "rocketchat",
+          `${path === "/chat.react" ? "Reaction" : "API"} HTTP refusal (${response.status}).`,
+        );
+      }
       await this.throwApiError(response, method, path);
     }
     return (await response.json()) as T;
@@ -291,12 +329,96 @@ export class RocketChatAdapter implements Adapter<RocketChatThreadId, RocketChat
       return new Response("ok", { status: 200 });
     }
 
-    const message = this.buildMessageFromWebhook(payload);
-    // `void` marks the fire-and-forget. processMessage catches
-    // its own errors and registers the work with `options.waitUntil`.
-    void this.chat.processMessage(this, message.threadId, message, options);
+    let message: Message<RocketChatRawMessage>;
+    try {
+      message = this.buildMessageFromWebhook(payload);
+    } catch (error) {
+      if (!(error instanceof InvalidInboundTargetError)) throw error;
+      return new Response("Invalid message target", { status: 400 });
+    }
+    // Reserve the thread's turn before metadata can reorder deliveries. Include
+    // processing in the tail so async SDK identity/handlers cannot overtake it.
+    // Capture lifecycle now, not when a queued delivery eventually starts.
+    const chat = this.chat;
+    const generation = this.generation;
+    const previous = this.ingressChains.get(message.threadId) ?? Promise.resolve();
+    const admission = previous.then(() => this.admitMessage(message, chat, generation, options));
+    const completion = admission.then((result) => result.processing);
+    // A failed delivery releases its successor; the background tracker observes
+    // the original rejection, while the map stores only settled-safe tails.
+    const tail = completion.catch(() => {});
+    this.ingressChains.set(message.threadId, tail);
+    void tail.then(() => {
+      if (this.ingressChains.get(message.threadId) === tail) {
+        this.ingressChains.delete(message.threadId);
+      }
+    });
+    // Register queued work immediately: shutdown drains every reserved turn,
+    // not just the handlers that have reached processMessage already.
+    options?.waitUntil?.(completion);
+    return (await admission).response;
+  }
 
-    return new Response("ok", { status: 200 });
+  private async admitMessage(
+    message: Message<RocketChatRawMessage>,
+    chat: ChatInstance,
+    generation: number,
+    options?: WebhookOptions,
+  ): Promise<{ response: Response; processing?: Promise<void> }> {
+    if (chat !== this.chat || generation !== this.generation) {
+      return { response: new Response("Adapter unavailable", { status: 503 }) };
+    }
+    const roomId = message.raw.roomId;
+    let isDM: boolean | undefined;
+    try {
+      const info = await this.request<RocketChatRoomInfoResponse>("GET", "/rooms.info", {
+        query: { roomId },
+        signal: AbortSignal.timeout(1_000),
+        suppressErrorDetails: true,
+      });
+      if (
+        info?.success === true &&
+        info.room?._id === roomId &&
+        ["c", "p", "d"].includes(info.room.t)
+      ) {
+        isDM = info.room.t === "d";
+      }
+    } catch {
+      // Metadata may contain protected platform bodies; never log them or
+      // infer a DM from webhook hints when verification fails.
+    }
+    if (!chat || chat !== this.chat || generation !== this.generation) {
+      return { response: new Response("Adapter unavailable", { status: 503 }) };
+    }
+    // Mentions and exact thread subscriptions do not need DM admission. Keep
+    // their non-DM path available when rooms.info fails, without trusting room
+    // subscriptions or webhook hints for a new root ask.
+    if (isDM === undefined && !message.isMention) {
+      let subscribed = false;
+      try {
+        subscribed = await chat.getState().isSubscribed(message.threadId);
+      } catch {
+        // An unavailable subscription is not proof of admission. Do not expose
+        // state errors, which may contain protected data.
+      }
+      if (!subscribed) {
+        return { response: new Response("Room metadata unavailable", { status: 503 }) };
+      }
+    }
+    // The subscription lookup can outlive shutdown or adapter replacement too.
+    if (chat !== this.chat || generation !== this.generation) {
+      return { response: new Response("Adapter unavailable", { status: 503 }) };
+    }
+    const processing = this.inboundRoom.run({ roomId, isDM: isDM ?? false }, () =>
+      chat.processMessage(this, message.threadId, message, options),
+    );
+    // Keep the intentional promise carrier explicit for the promise-sink gate;
+    // handleWebhook joins processing into the admission waitUntil chain.
+    const admitted: { response: Response; processing: Promise<void> } = {
+      response: new Response("ok", { status: 200 }),
+      processing,
+    };
+    return admitted;
   }
 
   /**
@@ -325,7 +447,7 @@ export class RocketChatAdapter implements Adapter<RocketChatThreadId, RocketChat
         _id: payload.user_id,
         username: payload.user_name,
       },
-      ...(payload.tmid ? { tmid: payload.tmid } : {}),
+      ...(payload.tmid !== undefined ? { tmid: payload.tmid } : {}),
     };
     return this.buildMessage({ message, roomId: payload.channel_id });
   }
@@ -343,9 +465,22 @@ export class RocketChatAdapter implements Adapter<RocketChatThreadId, RocketChat
 
   protected buildMessage(raw: RocketChatRawMessage): Message<RocketChatRawMessage> {
     const { message } = raw;
+    // A new ask starts its own thread; replies keep the existing root. Never
+    // turn an unavailable or malformed inbound anchor into a room-level reply.
+    const tmid = message.tmid ?? message._id;
+    if (
+      [raw.roomId, message._id, tmid].some(
+        (value) => typeof value !== "string" || !/^[^:\s]+$/.test(value),
+      )
+    ) {
+      throw new InvalidInboundTargetError(
+        "rocketchat",
+        "A valid message thread anchor is required.",
+      );
+    }
     const threadId = this.encodeThreadId({
       roomId: raw.roomId,
-      ...(message.tmid ? { tmid: message.tmid } : {}),
+      tmid,
     });
     const { formatted, text } = this.formatConverter.parseIncoming(message.msg);
 
@@ -467,13 +602,7 @@ export class RocketChatAdapter implements Adapter<RocketChatThreadId, RocketChat
     messageId: string,
     emoji: EmojiValue | string,
   ): Promise<void> {
-    await this.request<{ success: boolean }>("POST", "/chat.react", {
-      body: {
-        messageId,
-        emoji: this.toRocketChatEmoji(emoji),
-        shouldReact: true,
-      },
-    });
+    await this.setReaction(messageId, emoji, true);
   }
 
   /**
@@ -484,13 +613,26 @@ export class RocketChatAdapter implements Adapter<RocketChatThreadId, RocketChat
     messageId: string,
     emoji: EmojiValue | string,
   ): Promise<void> {
-    await this.request<{ success: boolean }>("POST", "/chat.react", {
+    await this.setReaction(messageId, emoji, false);
+  }
+
+  private async setReaction(
+    messageId: string,
+    emoji: EmojiValue | string,
+    shouldReact: boolean,
+  ): Promise<void> {
+    // Never retry an unanswered POST: the platform may already have applied it.
+    const response = await this.request<{ success?: unknown } | null>("POST", "/chat.react", {
+      signal: AbortSignal.timeout(1_000),
       body: {
         messageId,
         emoji: this.toRocketChatEmoji(emoji),
-        shouldReact: false,
+        shouldReact,
       },
     });
+    if (response?.success !== true) {
+      throw new NetworkError("rocketchat", "Reaction acceptance could not be confirmed.");
+    }
   }
 
   /**

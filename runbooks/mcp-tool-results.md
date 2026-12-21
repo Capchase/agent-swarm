@@ -1,6 +1,8 @@
 # MCP tool results
 
-> **Maintained doc — current logic only (no history).** This runbook is the canonical reference for the `SwarmToolResult` contract every MCP tool returns and the per-harness evidence behind it. Keep it in sync with the code: when you change any of this, update this file in the same PR (enforced by the CLAUDE.md rule). It documents *current* behavior — do not turn it into a changelog.
+> This runbook owns the MCP result contract and its evidence from harnesses.
+> Update it in the same PR when behavior changes. Reviewers enforce this documentation requirement.
+> Describe current behavior here. Keep the change history in PRs.
 
 Owner code: `src/tools/utils.ts` (contract + registrar finalize pipeline), `src/http/mcp-bridge.ts` (server-authored script-call origin), `src/scripts-runtime/response-limit.ts` (script SDK hard response guard), `src/tools/script-common.ts` (`proxyScriptsApi` — the reference honest-failure-detection implementation), `src/providers/pi-mono-adapter.ts` (`mcpToolsToDefinitions` — the pi-side `isError` propagation), `src/tests/swarm-tool-result-gate.test.ts` (the validation gate).
 
@@ -10,22 +12,8 @@ Owner code: `src/tools/utils.ts` (contract + registrar finalize pipeline), `src/
 
 Every MCP tool handler returns a `SwarmToolResult`, never a raw `CallToolResult`:
 
-```ts
-type SwarmToolResult<TData> = {
-  ok: boolean;        // truthful outcome — becomes isError = !ok and structuredContent.success
-  message: string;    // required, non-empty one-line summary — the first thing every harness shows the model
-  details?: string;   // model-needed payload rendering (tables, diagnostics, stderr) — appended to text
-  data?: TData;        // structured payload, spread into structuredContent alongside the envelope keys
-  nudge?: string;      // single-sentence conditional steer, appended to BOTH channels
-  truncation?: {       // registrar-owned overflow pointer; tools do not set this
-    truncated: true;
-    fullValueAt: string;
-    originalBytes: number;
-    limitBytes: number;
-    retrieval: string;
-  };
-};
-```
+The exported [SwarmToolResult type](../src/tools/utils.ts) owns the field definitions.
+Use `message` for the outcome and `details` for the payload the model needs. The registrar owns overflow metadata.
 
 Build one with `toolOk(message, extras?)` / `toolErr(message, extras?)` (`src/tools/utils.ts`). Tools never construct `{ content: [...], structuredContent: ..., isError: ... }` by hand — `createToolRegistrar`'s wrapper calls `finalizeSwarmToolResult(toolName, outcome)` on whatever the callback returns, so the wire-level `CallToolResult` is composed in exactly one place for every tool.
 
@@ -53,6 +41,8 @@ text = [message, nudge, details ?? autoRenderedData].filter(Boolean).join("\n\n"
 structuredContent = { ...data, success: ok, message, details?, nudge? }
 isError = !ok
 ```
+
+A tool whose `details` is derived from `data` only sets `omitStructuredDetails` on its success result (script tools, db-query, memory-get, get-tasks, slack-read). Claude Code sends the model only the structured channel of a success, so the duplicate costs tokens in every later call. The text channel keeps `details` for the harnesses that read it. Script (`ctx.swarm.*`) and extension callers keep `details` in both channels: the registrar ignores the flag for those origins.
 
 The payload rendering goes LAST in the text join: harnesses that truncate long text cut from the tail (or keep head+tail), so `message` and `nudge` lead and a cut lands inside the payload — a truncated JSON rendering still shows its first key values.
 
@@ -106,7 +96,7 @@ their private `mcp:overflow:<agentId>` partition.
 
 - `path` is a dot path into the JSON value; numeric segments index arrays (`outcome.data.rows`, `rows.3`); `\.` is a literal dot inside a key and `\\` a literal backslash, and every shape path is emitted escaped. A `string` entry whose text parses to an object or array (every spill payload) counts as JSON. A path into a plain string, a missing key, or a bad index is a tool error that names the segment.
 - `offset`/`limit` page the array items, object keys, or string characters at the path. An offset past the end returns an empty page with the real `total`. Paging a number/boolean/null is an error.
-- The tool bounds the view itself (it stays spill-exempt): if the page breaks the 10,000-byte per-channel cap it shrinks by binary search (sizing the page together with its shrink note), and `view.nextOffset` says where to resume. When even one item is too big, the message names the narrower path to fetch.
+- The tool bounds the view itself (it stays spill-exempt): if the page breaks the 10,000-byte per-channel cap it shrinks by binary search (sizing the page together with its shrink note), and `view.nextOffset` says where to resume. When a single entry alone exceeds the cap, pagination stops (`view.returned: 0`, `view.nextOffset: null`) and `view.oversized` reports `{ offset, narrowPath, type, bytes, resumeOffset }`: `narrowPath` is the escaped narrower dot path when addressable and within the wire budget, or `null` when the entry cannot be addressed by path (empty key or path over 1,024 chars) or when repeating the full path in `structuredContent` would exceed the cap (the message still surfaces the child segment when addressable and/or points to `ctx.swarm.kv_get` or unbounded `kv-get`); `resumeOffset` is the next offset past the oversized entry when more entries follow, or `null` at the last entry. Scalar, empty, and oversized views compact their header phrasing when needed so both `content.text` and `structuredContent` stay at or below 10,000 UTF-8 bytes.
 - Text carries the slice as compact JSON (a string slice is JSON-encoded, so edge whitespace survives the wire composer's trim); `structuredContent` carries `view` plus `entry` metadata without `value`, and the slice in `details`.
 
 The REST routes behind `ctx.swarm.kv_get` / `kv_getOrNull` take the same args as query params (`?path=&offset=&limit=`) and return `{ ...entry, value: <slice>, view }`. They apply no size cap: script reads land in the sandbox, not in model context. The `kv-get` entry in `NUDGES` steers a big whole-value read toward a view or a script.
@@ -163,12 +153,7 @@ Rules for any tool that declares an `outputSchema`:
 
 ## 6. `NUDGES` map
 
-Central, keyed by tool name. The source of truth is `NUDGES` in `src/tools/utils.ts`; read it there for the current entries. One entry, for shape:
-
-```ts
-"defer-task": (r) =>
-  r.ok ? "Stop working on this task now; the wake-up task will carry your note." : undefined,
-```
+The source of truth is `NUDGES` in [src/tools/utils.ts](../src/tools/utils.ts).
 
 The `nudgeMiddleware` stage applies `NUDGES[toolName]?.(result)` only when the tool didn't already set an explicit `nudge` — an explicit nudge always wins. Keep entries to a single conditional sentence, and derive them only from fields on the (already-scrubbed) result — never from closure state, since the middleware runs after `scrubMiddleware` specifically so nudges can't leak unscrubbed data.
 

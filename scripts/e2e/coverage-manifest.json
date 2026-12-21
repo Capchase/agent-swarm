@@ -80,6 +80,7 @@
         "task-action",
         "store-progress",
         "send-task",
+        "create-task-plan",
         "cancel-task",
         "defer-task",
         "steer-task",
@@ -299,6 +300,18 @@
       "description": "User identity, personal key creation, pending membership and unsupported agent-fs servers",
       "scenarios": ["platformb-fs-keys"]
     },
+    "agentfs-task-uploads": {
+      "description": "Task uploads through the agent-fs provider: the version message header for plain names, names beyond Latin-1 and names with a percent sign",
+      "scenarios": ["platformb-fs-agentfs-upload"]
+    },
+    "agentfs-task-pointers": {
+      "description": "store-progress agent-fs pointers: a citation found in the drive is accepted, a missing one is refused with the upload hint and the task row unchanged, a shared-fs attachment is stored with a warning and renders no drive link in the Slack outcome",
+      "scenarios": ["store-progress-agentfs-pointers"]
+    },
+    "agentfs-boot-race": {
+      "description": "agent-fs down at API boot: uploads refuse with 503 instead of recording local-fs rows, the next fs request after agent-fs answers provisions it without a restart, and a half-hydrated env falls back to local-fs",
+      "scenarios": ["platformb-fs-agentfs-boot-race"]
+    },
     "agentfs-continue": {
       "description": "Continue with your swarm: origin allowlist, org match, a named key in the redirect fragment only, pending membership and unsupported agent-fs servers",
       "scenarios": ["platformb-fs-continue"]
@@ -311,10 +324,16 @@
       "description": "Health endpoint and the operator-key gate: no key and a wrong key are 401, the right key passes",
       "scenarios": ["health", "auth"]
     },
+    "http-edge-chatter": {
+      "description": "Worker chatter at the HTTP edge: JSON bodies over 1 KiB are gzipped for a gzip client and smaller ones are not, CORS preflights are cacheable, and the cancelled-task poll can return IDs only",
+      "scenarios": ["http-edge-chatter"]
+    },
     "app-engine": {
       "description": "app definition write, rows, queries, actions, swarm-tasks sync, versions, lossy migration, rollback, delete, bundle export and import",
       "scenarios": [
+        "app-actions-typed",
         "apps-export-import",
+        "apps-resource-writes",
         "knowledge-apps",
         "knowledge-apps-action-runs",
         "knowledge-apps-app-context",
@@ -357,8 +376,13 @@
       "scenarios": ["core-budgets", "budget-pool-fallback", "budget-pool-requester-order"]
     },
     "chat-sdk-tools": {
-      "description": "Chat tool discovery, channel registration, task access, disabled adapters, input validation, Telegram messages through a loopback mock, and the Rocket.Chat webhook and REST round trip.",
-      "scenarios": ["platform-chat-sdk", "platform-chat-sdk-rocketchat"]
+      "description": "Chat tool discovery, channel registration, task access, disabled adapters, input validation, Telegram messages through a loopback mock, card Charts and Tables sent as Telegram photos with a text fallback, the Rocket.Chat webhook and REST round trip, and the Telegram answer format and reaction settings.",
+      "scenarios": [
+        "platform-chat-sdk",
+        "platform-chat-sdk-rocketchat",
+        "telegram-card-images",
+        "telegram-answer-settings"
+      ]
     },
     "config-roundtrip": {
       "description": "A config write is readable back and masked when secret",
@@ -393,22 +417,93 @@
       "scenarios": ["script-credential-bindings"]
     },
     "credential-pool": {
-      "description": "Worker key telemetry (usage, rate limit, auth bench, validation, windows) feeding the available/status read side and its pace ranking, pool-key config routes and Codex accounts.",
+      "description": "Worker key telemetry (usage, rate limit, auth bench, validation, windows) feeding the available/status read side and its pace ranking, pool-key config routes and Codex/Antigravity accounts.",
       "scenarios": [
         "platform-keys",
         "platform-key-pace",
         "key-window-usage",
         "platform-pool-keys",
-        "platform-codex-accounts"
+        "platform-codex-accounts",
+        "platform-antigravity-accounts",
+        "antigravity-emulate-oauth"
       ]
     },
     "extension-lead-gating": {
-      "description": "Install by catalog name, enable and disable by lead tool, hook blocks and unblocks, run log, version list, owner delete",
+      "description": "Install by catalog name (catalog content is granted the runtime operations its code uses at install, with no admin step), enable and disable by lead tool, hook blocks and unblocks, run log, version list, owner delete",
       "scenarios": ["extensions", "platformb-extensions"]
+    },
+    "extension-credential-select": {
+      "description": "A pre.credential.select extension filters and reorders the keys GET /api/keys/available returns; no hook, a throw, a timeout, a block or a key not offered leaves the list unchanged",
+      "scenarios": ["credential-select-hook"]
+    },
+    "extension-memory-veto": {
+      "description": "A pre.memory.write extension blocks marked memory stores, edits, moves and deletes over MCP, HTTP DELETE (409), the script SDK and inject-learning: no row changes and no post.memory.changed; a throwing handler fails open, the probe's own nested write is not judged, a later chunk is judged as its document's first chunk, names and tags arrive scrubbed, an edit or delete judged before a concurrent write refuses with a conflict, task completion never reaches the hook, and without the probe the write goes through",
+      "scenarios": ["memory-write-veto"]
+    },
+    "extension-schedule-veto": {
+      "description": "A pre.schedule.fire extension blocks run-now before dispatch: HTTP 409 and an MCP tool error, no task, a recurring schedule keeps its next run and no lastRunAt, a one-time schedule is consumed; an untagged schedule still runs",
+      "scenarios": ["schedule-fire-veto"]
     },
     "extension-native-tools": {
       "description": "The real hook and codex-hook commands report native tool calls to an extension: sentinel blocked, rewritten, control passes, API down passes, no extension means no round trip",
       "scenarios": ["native-tool-hooks"]
+    },
+    "extension-post-events": {
+      "description": "A real extension receives post.schedule.fired for HTTP and MCP run-now, a one-time run-now and a failing workflow target, and post.memory.changed for a multi-chunk agent store, a swarm store, edit, move and delete: one event each, ids and fixed errors only, no template, content or agent-scope name, key or tags; an unchanged edit announces nothing",
+      "scenarios": ["extension-post-events"]
+    },
+    "extension-hooks-optional": {
+      "description": "A package without hooks (a script and its schedule) installs, enables and runs its scheduled script as the extension with no handlers and no ext: agent; an upgrade by install or version activation to a version with hooks loads them (a marked REST task is blocked) and back to one without removes them (the task is created); a manifest with no hooks and no asset is refused; disable turns the schedule off and uninstall removes the assets",
+      "scenarios": ["extension-hooks-optional"]
+    },
+    "extension-runtime-grants": {
+      "description": "Admin runtime grants: any extension reader reads them; with RBAC on only an admin user grants and revokes (viewer, Lead and operator key get 403), with RBAC off the operator key does and a Lead still gets 403; an unknown operation is 400, a version that is not stored or a stale content hash is 409; a PATCH adds and removes only the operations it names, refuses an empty change, one operation in both lists and a result past the 64-grant limit (nothing written), and the operator key and a viewer get 403; a staged version keeps the active grants and takes its own prepared grants, activating it drops the old ones and keeps the prepared ones, a rollback does not bring old grants back; a hook that ignores a denied ctx.swarm call leaves an error row naming the operation only, and the run of the new (principal) install fails and counts one failure; install is consent: an admin user's upgrade of an enabled extension and an admin's activation of a staged version grant what the code calls (rows name the admin, a consented run is logged) and the hook's calls pass with no PUT",
+      "scenarios": ["extension-runtime-grants"]
+    },
+    "extension-principal": {
+      "description": "A new install runs as the extension itself with no ext: agent: without a grant its denied db-query is recorded and audited as the extension and version, a gate that blocks or throws after the denial never counts it, and five runs that ignore it auto-disable the install; after an admin grant the call works, its own KV state needs no grant, writes one audit row per call and nobody else writes it. Through its SDK, REST-routed methods answer REST shapes (KV entry, 204 delete, kv_list, db_query, config_get, task_list with createdAfter), kv_list of another extension's namespace is refused, config_get masks secrets, slack_post posts only with its grant under the installation name as the extension, and systemOne_decide charges the assignee and records nothing on a task without one. Its scheduled script and its workflow script node run as the extension with its grants and its own state, and a disable leaves no run credential. A legacy install from a fixture still acts through its ext: agent and only records denials, also after a rollback to an older legacy version; a new version stays staged, its activation is refused with 409 until an admin grants the staged version, then it runs as the extension with the legacy state copied into its own namespace and no new ext: agent; an install of a state-only version activates at once and keeps the count; a rollback to a legacy version keeps it a principal and needs that version's own grants or force",
+      "scenarios": ["extension-principal"]
+    },
+    "extension-runtime-ops": {
+      "description": "The task, workflow and script tools for an extension that runs as itself: each is denied without its grant, the install scan lists them and the grant API refuses a denied tool (400); with the grants send-task records the extension as creator with no requester and refuses a requester, Lead-only work, Slack routing and a parent that is not its own task, get-task-details reads only its own task, the workflow tools list, read, list runs and read runs only of workflows of its own package (a person's run of such a workflow acts as the extension), a run of a package workflow with secret or env input fails at start and runs no script while a person's own workflow and a legacy package resolve it, script-run runs only its own package script by name from a hook (not another extension's, a person's, inline source, or from inside a run); a grant row forced into the database opens no denied tool and no tool outside the grantable list, trigger-workflow and retry-workflow-run included",
+      "scenarios": ["extension-runtime-ops"]
+    },
+    "extension-reboot-retry-creator": {
+      "description": "The reboot retry of a task that a granted principal-mode extension sent keeps the extension's actor ID as creator: the worker claims the task, the API restarts, and the boot sweep fails it and creates the retry",
+      "scenarios": ["extension-reboot-retry-creator"]
+    },
+    "extension-asset-ownership": {
+      "description": "Extension asset ownership: operator settings merge three ways on upgrade, empty and cleared workflow input survive uninstall and reinstall, the one-time stored-hash conversion from an older release, managedBy on reads, the managed lock (409 managed_by_extension on package edits and deletes over HTTP and MCP, operator settings still save), the detach action (owner or lead, idempotent, audited; upgrades and enable or disable then skip the asset), import refusal over a managed asset, and no recreation of a renamed managed asset on upgrade",
+      "scenarios": [
+        "extensions-operator-fields",
+        "upgrade-extension-asset-hashes",
+        "extensions-managed-lock",
+        "upgrade-extension-renamed-asset"
+      ]
+    },
+    "extension-apps": {
+      "description": "An extension ships Swarm Apps (swarm-app-bundle/v1 files with empty rows): install creates each app and binds its script action to the managed package script by name, never to another owner's script of that name or a detached one; a user's older app renamed to a managed name does not hide it; GET /api/apps/{id} names the extension in managedBy; every definition write (HTTP PUT, PATCH, rollback, DELETE; MCP app-upsert, app-patch, app-patch-node, app-rollback) gets managed_by_extension and changes nothing, a rename-only PATCH names only the name, row writes stay open; an upgrade with an added column keeps the rows and a reorder of pages is an update; an activation of the older version or an upgrade that would drop row data fails and changes nothing; a version without an app releases it when it holds rows, a user config or a favorite and deletes it when empty; a detached app edits freely and upgrades skip it; uninstall keeps apps with user data; invalid packages change nothing; in principal mode the app action, the sync route, a sync action and app-sync on a package script answer 400 extension_script_not_runnable with no run row, and an install with such a sync source is refused; a legacy install runs the action through its ext: agent, and after a move to principal mode the action is refused",
+      "scenarios": ["extension-apps"]
+    },
+    "extension-agent-profiles": {
+      "description": "An extension installs an agent profile (the official Coder template) as inert text: install, enable, upgrade, a staged draft, disable and uninstall create, change or delete no agent; the profile keeps its ID, its revision grows only when its content changes, and a disabled extension makes it unavailable; a viewer and a worker agent cannot read profiles; a worker created in a runtime pool from a profile copies the selected revision once, rendered for it, with no setup script unless a caller with the setup-script right asks, and never gets a TEMPLATE_ID; a stale revision, a profile with a template or Lead status, an invalid or colliding package change nothing; an upgrade and the uninstall leave earlier workers as they were",
+      "scenarios": ["extension-agent-profiles"]
+    },
+    "extension-schedule-targets": {
+      "description": "An extension package declares script, workflow and agent-task schedules, and requires and placeholders on schedules and workflows: a bad entry writes nothing, the workflow target resolves to the installed workflow, an asset that needs setup stays off at enable, an upgrade that adds a placeholder or a required integration turns the asset off (also when the previous version needed setup) and enable leaves it off, the agent task waits for its parameter and is created as the extension (no creator agent or requester, its own hook skipped), the lock refuses a prompt edit while operator tags save, a person's sibling task lends the agent task no requester, the extension's own post.task.created hook skips its tasks, a workflow bound to the agent-task schedule runs with no requester or triggering agent, the workflow target pins the extension, an upgrade changes targets and keeps operator settings (an operator's model profile stays whole when a version seeds a tier), a dropped schedule that the operator tagged stays and is paused when its workflow is deleted, a detached schedule that an upgrade skips is paused when the upgrade drops its workflow, a detached user workflow is not started as the extension, a dangling workflow ID refuses the install, and a retarget away from it installs",
+      "scenarios": ["extensions-asset-kinds", "extensions-asset-setup"]
+    },
+    "claude-dynamic-prompt-cache-ttl": {
+      "description": "GET /api/agents/{id}/prompt-cache-ttl: off without CLAUDE_PROMPT_CACHE_TTL_DYNAMIC, 1h for a cold agent, 5m after tool activity or beside another live session of the same agent, no answer when an explicit TTL row exists",
+      "scenarios": ["core-prompt-cache-ttl"]
+    },
+    "hook-stop-after-close": {
+      "description": "The real hook command stops Claude Code after a successful closing call (store-progress completed or failed, defer-task) on the session's own task, and does the Stop work first; a progress note, a refused call, another task, a subagent or a session with no task does not stop",
+      "scenarios": ["hook-stop-after-close"]
+    },
+    "work-on-task-prompt-split": {
+      "description": "The seeded work-on-task skill holds only what a manual call needs; the rules every task needs are in the worker and lead system prompts, and the resume rules are the task.resumption.guidance template",
+      "scenarios": ["knowledge-work-on-task-split"]
     },
     "external-script-endpoint": {
       "description": "A saved script exposed as a bearer or open HTTP endpoint and invoked from outside.",
@@ -550,6 +645,10 @@
       "description": "A request body that is not valid JSON gets 400 with the shared error envelope on the route factory's routes, the JSON-RPC parse error on MCP, and 400 on a signed Linear webhook.",
       "scenarios": ["http-malformed-json", "linear-emulate-flows"]
     },
+    "request-body-cap": {
+      "description": "A route's body cap holds for a chunked upload with no Content-Length: the public script endpoint refuses args over 1 MiB and POST /api/pages a body over 5 MiB and both KV increments a body over 2 MiB with 413; the page is not stored and the counters do not move. Small chunked bodies still succeed.",
+      "scenarios": ["http-chunked-body-cap"]
+    },
     "provider-webhooks": {
       "description": "GitHub, GitLab, Azure DevOps, Bitbucket, AgentMail and Kapso webhooks: disabled contract, signature verification, restore. Linear, Jira, workflow, GitHub, AgentMail and Kapso receivers refuse a body over 5 MiB.",
       "scenarios": ["platform-webhooks", "webhook-body-limit"]
@@ -569,6 +668,10 @@
     "runtime-pools-flag-off": {
       "description": "Runtime pools, controllers and the worker socket under MULTI_RUNTIME_ENABLED=false",
       "scenarios": ["runtime-pools", "platformb-runtime"]
+    },
+    "runtime-pool-identity": {
+      "description": "A pool's identity reaches its Kubernetes pods in place of K8S_SERVICE_ACCOUNT, is refused without the workloadIdentity trait or with a name Kubernetes would reject, and is set and cleared over HTTP",
+      "scenarios": ["runtime-pool-identity"]
     },
     "script-apis": {
       "description": "A saved script is published as a public endpoint, called with its bearer secret, rotated, disabled and deleted.",
@@ -601,6 +704,18 @@
     "script-tool-usage": {
       "description": "The seeded tool-usage script counts tool_use lines from session_logs, filters by the task owner's agent, and binds every argument as a SQL parameter.",
       "scenarios": ["script-tool-usage"]
+    },
+    "dreaming-audits": {
+      "description": "The six seeded dreaming audit scripts (failure-taxonomy, script-latency-headroom, script-storm-scan, stalled-approvals-scan, workflow-silent-gate-scan, context-budget-gate) run with default args on either engine; the seeded dreaming workflow runs each as a node before gather; gather reads this run's node output, else the latest standalone run that has output; failure-taxonomy adds classes configured in KV and reports invalid ones.",
+      "scenarios": ["script-dreaming-audits"]
+    },
+    "script-procmem-mine": {
+      "description": "The seeded procmem-mine script clusters completed tasks by the tool calls in their session logs (Postgres; SQLite returns ok false and an empty top), and the seeded dreaming workflow runs it between the report merge and the Lead synthesis, handing the top clusters to synthesis. Steps keep their logged order across iterations. An upgrade replaces the hand-promoted prototype, so synthesis reads an explicit ok.",
+      "scenarios": ["script-procmem-mine", "upgrade-procmem-mine"]
+    },
+    "schedule-health": {
+      "description": "The seeded schedule-health script counts agent-task schedule runs from agent_tasks and script schedule runs from the scheduler's script_runs rows (manual runs left out), and fails with an incomplete-report error when the db-query row cap cuts a result.",
+      "scenarios": ["script-schedule-health"]
     },
     "script-input-handling": {
       "description": "The quickjs bundler accepts only stdlib, swarm-sdk and zod imports (other imports fail the build), and the seeded memory-eval script validates its stored history and escapes it inside the dashboard script.",
@@ -640,6 +755,14 @@
       "description": "Create, edit and delete custom roles. Validate level and page tuning, assign and invite a holder, and verify changes on the holder's next HTTP and MCP requests.",
       "scenarios": ["rbac-role-management", "rbac-default-role"]
     },
+    "lead-user-roles": {
+      "description": "The lead inspects roles, user grants and missing permissions over MCP. Workers are refused.",
+      "scenarios": ["lead-user-roles"]
+    },
+    "rbac-task-access-roles": {
+      "description": "The poll trigger carries the RBAC roles of a task's requester and of each person of a shared session, with what they all may do. The lead reads the same people with user-roles action task.",
+      "scenarios": ["rbac-task-access-roles"]
+    },
     "rbac-last-admin": {
       "description": "HTTP and MCP status changes and MCP deletion preserve the last active admin.",
       "scenarios": ["rbac-last-admin"]
@@ -647,6 +770,10 @@
     "rbac-access-reads": {
       "description": "User KV reads and lists require ownership or a grant-all role. Agents and the operator retain access.",
       "scenarios": ["rbac-access-reads"]
+    },
+    "workflow-ontology-event-access": {
+      "description": "HTTP POST and PUT and MCP create-workflow and update-workflow judge row and task event triggers against the workflow's creator. A reader without app.use gets 403 on a row event run and only the event envelope in run lists and trees.",
+      "scenarios": ["workflow-ontology-event-access"]
     },
     "rbac-write-rechecks": {
       "description": "Role writes and approval votes recheck permissions, REST and MCP refuse merge sources, invalid defaults grant viewer, and invites refuse unknown keys.",
@@ -668,6 +795,10 @@
       "description": "REST, Slack and AgentMail person creation use the configured default role once an active admin exists.",
       "scenarios": ["rbac-default-role"]
     },
+    "rbac-can-user-roles": {
+      "description": "Handler-level can() checks for user principals enforce role verbs and ownership over HTTP and user MCP while preserving RBAC_ENABLED=false behavior.",
+      "scenarios": ["rbac-can-user-roles"]
+    },
     "script-sandbox-identity": {
       "description": "Durable script runs and argsSchema extraction at upsert run user code under the native executor's sandbox identity, and both still complete.",
       "scenarios": ["script-sandbox-identity"]
@@ -682,7 +813,13 @@
     },
     "script-sdk-calls": {
       "description": "A script drives ctx.swarm (kv, agent, tasks, memory rating aliases, read-only SQL), ctx.fs/ctx.sh scratch filesystem and ctx.stdlib on both executors, with effects visible through the API. Failed calls throw a typed SwarmToolError, and an unknown ctx.swarm method names the closest exposed ones.",
-      "scenarios": ["script-sdk-calls", "script-memory-rate", "script-tool-errors"]
+      "scenarios": [
+        "script-sdk-calls",
+        "script-memory-rate",
+        "script-tool-errors",
+        "script-fs-private-agent-fs",
+        "script-fs-stored-agent-fs-url"
+      ]
     },
     "script-tool-idempotency": {
       "description": "An Idempotency-Key on the scripts MCP bridge runs a write once and answers repeats from the first result; read-only tools, refusals and unkeyed calls run every time, and keys are scoped to the caller. One-off runs dedupe with an explicit per-call key, or with a run-level idempotencyKey on the script-run tool or API that keys every call, nested script_run included. A durable run re-executed after an API restart repeats none of its ctx.swarm writes.",
@@ -742,10 +879,11 @@
       ]
     },
     "slack-conversations": {
-      "description": "Mention to task, thread follow-up, failed outcome, file share, reaction override, exactly-once relay across an API restart, output citations, output card from a stored uiSpec, pre-task-create block, Sessions follow-ups mirrored into the thread, the native Stop button, 👍/👎 answer feedback",
+      "description": "Mention to task, thread follow-up, failed outcome, file share, reaction override, exactly-once relay across an API restart, output citations, output card from a stored uiSpec, pre-task-create block, Sessions follow-ups mirrored into the thread, the session auto-shared with registered thread posters, the native Stop button, 👍/👎 answer feedback",
       "scenarios": [
         "slack-mention",
         "slack-follow-up",
+        "slack-session-auto-share",
         "slack-session-mirror",
         "slack-session-mirror-render-v2",
         "slack-session-mirror-delegation",
@@ -818,6 +956,22 @@
       "description": "Every terminal write records why the task ended in statusKind (agent, error, cascade, runner, user, graceful_shutdown), and status filters still match every kind",
       "scenarios": ["core-task-status-kind"]
     },
+    "task-metadata": {
+      "description": "Generic task metadata persists across REST, MCP send-task, create-task-plan, and continuations, rejects blobs over 16KB, scrubs secrets at rest, and records opencode providerMeta.nativeAgent",
+      "scenarios": ["core-task-metadata"]
+    },
+    "task-reopen-and-hold": {
+      "description": "onDependencyFailed hold keeps dependents waiting when a prerequisite fails, while reopening a failed task in place logs history, nudges workers, and unblocks held dependents on completion",
+      "scenarios": ["core-task-reopen-and-hold"]
+    },
+    "task-create-backlog": {
+      "description": "status backlog on REST create and MCP send-task parks an ownerless task (no Lead default, no parent auto-route) that pool claimers cannot take until from_backlog",
+      "scenarios": ["task-create-backlog"]
+    },
+    "task-dependencies": {
+      "description": "Unmet dependsOn blocks pool auto-claim and routing, creation rejects unknown/cyclic/failed/cancelled prerequisites, SQL readyOnly paginates accurately, reviewing offers accept/reject, and skipped prerequisites satisfy readiness",
+      "scenarios": ["core-task-dependencies"]
+    },
     "task-terminal-fence": {
       "description": "A session whose task was superseded is refused send-task and slack-reply, and keeps store-progress and read-only tools",
       "scenarios": ["core-terminal-task-fence"]
@@ -825,6 +979,10 @@
     "task-defer-wake": {
       "description": "defer-task completes the task, books a schedule, the scheduler wakes the worker with a child task",
       "scenarios": ["core-task-tools"]
+    },
+    "task-await-children": {
+      "description": "await-tasks returns a child settled during the hold and keeps its Lead follow-up, defers the caller on timeout so one wake-up resumes it (completion or failure), never loses the result when the child settles at the deadline, keeps the follow-up of every child, stops without deferring when the session drops, follows a deferred child to its wake-up; get-task-details redirects the third read of a running task that is not the caller's own",
+      "scenarios": ["core-await-tasks"]
     },
     "task-defer-wake-pr-merged": {
       "description": "defer-task wakeOn vcs.pr.merged (external-event wait, github adapter): refused with GitHub off or an unknown source, already-happened and unreadable targets rejected, an unconfirmed merged webhook wakes nobody, a confirmed one wakes once, the ceiling still fires, a task-scoped token is refused, the 20-wait cap refuses the 21st but not a timer-only defer",
@@ -854,13 +1012,17 @@
       "description": "POST /api/tasks with an Idempotency-Key: a retry and a three-way race on one key return one task, a different body under the key is a 409, unkeyed creates stay separate, a malformed key is a 400",
       "scenarios": ["task-create-idempotency"]
     },
+    "task-batch-dag-plan": {
+      "description": "Atomic batch DAG task creation (POST /api/tasks/batch and create-task-plan MCP tool): strict unknown-key refusal, cycle/duplicate/unknown-ref/failed-dep refusal, all-or-nothing atomicity, topological resolution of symbolic keys, plan-level idempotency replay and 409 conflict, and DAG execution order",
+      "scenarios": ["task-batch-dag-plan"]
+    },
     "task-lifecycle-http": {
       "description": "Register a worker, assign a task, poll it, store progress, finish it, filter and search it over HTTP with the DB row checked",
       "scenarios": ["task-lifecycle"]
     },
     "task-ui-actions": {
       "description": "Complete a task with a card Button that declares a follow_up action, then click it twice over HTTP: started, then already_done. A script action pinned in UI_SPEC_SCRIPT_ACTIONS (written by a user token, refused for the operator key) refreshes the card, then hits the cooldown",
-      "scenarios": ["task-ui-actions", "task-ui-script-actions"]
+      "scenarios": ["task-ui-actions", "task-ui-script-actions", "telegram-ui-spec-buttons"]
     },
     "task-steering": {
       "description": "Steer outcomes per harness, worker callbacks, accept-steer, promotion of undelivered steering",
@@ -895,8 +1057,8 @@
       "scenarios": ["platform-users-access"]
     },
     "workflow-approvals": {
-      "description": "Approval requests over REST and MCP, quorum policies, request-human-input, cancel-approval-request, workflow approval cards, inline Slack approval buttons",
-      "scenarios": ["workflow-approvals", "slack-approval-buttons"]
+      "description": "Approval requests over REST and MCP, quorum policies, request-human-input, cancel-approval-request, workflow approval cards, inline Slack and Telegram approval buttons",
+      "scenarios": ["workflow-approvals", "slack-approval-buttons", "telegram-approval-buttons"]
     },
     "workflow-definitions": {
       "description": "Workflow CRUD, versions, PATCH and node PATCH, trigger validation, executor types, and the config.read.secrets gate on env and secret inputs over HTTP and MCP",
@@ -908,6 +1070,7 @@
         "workflow-engine-control",
         "workflow-retry-fanout",
         "workflow-retry-deadline",
+        "workflow-test-mode",
         "workflow-event-subscriber-isolation",
         "workflow-github-jira-event-triggers",
         "workflow-engine-cancel",
@@ -917,7 +1080,7 @@
       ]
     },
     "workflow-engine-nodes": {
-      "description": "Every executor type runs to a terminal state: instant chain, async fan-out (wait, agent-task, foreach, sub-workflow, human-in-the-loop), SystemOne decision and extraction; code-match and string wait filters run outside the API realm and read only config interpolation sources; swarm-script and sub-workflow nodes act as the creator only when the pinned definition was last saved by the creator, a lead or a person",
+      "description": "Every executor type runs to a terminal state: instant chain, async fan-out (wait, agent-task, foreach, sub-workflow, human-in-the-loop), SystemOne decision and extraction; code-match and string wait filters run outside the API realm and read only config interpolation sources; swarm-script and sub-workflow nodes act as the creator only when the pinned definition was last saved by the creator, a lead or a person; a swarm-script step writes a thin script_runs row (status, error, run and step pointer) that the source=workflow|direct filter splits from direct runs",
       "scenarios": [
         "workflow-engine-instant-nodes",
         "workflow-engine-async-nodes",
@@ -929,6 +1092,7 @@
         "workflow-script-node-executor-setting",
         "workflow-executable-config-sources",
         "workflow-edited-script-principal",
+        "workflow-script-node-run-row",
         "workflow-jsonb-unsafe-output"
       ]
     },
@@ -937,8 +1101,12 @@
       "scenarios": ["workflow-savings"]
     },
     "workflow-schedules": {
-      "description": "Schedule CRUD over HTTP and MCP, run-now, validation, and subscriber failures on recurring schedules",
-      "scenarios": ["workflow-schedules", "workflow-schedule-subscriber-isolation"]
+      "description": "Schedule CRUD over HTTP and MCP, run-now, validation, scheduleId run filtering, and subscriber failures on recurring schedules",
+      "scenarios": [
+        "workflow-schedules",
+        "workflow-schedule-subscriber-isolation",
+        "schedule-runs-filtering"
+      ]
     },
     "schedule-target-owner": {
       "description": "Worker workflow and schedule writes follow the human-only worker write setting. Existing schedule ownership checks apply when the restriction is off.",
@@ -959,6 +1127,10 @@
     "outbound-url-guards": {
       "description": "Caller-supplied outbound URLs: every redirect hop of an OpenAPI import is resolved and checked, the onboarding embeddings probe resolves its endpoint name before it connects, memory embeddings refuse a private base URL stored through config but not the deployment env one, discovered OAuth endpoints are validated, and the link-preview route refuses private hosts",
       "scenarios": ["platform-outbound-url-guards", "link-preview"]
+    },
+    "vcs-link-states": {
+      "description": "VCS link chips: the batch state route refuses unauthenticated and malformed calls, reads unknown with no provider token, and throttles a caller's uncached lookups with 429",
+      "scenarios": ["vcs-link-states"]
     },
     "cli": {
       "description": "Operator CLI commands as a black box: exit code, output and written files",

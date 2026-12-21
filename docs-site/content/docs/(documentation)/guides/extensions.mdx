@@ -7,7 +7,7 @@ Extensions let operators change swarm behavior without changing the API server s
 Each extension is a bundle with a YAML or JSON manifest and the files it references.
 For a new or custom extension, build an [inline bundle](#inline-install), install it on your swarm, enable it, and use it. No pull request or deploy is needed. The catalog provides existing extensions by name; adding a catalog template promotes a proven extension to every deployment and should happen only when a human asks.
 
-A bundle has one `hooks` file and can also ship scripts, schedules, workflows, and skills.
+A bundle can have one `hooks` file and can ship scripts, schedules, workflows, skills, and agent profiles. It needs a `hooks` file, at least one asset, or both. A bundle without hooks has no handlers: enabling it turns on its assets only.
 
 Extension identities are internal execution principals. They do not appear in normal agent listings, status counts, or Slack rosters, and cannot receive task or schedule assignments.
 
@@ -110,11 +110,32 @@ A JSON manifest sets `"$schema": "../manifest.schema.json"` instead of the comme
 `templates/extensions/manifest.schema.json` gives your editor completion and shape checks.
 
 A script entry has `name`, `file`, `description`, and an optional `intent` that defaults to `description`.
-A schedule entry has `name`, an optional `description`, `script`, exactly one of `cronExpression` or `intervalMs`, an optional `timezone` (default `UTC`), and optional `args`.
+A schedule entry has `name`, an optional `description`, exactly one target, exactly one of `cronExpression` or `intervalMs`, an optional `timezone` (default `UTC`), and optional `placeholders` and `requires`. The target is one of:
+
+- `script`: a script declared in `assets.scripts`, with optional `args`.
+- `workflow`: the `name` of a workflow file in the bundle.
+- `task`: the path of a Markdown (`.md`) file in the bundle that holds the prompt of an agent task. It takes an optional `taskType`, `tags`, and a portable `modelTier` (`smol`, `regular`, `smart` or `ultra`) that the schedule starts with.
+
+`placeholders` names the parameters that an operator must set in the schedule's `params` before it runs, such as `REPO_URL`. `{{REPO_URL}}` in the prompt or the args renders the value. `requires` names the integrations that must be set up first: `slack`, `github`, `linear`, `jira`, `gsc`, `agentmail` or `agentfs`. A package never names an agent ID or a model profile of a deployment. The operator picks the worker, the model and the timing.
+
+```yaml
+  schedules:
+    - name: repo-digest-daily
+      task: prompts/daily.md
+      taskType: digest
+      tags: [digest]
+      modelTier: smol
+      placeholders: [REPO_URL]
+      requires: [github]
+      cronExpression: "0 9 * * 1-5"
+    - name: repo-digest-weekly
+      workflow: repo-digest-report
+      cronExpression: "0 9 * * 1"
+```
 A workflow entry has `file`, the path of a YAML or JSON workflow file.
 A skill entry has `dir`, a directory that holds `SKILL.md` and optional `files/**`.
 
-A workflow file holds `name`, an optional `description`, `definition`, and optional `triggers`, `cooldown`, `input`, and `triggerSchema`.
+A workflow file holds `name`, an optional `description`, `definition`, and optional `triggers`, `cooldown`, `input`, `triggerSchema`, `placeholders` and `requires`.
 This is `workflows/report.yaml` from `task-digest`:
 
 ```yaml
@@ -139,9 +160,12 @@ The skill directory can hold nothing else.
 Install also enforces rules that the JSON Schema does not contain:
 
 - Every script, schedule, workflow, and skill name starts with the extension name and a hyphen, such as `task-digest-`.
-- A schedule's `script` names a script declared in `assets.scripts`.
+- A schedule has exactly one target. A `script` names a script declared in `assets.scripts`. A `workflow` names a workflow file of the bundle. A `task` is a `.md` file of the bundle that is not empty.
+- A schedule declares no field of another target: `args` goes with `script` only, and `taskType`, `tags` and `modelTier` go with `task` only.
+- A `taskType` is a lowercase slug, and not a type that the swarm reserves (`deferred`, `resume`, `follow-up`, `hitl-follow-up`, `reroute-decision`, `script-run-step`, `kapso-inbound`).
+- A task prompt holds no text that looks like a secret. Use a placeholder.
 - A schedule sets exactly one of `cronExpression` or `intervalMs`.
-- Names do not repeat within a kind.
+- Names do not repeat within a kind, and `tags`, `placeholders` and `requires` do not repeat a value.
 
 The install path validates the manifest, bundle paths, imports, and TypeScript types.
 It also typechecks every script, checks every schedule's timing, validates every workflow definition, and parses every `SKILL.md` before it writes anything.
@@ -209,6 +233,9 @@ The Slack post event fires after authorization and before routing.
 | `pre.slack.route` | Slack message handler | `{ channelId, userId, text, threadTs?, botMentioned, threadContext? }` | `{ target }` for an agent, lead, or broadcast | The message creates no task or reply. |
 | `pre.chat.route` | Chat SDK thread buffer flush, before task creation | `{ adapter, channelId, threadId, userId, userName?, text, botMentioned, isDirectMessage, chatType?, isForum?, replyToBot, threadContext? }` | `{ target }` for an agent, lead, broadcast, or workflow (`{ kind: "workflow", workflowId }`) | The buffered messages create no task, workflow run, or reply. |
 | `pre.heartbeat.remediate` | Stalled-task remediation | `{ task, session?, classification, proposedAction, reason, taskAgeMs, sessionHeartbeatAgeMs? }` | `{ proposedAction }` | The sweep records the finding but performs no remediation. |
+| `pre.credential.select` | `GET /api/keys/available`, on every task spawn | `{ keyType, model?, candidates, unavailable, agentId?, taskId?, now }` | `{ candidates }`: a subset of `event.candidates`, in pick order | Ignored: the list stays unchanged. |
+| `pre.memory.write` | MCP `memory-store`, `memory-edit` (including a move), `memory-delete` and `inject-learning` from agents, scripts and extensions; `DELETE /api/memory/{id}` | `{ operation, writer, target, content?, newKey?, writeId }` | None (block or continue only) | Nothing is written and no `post.memory.changed` fires. MCP and the script SDK get a tool error; HTTP returns 409 with `blockedBy`. |
+| `pre.schedule.fire` | A schedule fires on its timer, on the startup catch-up, or by run-now, before its occurrence is claimed or its target dispatched | `{ schedule, trigger, scheduledFor?, firedAt, fireId }` | None (a `modify` is logged as an error and the fire goes ahead) | Nothing is dispatched and no error is counted. A timer or catch-up occurrence is consumed on cadence; a one-time schedule is disabled. Run-now returns HTTP 409 or an MCP tool error. |
 | `pre.tool.call` | Agent-facing MCP call, or a native harness call reported to `POST /api/tool-hooks` (manifest `toolSources` includes `"native"`) | `{ tool, args, requestInfo, nativeTool?, rawArgs?, toolCallId?, parentToolCallId? }` | `{ args }` | The tool returns an error and does not run. |
 | `post.task.created` | Task event bus after commit | `{ task }` | None | None |
 | `post.task.blocked` | A `pre.task.create` block or rejected model/agent rewrite | `{ extension, reason, origin, source?, requester, context?, description }` | None | None |
@@ -217,6 +244,11 @@ The Slack post event fires after authorization and before routing.
 | `post.task.cancelled` | Task event bus after commit | `{ task }` | None | None |
 | `post.task.superseded` | Task event bus after commit | `{ task, supersededBy }` | None | None |
 | `post.task.progress` | Task event bus after commit | `{ task, progress }` | None | None |
+| `post.task.skipped` | Task event bus after commit | `{ task, reason }` | None | None |
+| `post.task.reopened` | Task event bus after a finished task is reopened in place | `{ task, previousStatus, previousAgentId?, previousFailureReason?, reason? }` | None | None |
+| `post.task.unassigned` | Task event bus after a task returns to the pool, with runtime pools on | `{ task }` | None | None |
+| `post.workflow.run.finished` | A workflow run, top-level or child, turns `completed`, `failed`, `cancelled` or `skipped` | `{ runId, workflowId, status }` | None | None |
+| `post.schedule.fired` | A schedule fires on its timer, on the startup catch-up, or by run-now, after its target is dispatched or a `pre.schedule.fire` block | `{ schedule, trigger, scheduledFor?, firedAt, fireId, outcome, taskId?, workflowRunIds?, error?, blockedBy?, reason? }` | None | None |
 | `post.slack.message` | Slack message handler after authorization, before routing | `{ channelId, userId, text, threadTs?, taskId? }` | None | None |
 | `post.chat.message` | Chat SDK message received (before buffering) or sent | `{ adapter, channelId, threadId, userId?, text, direction, taskId?, messageId? }` | None | None |
 | `post.tool.call` | Agent-facing MCP call after finalization, or a reported native call | `{ tool, args, result, requestInfo, durationMs, isError? }` plus the native fields | None | None |
@@ -224,16 +256,29 @@ The Slack post event fires after authorization and before routing.
 | `post.task.budgetRefused` | A task refused by a daily spend budget | `{ task, agentId, cause, agentSpendUsd?, agentBudgetUsd?, globalSpendUsd?, globalBudgetUsd?, userSpendUsd?, userBudgetUsd?, resetAt }` | None | None |
 | `post.email.received` | AgentMail webhook, before routing | `{ inboxId, from, subject, body, threadId, messageId }` | None | None |
 | `post.kapso.message` | Kapso inbound webhook, before routing | `{ phoneNumberId, conversationId?, messageId, from?, type?, text }` | None | None |
-| `post.vcs.event` | GitHub, GitLab, and Azure DevOps webhooks | `{ provider, kind, action, repo, number?, title?, body?, author?, url?, merged?, changedFiles?, reviewState? }` | None | None |
+| `post.vcs.event` | GitHub, GitLab, and Azure DevOps webhooks | `{ provider, kind, action, repo, number?, title?, body?, author?, url?, merged?, changedFiles?, reviewState?, conclusion?, headSha?, pullRequests? }` | None | None |
+| `post.jira.issue` | Jira webhook: an issue is assigned, commented on, or transitioned | `{ action, issueKey, issueId?, project?, title?, labels, status?, previousStatus?, assignee?, assigneeAccountId?, previousAssignee?, comment?, commentId?, author?, authorAccountId?, deliveryId }` | None | None |
+| `post.memory.changed` | A memory is stored, edited, moved, deleted or purged by expiry, after the write commits | `{ action, memoryIds, memory, previousKey?, replaced?, actorAgentId?, automatic, changeId, at }`; a purge has no `memory` | None | None |
+| `post.memory.rated` | A rating call applies at least one memory rating, after it commits | `{ taskId?, ratings, count, actorAgentId?, changeId, at }` | None | None |
 
 A native call comes from Claude Code, Codex, pi or opencode: the worker reports each built-in tool call (`bash`, `read`, `write`, `edit`, and the rest) to the API before it runs. `event.tool` is `bash`, `read`, `write` or `edit` for those four and the lowercased harness name otherwise; `event.nativeTool` is the harness's own name and `event.rawArgs` its own argument shape. A block stops the call and the model sees your reason. A rewrite changes the arguments before the call runs, on every harness, a Codex `apply_patch` patch included. Swarm MCP tools are not native calls. The shims fail open: an API that is down or slower than two seconds lets the call run. While no enabled extension lists `"native"` in `toolSources`, workers send nothing; enabling or disabling one takes up to 30 seconds to reach them.
 
 `post.approval.resolved` fires when a person answers an approval request, for workflow and standalone requests alike. `workflowRunId` and `workflowRunStepId` are absent for a standalone request. A request that times out or is cancelled does not fire it.
+`post.workflow.run.finished` fires once each time a run goes from live to terminal. A run that is still `running` or `waiting` never fires it. Retrying a failed run puts the same `runId` back to `running`, so handlers can see `failed` and later `completed` for one run; key on `runId` plus `status` to deduplicate.
+`post.schedule.fired` fires once per occurrence the scheduler claims, and once per run-now click. `trigger` is `timer`, `catch-up` (the missed-fire pass at startup) or `manual`; `outcome` is `dispatched`, `failed`, `needs_setup` or `blocked`, with a fixed `error` message when the target failed and `blockedBy` plus the scrubbed `reason` when a `pre.schedule.fire` handler blocked it. The raw error never reaches the event, because it can quote rendered params or script output; it stays on the schedule's last error and its script or workflow run records. `schedule` carries ids, cadence, target pointers and tags, never the task template, params or script args; `taskId` links to the matching `post.task.created`. A defer-task wake-up does not fire it, and the extension that created the schedule does not receive it. Key on `fireId` to deduplicate: it is `<scheduleId>:<scheduledFor>` for a claimed occurrence, so every server agrees on it, and `<scheduleId>:manual:<uuid>` for a run-now of a recurring schedule, unique per run.
+`pre.schedule.fire` runs before a schedule's occurrence is claimed, outside any transaction, so a block stops the fire before anything is dispatched. It sees the same `schedule`, `trigger`, `scheduledFor` and `fireId` as `post.schedule.fired`, never the task template, params or script args. Return `block(reason)` to stop the fire; return nothing to let it run. A blocked timer or catch-up fire still consumes its occurrence: `nextRunAt` moves to the next slot on the schedule's cadence, a one-time schedule is disabled, `lastRunAt` and the error count stay as they were, so repeated blocks never back off or auto-disable the schedule, and the next occurrence asks again. A blocked run-now of a recurring schedule leaves the schedule untouched; a blocked run-now of a one-time schedule consumes it, as any run-now of it does. Run-now answers HTTP 409 (`POST /api/schedules/{id}/run`) or an MCP tool error (`run-schedule-now`) naming the extension and reason. Every block writes a `block` run to the extension's run log and one `post.schedule.fired` with `outcome: "blocked"`. The hook fails open: a throw, a `modify`, or a handler slower than 2 seconds is logged as an error or timeout and the fire goes ahead. The poller handles due schedules one at a time, so keep the handler fast. It can run on more than one API server for the same occurrence before one of them claims it, so keep it free of side effects and key any state on `fireId`. A defer-task wake-up never reaches it, and the extension that created the schedule is not asked about its own fire.
 `post.task.budgetRefused` carries the refused `task`. `cause` is `agent`, `global`, or `user`, and the spend and budget fields for that cause are set. Like the other `post.task.*` events, it skips the extension that created the task.
 `post.task.blocked` has no task or task id. It carries the blocking extension, the original attempt's source, requester and correlation fields, and a scrubbed reason and description (at most 500 characters). It skips the creating extension, while the blocking extension can receive it. Workflows can subscribe to `task.create_blocked` on the event bus. There is one event per blocked attempt: workflow retries, schedule backoff and deferred-wake retries each emit again. Consumers can use `origin` plus `context` as a stable key to deduplicate with `ctx.state`.
 `pre.chat.route` runs once per buffer flush, so `text` joins every message the thread collected. `threadId` is the Chat SDK thread id, prefixed with the adapter name. `post.chat.message` has `direction` `inbound` for a message the swarm received and `outbound` for one it sent.
+`pre.credential.select` lets an extension decide which pooled keys (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, ...) a worker may draw. `candidates` are the usable keys in pool order and `unavailable` the rest, with `blockedBy` set (`rate_limited`, `rejected`, `model_blocked`, `seat_blocked`). A key carries its pool `index`, `keySuffix` (last 5 characters, never the key), dashboard `name`, `provider`, `plan`, `rateLimitedUntil`, `spendCapped`, `usage`, `pace` and `activeSessions`. Return `modify({ candidates })` with a subset of `event.candidates`: the worker draws from it, and a changed order is the worker's pick order instead of the usage score. Keys you drop stay out of the worker's fallback pick too, unless no other key is left. The hook never stops a spawn: a throw, a block, a key that was not offered, or a handler slower than 1 second leaves the list unchanged and records an error run. Keep it cheap: it runs on every spawn. For per-key labels, use the dashboard `name` or a map in the extension config keyed by `keySuffix`.
 `post.email.received` carries the first 500 characters of the body. `post.kapso.message` carries the text, or a placeholder naming the type for a non-text message.
-`post.vcs.event` fires once per webhook event. `kind` is the provider's own object: `pull_request`, `merge_request`, `issue`, `issue_comment`, `note`, `pull_request_review`, or `pipeline`. `action` is the provider's own value, such as `opened`, `synchronize`, `merge`, or `created`; for a pipeline it is the status, such as `success` or `failed`. The event carries parsed fields, not the raw webhook body, and a field a kind does not have is absent.
+`post.vcs.event` fires once per webhook event. `kind` is the provider's own object: `pull_request`, `merge_request`, `issue`, `issue_comment`, `note`, `pull_request_review`, `pipeline`, `check_run` (GitHub), or `work_item` (Azure DevOps). `action` is the provider's own value, such as `opened`, `synchronize`, `merge`, or `created`; for a pipeline it is the status, such as `success` or `failed`. The event carries parsed fields, not the raw webhook body, and a field a kind does not have is absent.
+A GitHub `check_run` carries the check name as `title`, plus `conclusion` once completed, `headSha`, and `pullRequests`; it has no `number`. An Azure DevOps `work_item` (`assigned` or `commented`) carries the project name as `repo` (the project id when the payload omits the name), the work item id as `number`, and the comment text as `body`.
+`post.memory.changed` fires once per logical write: a document stored in several chunks sends one event listing every chunk id in `memoryIds`, and an edit that changes nothing sends none. `action` is `stored`, `edited`, `moved` or `deleted`. The event never carries content: `memory` holds ids, scope, source, owner, chunk count, and for a single-chunk document its `version` and `contentHash`. Fetch the content by id under your own permissions. An agent-scoped memory is private, so its `name`, `key` and `tags` are absent too; a swarm-scoped one carries them, and a swarm-scoped move carries `previousKey`. `automatic` is true for task-completion and session-summary memories. `actorAgentId` is the agent that made the write, which can differ from `memory.ownerAgentId` (a lead writing a worker's memory); a write the server makes on its own has none. `replaced` is true when a `stored` write rewrote an existing document under the same key or source path. The extension whose own `ctx.swarm` write caused the change does not receive it. Key on `changeId` to deduplicate.
+Expired memories are purged in batches of up to 500, and each committed batch sends one `post.memory.changed` with `action: "purged"`, the removed ids in `memoryIds`, `automatic: true`, and `changeId` `purge:<first id>:<count>`. A purge has no `memory`, `actorAgentId` or other metadata, so narrow on `action` before reading `memory`. A purge that finds nothing expired, or rolls back, sends nothing.
+`pre.memory.write` runs once per deliberate memory write, after the caller's own permission and key checks and before any transaction opens. `operation` is `store`, `edit`, `move` (an edit with a new key, which may change the content too) or `delete`. `writer` is `{ agentId, isLead, origin }`, with `origin` `mcp`, `script-sdk`, `extension` or `http`. `target` is the stored document for an edit, move or delete, named by its first chunk whichever chunk the caller addressed (`id`, scope, source, owner, chunk count, `version` and `contentHash` for a single chunk, key, name, tags), and the requested fields with no `id` for a store. `content`, `target.name` and `target.tags` are secret-scrubbed as storage scrubs them; `content` is the full text a store or content edit would write, after an `exact` edit is applied; it is set for both scopes, because the hook is the policy point. Return `block(reason)` to refuse the write. An edit, move or delete commits only if the row is still the version the handler judged: when another write lands while the handler runs, the call fails with a conflict (a tool error, or HTTP 409 without `blockedBy`) and the caller retries. An explicit `expectedVersion` is still checked as before; `modify` is not supported and fails open. Handlers have 2 seconds each, and a throw or timeout lets the write through. An extension's own `ctx.swarm` writes skip its own handler, so a handler can write memory without asking itself. The hook does not run for automatic writes (task-completion and session-summary memories), embedding, expiry purges, scrub rewrites or ratings. `POST /api/memory/index`, `POST /api/memory/edit` and `store-progress` learnings are not gated yet.
+`post.memory.rated` fires once per rating call whose ratings commit: an HTTP or `memory_rate` call, a server rater after a task completes, or a repeated `store-progress` learning. `ratings` lists `{ memoryId, signal, weight, source }` for the first 100 applied ratings and `count` is the total. Rejected ratings are not listed, and a call that applies none, or rolls back, sends nothing. The rating's `reasoning` and `referencesSource` are never sent, since a model rater can quote the memory. `actorAgentId` is the agent that sent the ratings; server raters name none. The extension that sent the ratings does not receive them. Ratings add up, so a retried call is a second rating with a new `changeId`.
+`post.jira.issue` has its own hook because a Jira issue is named by a string key such as `ACME-7`, not a number, and a transition has no `post.vcs.event` field. `action` is `assigned`, `commented`, or `transitioned`. One Jira update that reassigns and transitions an issue fires twice with the same `deliveryId`; an edited comment fires nothing. Atlassian can retry a delivery, so key on `deliveryId` plus `action` to deduplicate.
 `pre.task.create` origins include REST, apps, MCP, Slack, schedules, workflows, webhooks, follow-ups, and extensions.
 
 `pre.task.steer` runs outside transactions before a message is queued, delivered, or promoted to a follow-up task.
@@ -251,16 +296,19 @@ Heartbeat actions are `supersede-resume`, `fail`, and `record`.
 
 Each handler receives a context with these fields:
 
-- `ctx.swarm` exposes the script SDK through loopback HTTP. Calls resolve with `{ success, status, data }` and do not throw on a tool error. `success` is false when the tool refused the call. The `ext:<name>` identity acts with lead privileges while the extension is enabled, so hooks can post to Slack and use other lead-only tools. Method names follow the SDK (`slack_post`, `task_send`, ...). The `script-query-types` tool or `GET /api/scripts/type-defs` returns `swarm-sdk.d.ts` with the full surface.
-- `ctx.state` exposes extension-scoped `get`, `set`, `incr`, and `del` operations.
+- `ctx.swarm` exposes the script SDK through loopback HTTP. Calls resolve with `{ success, status, data }` and do not throw on a tool error. `success` is false when the tool refused the call. The extension can call only the operations an admin granted (see [Runtime grants](#runtime-grants)). Method names follow the SDK (`slack_post`, `task_send`, ...). The `script-query-types` tool or `GET /api/scripts/type-defs` returns `swarm-sdk.d.ts` with the full surface.
+- `ctx.state` exposes extension-scoped `get`, `set`, `incr`, and `del` operations. They need no grant.
 - `ctx.config` contains the validated operator configuration.
 - `ctx.log` writes scrubbed log messages.
 - `ctx.signal` aborts when the handler reaches its time limit.
 - `ctx.event` identifies the event, extension, version, and dispatch time.
 
-The extension runs as the system agent `ext:<name>`.
-Its `ctx.swarm` calls use `callOrigin: "extension"`, authenticated by a per-process token that only the in-process SDK holds.
+The extension runs as itself: the installation and its active version, with no agent behind it.
+Its `ctx.swarm` calls use `callOrigin: "extension"`, authenticated by a short-lived credential that only the in-process SDK holds and that works only on the SDK bridge.
 These calls bypass `pre.tool.call` to prevent recursion.
+An installation from before this identity (`identityMode: legacy`) still runs as its system agent `ext:<name>`, with lead privileges, until a later release converts it, or until you activate a version stored since this identity.
+That activation runs the installation as the extension from then on, with the grants of that version, and copies the state of its system agent into the extension's own state. A rollback never moves it back.
+A rollback of a legacy installation to another version from before this identity keeps it legacy.
 Tasks created by an extension also skip that extension's own handlers.
 
 ## Ordering and failures
@@ -280,6 +328,106 @@ A successful handler resets that extension's consecutive failure count.
 Five consecutive failures set the extension status to `auto-disabled`.
 Auto-disable also pauses the extension's schedules, workflows, and skills, the same way an explicit disable does.
 A lead, operator, or dashboard user must enable it again, which restores them.
+
+The run log also records denied operations, also when the hook catches the error or ignores `success: false`.
+After the handler finishes, an extra `error` row names the denied operations, without arguments or values.
+A denial fails the run: the handler's result is ignored and the run counts toward auto-disable.
+A `pre` handler is the exception, so a gate never auto-disables itself into letting everything pass: a block or a modify returned after a denial applies and counts no failure, and a handler that throws after a denial fails open for that event and counts no failure.
+For a legacy installation the row is a record only, and the handler's result applies.
+A denial is an HTTP 401 or 403 answer, a `SwarmToolError` with code `permission` or `not_exposed`, or a tool refusal that carries `code: "forbidden"`.
+
+## Runtime grants
+
+An administrator can grant runtime operations to one stored version of an installed extension: the active version, or another version before you activate it.
+An install or an activation can also grant them (see below).
+A grant binds to that version and its content hash.
+
+A hook or a bundled scheduled or workflow script can use only its own state and the operations it was granted (table below), and `kv-namespace:ext:<namespace>` for one shared KV namespace.
+A grant for a tool is consent for the permission checks inside that tool. The tool still limits the extension to its own work, and records the extension, not an agent or a person, as the actor.
+
+Install is consent.
+An install, an upgrade, or an `activate-version` call grants the version the supported operations that its code uses, in the same step, when one of these is true:
+
+- The caller may grant: an admin user with RBAC on, or the operator key or a dashboard user with RBAC off.
+- The version has exactly the content of the catalog entry with its name in this image. That code ships in the image and is reviewed in the repository, so a lead or a worker gets the grants too.
+
+The response lists what the call granted in `autoGranted`.
+Grants that the version already has stay as they are.
+A grant from catalog content records no person: the run log names the catalog as the reason.
+When the version would hold more than 64 grants, the call grants nothing and says why in `autoGrantSkipped`.
+The configuration (`config`) is not part of the catalog content: whoever installs a template chooses it.
+Any other caller, for example a lead that installs an inline bundle or a changed copy of a template, grants nothing: an admin grants what the hooks need, or their calls are denied.
+The task requester is never consent, because a lead can name any requester on a task that it creates.
+
+| Operation | What it allows |
+|---|---|
+| `db-query` | `ctx.swarm.db_query` |
+| `get-config` | `ctx.swarm.config_get` |
+| `get-tasks` | `ctx.swarm.task_list` |
+| `slack-post` | `ctx.swarm.slack_post` |
+| `system-one-decide` | `ctx.swarm.systemOne_decide` |
+| `send-task` | `ctx.swarm.task_send`: ask any agent, the Lead included, to do work, and choose its model. The extension is the creator, and the task text starts with a line that names it. It cannot name a requester, ask for Lead-only work, set Slack routing, metadata, a task type or a follow-up, or start a session. Its tasks never become memory. A parent or a dependency must be a task that it created. |
+| `get-task-details` | `ctx.swarm.task_get`, on a task that the extension created. Its copies keep that creator: a reboot retry, an HITL follow-up, and the Lead follow-up of a finished task or of a budget refusal, with the Lead's output and logs. |
+| `list-workflows`, `get-workflow`, `list-workflow-runs`, `get-workflow-run` | Reads of the workflows that the extension's own package manages, and of their runs |
+| `script-run` | `ctx.swarm.script_run` with the `name` of an unchanged script of its own package, from a hook only. No inline source, and a script run cannot start another one. |
+| `kv-namespace:ext:<namespace>` | `ctx.swarm.kv_*` calls on that one exact namespace |
+
+An extension may make at most 60 `send-task` calls per minute, per API process. It does not hear the task events of the tasks it sends. It cannot start or retry a workflow run yet.
+
+At most 8 script runs of an extension are in progress at once, per API process. The count covers `script-run` from a hook, the script nodes of its package workflows and its scheduled scripts. A hook's `script-run` and a scheduled fire past the limit are refused at once. A refused fire does not count toward the auto-disable of the schedule, and the next occurrence fires as usual. A one-time schedule has no next occurrence, so its refused fire is lost, as any failed one-time fire is. A workflow node waits for a free slot (at most half its time budget, and at most 60 s), then fails with an error that names the limit.
+
+No grant ever opens configuration and secrets, people, roles and credentials, the extension and runtime pool tools, or a write of scripts, workflows, schedules, skills, MCP servers, prompt templates, app schemas, pages or Slack channels. Every other tool is denied too.
+
+Anyone who can read extensions can read their grants.
+With RBAC on, only a user with the admin role can change grants: the operator key gets 403, so each change names a person.
+With RBAC off, the operator key can change them too.
+Agents, leads included, always get 403.
+
+```bash
+# Read the active version, its content hash, and the current grants,
+# and the staged version with the grants prepared for it.
+curl "$API/api/extensions/<id>/runtime-grants" \
+  -H "Authorization: Bearer $KEY"
+
+# Replace the grants as an admin user. Send the version and content hash that you reviewed.
+curl -X PUT "$API/api/extensions/<id>/runtime-grants" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"version":2,"contentHash":"<activeContentHash>","operations":["db-query"]}'
+
+# Add and remove single grants. Grants that the call does not name stay as they are.
+curl -X PATCH "$API/api/extensions/<id>/runtime-grants" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"version":2,"contentHash":"<activeContentHash>","add":["get-tasks"]}'
+
+# Revoke every grant.
+curl -X DELETE "$API/api/extensions/<id>/runtime-grants" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+A version that is not stored, or another content hash, returns 409. An unknown operation returns 400.
+When another version becomes active, by an upgrade or a rollback, the extension loses the grants of every other version, and the grants prepared for the new version apply.
+An older version never gets its old grants back. Before a rollback, review that version (`GET /api/extensions/{id}/versions`) and prepare its grants.
+Uninstall deletes the grants.
+
+`GET /api/extensions/{id}` shows `runtimeOperations` for the active and the staged version: the operations their code uses, and which of them have no grant.
+`activate-version` refuses a version that would still run with operations it is not granted after the grants of the call: an unsupported operation, or a caller that may not grant with content that is not catalog content. It answers 409 `runtime_grants_missing` and lists them, and nothing changes.
+An admin activates it or grants them to that version first, or send `"force": true` to activate it without them (`force` grants nothing):
+
+```bash
+curl -X POST "$API/api/extensions/<id>/activate-version" \
+  -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"version":3,"force":true}'
+```
+
+The 409 answer also has `granted`, the grants of that version now, and `ungranted`, the supported operations that its code uses without a grant. Add the missing operations with `PATCH` and `add`, not with a `PUT` built from `granted`: another admin can change the grants meanwhile. To force an activation and keep the supported calls working, add `ungranted` first.
+
+A new version that the operator key or a dashboard user installs over an enabled extension becomes active at once, when its code uses no operation without a grant after the grants of the install.
+A lead that may activate does the same for catalog content.
+Otherwise the new version stays staged and the current version keeps running: an admin activates it, or grants the staged version first.
+Code that uses an unsupported operation always stays staged.
 
 ## Install and operate
 
@@ -368,13 +516,21 @@ To keep a human in the loop, also set `EXTENSION_ALLOW_LEAD_ACTIVATION=false`: a
 ## Bundled assets
 
 Install writes the assets in the same transaction as the extension, when the installed version is active.
-It writes scripts first, so schedules and workflow `swarm-script` nodes can call them.
-Every asset belongs to the `ext:<name>` agent.
+It writes scripts first, so schedules and workflow `swarm-script` nodes can call them, then workflows, so a schedule can target one. A workflow target is stored as the ID of the installed workflow.
+Assets record no agent (a legacy installation records its `ext:<name>` agent).
 
 - Scripts are global. They have no enabled state: they are callable from install, whether or not the extension is enabled.
-- Schedules run their script as the `ext:<name>` agent.
+- A schedule fires as the extension, never as the person who installed it, the Lead or the operator key, while the schedule is unchanged package content and the extension is enabled. Otherwise the fire fails with an error that names the reason.
+  - A `script` target runs its script as the extension, with its grants, while the script is unchanged too.
+  - A `workflow` target starts a run of the extension's own workflow, which runs as the extension. When an upgrade left that workflow to you after your edit, the schedule no longer starts it.
+  - A `task` target creates an agent task as the extension: no creator agent and no requesting user. Other extensions' `pre.task.create` hooks see the origin `extension:<name>`. The extension's own hooks do not judge its own task. A worker runs the task as itself, with the worker, model and model tier the operator picks. It needs no runtime grant.
+- A schedule or workflow that declares `placeholders` or `requires` stays off when you enable the extension. Set its `params`, then turn it on. A run waits while a parameter or an integration is missing.
+- Workflow `swarm-script` nodes run the extension's own scripts as the extension, with the version that was active when the run started.
+- The extension's scripts run only that way. Any other schedule or workflow (one that a person made, or one that an upgrade detached after a user edit) cannot run them: the run fails with an error that names the script and the extension. Detach the script too, or use another script. A direct `script-run` runs as its caller.
+- Caller data runs with the extension's grants: a workflow's `params` and `input` and its trigger data reach the package script while it acts as the extension. Anyone who can trigger the workflow uses those grants through it.
 - Workflows are created disabled. A disabled workflow ignores its triggers and refuses manual triggers.
 - Skills are created disabled with global scope.
+- Agent profiles are inert text. Installing a profile never creates an agent; see [Create workers from agent profiles](#create-workers-from-agent-profiles).
 
 ### Install extension skills on agents
 
@@ -385,22 +541,53 @@ The extension never installs its skills on agents.
 To use one, enable the extension, then install the skill on each agent with the `skill-install` tool.
 `skill-install` refuses a disabled skill, so enable the extension first.
 
+### Create workers from agent profiles
+
+An agent profile is a reusable starting point for a new worker, declared in `assets.agentProfiles[]` with a `name` (prefixed `<extension name>-`) and a `dir` that holds a template `config.json` and the files its `files` map declares.
+Install, enable, upgrade, disable and uninstall never create, change or delete an agent, and never run a setup script.
+A profile is available while its extension is enabled. It has no settings and cannot be detached: upgrades overwrite it and uninstall deletes it. Workers already created from it keep their copy.
+
+List profiles with `GET /api/agent-profiles` and read one with `GET /api/agent-profiles/{id}`. Both need `agent_profile.read`.
+Create a worker from one with `POST /api/runtime-pools/{id}/agents` (or the `runtime-pool-create-agent` tool) and `agentProfile: { id, revision, includeSetupScript? }`.
+The worker copies the profile's role, description, capabilities, maxTasks and rendered instruction files once, and records `sourceAgentProfileId` and `sourceAgentProfileRevision`.
+A stale `revision` or a disabled extension returns 409. The setup script is copied only with `includeSetupScript: true`, which needs the right to write a setup script.
+Details and validation rules are in the [extensions runbook](https://github.com/desplega-ai/agent-swarm/blob/main/runbooks/extensions.md#agent-profiles).
+
 ### Asset lifecycle
 
 | Action | Scripts | Schedules, workflows, and skills |
 | --- | --- | --- |
 | Install | Created and callable at once | Created disabled |
-| Enable | No change | The first enable turns them on. Later enables restore the state recorded at disable, so an asset you turned off stays off. |
-| Disable | No change | Turned off |
-| Upgrade | Unedited scripts update. Edited scripts stay and report as `skipped`. | Same rule |
-| Upgrade drops the asset | Deleted if unedited, detached if edited | Same rule |
-| Uninstall | Deleted if unedited, detached if edited | Same rule |
+| Enable | No change | The first enable turns them on. Later enables restore the state recorded at disable, so an asset you turned off stays off. A detached asset is skipped. |
+| Disable | No change | Turned off. A detached asset is skipped. |
+| Upgrade | Unedited scripts update. Detached scripts stay and report as `skipped`. | Same rule. Your settings stay. |
+| Upgrade drops the asset | Deleted if unchanged, detached if edited or configured | Same rule |
+| Uninstall | Deleted if unchanged, detached if edited or configured | Same rule |
 
 An upgrade is a version activation, or an install that activates the new version.
+Settings are not edits. On a schedule, you can change its cron, interval and timezone, its params, priority, model, model tier, profile, model group, target worker and tags, and its key. On a workflow, you can change its description, triggers, cooldown, input, params, directory, repository and key. On a script, you can change its key. Turning an asset on or off is not a setting either. An upgrade still updates the rest of the asset.
+An upgrade merges each setting. A setting you did not change takes the new version's value. A setting you changed keeps your value. A schedule's cron, interval and timezone count as one setting, so a new timezone never moves the hour of your cron. A workflow input gets the keys a new version adds, keeps the keys you removed removed, and keeps the values you set.
+Any other change is an edit: the script source or executor, a schedule's name, description, args, target, task prompt, task type, schedule type, placeholders or requires, a workflow's name, definition, placeholders or requires, a skill field, owner or file, or a delete. The extension owns these package fields, so the API refuses the edit with 409 `managed_by_extension` (MCP tools return the same reason), even for a Lead or the operator.
+To edit the package fields yourself, detach the asset first: `POST /api/assets/{kind}/{id}/detach`, or the `extension-asset-detach` tool with `{ "kind": "schedule", "id": "<id>" }`. The agent that installed the extension, a Lead, the operator or a dashboard user can detach (with RBAC on, an admin). A detach deletes and copies nothing, and a second one changes nothing. From then on the asset is yours: you can edit it freely, upgrades skip it, and extension enable and disable leave it alone. A detach while the extension is disabled leaves the asset off, so turn it on yourself. This does not reverse on its own.
+A detached schedule or workflow runs as whoever took it over. When an agent detaches it, that agent becomes its creator, and its runs act as that agent. When a person or the operator detaches it, it has no creator, the same as a schedule or workflow that you make in the dashboard. An upgrade or an uninstall that keeps a changed schedule or workflow applies the same rule to the agent or person that runs it.
+Reads of schedules, workflows, scripts and skills show the owner as `managedBy: { extensionId, extensionName, state }`. `state` is `managed`, or `replaced` after a detach. `GET /api/extensions/{id}` lists the live assets of the extension with their state in `assets`.
+In the dashboard, the schedule, workflow, script and skill lists show a chip with the name of the extension that manages each asset. The asset page shows a notice that names the extension, lists the settings that stay editable, and has a **Detach** button. The edit forms show the package fields read-only and send only the fields that you change. The extension page lists its assets as managed or detached.
+A file import never overwrites a managed asset. It skips the asset and logs a conflict that names the extension.
+Uninstall deletes only an asset that you did not edit or configure. Any setting counts, for example a schedule's target worker, a workflow's params, or a script's key. Uninstall detaches every other asset and keeps it.
 A detached asset stays in place, but the extension no longer tracks it.
 Uninstall works only on a disabled extension.
-It removes skills first, then workflows, schedules, and scripts.
+It removes skills first, then schedules, workflows, and scripts.
 `DELETE /api/extensions/{id}` returns `{ deleted: true, assets: { deleted, detached } }`.
+
+### Apps
+
+An extension can ship Swarm Apps: `assets.apps: [{ file: "apps/board.json" }]`. The file is an app bundle in the format of `GET /api/apps/{id}/export` (`swarm-app-bundle/v1`) with `rows: {}`, so you can export an app and put it in a package unchanged. Its `app.name` starts with `<extension name>-`.
+
+- A script action names a script by an ID from the bundle's `scripts` list. Each entry of that list names a script of `assets.scripts`. The install binds the action to that package script, never to another script with the same name. A reference to a script that the package does not ship fails the install.
+- Install creates the app. An upgrade migrates its definition and keeps its rows. An upgrade that would drop row data (for example, a removed column that holds values) fails, and nothing changes.
+- While the extension manages the app, every definition write is refused with 409 `managed_by_extension`: `PUT`, `PATCH`, rollback and delete, and the `app-upsert`, `app-patch`, `app-patch-node` and `app-rollback` tools. Rows, your own settings and action runs stay open. Detach the app to edit its definition: `POST /api/assets/app/{id}/detach`. The app page shows the managed notice with a **Detach** button.
+- Uninstall, or a version that drops the app, deletes the app only when it holds no user data: no rows, no saved settings of any person, no favorite. Any other app stays as yours, with its data, and the result lists it under `detached`.
+- Known gap: an extension installed in the current (principal) mode cannot run its package scripts from an app action or a sync source yet. The action and a sync of that source answer 400 `extension_script_not_runnable` (a sync of more sources runs the others), and such an install refuses a sync source on a package script. A later release adds it.
 
 ## Example hooks
 
@@ -513,15 +700,16 @@ export default extension;
 
 - Only API runtime hooks can run.
 - Extensions install from the catalog. Inline bundles are rejected unless `EXTENSION_ALLOW_INLINE_INSTALL` is on.
-- Assets are hooks, scripts, schedules, workflows, and skills. Every bundle needs a `hooks` file.
+- Assets are hooks, scripts, schedules, workflows, skills, and agent profiles. `hooks` is optional, but a bundle needs hooks or at least one asset.
 - Extensions cannot ship connections, config defaults, KV seeds, pages, apps, prompt templates, task templates, or `requires.repos`.
 - Manifests have no `lifecycle.setup`, `lifecycle.teardown`, or `permissions`.
 - There is no marketplace or remote install.
-- Schedules can target only a script.
+- A schedule cannot pick an agent or a model profile of the deployment. The operator sets those.
 - Skills are never swarm-wide, and the extension does not install them on agents.
 - The dashboard does not show upgrade drift. Skipped assets appear only in the API response.
 - Scheduled script runs do not check the state of the extension's hooks.
 - Tool events cover agent-facing MCP calls only.
+- Memory write hooks do not cover `POST /api/memory/index`, `POST /api/memory/edit` or `store-progress` learnings.
 - Slack route events cover the Slack message handler only.
 - Heartbeat hooks can change remediation only after the sweep finds a stalled task.
 - The loader runs in one API process. Other replicas can remain stale for 30 seconds.

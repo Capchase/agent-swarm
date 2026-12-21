@@ -1,6 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { api } from "@/api/client";
+import { LIVE_POLL_MS } from "@/api/hooks/live-poll";
 import { getConfig } from "@/lib/config";
 import { TERMINAL_STATUSES } from "@/lib/task-activity";
 import type { AgentTaskStatus, TaskAttachment } from "./types";
@@ -46,13 +48,6 @@ function baseUrl(): string {
   return config.apiUrl;
 }
 
-function authHeaders(extra?: HeadersInit): HeadersInit {
-  const config = getConfig();
-  const headers = new Headers(extra);
-  if (config.apiKey) headers.set("Authorization", `Bearer ${config.apiKey}`);
-  return headers;
-}
-
 async function parseError(res: Response, fallback: string): Promise<Error> {
   const body = await res.json().catch(() => null);
   const message =
@@ -63,15 +58,13 @@ async function parseError(res: Response, fallback: string): Promise<Error> {
 }
 
 export async function fetchFsCapabilities(): Promise<FsCapabilitiesResponse> {
-  const res = await fetch(`${baseUrl()}/api/fs/capabilities`, { headers: authHeaders() });
+  const res = await api.fetchApi("/api/fs/capabilities");
   if (!res.ok) throw await parseError(res, "Failed to fetch file-storage capabilities");
   return res.json();
 }
 
 export async function fetchTaskAttachments(taskId: string): Promise<TaskAttachmentsResponse> {
-  const res = await fetch(`${baseUrl()}/api/fs/tasks/${encodeURIComponent(taskId)}/files`, {
-    headers: authHeaders(),
-  });
+  const res = await api.fetchApi(`/api/fs/tasks/${encodeURIComponent(taskId)}/files`);
   if (!res.ok) throw await parseError(res, "Failed to fetch task attachments");
   return res.json();
 }
@@ -89,11 +82,11 @@ export async function uploadTaskAttachment({
   if (isPrimary) params.set("isPrimary", "true");
   let res: Response;
   try {
-    res = await fetch(
-      `${baseUrl()}/api/fs/tasks/${encodeURIComponent(taskId)}/files?${params.toString()}`,
+    res = await api.fetchApi(
+      `/api/fs/tasks/${encodeURIComponent(taskId)}/files?${params.toString()}`,
       {
         method: "POST",
-        headers: authHeaders({ "Content-Type": file.type || "application/octet-stream" }),
+        headers: { "Content-Type": file.type || "application/octet-stream" },
         body: file,
         signal: AbortSignal.timeout(UPLOAD_CLIENT_TIMEOUT_MS),
       },
@@ -109,22 +102,16 @@ export async function uploadTaskAttachment({
 }
 
 export async function deleteTaskAttachment(taskId: string, attachmentId: string): Promise<void> {
-  const res = await fetch(
-    `${baseUrl()}/api/fs/tasks/${encodeURIComponent(taskId)}/files/${encodeURIComponent(attachmentId)}`,
-    {
-      method: "DELETE",
-      headers: authHeaders(),
-    },
+  const res = await api.fetchApi(
+    `/api/fs/tasks/${encodeURIComponent(taskId)}/files/${encodeURIComponent(attachmentId)}`,
+    { method: "DELETE" },
   );
   if (!res.ok) throw await parseError(res, "Failed to delete attachment");
 }
 
 export async function fetchTaskAttachmentBlob(taskId: string, attachmentId: string): Promise<Blob> {
-  const res = await fetch(
-    `${baseUrl()}/api/fs/tasks/${encodeURIComponent(taskId)}/files/${encodeURIComponent(attachmentId)}/raw`,
-    {
-      headers: authHeaders(),
-    },
+  const res = await api.fetchApi(
+    `/api/fs/tasks/${encodeURIComponent(taskId)}/files/${encodeURIComponent(attachmentId)}/raw`,
   );
   if (!res.ok) throw await parseError(res, "Failed to download attachment");
   return res.blob();
@@ -145,26 +132,38 @@ export function useFsCapabilities() {
 export function useTaskAttachments(
   taskId: string,
   initialData?: TaskAttachment[],
-  options?: { status?: AgentTaskStatus },
+  options?: { status?: AgentTaskStatus; enabled?: boolean },
 ) {
-  // A finished task stops the 10 s default poll: its file list is settled,
-  // and this tab's own upload or delete invalidates the key.
+  // A finished task stops the poll: its file list is settled, and this tab's
+  // own upload or delete invalidates the key. When the session detail already
+  // batched the terminal task's attachments, skip the per-task GET completely
+  // and return the batched list (even when empty) instead of any stale cache
+  // left behind from while the task was running.
   const terminal = options?.status ? TERMINAL_STATUSES.has(options.status) : false;
+  const batchedTerminal = terminal && initialData !== undefined;
+  const callerEnabled = options?.enabled ?? true;
+  const queryEnabled = callerEnabled && !!taskId && !batchedTerminal;
   const query = useQuery({
     queryKey: ["task", taskId, "attachments"],
     queryFn: () => fetchTaskAttachments(taskId),
-    enabled: !!taskId,
-    initialData: initialData ? { attachments: initialData } : undefined,
-    ...(terminal ? { refetchInterval: false as const } : {}),
+    enabled: queryEnabled,
+    initialData: initialData && !batchedTerminal ? { attachments: initialData } : undefined,
+    staleTime: terminal ? Number.POSITIVE_INFINITY : undefined,
+    refetchInterval: queryEnabled && !terminal ? LIVE_POLL_MS : false,
   });
   // The files an agent stores with its final progress land as it finishes:
-  // read the list once more when the task turns terminal.
+  // read the list once more when the task turns terminal (only when the server
+  // did not already batch terminal attachments on the session detail).
   const { refetch } = query;
   const wasTerminal = useRef(terminal);
   useEffect(() => {
-    if (terminal && !wasTerminal.current && taskId) void refetch();
+    if (!callerEnabled) return;
+    if (terminal && !wasTerminal.current && taskId && !batchedTerminal) void refetch();
     wasTerminal.current = terminal;
-  }, [terminal, taskId, refetch]);
+  }, [callerEnabled, terminal, taskId, batchedTerminal, refetch]);
+  if (batchedTerminal) {
+    return { ...query, data: { attachments: initialData } };
+  }
   return query;
 }
 
@@ -176,6 +175,7 @@ export function useUploadAttachment(taskId: string) {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["task", taskId] });
       queryClient.invalidateQueries({ queryKey: ["task", taskId, "attachments"] });
+      queryClient.invalidateQueries({ queryKey: ["session"] });
       toast.success("Attachment uploaded");
     },
     onError: (error) => {
@@ -191,6 +191,7 @@ export function useDeleteAttachment(taskId: string) {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["task", taskId] });
       queryClient.invalidateQueries({ queryKey: ["task", taskId, "attachments"] });
+      queryClient.invalidateQueries({ queryKey: ["session"] });
       toast.success("Attachment deleted");
     },
     onError: (error) => {

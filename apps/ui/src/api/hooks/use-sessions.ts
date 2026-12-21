@@ -19,8 +19,9 @@ import { useCurrentUser } from "@/contexts/current-user-context";
 import { sessionSharesMutationOptions } from "@/lib/session-shares-mutation";
 import { sharesInput } from "@/lib/session-sharing";
 import { useSessionsFilter } from "@/lib/sessions-show";
-import { sessionRefetchInterval } from "@/lib/task-activity";
+import { SESSION_SETTLED_POLL_MS, sessionRefetchInterval } from "@/lib/task-activity";
 import { api } from "../client";
+import { LIVE_POLL_MS } from "./live-poll";
 import {
   sessionDetailKey,
   sessionListKey,
@@ -47,16 +48,16 @@ export function sessionsQueryOptions(userId: string | null, options?: UseSession
     queryKey: sessionListKey(userId, params),
     queryFn: () => api.listSessions(params),
     enabled: options?.enabled ?? true,
+    refetchInterval: LIVE_POLL_MS,
   };
 }
 
-/** `refetchInterval` replaces the app-wide 10 s poll for this reader. */
+/** `refetchInterval` replaces the `LIVE_POLL_MS` poll for this reader. */
 export function useSessions(options?: UseSessionsOptions, poll?: { refetchInterval?: number }) {
   const { userId } = useCurrentUser();
   useSessionsFilter();
   return useQuery({
     ...sessionsQueryOptions(userId ?? null, options),
-    // An explicit `undefined` would turn the app-wide poll off.
     ...(poll?.refetchInterval !== undefined && { refetchInterval: poll.refetchInterval }),
   });
 }
@@ -78,6 +79,29 @@ const BACKGROUND_SESSION_POLL_MS = 30_000;
  */
 export type SessionPoll = "pane" | "background" | "off";
 
+/**
+ * How long a cached session detail stays fresh across tab switches: 4s while a
+ * task is active, 30s once settled (matching the background tab poll cadence).
+ * Active panes still poll every 10s via `refetchInterval`.
+ */
+function sessionStaleTime(data: Parameters<typeof sessionRefetchInterval>[0]): number {
+  const interval = sessionRefetchInterval(data);
+  return interval === SESSION_SETTLED_POLL_MS ? BACKGROUND_SESSION_POLL_MS : interval;
+}
+
+/**
+ * Shared query options for one session detail, used by `useSession` and by
+ * hover/pointerdown prefetchers on sidebar rows.
+ */
+export function sessionDetailQueryOptions(rootTaskId: string, userId: string | null) {
+  return {
+    queryKey: sessionDetailKey(rootTaskId, userId),
+    queryFn: () => api.getSession(rootTaskId),
+    staleTime: (query: { state: { data?: Parameters<typeof sessionRefetchInterval>[0] } }) =>
+      sessionStaleTime(query.state.data),
+  };
+}
+
 export function useSession(rootTaskId: string | undefined, options?: { poll?: SessionPoll }) {
   // The detail carries the viewer's access and read state, so it is cached
   // per dashboard user: after a switch of user, the pane shows that user's
@@ -89,9 +113,10 @@ export function useSession(rootTaskId: string | undefined, options?: { poll?: Se
     queryKey: sessionDetailKey(rootTaskId, userId ?? null),
     queryFn: () => api.getSession(rootTaskId!),
     enabled: !!rootTaskId,
+    staleTime: (query) => sessionStaleTime(query.state.data),
     // A 403 does not get better with retries; it changes when the owner shares.
     retry: (failureCount, error) => sessionErrorStatus(error) !== 403 && failureCount < 3,
-    // Replaces the app-wide 10s default: 4s while any task is active so live
+    // 4s while any task is active so live
     // progress keeps up, back to 10s once the chain settles (never stops).
     refetchInterval: (query) =>
       poll === "off"

@@ -4,7 +4,8 @@ Operator guide: [docs-site guides/extensions.mdx](../docs-site/content/docs/(doc
 
 Extensions are trusted TypeScript hooks that run inside the API server.
 Each extension bundle contains a manifest and the files it references.
-A bundle has one API runtime hooks file (`assets.hooks`) and can also ship scripts, schedules, workflows, and skills.
+A bundle can have one API runtime hooks file (`assets.hooks`) and can ship scripts, schedules, workflows, and skills.
+It needs a hooks file, at least one asset, or both.
 Extensions install from the predefined catalog in `templates/extensions/`. With `EXTENSION_ALLOW_INLINE_INSTALL` on they can also install from an inline bundle.
 
 ## Lead activation and trust
@@ -51,10 +52,10 @@ Leads, operators, and dashboard users keep access to all bundles. Reinstalling a
 name owned by another agent (or by an operator) does not transfer ownership.
 `createdByAgentId` stays the original creator; every version records its writer as
 `changedByAgentId`. GET and `extension-list` expose the creator. The separate
-`agentId` belongs to the extension's runtime identity, not its owner.
+`agentId` is the `ext:<name>` agent of a legacy installation (see [Identity modes](#identity-modes)), not its owner.
 
-A new install has `enabled=false` and `status=disabled`. Its `ext:<name>` runtime
-agent exists but stays offline. Validation typechecks source without importing it,
+A new install has `enabled=false` and `status=disabled`. It has no runtime agent:
+it runs as the extension itself. Validation typechecks source without importing it,
 so the hooks stay inert until a lead, operator, or dashboard user enables them.
 Bundled scripts are live from install. Bundled schedules, workflows, and skills stay off until enable; see [Assets](#assets). An agent's subsequent version stays
 inactive until explicitly activated. For enabled extensions, workers cannot PATCH
@@ -78,10 +79,10 @@ The install route performs these checks:
 2. Authorize the creator or owner.
 3. Parse the manifest with `ExtensionManifestSchema`. Reject unsafe bundle paths, missing referenced files, and unreferenced files. A skill directory may hold only `SKILL.md` and `files/**`.
 4. Reject the worker runtime.
-5. Reject relative, unapproved, and computed imports in the hooks file.
+5. Reject relative, unapproved, and computed imports in the hooks file. A bundle without hooks skips steps 5 and 6.
 6. Typecheck the hooks file against `swarm-extension.d.ts`.
-7. Preflight every asset outside any transaction. Scripts: import allowlist, typecheck, signature, and args schema. Schedules: timing. Workflows: parse with `ExtensionWorkflowFileSchema`, check the name prefix, and run `validateDefinition` against the executor registry. Skills: parse the `SKILL.md` frontmatter and check the name prefix.
-8. In one transaction, create the `ext:<name>` agent, recheck worker ownership, and store the bundle and an immutable version snapshot. Write the assets in the same transaction when the installed version is active.
+7. Preflight every asset outside any transaction. Scripts: import allowlist, typecheck, signature, and args schema. Workflows: parse with `ExtensionWorkflowFileSchema`, check the name prefix, and run `validateDefinition` against the executor registry. Schedules, after the workflows: timing, a workflow target names a workflow file of the bundle, and a task prompt is not empty and holds no text that the secret scrubber would mask (the stored prompt would then never match the package). Skills: parse the `SKILL.md` frontmatter and check the name prefix.
+8. In one transaction, recheck worker ownership, store the bundle and an immutable version snapshot, and ensure the `ext:<name>` agent of a legacy installation only. Write the assets in the same transaction when the installed version is active.
 
 Any failure writes nothing.
 An asset name that already belongs to a script, schedule, workflow, or skill outside this extension fails install with 400 `extension_validation_failed`.
@@ -98,7 +99,7 @@ Deletion requires disabling the extension first; workers may delete their own di
 ### Manifest format
 
 A template directory holds exactly one `manifest.yaml`, `manifest.yml`, or `manifest.json`.
-`src/extensions/manifest-format.ts` parses YAML with `Bun.YAML.parse`.
+`packages/extensions/src/manifest-format.ts` parses YAML with `Bun.YAML.parse`.
 The directory name must equal the manifest `name`.
 Every file the manifest references must exist.
 The generator embeds the directory's `README.md`.
@@ -107,14 +108,21 @@ The generator embeds the directory's `README.md`.
 A YAML manifest references it with `# yaml-language-server: $schema=../manifest.schema.json`.
 A JSON manifest references it with `"$schema": "../manifest.schema.json"`.
 
-The manifest can declare four asset lists besides `hooks`:
+The manifest can declare six asset lists besides `hooks`:
 
 - `assets.scripts[]`: `name`, `file`, `description`, and optional `intent` (defaults to `description`).
-- `assets.schedules[]`: `name`, optional `description`, `script`, exactly one of `cronExpression` or `intervalMs`, optional `timezone` (default `UTC`), and optional `args`.
+- `assets.schedules[]`: `name`, optional `description`, exactly one target, exactly one of `cronExpression` or `intervalMs`, optional `timezone` (default `UTC`), and optional `placeholders` and `requires`. The target is one of:
+  - `script`: a script declared in `assets.scripts`, with optional `args`.
+  - `workflow`: the `name` of a workflow file of the bundle.
+  - `task`: the bundle path of a Markdown (`.md`) file that holds the prompt of the agent task. Optional `taskType` (a lowercase slug, not a type the swarm reserves such as `deferred` or `resume`), `tags`, and a portable `modelTier` that the schedule starts with.
 - `assets.workflows[]`: `file`, the bundle path of a YAML or JSON workflow file.
 - `assets.skills[]`: `dir`, a bundle directory that holds `SKILL.md` and optional `files/**`.
+- `assets.agentProfiles[]`: `name` and `dir`, a bundle directory that holds a template `config.json` (the format of `templates/official/<name>/config.json`) and the files its `files` map declares. See [Agent profiles](#agent-profiles).
+- `assets.apps[]`: `file`, the bundle path of a Swarm App bundle (`swarm-app-bundle/v1`, JSON or YAML). See [Apps](#apps).
 
-A workflow file matches `ExtensionWorkflowFileSchema`: optional `$schema`, `name`, optional `description`, `definition`, and optional `triggers`, `cooldown`, `input`, and `triggerSchema`.
+A workflow file matches `ExtensionWorkflowFileSchema`: optional `$schema`, `name`, optional `description`, `definition`, and optional `triggers`, `cooldown`, `input`, `triggerSchema`, `placeholders` and `requires`.
+
+`placeholders` names the parameters an operator must set in the asset's `params` (stored as `requiredParams`). A name starts with a letter and holds only letters, digits and `_`. `{{NAME}}` in the content renders the value at run time. `requires` names the integrations that must be set up (`slack`, `github`, `linear`, `jira`, `gsc`, `agentmail`, `agentfs`). A run waits (`needs_setup`) while a parameter or an integration is missing, on a timer and on run-now. A package never names a deployment's agent ID or model profile: `targetAgentId`, `model`, `profile`, `modelGroup` and the timing stay operator settings.
 The name comes from the file, not the manifest.
 A skill's name comes from the `SKILL.md` frontmatter.
 Each file under `<dir>/files/` becomes a skill file, with its path relative to `files/`.
@@ -123,10 +131,11 @@ Optional `toolSources` picks which tool calls reach the extension's `pre.tool.ca
 
 `ExtensionManifestSchema` adds refinements on top of the shape:
 
-- Every script and schedule name starts with `<extension name>-`.
-- A schedule's `script` must be declared in `assets.scripts`.
+- Every script, schedule and agent profile name starts with `<extension name>-`.
+- A schedule has exactly one target. A `script` target must be declared in `assets.scripts`. A `workflow` target starts with `<extension name>-`. A `task` target is a `.md` file.
+- A schedule declares no field of another target: `args` only with `script`, and `taskType`, `tags` and `modelTier` only with `task`.
 - A schedule sets exactly one of `cronExpression` or `intervalMs`.
-- Names do not repeat within a kind.
+- Names do not repeat within a kind, and `tags`, `placeholders` and `requires` do not repeat a value.
 
 The workflow `name` and the `SKILL.md` frontmatter `name` must also start with `<extension name>-`.
 Those names live in the asset files, so the manifest schema cannot check them.
@@ -136,7 +145,7 @@ The catalog generator and install enforce them.
 
 ### Add a predefined extension
 
-1. Create `templates/extensions/<name>/` with one manifest, the hooks file, any script, workflow, and skill files, and a `README.md`.
+1. Create `templates/extensions/<name>/` with one manifest, the hooks file if it has one, any script, workflow, and skill files, and a `README.md`.
 2. Add the `$schema` reference to the manifest.
 3. Start every script, schedule, workflow, and skill name with `<name>-`.
 4. Run `bun scripts/extensions/install-template.ts <name> --validate-only` to check the working-tree template.
@@ -155,7 +164,7 @@ The skill bundles `files/example-output.json`.
 | File | Source | Build | CI check |
 |---|---|---|---|
 | `src/extensions/catalog.generated.json` | `templates/extensions/*/` | `bun run build:extension-catalog` | `bun run check:extension-catalog` |
-| `templates/extensions/manifest.schema.json` | `ExtensionManifestSchema` in `src/types.ts` | `bun run build:extension-schema` | `bun run check:extension-schema` |
+| `templates/extensions/manifest.schema.json` | `ExtensionManifestSchema` in `packages/extensions/src/schemas.ts` | `bun run build:extension-schema` | `bun run check:extension-schema` |
 
 The Lint and Type Check job runs both checks.
 Never hand-edit either file.
@@ -164,30 +173,152 @@ Never hand-edit either file.
 
 `src/be/extensions/assets.ts` owns asset writes.
 Migration `159_extension_assets.sql` adds the `extension_assets` provenance table: one row per asset the extension created.
-`seededHash` is the hash of what install wrote, without the enabled flag.
-A live asset whose hash still matches is pristine. Otherwise a user edited it.
+`seededHash` is the hash of the package content that install wrote. It excludes operator settings (`@desplega/extensions/operator-fields`).
+A live asset whose package content still matches is pristine. An operator setting, such as a schedule's cron, does not make it edited.
+`state` (migration `461_extension_asset_state.sql`) is `managed` or `replaced`.
+The managed lock (below) refuses a package-content edit through the API, so a row becomes `replaced` by a detach, or by an upgrade that finds an edit made before the lock (an older release, a direct database write). From then on, no upgrade writes that asset, no uninstall deletes it, and extension enable and disable leave it alone. An agent profile never becomes `replaced` (see [Agent profiles](#agent-profiles)).
+`replaced` never returns to `managed` automatically, not even when the content matches the package again.
+To give the asset back to the package today, delete or rename the copy, then delete its tracking row with SQL (`DELETE FROM extension_assets WHERE id = '<row id>'`) and activate the version again: the next activation creates a new managed asset. Uninstall and a new install also work: uninstall keeps the copy, so rename or delete it before the install.
 Assets are matched by name and then by `assetId`: a same-named asset with another id (the original was deleted and recreated) is not the extension's. An upgrade fails on it as a name collision, and uninstall leaves it alone.
+A tracked `assetId` that lives under another name was renamed by a user. The next upgrade marks the row `replaced` and does not recreate the old name, so two copies never run. Enable and disable skip it, the lock does not apply to it, and it has no `managedBy`.
 `enabledBefore` holds the schedule, workflow, or skill state to restore at the next enable.
 
 Each kind is an adapter in `assets.ts`. The hash covers these fields:
 
-| Kind | Hash covers |
-|---|---|
-| Script | Source, description, intent, signature, args schema, and `fsMode` |
-| Schedule | Name, description, target (`targetType`, workflow, task template, script), timing, timezone, and args |
-| Workflow | Name, description, definition, triggers, cooldown, input, and `triggerSchema` |
-| Skill | Every field an update can change except the enabled flag, plus every bundled file |
+| Kind | Hash covers (package content) | Settings (`OPERATOR_FIELDS`, merged on upgrade) |
+|---|---|---|
+| Script | Source, description, intent, signature, args schema, and `fsMode` | `key` |
+| Schedule | Name, description, target (`targetType`, workflow name, task template, script), args, the task type of a `task` target, `requiredParams` and `requires` | Cron, interval and timezone (one timing setting), `params`, `priority`, `targetAgentId`, `model`, `modelTier`, `profile`, `modelGroup`, `tags`, `key` |
+| Workflow | Name, definition, `triggerSchema`, `requiredParams` and `requires` | Description, triggers, cooldown, input, `params`, `dir`, `vcsRepo`, `key` |
+| Skill | Every field an update can change except the enabled flag, plus every bundled file | None |
+| Agent profile | Name, description, and the payload (defaults and file text) | None |
+| App | Name, description, and the parsed definition with each script reference as the package script name | None |
 
-Scripts are global and owned by the `ext:<name>` agent (`createdByAgentId`).
-Scripts have no enabled state.
-They are live and callable from install, and `script-run` does not check extension state.
-Schedules use `targetType: script` and run as the `ext:<name>` agent.
+The enabled flags (`enabled`, `isEnabled`) and the schedule's next run are lifecycle state, not settings (`LIFECYCLE_FIELDS`). Extension enable and disable manage them.
 
-Workflows are created with `enabled: false` (`createWorkflow` takes an optional `enabled`) and `createdByAgentId` set to the `ext:<name>` agent.
+A field that only some schedules declare (the workflow name, the task type, `requiredParams`, `requires`) is absent from the hash when the schedule does not declare it or holds an empty value, so the package hash of a schedule or workflow in the older shape stays the same. A workflow target hashes the workflow `name`, never its ID: the ID differs per deployment. The schedule row stores the ID of the installed workflow. A schedule whose stored workflow ID resolves to no workflow fails the next install or activation as a conflict (400 `extension_validation_failed`): delete or detach the schedule first. The task type counts as package content only for a `task` target. The `modelTier` and `tags` of a `task` target are settings: the package seeds them, and the operator can change them. `tags` are a setting on every target.
+
+An upgrade writes the new package content and a three-way merge of each setting (`mergeSettings` in `@desplega/extensions/operator-fields`).
+The merge base is the stored version that wrote the row: the version whose item hash is the row's `seededHash`, read from `extension_versions`. When versions share that hash, the version active before the upgrade wins. A rollback (activating an older version) therefore merges against the newer version.
+A setting's seeded value is the value the version declares (cron, interval, timezone, model tier, tags, workflow description, triggers, cooldown, input), else the value create leaves (the default key, `params` `{}`, `priority` 50, `tags` `[]`, otherwise null).
+A setting whose live value still equals its seeded value takes the new version's value. A setting the operator changed keeps the operator's value.
+The schedule timing (cron, interval, timezone) merges as one setting, because a timezone sets the hour of a cron. The workflow input merges per key: a key the new version adds is added, a key the operator removed stays removed, an unchanged key takes the new value, and a key the operator changed keeps its value.
+Uninstall, and a new version that drops an asset, delete only an asset whose package content and every setting are unchanged against the version that wrote it. Any other asset is detached and kept, as before.
+
+#### Managed lock and detach
+
+`src/be/resources/gates.ts` holds the lock: `lockPackageFields` and `lockManagedAsset`. Each resource operation (`src/be/resources/{schedules,workflows,scripts,skills}.ts`) calls it after the RBAC check and before the write, in the same transaction.
+It applies only when `findAssetOwner(kind, assetId, name)` (the extensions repository) returns a `managed` row: the kind, the id and the live name all match.
+
+| Asset | Write | Result |
+|---|---|---|
+| `managed` | Changes a package field (`PACKAGE_FIELDS`) or a lock-only field | 409 `managed_by_extension`, nothing written |
+| `managed` | Delete, or a skill bundled-file write | 409 `managed_by_extension`, nothing written |
+| `managed` | Operator settings only, or a locked field set to its current value | Saved. The unchanged locked fields are not written, so the stored content keeps its hash |
+| `replaced`, renamed, or no extension | Any | As before the lock |
+
+Lock-only fields (`LOCK_ONLY_FIELDS` in `gates.ts`) are package content for the lock but stay out of `PACKAGE_FIELDS`, so the stored hashes keep matching: schedule `scheduleType`; skill `type`, `ownerAgentId`; script `executor`. A schedule's `taskType`, `requires` and `requiredParams` and a workflow's `requires` and `requiredParams` are in `PACKAGE_FIELDS`. A schedule's `tags` are a setting and stay editable. The lock refuses a user's write of `requires` or `requiredParams` on a managed asset with 409. A user value there exists only on a row written before the lock, or on a detached asset.
+The lock applies to every caller, the operator and Leads included. RBAC still runs first, so a refused caller gets its 403 before the 409.
+The HTTP body is `{ error, code: "managed_by_extension", kind, id, extensionId, extensionName, fields }` (`fields` is empty for a delete). MCP tools return the same message with `reason: "managed_by_extension"` and `detachTool: "extension-asset-detach"`. The script tools, which forward to HTTP, map the 409 to the same data.
+The message names the detach action. Absent, null, `""` and `{}` count as one value, so the full dashboard edit-dialog body (which restates every field) saves a cron change.
+The extension's own install and upgrade write through `reconcileAssets`, not the resource operations, so the lock never blocks them.
+
+Detach takes one asset out of its package: `POST /api/assets/{kind}/{id}/detach`, or the `extension-asset-detach` tool with `{ kind, id }`.
+It sets the tracking row to `replaced`. It deletes and copies nothing. A second call returns `detached: false` and changes nothing.
+It needs `extension.asset.detach` (the `extension-owner-or-elevated` rule): the agent that installed the extension, a Lead, the operator or a user. With RBAC on, only a role that grants all (admin) holds the verb. The check runs before the asset lookup: for an asset that is missing or that no extension owns, only an elevated caller gets the 404.
+A detach while the extension is disabled leaves the asset off: enable skips a replaced asset. Turn it on yourself.
+Each detach writes a permission-audit row, the actor on the tracking row, and an `asset.detach` run (`subject: <kind>:<name>`) in the extension's run log.
+A schedule or workflow that leaves management runs as whoever took it over, never with the operator key because it has no creator. A principal-mode installation writes both with no creator, and a creator-less scheduled script or agentless workflow run gets the operator key.
+So `takeOverAsset` (`assets.ts`) gives the asset the acting agent as its creator, in the transaction that ends the management: a detach (`asset-detach.ts`), an upgrade that marks it `replaced`, and an uninstall or upgrade that keeps a changed asset.
+A person or the operator key leaves it creator-less, the same as an asset that a person makes in the dashboard. An asset that has a creator (a legacy `ext:<name>` agent) keeps it. A `replaced` row that an uninstall drops keeps the creator its detach or upgrade gave it.
+The boot hash conversion has no actor: a row that it marks `replaced` stays creator-less.
+
+Read responses of schedules, workflows, scripts and skills (list and detail), and the update responses of schedules (`PUT`, `PATCH`), workflows (`PUT`, `PATCH`, node `PATCH`) and skills (`PUT`), carry `managedBy: { extensionId, extensionName, state }` when an extension tracks the asset under its live name. `state` is `replaced` after a detach. It is absent otherwise.
+
+A file import (`src/be/import/seeders.ts`) never writes a `managed` asset, under `overwrite` and on replay. It logs `[import:<source>] conflict <kind> <key>: extension "<name>" manages the <kind> "<asset>", so the import skips it.` Detach the asset to let the import write it.
+
+#### Agent profiles
+
+An agent profile is a reusable starting point for a new worker. It has no runtime identity.
+Installing, enabling, upgrading, disabling or uninstalling a package never creates, changes or deletes an agent, reserves no slot and runs no setup script.
+
+- The manifest names each profile (`assets.agentProfiles[].name`, with the `<extension name>-` prefix). The profile is stored under that name. The template config's `name` stays as `sourceTemplateName`.
+- `packages/extensions/src/agent-profiles.ts` reads `config.json` and only the files its `files` map declares (`claudeMd`, `soulMd`, `identityMd`, `toolsMd`, `heartbeatMd`, `setupScript`). An omitted or null key is an empty field. A missing declared file, an undeclared file in the directory, a path outside it, an unknown config key, `isLead: true` and the roles `lead` and `extension` fail validation. File text is stored as inert text (at most 256 KiB per file).
+- Validation also refuses a file that every worker created from the profile would refuse: `soulMd` and `identityMd` above 10,000 characters, `claudeMd` and `toolsMd` above 20,000 (the identity budgets of `src/utils/identity-field-budget.ts`), and a `heartbeatMd` item under `## Tracked Items` with no `DELETE <MM-DD>` date and no 📌 pin. The package mirrors these rules and the renderer, and `src/tests/extensions-agent-profiles.test.ts` keeps them equal. The budgets apply to the text rendered for the longest worker: the profile's role, description and capabilities, a 36-character ID, maxTasks 100, and 100 characters for each `{{agent.name}}`. Agent names have no length limit, so a worker name longer than 100 characters can still push a file past its budget at creation (400, nothing is created). The heartbeat rule applies to the text before and after that rendering.
+- Storage (migration `465_extension_agent_profiles.sql`): table `agent_profiles` (unique swarm name, JSON `payload`, `revision`), the `agent-profile` kind in `extension_assets`, and `agents.sourceAgentProfileId` and `sourceAgentProfileRevision`.
+- The installer is the only writer. A profile keeps its ID across updates. Its `revision` grows by one only when its content changes. A staged version changes nothing until it is activated. A name that another profile already holds is a collision: the install fails and writes nothing.
+- A profile has no enabled flag and no operator setting (`enabledBefore` stays null). It is available while its extension is enabled. A disabled extension makes it unavailable for new workers.
+- A profile never leaves its extension (`neverUserChanged` in `assets.ts`). An upgrade overwrites a profile that differs from the package (a direct database write), and recreates one that was renamed. The asset hash conversion keeps it `managed`. Uninstall, and a new version that drops it, delete it, changed or not. Workers created from it keep their copy and their source fields.
+- No route edits a profile in this release, so the installer is its only writer. The managed lock (`LOCK_ONLY_FIELDS` and `AssetRow` in `gates.ts` know the kind) applies when an edit route arrives: a profile has no operator field, so all of its fields are locked.
+- Detach refuses a profile (400 from the route and the `extension-asset-detach` tool). A detached profile would have no owner, would stay available while its extension is disabled, and no route could delete it.
+
+#### Apps
+
+An extension can ship Swarm Apps. The app lives in `apps` and its rows in the KV store, as for any app.
+
+- Each `assets.apps[].file` holds the format of `GET /api/apps/{id}/export`: `{ format: "swarm-app-bundle/v1", app: { id, name, description?, definition }, rows, scripts }`. An exported app goes into a package unchanged when it has no rows. `rows` must be `{}`: a package ships no user data. The bundle's app ID is ignored: install gives the app a new ID.
+- `app.name` starts with `<extension name>-`, and app names do not repeat in a package. The swarm does not keep app names unique. An upgrade and a removal find a tracked app by its ID while it keeps the name, so a user's app that takes the same name does not hide it. Only an untracked name (a first install) uses the oldest app with the name: an app with the name that the extension does not track is a collision, as for every kind, and the install writes nothing.
+- A script action or a sync source names a script by a bundle script ID (`scripts[].id`). Each `scripts[]` entry names a script of `assets.scripts` by its `name`. Its `source` is ignored: the package ships the source in `assets.scripts`. Preflight refuses a bundle script that the package does not ship and a reference to an ID that `scripts` does not list. Install and upgrade bind each reference to the script that this extension tracks under that name, never to another script with the same name. The script must be `managed`: a detached package script fails the install or upgrade that writes the app, and the app stays as it was.
+- Preflight checks the bundle shape, the name, the rows and the script references. The full `app-upsert` validation (pages, elements, script ownership) needs the installed script IDs, so it runs in the install transaction. A refusal rolls back the whole install and answers 400 `extension_validation_failed` with the issues.
+- An upgrade writes the new definition through `migrateAppSchema` with no migration directive, the same as `app-upsert` without `migration`. Rows stay. A change that would drop row data (a removed column that holds values, a removed model that holds rows, a type change without a directive) fails the whole upgrade, and nothing changes. A changed app is always written: the lock (below) leaves no user edit to keep. The hash of an app sorts keys, so it matches an app read back from PostgreSQL, whose `jsonb` reorders keys. An upgrade also compares the key order of each app with the package version that wrote it, so a reorder-only version (pages, columns) is an update. PostgreSQL keeps no key order for any app, so there the sidebar shows the `jsonb` order.
+- Lock order: an app definition write takes the app's definition lock and model locks before any database transaction. So install, activation and uninstall take the locks of the extension's managed apps (`withTrackedAppLocks` in `assets.ts`) before they open their transaction. An extension that manages no app takes no lock. The set of apps is read before the locks, so the transaction reads it again first and answers 409 (retry, nothing changed) when another install, upgrade or uninstall changed it in between. A detach of an app takes its definition lock too, and the removal locks the app row (`FOR UPDATE` on PostgreSQL), so a user config saved meanwhile waits for it.
+- Uninstall, and a version that drops an app, delete only an app that holds no user data: no entry in its row namespace (rows, index entries, sync state), no saved user config of any person and no favorite. Any other app is released: its tracking row goes, the app and its user data stay, and the result lists it under `detached`. A released app is the user's. Its script action can point at a package script that the same uninstall deleted.
+- The managed lock (`src/be/resources/apps.ts`): while an extension manages the app, every definition write is refused with 409 `managed_by_extension`. That covers HTTP `PUT`, `PATCH`, `POST /rollback` and `DELETE /api/apps/{id}`, and the `app-upsert` (with `appId`), `app-patch`, `app-patch-node` and `app-rollback` tools. A dry run passes. Import always creates a new app. Rows, per-user config, sync, action runs and favorites are user data: the lock and the upgrades never touch them. `OPERATOR_FIELDS.app` is empty: an app has no enabled flag and no setting.
+- Detach (`POST /api/assets/app/{id}/detach`) gives the app to the user: it edits freely, and upgrades skip it. `GET /api/apps/{id}` carries `managedBy`, and the app page shows the managed notice with Detach.
+- Known gap: in principal mode, an app action or a sync source cannot run a package script yet. A package script runs only as its extension, and no app path runs as an extension. The action, and a sync of that one source (`POST /api/apps/{id}/sync`, a sync action, `app-sync`, scheduled syncs too), answer 400 `extension_script_not_runnable` before any run row or run identity, also for a script that a legacy installation created before it moved to principal mode. A sync of more sources runs the others, and the pass of that source fails with an error that starts with the code. A principal-mode install refuses a sync source on a package script (400 `extension_validation_failed`). A legacy installation runs both through its `ext:` agent, the owner of its scripts, never as the Lead. A later release adds the run as the extension.
+- Storage: migration `466_extension_apps.sql` adds the `app` kind to `extension_assets`.
+
+Read profiles with `GET /api/agent-profiles` (no file text) and `GET /api/agent-profiles/{id}` (the exact defaults and file text of the current revision). Both need `agent_profile.read`: the operator key, a person and a Lead without RBAC. With RBAC, the Agents & runtime area at the view level grants it, and the built-in viewer and requester roles do not. A page session gets 403 on both reads, whoever views the page: page code acts as the agent that owns the page.
+
+Create a worker from a profile with `POST /api/runtime-pools/{id}/agents` (or the `runtime-pool-create-agent` tool) and `agentProfile: { id, revision, includeSetupScript? }`:
+
+- The caller needs `runtime_pool.bind` and `agent_profile.read`. Not with `templateId` or `isLead: true` (400). A page session gets 403 before any profile read: page code acts as the agent that owns the page, not as its viewer.
+- In the create transaction the API checks the profile again: 404 for an unknown profile, 409 when `revision` is no longer the current revision or the extension is disabled, 422 when the stored content is not a valid profile (the preview answers 422 too).
+- The worker copies the role, description, capabilities and maxTasks (an explicit `maxTasks` wins), and the instruction files rendered for it (`{{agent.name}}` and the other agent fields, as the runner renders a template). The copy is recorded in the worker's context history (change source `api`, reason `Created from agent profile <id> revision <n>`).
+- The setup script is copied only with `includeSetupScript: true`, which needs the same right as writing a setup script: the operator key, a Lead, or a person (with RBAC, one with `agent.setup-script.write`). Any other caller gets 403, before the profile is read. Only a later worker boot runs it.
+- A custom role with `runtime_pool.bind` and `agent_profile.read` can create a worker that carries the instruction text of a profile that an administrator installed. It cannot choose or change that text.
+- `sourceAgentProfileId` and `sourceAgentProfileRevision` record the copied revision. Later package updates, a disable or the uninstall never change the worker.
+- A worker created from a profile never gets a `TEMPLATE_ID`: the supervisor and `GET /api/config/resolved` withhold it, so a template cannot fill the fields the copy left empty. Other agents keep it.
+- An agent-scope `TEMPLATE_ID` that someone sets later on such a worker is ignored too. The config row is stored, but the worker never gets it.
+- A pending file import with instructions for the same agent name refuses the creation (409): pick another name or create the worker without a profile.
+
+#### Hash conversion at boot
+
+Releases before migration 461 hashed every schedule and workflow field, operator settings included.
+At boot, before seeders and extension loading, `src/be/extensions/asset-hash-upgrade.ts` converts each tracked asset once:
+
+- Its live content still has the stored hash: `managed`, with the package-content hash.
+- The stored hash belongs to a stored version of the extension (active, older, or newer before a rollback), and only settings differ from that version: `managed`. The same proof lets an upgrade accept an old-format row the conversion did not see.
+- Otherwise a user edited package content: `replaced`. The asset keeps its content and id.
+
+A row whose id no longer holds its name stays as it was. The conversion covers every installation, enabled or not.
+The `extension-asset-hash-v2` maintenance marker (`seed_state`, kind `maintenance`) commits with the rows in one transaction, so a later boot skips the conversion.
+A failed conversion does not stop startup. It logs `[extensions] Asset hash upgrade failed` and changes no row and no marker. Upgrades still read the old format, and the next boot tries again.
+The log names each replaced asset: `[extensions] Asset hash upgrade: extension=<name> kind=<kind> name=<name> state=replaced`.
+An upgrade still reads a row in the old hash format, for example one an older image wrote after the conversion.
+
+Assets record no agent in principal mode. A legacy installation records its `ext:<name>` agent in `createdByAgentId` (and `ownerAgentId` for skills), as before. A schedule or workflow that leaves management gets the agent that took it over (see Managed lock and detach).
+
+Scripts are global. Scripts have no enabled state.
+They are live and callable from install, and `script-run` does not check extension state. A direct call runs as its caller.
+A schedule has one of three targets. In principal mode each fire acts as the extension, never as the installer, the Lead or the operator key (`src/extensions/managed-run.ts`). The schedule must be pristine package content of that installation and the installation enabled, else the fire fails with an error that names the reason. A legacy installation (only versions from before migration 463, which declare script targets only) acts as its `ext:<name>` agent, as before.
+
+- `script`: runs the script as the extension, with its runtime grants and no agent, credentials or connections. The script must be pristine too.
+- `workflow`: starts a run of the package's own workflow, which pins the extension and its active version (below). No triggering agent and no requesting user. When the workflow is not one that the same installation manages (an upgrade left it to the user after an edit), the fire fails and starts no run.
+- `task` (`targetType: agent-task`): creates the task as the extension principal (`requestExtension`, `src/tools/utils.ts`): no creator agent and no requesting user (the installer is recorded on the schedule, not on its tasks). The other extensions' `pre.task.create` hooks judge it with the origin `extension:<name>`. The extension's own hooks skip it. A worker then runs the task as itself, with the operator's choice of `targetAgentId`, `model`, `modelTier`, `profile` and `modelGroup`. No runtime grant is needed: the extension's code does not run.
+
+An asset that declares `placeholders` or `requires` is created with `enabledBefore` NULL, so extension enable leaves it off. The operator sets the `params` and turns it on. An upgrade that adds `placeholders` or `requires` to an existing asset turns it off and sets `enabledBefore` to NULL too. The runtime setup check (`src/be/automation-preflight.ts`) still blocks a run while a value or an integration is missing.
+
+Workflows are created with `enabled: false` (`createWorkflow` takes an optional `enabled`).
+In principal mode a run pins the extension and its active version (`workflow_runs.principal` is `{"ok":"extension",...}`, which an older reader refuses). Each `swarm-script` node runs a pristine global package script as the extension, at the version that the check verified: a node with another scope, or with a `pinHash` of an older version, fails. A disable, another version or lost ownership fails the node. A `sub-workflow` node fails. A row or task event trigger never delivers to it: the extension holds no read grant for rows or tasks.
+
+Package code runs only as its extension. The extension's own hook can run such a script with `script-run` (see "What a grant covers"). A run of a script that a principal-mode installation manages (asset row `managed`) is refused from every other place: a schedule or workflow that a person made, one that an upgrade detached after a user edit, the heartbeat and follow-up gates, app syncs and actions, task card actions, and script endpoints (`/api/x/script/{id}`). The check is `principalScriptRefusal` in `src/extensions/principal.ts`, before the script starts, so it never runs with an agent, the Lead or the operator key. The error names the script and the extension: detach the script too, or use another script. A detached (`replaced`) script is the user's and runs as before. A direct `script-run`, `POST /api/scripts/run` or `launch-script-run` runs as its caller.
+
+Caller data runs with the extension's grants. A workflow's `params` and `input` and the trigger data of a manual, webhook or event trigger come from the caller, and the package script reads them while it acts as the extension. A caller who can trigger the workflow can steer what the script does with those grants. Grant only what the package needs, and treat each grant as available to anyone who can trigger its workflows.
 A disabled workflow ignores its triggers, and a manual trigger returns 400 `Workflow is disabled`.
 A `swarm-script` node can call the extension's own scripts, because reconcile writes scripts first in the same transaction.
 
-Skills are created with `scope: "global"`, `type: "personal"`, `ownerAgentId` set to the `ext:<name>` agent, `systemDefault: false`, and `isEnabled: false` (`SkillInsert` takes an optional `isEnabled`).
+Skills are created with `scope: "global"`, `type: "personal"`, no `ownerAgentId` in principal mode, `systemDefault: false`, and `isEnabled: false` (`SkillInsert` takes an optional `isEnabled`).
 Bundled files are written with `upsertSkillFiles`.
 The scope is global, not swarm, on purpose.
 A swarm-scope skill resolves for every agent.
@@ -201,17 +332,17 @@ The operator enables the extension, then installs the skill on each agent with t
 |---|---|---|
 | Install (active version) | Created and callable at once | Created disabled |
 | Install (staged version) | No change until activation | No change until activation |
-| Enable | No change | First enable turns them on. Later enables restore the state recorded at disable, so an asset a user turned off stays off. |
-| Disable | No change; still callable | Turned off. The live state is recorded first. |
-| Upgrade | Pristine scripts update. Edited ones stay and report as `skipped`. | Same rule. A new asset turns on at the next enable. |
-| Upgrade, asset dropped from the manifest | Deleted if pristine, detached if edited | Same rule |
-| Uninstall (disabled only) | Deleted if pristine, detached if edited | Same rule |
+| Enable | No change | First enable turns them on. Later enables restore the state recorded at disable, so an asset a user turned off stays off. A replaced or renamed asset is skipped. |
+| Disable | No change; still callable | Turned off. The live state is recorded first. A replaced or renamed asset is skipped. |
+| Upgrade | Pristine scripts update. A replaced one stays and reports as `skipped`, and so does an edited one (it becomes `replaced`). | Same rule. Operator settings merge per field. A renamed asset becomes `replaced`. A new asset turns on at the next enable. |
+| Upgrade, asset dropped from the manifest | Deleted if unchanged in every field, detached otherwise | Same rule. An operator setting keeps the asset. |
+| Uninstall (disabled only) | Deleted if unchanged in every field, detached otherwise | Same rule. An operator setting keeps the asset. |
 
 An upgrade is `activate-version` or an install that activates the new version.
 It applies the seed runner's three-way rule (`src/be/seed/runner.ts`).
 Detach keeps the live asset and drops its `extension_assets` row.
-Writes run in dependency order: scripts, schedules, workflows, skills.
-Removal runs in reverse: skills, workflows, schedules, scripts.
+Writes run in dependency order: scripts, workflows, schedules (a schedule can target a workflow of the package), skills, agent profiles.
+Removal runs in reverse: agent profiles, skills, schedules, workflows, scripts.
 `DELETE /api/extensions/{id}` returns `{ deleted: true, assets: { deleted, detached } }`.
 
 ### Inline install
@@ -234,15 +365,19 @@ Installing a catalog template with the same name appends a version to the existi
 
 ### Load and reload
 
-Install creates the `ext:<name>` system agent. Enable ensures it exists.
-The agent row keeps `isLead: false`, so lead selection never picks it.
-On load the dispatcher registers the agent in `src/rbac/elevated-agents.ts`, and the legacy policy treats it as a lead for tool calls (Slack posting, task creation, and other lead-only verbs). Dispose revokes it.
+A principal-mode installation has no agent and gets no Lead rights.
+For a legacy installation only, enable ensures the `ext:<name>` system agent exists.
+That agent row keeps `isLead: false`, so lead selection never picks it.
+On load the dispatcher registers a legacy agent in `src/rbac/elevated-agents.ts`, and the legacy policy treats it as a lead for tool calls (Slack posting, task creation, and other lead-only verbs). Dispose revokes it.
 The system agent stays offline and has a zero task limit.
 The loader writes the active snapshot to a process-specific temporary directory.
 It creates runtime shims and imports the TypeScript module in process.
 It validates `configJson` against the optional exported Zod schema.
 It then registers the module's handlers.
 Enable turns the schedules, workflows, and skills on only after the hooks load, so a load error leaves them off.
+A bundle without hooks has nothing to load: enable registers no handlers and turns its assets on.
+Its `configJson` is stored, but nothing reads it.
+Enable always removes the handlers of the version that was loaded before, so an upgrade to a version without hooks leaves none.
 
 Enable and disable update the local registry immediately.
 An operator install reloads an enabled extension immediately.
@@ -251,7 +386,7 @@ Version activation reloads the extension when it is enabled.
 A 30-second poll detects database changes from another API process.
 This poll does not provide coordinated multi-replica execution.
 
-Disable turns off the schedules, workflows, and skills, removes all registered handlers, and marks the system agent offline.
+Disable turns off the schedules, workflows, and skills, removes all registered handlers, and marks a legacy system agent offline.
 Uninstall requires a disabled extension. It deletes its stored history, deletes pristine assets, and detaches edited ones.
 
 ```mermaid
@@ -339,6 +474,19 @@ Any successful handler resets the count.
 The final failure sets `status` to `auto-disabled`, unregisters the extension, and pauses its schedules, workflows, and skills through `setAssetsEnabled(id, false)`.
 A lead or operator must enable the extension again, which restores them.
 
+The run log also shows denied operations, even when the hook catches the error or ignores `success: false`.
+`buildCtx` reports each denied `ctx.swarm` or `ctx.state` call to the dispatcher (`src/extensions/ctx.ts`).
+After the handler settles, the dispatcher writes one extra `error` row that names the denied operations, never arguments or values.
+This is a record only: the run keeps its own result and row, a block or modification applies as before, a thrown error keeps its own text, and no failure is counted.
+A denial starts to fail the run and count toward auto-disable when extensions run under their own identity (PR 6a).
+The ctx treats these signals as a denial:
+
+- a `ctx.swarm` result with HTTP status 401 or 403, or a `SwarmToolError` with code `permission` or `not_exposed`;
+- a tool refusal with `code: "forbidden"`: the KV auth checks (`kv-get`, `kv-list`, `kv-set`, `kv-incr`, `kv-delete`) and `task-action-run` and `app-action-run`, which refuse every extension, set it;
+- a 401 or 403 from the in-process bridge.
+
+A tool refusal without such a marker stays an ordinary failed result.
+
 The run log keeps the newest 500 records per extension.
 The boot path and reload poll prune older records.
 All emitted error text passes through `scrubSecrets`.
@@ -348,20 +496,34 @@ All emitted error text passes through `scrubSecrets`.
 `buildCtx` provides six fields:
 
 - `swarm` provides the script SDK through loopback HTTP.
-- `state` provides namespaced KV operations under `ext:<name>:`.
+- `state` provides namespaced KV operations under `ext:<name>:`, in the namespace `extension:<id>` (principal mode) or the `ext:` agent's namespace (legacy).
 - `config` contains validated operator configuration.
 - `log` emits scrubbed messages.
 - `signal` aborts when the handler reaches its time limit. Registration removal surfaces as a thrown `ExtensionAbortedError` on the next `ctx` call.
 - `event` identifies the event, extension version, and dispatch time.
 
-The extension identity is the system agent `ext:<name>`.
-Every `ctx.swarm` call uses that agent ID.
+### Identity modes
+
+`extensions.identityMode` (migration 463) decides how an installation acts at run time.
+
+- `principal`: the installation acts as itself, `{ kind: "extension", extensionId, version }` in `src/rbac/types.ts`, with the runtime grants of its active version. A new install starts here.
+- `legacy`: the installation acts through its `ext:<name>` agent with Lead equivalence, as before migration 463. Rows that existed then keep it until a later release converts them.
+
+Each stored version has the same marker (`extension_versions.identityMode`): `legacy` for a version stored before migration 463, `principal` for every later one. `GET /api/extensions/{id}/versions` returns it.
+
+A legacy installation moves to principal mode when a `principal` version becomes active: an upgrade with `activate-version`, or an install that activates. It never moves back. The repository changes the mode in the transaction that changes `activeVersion` (`setActiveVersion` in `packages/storage/src/repositories/extensions.ts`). A rollback of a legacy installation to another `legacy` version keeps it legacy. A rollback of a principal installation to a `legacy` version keeps it principal, so that version runs with its own grants.
+
+The move carries the state. A legacy installation keeps its state in its agent's namespace (`task:agent:<agentId>`, from `extensions.agentId`). In the same transaction, `carryLegacyState` in `src/extensions/lifecycle.ts` copies every live entry of that namespace into `extension:<id>` (`copyNamespace` in `packages/storage/src/repositories/kv.ts`), with its expiry. A key that already exists in `extension:<id>` keeps its value, so a retry copies nothing twice. The old namespace and the `ext:<name>` agent stay for a later step, which retires the agent.
+
+In principal mode, every `ctx.swarm` call presents a short-lived credential (`aseext_`, `src/extensions/principal.ts`) bound to the installation and version, with no agent ID. Only its sha256 is stored, in `extension_run_credentials` (migration 464), so a scheduled or workflow script can reach any API replica. A credential ends when its run ends, after 15 minutes, or when the installation is disabled, auto-disabled, uninstalled or activates another version. A hook's credential renews in its last minute: calls at the same time share one renewal. The credential of a scheduled or workflow script also records its run (the schedule's script run, or the workflow step and its origin chain), so the rows its calls create point back at that run, as for an agent's script run token. The SDK sends every method to `/api/mcp-bridge`, the only route that accepts it, returns the REST shape for `kv_get`, `kv_getOrNull`, `kv_set`, `kv_incr`, `kv_delete`, `kv_del`, `kv_list`, `config_get` and `db_query` (`{ error }` with 403 or 400 for a tool refusal), and `{ tasks }` with the `get-tasks` rows for `task_list`, whose REST-only filters do nothing, and sends the `ttlSeconds` alias of `kv_set` as `expiresInSec`. Each call checks that the installation is enabled with that version active, then checks the grant (`extension.runtime` in `src/rbac/can.ts`). `ctx.state` calls the same tools in process. A disable, an upgrade or a revoke applies to the next call.
+
+In legacy mode, every `ctx.swarm` call uses the agent ID.
 The server assigns `callOrigin: "extension"` only when the request carries both the registered `ext:<name>` agent ID and the per-process bridge token (`X-Extension-Token`, held only by the in-process SDK). An agent header alone yields the ordinary `script-sdk` origin.
 Extension-originated calls bypass `pre.tool.call` and `post.tool.call`.
 This rule prevents tool-hook recursion.
 
-Task creation also maps the creator agent back to its extension.
-The boundary skips that extension during its own task creation.
+Task creation also maps the creator agent (legacy) or the extension principal back to its extension.
+The boundary skips that extension during its own task creation. Schedule events skip the extension whose package manages the schedule.
 
 A handler that calls an external API reads its credential from `process.env`, not from `ctx.swarm.config_get`.
 The script SDK scrubs every response, so `config_get` with `includeSecrets` returns `[REDACTED:<name>]`, and a plain `fetch` has no egress substitution.
@@ -369,6 +531,179 @@ The API process loads global `swarm_config` rows into `process.env` at boot and 
 Read it under a fixed variable name, and take the target host from a fixed variable too.
 Do not put the variable name or the host in extension config: config is lead-writable, so either field lets a lead make the API process read any env secret and send it to any host.
 Refuse a non-https host (see `templates/extensions/deploy-awareness`).
+
+#### Image rollback
+
+An image from before migration 463 (main before step 6a) has no identity mode. Its enable, `activate-version` and install call `ensureExtensionAgent` for every installation. So one enable, activation or reinstall on that image gives a principal-mode installation an `ext:<name>` agent, with Lead equivalence. Before you roll the image back past this release, disable or uninstall every principal-mode installation (`identityMode: principal` in `GET /api/extensions`). Or accept the trust model of that image for them.
+
+An image from before migration 464 (migration 463 only, or main) does not run the scripts of a principal-mode installation as the extension. It runs an enabled schedule of the package as `"schedule"`, and a script node of a workflow that an event triggers as `"workflow"`, both with the operator key. Before you roll the image back past this release, disable each principal-mode installation that manages schedules or workflows. A disable turns off its schedules and workflows.
+
+An image from before migration 466 does not know the `app` asset kind. Its strict manifest schema refuses `assets.apps`, so it cannot load, update or uninstall an installation that ships apps. Before you roll the image back past this release, uninstall every extension that ships apps. Apps that hold rows stay, released to the user.
+
+An image from before migration 465 does not know agent profiles. Its strict manifest schema refuses `assets.agentProfiles`, and it has no asset adapter for the `agent-profile` kind, so it cannot load, update or uninstall an installation that ships profiles. Its supervisor also gives a worker created from a profile the global `TEMPLATE_ID` again. Before you roll the image back past this release, uninstall every extension that ships agent profiles (an `agent-profile` row in its assets). Workers created from a profile keep their copy.
+
+## Runtime grants
+
+An administrator grants runtime operations to one stored version of an installation: the active one, or another one before it becomes active.
+An install or an activation can also grant them (see "Install is consent" below).
+A grant binds to that version and to the content hash of its stored snapshot.
+The code is `src/extensions/runtime-grants.ts`. The table is `extension_permissions` (migration 460).
+
+A principal-mode installation can use only its own state and its granted operations. A legacy installation ignores grants.
+
+| Family | What a principal-mode extension may do |
+|---|---|
+| `db-query`, `get-config`, `get-tasks`, `slack-post`, `system-one-decide` | Only with a grant. `get-config` always returns masked secrets. |
+| Task, workflow and script tools (below) | Only with a grant, and only on its own work. |
+| `kv-get`, `kv-list`, `kv-set`, `kv-incr`, `kv-delete` on `extension:<id>` | No grant needed: its own state. Other workers cannot write it; the Lead can. |
+| The same KV tools on a shared `ext:<namespace>` | Only with `kv-namespace:ext:<namespace>`. |
+| A tool of the deny-list | Never, also with a grant row. |
+| Every other tool, namespace or verb | Never. |
+
+### What a grant covers
+
+Taras approved this model on 2026-12-20:
+
+1. A grant for a tool is consent for the RBAC checks inside that tool. The MCP bridge sets `tool` on the principal for each call. `can()` then lets a verb pass only inside that granted tool, and only for a verb in `EXTENSION_TOOL_VERBS` (`src/rbac/can.ts`). The resource must be in the extension's scope: a task must have the extension as its creator. Any other verb or resource fails, so a new check in a tool stays closed until someone adds it.
+2. The extension is the actor. `extensionActorId` (`extension:<id>@<version>`) is the creator of a task it sends and the `agentId` of its script runs. It is never a synthetic agent, the operator key or the installer.
+3. A deny-list never opens (`EXTENSION_DENIED_OPERATIONS` and `EXTENSION_DENIED_PREFIXES` in `@desplega/extensions/runtime-operations`).
+
+The deny-list holds:
+
+- configuration: `set-config`, `delete-config`, `list-config`;
+- people, roles and credentials: `manage-user`, `user-roles`, `credential-bindings`, `get-oauth-access-token`, `script-apis`, `script-connections`;
+- every `extension-`, `runtime-pool-`, `runtime-controller-` and `mcp-server-` tool;
+- code and schema writes: `script-upsert`, `script-delete`, `create-workflow`, `update-workflow`, `patch-workflow`, `patch-workflow-node`, `delete-workflow`, `create-schedule`, `delete-schedule`, `skill-create`, `skill-update`, `skill-delete`, `skill-install`, `skill-install-remote`, `set-prompt-template`, `delete-prompt-template`, `app-upsert`, `app-patch`, `app-patch-node`, `app-rollback`, `create_page`, `delete-page`;
+- Slack channel writes: `slack-create-channel`, `slack-invite-to-channel`, `slack-archive-channel`, `slack-delete`, and `create-channel`, `delete-channel`.
+
+`isGrantableRuntimeOperation` refuses these tools, so the grant API answers 400. The rule fails closed: a grant row counts only for a grantable operation. A row that a direct database write left opens nothing. The bridge checks the grant before the SDK allowlist, so a denied tool gets its own reason.
+
+Scope of each task, workflow and script tool:
+
+| Tool | RBAC verbs the grant covers | Scope | Actor recorded |
+|---|---|---|---|
+| `send-task` | `task.parent.attach` | A new task. Only the fields in `EXTENSION_SEND_TASK_FIELDS` (below). A parent and each `dependsOn` task must be tasks that the extension created. A personal asset key needs a user, so only `shared/` keys pass. | `creatorAgentId` |
+| `get-task-details` | `task.read.own` | A task that the extension created | none (a read) |
+| `list-workflows` | none | The workflows that its package manages (`extension_assets` state `managed`) | none |
+| `get-workflow`, `list-workflow-runs` | none | A workflow that its package manages | none |
+| `get-workflow-run` | none | A run of such a workflow whose stored principal is the extension: a run that a person, a schedule or a webhook started | none |
+| `script-run` | none | By `name` only: a global script that its package manages, unchanged since install (`ownScriptBinding` in `src/extensions/managed-run.ts`). No `source`, `object`, `executor`, `idempotencyKey`, other `scope` or `fsMode`. From a hook only: a call from inside a script run (a credential with run provenance) is refused, so runs never nest. The run gets a new credential of the active version. | `script_runs.agentId` |
+
+`poll-task`, `store-progress`, `defer-task` and `task-action` stay closed: they act for the calling agent as assignee or claimant, and an extension has no agent. `cancel-task` and `steer-task` stay closed too.
+
+`send-task` fields an extension may set (`EXTENSION_SEND_TASK_FIELDS` in `src/tools/send-task.ts`): `task`, `agentId`, `routingReason`, `routingNote`, `key`, `status`, `tags`, `requiredCapabilities`, `priority`, `dependsOn`, `onDependencyFailed`, `parentTaskId`, `dir`, `vcsRepo`, `model`, `modelTier`, `allowCustomModel`, `effort`, `profile`, `modelGroup`, `allowDuplicate`, `outputSchema`. Any other field it sets is refused, for example `requestedByUserId`, `startSession`, `leadOnly`, `offerMode`, `followUpConfig`, `metadata`, `allowRedelegation`, `taskType` and the Slack fields. `taskType` is refused because the server gives many types special behavior (`resume` inherits the parent's follow-up and metadata). The stored task text starts with a fixed line that names the extension (`extensionSenderLine`), so the assignee sees who sent it. The duplicate check and the auto title read the text without that line (`withoutSenderLine`). A task with an extension creator counts as an untrusted sender for memory (`isUntrustedSenderTask`): its text and output never become agent or swarm memory, whatever its tags.
+
+The actor ID is a security identity, so only the principal path writes it (`claimsExtensionActor`):
+
+- A request whose `X-Agent-ID` starts with `extension:` gets 403 (`handleCore`, before any route or `/mcp`).
+- An agent ID cannot start with `extension:` (`createAgent`).
+- A script endpoint cannot run as an `extension:` ID.
+- A `pre.task.create` gate cannot set a creator with that prefix, and cannot change a creator that has it.
+
+With that, the dispatcher skips the creating extension as it does for a legacy `ext:` agent (`extensionIdForCreator`): on the post events of its own tasks and on `pre.heartbeat.remediate` for them. Other skips still read only legacy agents.
+
+A copy of a task that an extension created keeps the extension as its creator (`extensionCreatorOf` in `src/extensions/dispatcher.ts`): the reboot retry, the HITL follow-up, the Lead follow-up of a finished task and the budget refusal follow-up. The resume, the reroute decision and the pool starvation decision already kept it. So a `get-task-details` grant also reads these copies, with the Lead's output, logs and attachment pointers on the follow-ups. The package does not receive the post events of these copies (the self-skip above), and their text never becomes memory. Taras approved this on 2026-12-21.
+
+An extension cannot start or retry a workflow run yet. `trigger-workflow` and `retry-workflow-run` are on neither list, so a grant row for them opens nothing. A later PR opens them, with limits on the resources of a run.
+
+A principal-mode package must take secrets from its operator settings, not from workflow input. A workflow input value `secret.NAME` or `${ENV_VAR}` is resolved with the server's authority, and an extension cannot hold `config.read.secrets`. So a run that acts as an extension (its package manages the workflow, whoever starts it: a person, a schedule or a webhook) fails at start when its stored input holds such a value (`serverRefInputKeys`). Legacy-mode packages and other workflows resolve it as before. Trigger data is never resolved as a server reference.
+
+An installation may make at most 60 `send-task` calls per minute (`EXTENSION_CREATE_CALLS_PER_MINUTE`). The bridge answers the next call with 429. The count is in memory, per API process: with several replicas, each counts its own calls. It bounds a hook that starts work from the events of its own work. `script-run` has its own budget: at most 60 calls per minute (`EXTENSION_SCRIPT_RUNS_PER_MINUTE`, 429 after that). Each run keeps the script limits (30 s wall clock).
+
+At most 8 script runs of a principal-mode installation are in progress at once (`EXTENSION_CONCURRENT_SCRIPT_RUNS`). The count covers every run that acts as the extension: `script-run` from a hook, the `swarm-script` nodes of its package workflows (whoever starts the run) and its scheduled scripts. The gate is in `runScriptAsExtensionWithRunCredential` (`src/be/scripts/run-credential.ts`), which all three paths call. At the limit:
+
+- A hook's `script-run` is refused at once with code `too_many_runs`. So a hook that does not wait for its runs cannot pile up processes.
+- A scheduled fire is refused at once, because the scheduler poller is serial and a wait would hold every other due schedule. The fire writes a failed `script_runs` row with the error. The schedule's last error shows it too, unless real failures are counted: their cause stays. It does not count toward auto-disable and does not back off: the next occurrence fires as usual. A one-time schedule has no next occurrence, so its refused fire is lost, as any failed one-time fire is.
+- A workflow node in the engine's walk waits for a slot, first in, first out (`createConcurrencyGate`). It waits at most half its own time budget, and at most 60 s (`extensionScriptRunWaitMs`, `EXTENSION_SCRIPT_RUN_WAIT_MS`). Then the step fails with an error that names the limit. The step watchdog counts the wait: a cancelled or timed-out step leaves the queue, the script gets only the rest of the budget, and a timeout says how long the step waited. A node whose run was cancelled during the wait does not run its script. The wait holds no database transaction and no credential.
+- A node that the retry poller runs does not wait (`ExecutorMeta.noRunSlotWait`), because that poller is serial too. Successor nodes that a poller walks, and the nodes of a workflow that a schedule starts, still wait: a refusal there would fail every package fan-out of more than 8 nodes.
+- At most 32 runs of one installation wait at once (`EXTENSION_SCRIPT_RUN_QUEUE`). The next one is refused at once with the same error.
+
+Legacy-mode installations and scripts of people are not limited by it. All these counts are in memory, per API process: with several replicas, each counts its own runs.
+
+The new methods answer the tool result, not a REST shape: `data.task` for `task_get`, `data.data.result` for `script_run`.
+
+A denied call is recorded in the run log and audited as `principalType` `extension`, `principalId` `<id>@<version>`. One `ctx.state` call writes one audit row. A denial fails the run and counts toward auto-disable. Exceptions for a `pre` handler, so that a gate never auto-disables itself into letting everything pass:
+
+- A handler that still blocks or modifies after a denial keeps its result and counts nothing. A redaction gate keeps redacting.
+- A handler that throws after a denial fails open for that event, as any failed `pre` handler does, and its failure counts nothing.
+
+The grantable operations are in `packages/extensions/src/runtime-operations.ts`:
+
+| Operation | SDK method | Shipped templates that call it |
+|---|---|---|
+| `db-query` | `ctx.swarm.db_query` | `sql-admin-only`, `comms-adherence-gate` |
+| `get-config` | `ctx.swarm.config_get` | none |
+| `get-tasks` | `ctx.swarm.task_list` | `task-digest` (its script) |
+| `slack-post` | `ctx.swarm.slack_post` | `notify-on-complete` |
+| `system-one-decide` | `ctx.swarm.systemOne_decide` | `slack-reply-gate` |
+| `send-task`, `get-task-details` | `ctx.swarm.task_send`, `ctx.swarm.task_get` | none |
+| `list-workflows`, `get-workflow`, `list-workflow-runs`, `get-workflow-run` | `ctx.swarm.workflow_list`, `workflow_get`, `workflow_listRuns`, `workflow_getRun` | none |
+| `script-run` | `ctx.swarm.script_run` | none |
+| `kv-namespace:ext:<namespace>` | `ctx.swarm.kv_*` with that exact namespace | `comms-adherence-gate` (`ext:comms-gate`), `slack-reply-gate` (`ext:slack-reply-gate`) |
+
+`GET` is readable like the other extension routes.
+`PUT` and `DELETE` need the `extension.grant` permission (`admin-user` rule in `src/rbac/legacy-policy.ts`):
+
+- With RBAC on, only a user with the admin role may change grants. The operator key gets 403 `requires an admin user`, so each change names a person in `grantedBy`.
+- With RBAC off, the operator key and dashboard users may change grants, so swarms without user accounts keep working.
+- Agents get 403 in both modes, Leads and extension agents too.
+
+```bash
+curl "$API/api/extensions/<id>/runtime-grants" -H "Authorization: Bearer $KEY"
+
+# $ADMIN_TOKEN: the personal token (aswt_...) of an admin user. With RBAC off, $KEY also works.
+curl -X PUT "$API/api/extensions/<id>/runtime-grants" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"version":2,"contentHash":"<activeContentHash>","operations":["db-query","kv-namespace:ext:comms-gate"]}'
+
+# Add and remove single grants. Other grants stay, also ones another admin changed meanwhile.
+curl -X PATCH "$API/api/extensions/<id>/runtime-grants" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"version":2,"contentHash":"<activeContentHash>","add":["get-tasks"],"remove":["db-query"]}'
+
+curl -X DELETE "$API/api/extensions/<id>/runtime-grants" -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+- `GET` returns `activeVersion`, `activeContentHash`, the granted `operations`, `grantedBy` and `grantedAt`, and `staged`: the newest version above the active one, with the grants prepared for it (null without one).
+- `PUT` replaces the whole list of one version. Send `version` and `contentHash` of a stored version: the active one or `staged` from `GET`, or another one from `GET /api/extensions/{id}/versions` before a rollback. A version that is not stored, or another hash, returns 409. An unknown operation returns 400. The limit is 64 operations. An empty list revokes that version's grants.
+- `PATCH` adds `add` to and removes `remove` from the grants of one version, under the extension row lock (`changePermissions`). A grant that it does not name stays as it is. The version and hash rules are those of `PUT`. An operation in both lists, or no operation, returns 400. A result above 64 grants returns 400 and writes nothing. Its `changed` run names only the rows that it inserted or deleted, and a call that changed none (a retry) writes no run. The dashboard writes grants only with `PATCH`, so two admins never overwrite each other's grants.
+- `DELETE` revokes every grant of the installation, for all versions.
+- Each change writes a `lifecycle.runtime-grants.replaced`, `lifecycle.runtime-grants.changed` or `lifecycle.runtime-grants.revoked` run, with the version it changed. An automatic grant writes `lifecycle.runtime-grants.consented` (a caller who may grant) or `lifecycle.runtime-grants.catalog` (catalog content), with the calling agent.
+
+`GET /api/extensions/{id}` returns `runtimeOperations` for the active and the staged version, and the install and `activate-version` responses return it for their version: `used` (grantable operations its hook and script code calls, from a scan of the source), `granted`, `ungranted` (used without a grant) and `unsupported` (called, and no grant allows them). An install or an activation with consent grants `used`, so the scan decides automatic grants. It reads the syntax tree (TypeScript's parser), not the text: a comment, a string, or a method of another receiver (`foo.db_query(`) names nothing. It counts only `ctx.swarm.<method>(` and `swarm.<method>(` calls, and a `kv-namespace:ext:<namespace>` only as the `namespace` argument of such a KV call, written as a string literal or a `const` with one. The grants decide each call at run time: a call that the scan misses (a computed method name, an aliased receiver, a namespace built at run time) is denied.
+
+A grant never outlives its version.
+Each repository write that changes `activeVersion` deletes the grants of every other version in the same transaction: an upgrade, a rollback with `activate-version`, and a reinstall that activates. The grants prepared for the newly active version stay and apply.
+An old version therefore never gets its old grants back. Before a rollback, review that version and prepare its grants.
+A staged version keeps the grants of the active version. A write that keeps the active version changes no grant.
+Uninstall deletes the grants through the foreign key. A reinstall gets a new installation ID and no grants.
+`replacePermissions` runs in its own transaction and locks the extension row, so it runs before or after a concurrent activation. An activation that runs after it deletes the grants of every version but the new active one.
+
+### Install is consent
+
+An install, an upgrade, or an `activate-version` call (without `force`) grants the version the `used` operations of its code, in the same transaction, when someone consents (`grantConsent` in `src/extensions/runtime-grants.ts`):
+
+- `admin`: the caller passes `extension.grant`. With RBAC on, that is an admin user. With RBAC off, it is the operator key or a dashboard user.
+- `catalog`: the version has exactly the content hash of the catalog entry with its name in this image (`isCatalogContent` in `src/extensions/catalog.ts`). That code ships in the image and is reviewed in this repository, so any caller who passed `extension.write` (install) or `extension.activate` (activation) gets the grants, a lead or a worker too.
+
+The task requester is never consent: a lead can name any requester on a task that it creates (`task.requester.assign`), so the server cannot prove that an admin asked.
+The `extension-install` and `extension-activate-version` MCP tools return `autoGranted` in their data and text. For an install that stays staged, `extension-install` also returns `staged`, `ungranted` and `unsupported`, and says why in its text.
+The call inserts only the operations that the version is not granted yet (`addPermissions`, `ON CONFLICT DO NOTHING` under the extension row lock). A grant row that exists stays as it is, with its `created_by` and `createdAt`.
+`created_by` of a new row is the audit user of the call for `admin` consent, and null for `catalog` consent: the run log event names the consent, and the audit user of a lead (a task requester) never consents.
+The install and `activate-version` responses list the added operations in `autoGranted`.
+When the version would then hold more than 64 grants, the call grants nothing, says why in `autoGrantSkipped`, and goes on as without consent: an upgrade stays staged, an activation answers 409.
+An `unsupported` operation is never granted. A failed grant write rolls back the install or the activation.
+The catalog check of an activation hashes the stored manifest and files again: the stored hash alone does not count.
+`config` is not part of the catalog content: a lead or a worker that installs a template chooses its configuration, for example the Slack channel of `notify-on-complete`.
+A reinstall of the content of the active version after a rollback keeps that version active, and grants it: the newest version, with other code, does not take its place.
+
+A version that would run as the extension (a principal installation, or a legacy one that activates a `principal` version) gets only its own grants.
+`POST /api/extensions/{id}/activate-version` refuses it with 409 `runtime_grants_missing` while operations are left without a grant after the grants of the call: an `unsupported` one, or `ungranted` ones when nobody consents (a lead or a non-admin user with content that is not catalog content). It lists those `operations`, the `granted` list of the version, and its `ungranted` list (the supported operations its code uses without a grant, also those that this call would have granted). A client grants the missing operations with `PATCH` (`add`), not with a `PUT` built from `granted`: another admin can change the grants meanwhile. `force` grants nothing: a client that forces an activation and keeps the supported calls working adds `ungranted` first. Nothing changes and nothing is granted: the active version keeps running. The check runs before the activation disables anything (`missingRuntimeGrants`).
+An admin activates it, or grants the listed operations to that version first. Or send `force: true` to activate it without them: `force` grants nothing, and each call to an ungranted operation is then denied. The `extension-activate-version` MCP tool takes the same `force`.
+
+An install of new content over an enabled extension activates it at once when the operator key or a dashboard user installs it, or a lead that may activate (`EXTENSION_ALLOW_LEAD_ACTIVATION`) installs catalog content, and no operation is left without a grant after the grants of the install. Otherwise the new version stays staged, and the response shows `runtimeOperations.ungranted` or `.unsupported`.
+
+To upgrade a legacy installation: install the new version as an admin, or install catalog content. It activates with its grants. Its state moves to `extension:<id>`, and its old version stays available for a rollback, which keeps it a principal. A lead that installs other content leaves it staged: an admin then activates it.
 
 ## Configuration and read safety
 
@@ -426,11 +761,11 @@ One route, discriminated by `phase`:
 - Heartbeat events cover remediation after stall classification only.
 - Worker runtime hooks do not run.
 - Extensions install from the catalog. Inline bundles are rejected unless `EXTENSION_ALLOW_INLINE_INSTALL` is on.
-- Asset kinds are scripts, schedules, workflows, and skills. `hooks` is still required.
+- Asset kinds are scripts, schedules, workflows, and skills. `hooks` is optional, but a bundle needs hooks or at least one asset.
 - No connections, config defaults, KV seeds, pages, apps, prompt templates, task templates, or `requires.repos`.
 - No `lifecycle.setup` or `lifecycle.teardown`, and no `permissions`.
 - No marketplace or remote install.
-- Schedules can target only a `script`.
+- A schedule cannot pick an agent or a model profile of the deployment. Those stay operator settings.
 - Skills are never swarm-scope, and extensions do not install them on agents.
 - The dashboard has no upgrade drift view. Skipped assets appear only in the API response.
 - Scheduled script runs do not check extension hook state.

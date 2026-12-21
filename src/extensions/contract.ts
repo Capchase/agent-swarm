@@ -5,7 +5,9 @@ import type { RequestInfo } from "../tools/utils";
 import type {
   ActiveSession,
   AgentTask,
+  AutomationIntegrationId,
   CreateTaskOptions,
+  ModelTier,
   SteeringSource,
   SteerMode,
 } from "../types";
@@ -19,14 +21,31 @@ export interface ExtensionScriptAsset {
   intent?: string;
 }
 
+/** A schedule has exactly one target: `script`, `workflow` or `task`. */
 export interface ExtensionScheduleAsset {
   name: string;
   description?: string;
-  script: string;
+  /** Target: a script declared in `assets.scripts`. */
+  script?: string;
+  /** Target: the name of a workflow declared in `assets.workflows`. */
+  workflow?: string;
+  /** Target: the bundle path of the Markdown prompt of the agent task it creates. */
+  task?: string;
+  /** `task` targets only. */
+  taskType?: string;
+  /** `task` targets only. */
+  tags?: readonly string[];
+  /** `task` targets only: the model tier it starts with. The operator can change it. */
+  modelTier?: ModelTier;
   cronExpression?: string;
   intervalMs?: number;
   timezone?: string;
+  /** `script` targets only. */
   args?: Record<string, unknown>;
+  /** Parameters an operator must set (in `params`) before it runs. */
+  placeholders?: readonly string[];
+  /** Integrations that must be set up before it runs. */
+  requires?: readonly AutomationIntegrationId[];
 }
 
 export interface ExtensionWorkflowAsset {
@@ -37,6 +56,15 @@ export interface ExtensionSkillAsset {
   dir: string;
 }
 
+export interface ExtensionAgentProfileAsset {
+  name: string;
+  dir: string;
+}
+
+export interface ExtensionAppAsset {
+  file: string;
+}
+
 export interface ExtensionManifest {
   $schema?: string;
   name: string;
@@ -44,11 +72,14 @@ export interface ExtensionManifest {
   version: string;
   runtime: Runtime;
   assets: {
-    hooks: string;
+    /** Absent when the package ships only assets. */
+    hooks?: string;
     scripts?: readonly ExtensionScriptAsset[];
     schedules?: readonly ExtensionScheduleAsset[];
     workflows?: readonly ExtensionWorkflowAsset[];
     skills?: readonly ExtensionSkillAsset[];
+    agentProfiles?: readonly ExtensionAgentProfileAsset[];
+    apps?: readonly ExtensionAppAsset[];
   };
   homepage?: string;
   author?: string;
@@ -190,6 +221,7 @@ export type TaskCreateModify = Partial<
     | "effort"
     | "outputSchema"
     | "followUpConfig"
+    | "metadata"
     | "bypassTrackerContextDedup"
   >
 > & { description?: string };
@@ -220,7 +252,7 @@ export interface TaskSteerModify {
 }
 
 export type TaskFollowUpModify = Partial<
-  Pick<CreateTaskOptions, "agentId" | "priority" | "followUpConfig">
+  Pick<CreateTaskOptions, "agentId" | "priority" | "followUpConfig" | "metadata">
 > & { description?: string };
 
 export interface SlackRouteEvent {
@@ -267,6 +299,57 @@ export interface ChatRouteModify {
     | { kind: "lead" }
     | { kind: "broadcast" }
     | { kind: "workflow"; workflowId: string };
+}
+
+/** Why a pooled key is out of the draw right now. */
+export type CredentialBlockedBy = "rate_limited" | "rejected" | "model_blocked" | "seat_blocked";
+
+/** One pooled key, as `pre.credential.select` sees it. Never carries the key itself. */
+export interface CredentialCandidate {
+  /** Pool position: the key's index in the worker's comma-separated pool. */
+  index: number;
+  /** The last 5 characters of the key, as shown in the dashboard. */
+  keySuffix: string;
+  /** Harness provider of the key (`claude`, `codex`, ...), when the key has a status row. */
+  provider: string | null;
+  /** The key's dashboard label (`PUT /api/keys/name`), when set. */
+  name: string | null;
+  /** Subscription plan id, when known. */
+  plan: string | null;
+  /** Set on an unavailable key: why it is out of the draw. */
+  blockedBy: CredentialBlockedBy | null;
+  rateLimitedUntil: string | null;
+  /** The rate limit is a provider spend cap. */
+  spendCapped: boolean;
+  /** Max utilization of the live 5h and 7d windows (fraction, can exceed 1). */
+  usage: number;
+  /** Used minus elapsed share of the window; lower means more headroom. */
+  pace: number;
+  /** Running sessions on this key. */
+  activeSessions: number;
+}
+
+/** A worker asked which pooled keys it may use (`GET /api/keys/available`). */
+export interface CredentialSelectEvent {
+  /** The pool variable, such as `CLAUDE_CODE_OAUTH_TOKEN`. */
+  keyType: string;
+  /** Model family the worker is about to run (`fable`, `opus`, `sonnet`, `haiku`), when sent. */
+  model?: string;
+  /** Usable keys, in pool order. Return a subset of these, in any order. */
+  candidates: CredentialCandidate[];
+  /** Keys out of the draw now, with `blockedBy` set. Context only: they cannot be returned. */
+  unavailable: CredentialCandidate[];
+  /** The requesting agent, when the worker sent it. */
+  agentId?: string;
+  /** The task the worker is about to start, when known. */
+  taskId?: string;
+  /** ISO time of the request. */
+  now: string;
+}
+
+export interface CredentialSelectModify {
+  /** A subset of `event.candidates` (matched by `index`); its order is the worker's pick order. */
+  candidates: CredentialCandidate[];
 }
 
 export type HeartbeatClassification = "no-session" | "stale-session" | "fresh-stalled";
@@ -323,6 +406,88 @@ export interface TaskSupersededEvent extends TaskEvent {
 export interface TaskProgressEvent extends TaskEvent {
   progress: string;
 }
+
+export interface TaskSkippedEvent extends TaskEvent {
+  /** Why the task was skipped. */
+  reason: string;
+}
+
+/** A finished task was reopened in place. `task` is the reopened row. */
+export interface TaskReopenedEvent extends TaskEvent {
+  previousStatus: AgentTask["status"];
+  previousAgentId?: string;
+  previousFailureReason?: string;
+  /** The reason given for the reopen. */
+  reason?: string;
+}
+
+/** A workflow run, top-level or child, turned terminal. Sent once per live-to-terminal change, never for `running` or `waiting`; a retried run reuses its `runId` and can finish again. */
+export interface WorkflowRunFinishedEvent {
+  runId: string;
+  workflowId: string;
+  status: "completed" | "failed" | "cancelled" | "skipped";
+}
+
+/** The schedule behind a fire. Script args, params and the task template are never included. */
+export interface ScheduleRef {
+  id: string;
+  name: string;
+  key: string;
+  scheduleType: "recurring" | "one_time";
+  targetType: "agent-task" | "workflow" | "script";
+  cronExpression?: string;
+  intervalMs?: number;
+  timezone: string;
+  workflowId?: string;
+  scriptName?: string;
+  targetAgentId?: string;
+  createdByAgentId?: string;
+  createdByUserId?: string;
+  tags: string[];
+}
+
+/** A schedule fired: one event per claimed occurrence (timer, catch-up) or manual run. Defer-task wake-ups never fire it. */
+export interface ScheduleFiredEvent {
+  schedule: ScheduleRef;
+  trigger: "timer" | "catch-up" | "manual";
+  /** The occurrence that was claimed. Absent for a manual run of a recurring schedule. */
+  scheduledFor?: string;
+  firedAt: string;
+  /**
+   * Key on it to deduplicate. `${schedule.id}:${scheduledFor}` for a claimed occurrence;
+   * `${schedule.id}:manual:<uuid>` for a run-now of a recurring schedule, unique per run.
+   */
+  fireId: string;
+  outcome: "dispatched" | "failed" | "needs_setup" | "blocked";
+  taskId?: string;
+  workflowRunIds?: string[];
+  /** A fixed message, never the raw error. Set when `outcome` is `failed` or `needs_setup`. */
+  error?: ScheduleFireError;
+  /** The extension whose `pre.schedule.fire` handler blocked the fire. Set when `outcome` is `blocked`. */
+  blockedBy?: { id: string; name: string };
+  /** The scrubbed block reason. Set when `outcome` is `blocked`. */
+  reason?: string;
+}
+
+/**
+ * A schedule is about to fire, before its occurrence is claimed or its target dispatched.
+ * Return `block(reason)` to stop it; a block consumes a timer, catch-up or one-time
+ * occurrence without counting an error. Defer-task wake-ups never reach it.
+ */
+export interface ScheduleFireEvent {
+  schedule: ScheduleRef;
+  trigger: "timer" | "catch-up" | "manual";
+  /** The occurrence about to be claimed. Absent for a manual run of a recurring schedule. */
+  scheduledFor?: string;
+  firedAt: string;
+  /** The `fireId` the matching `post.schedule.fired` carries. */
+  fireId: string;
+}
+
+/** The raw error stays on the schedule's `lastErrorMessage` and its script or workflow run records. */
+export type ScheduleFireError =
+  | "The schedule needs setup before it can run."
+  | `The ${ScheduleRef["targetType"]} target failed to dispatch.`;
 
 export interface SlackMessageEvent {
   channelId: string;
@@ -400,6 +565,158 @@ export interface KapsoMessageEvent {
   text: string;
 }
 
+/**
+ * A Jira issue was assigned, commented on, or moved to a new status. One Jira update that both
+ * reassigns and transitions an issue sends two events with the same `deliveryId`.
+ */
+export interface JiraIssueEvent {
+  action: "assigned" | "commented" | "transitioned";
+  /** The issue key, such as `PROJ-123`. */
+  issueKey: string;
+  issueId?: string;
+  /** The project key. */
+  project?: string;
+  title?: string;
+  labels: string[];
+  /** The status after the event. */
+  status?: string;
+  /** Transitioned only: the status before. */
+  previousStatus?: string;
+  /** The assignee after the event: the display name, or the account id when the name is absent. */
+  assignee?: string;
+  assigneeAccountId?: string;
+  /** Assigned only: the assignee before. */
+  previousAssignee?: string;
+  /** Commented only: the comment as plain text. */
+  comment?: string;
+  commentId?: string;
+  /** The user behind the event, the comment author on a comment: display name, else account id. */
+  author?: string;
+  authorAccountId?: string;
+  /** The same on every retry of one Atlassian delivery: key on it with `action` to deduplicate. */
+  deliveryId: string;
+}
+
+/** A memory document: ids and metadata, never its content. */
+export interface MemoryRef {
+  /** The first chunk's id, which is the document id. */
+  id: string;
+  scope: "agent" | "swarm";
+  source: "manual" | "file_index" | "session_summary" | "task_completion";
+  ownerAgentId: string | null;
+  chunks: number;
+  /** Single-chunk documents only. */
+  version?: number;
+  contentHash?: string;
+  sourceTaskId?: string;
+  /** Swarm scope only: an agent-scoped memory is private, and these often quote its content. */
+  key?: string;
+  name?: string;
+  tags?: string[];
+}
+
+/** One logical memory write, sent after it commits. Fetch the content by id under your own permissions. */
+export interface MemoryDocumentChangedEvent {
+  action: "stored" | "edited" | "moved" | "deleted";
+  /** Every chunk the write touched. */
+  memoryIds: string[];
+  memory: MemoryRef;
+  /** Moved, swarm scope only: the key before the move. */
+  previousKey?: string;
+  /** Stored over an existing document with the same key or source path, which it replaced. */
+  replaced?: boolean;
+  /** The agent that made the write, when known. */
+  actorAgentId?: string;
+  /** True for writes the server makes on its own: task-completion and session-summary memories. */
+  automatic: boolean;
+  /** `<id>:stored`, `<id>:v<version>` (edited, moved) or `<id>:deleted`: key on it to deduplicate. */
+  changeId: string;
+  at: string;
+}
+
+/** One committed batch of the expiry cleanup: the ids it removed, nothing else. */
+export interface MemoryPurgedEvent {
+  action: "purged";
+  /** Every row the batch removed, at most 500. */
+  memoryIds: string[];
+  automatic: true;
+  /** `purge:<first id>:<count>`: key on it to deduplicate. */
+  changeId: string;
+  at: string;
+}
+
+/** A memory write or an expiry purge. Narrow on `action`: only a purge has no `memory`. */
+export type MemoryChangedEvent = MemoryDocumentChangedEvent | MemoryPurgedEvent;
+
+/** One applied rating, without its reasoning or references source. */
+export interface MemoryRating {
+  memoryId: string;
+  /** In [-1, 1]: positive is useful, negative misleading. */
+  signal: number;
+  /** In [0, 1]. */
+  weight: number;
+  /** The rater, such as `explicit-self`, `llm` or `implicit-citation`. */
+  source: string;
+}
+
+/** One rating call whose ratings committed. Rejected ratings are not listed. */
+export interface MemoryRatedEvent {
+  /** The task the ratings belong to, when the rater named one. */
+  taskId?: string;
+  /** The first 100 applied ratings; `count` is the total. */
+  ratings: MemoryRating[];
+  count: number;
+  /** The agent that sent the ratings, when known. Server raters name none. */
+  actorAgentId?: string;
+  /** A fresh id per call: ratings add up, so a retried call is a second rating. */
+  changeId: string;
+  at: string;
+}
+
+/**
+ * The memory a deliberate write targets. For `store` it holds the requested
+ * fields and no `id`; otherwise it is the stored document. Pre handlers run
+ * in-process as the policy point, so name, key and tags are set for both scopes.
+ */
+export interface MemoryWriteTarget {
+  /** The document id: its first chunk's, whichever chunk the caller named. Absent on `store`. */
+  id?: string;
+  scope: "agent" | "swarm";
+  source: "manual" | "file_index" | "session_summary" | "task_completion";
+  ownerAgentId: string | null;
+  /** Stored documents only. */
+  chunks?: number;
+  /** Single-chunk stored documents only. */
+  version?: number;
+  contentHash?: string;
+  key?: string;
+  name?: string;
+  tags?: string[];
+}
+
+/**
+ * A deliberate memory write is about to run, before its transaction opens.
+ * Return `block(reason)` to refuse it: nothing is written and no
+ * `post.memory.changed` fires. Automatic writes never reach it.
+ */
+export interface MemoryWriteEvent {
+  /** `move` is an edit with a new key; it may change the content too. */
+  operation: "store" | "edit" | "move" | "delete";
+  writer: {
+    /** Null for the operator key or a dashboard user. */
+    agentId: string | null;
+    isLead: boolean;
+    origin: "mcp" | "script-sdk" | "extension" | "http";
+  };
+  target: MemoryWriteTarget;
+  /** Store: the new text. Edit or move with a content change: the text after the edit. Secret-scrubbed. */
+  content?: string;
+  /** Move: the destination key. */
+  newKey?: string;
+  /** A fresh id per write attempt. */
+  writeId: string;
+}
+
 export type VcsProvider = "github" | "gitlab" | "azure-devops" | "bitbucket";
 
 /**
@@ -413,7 +730,9 @@ export type VcsEventKind =
   | "issue_comment"
   | "note"
   | "pull_request_review"
-  | "pipeline";
+  | "pipeline"
+  | "check_run"
+  | "work_item";
 
 /**
  * A webhook event from a connected code host. `action` is the provider's own
@@ -425,11 +744,20 @@ export interface VcsEvent {
   provider: VcsProvider;
   kind: VcsEventKind;
   action: string;
-  /** `owner/name` on GitHub and GitLab, `workspace/repo_slug` on Bitbucket, the repository URL on Azure DevOps. */
+  /**
+   * `owner/name` on GitHub and GitLab, `workspace/repo_slug` on Bitbucket, the repository URL on
+   * Azure DevOps, or the project name for an Azure DevOps work item (the project id when
+   * the payload omits the name).
+   */
   repo: string;
-  /** The PR, merge request, or issue number. Absent for a pipeline outside a merge request. */
+  /**
+   * The PR, merge request, issue, or work item number. Absent for a pipeline outside a merge request and
+   * for a check run.
+   */
   number?: number;
+  /** The title, or the check name on a check run. */
   title?: string;
+  /** The PR or issue body, or the comment text on an Azure DevOps work item comment. */
   body?: string | null;
   /** Login of the user behind the event. Set for pull requests, merge requests, and Azure DevOps comments. */
   author?: string;
@@ -438,6 +766,12 @@ export interface VcsEvent {
   changedFiles?: number;
   /** The review verdict, on a pull request review. */
   reviewState?: string;
+  /** Check run only: the conclusion once completed, such as `success` or `failure`. */
+  conclusion?: string;
+  /** Check run only: the commit the check ran on. */
+  headSha?: string;
+  /** Check run only: the open pull request numbers on that commit. */
+  pullRequests?: number[];
 }
 
 export interface ToolCallCompletedEvent extends ToolCallEvent {
@@ -478,6 +812,13 @@ export interface SwarmEventMap {
     modify: HeartbeatRemediateModify;
     result: PreResult<HeartbeatRemediateModify>;
   };
+  "pre.schedule.fire": { event: ScheduleFireEvent; modify: never; result: PreResult<never> };
+  "pre.credential.select": {
+    event: CredentialSelectEvent;
+    modify: CredentialSelectModify;
+    result: PreResult<CredentialSelectModify>;
+  };
+  "pre.memory.write": { event: MemoryWriteEvent; modify: never; result: PreResult<never> };
   "pre.tool.call": {
     event: ToolCallEvent;
     modify: ToolCallModify;
@@ -490,6 +831,11 @@ export interface SwarmEventMap {
   "post.task.cancelled": { event: TaskEvent; modify: never; result: void };
   "post.task.superseded": { event: TaskSupersededEvent; modify: never; result: void };
   "post.task.progress": { event: TaskProgressEvent; modify: never; result: void };
+  "post.task.skipped": { event: TaskSkippedEvent; modify: never; result: void };
+  "post.task.reopened": { event: TaskReopenedEvent; modify: never; result: void };
+  "post.task.unassigned": { event: TaskEvent; modify: never; result: void };
+  "post.workflow.run.finished": { event: WorkflowRunFinishedEvent; modify: never; result: void };
+  "post.schedule.fired": { event: ScheduleFiredEvent; modify: never; result: void };
   "post.slack.message": { event: SlackMessageEvent; modify: never; result: void };
   "post.chat.message": { event: ChatMessageEvent; modify: never; result: void };
   "post.approval.resolved": { event: ApprovalResolvedEvent; modify: never; result: void };
@@ -497,6 +843,9 @@ export interface SwarmEventMap {
   "post.email.received": { event: EmailReceivedEvent; modify: never; result: void };
   "post.kapso.message": { event: KapsoMessageEvent; modify: never; result: void };
   "post.vcs.event": { event: VcsEvent; modify: never; result: void };
+  "post.jira.issue": { event: JiraIssueEvent; modify: never; result: void };
+  "post.memory.changed": { event: MemoryChangedEvent; modify: never; result: void };
+  "post.memory.rated": { event: MemoryRatedEvent; modify: never; result: void };
   "post.tool.call": { event: ToolCallCompletedEvent; modify: never; result: void };
 }
 

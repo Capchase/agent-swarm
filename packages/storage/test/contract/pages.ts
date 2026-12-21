@@ -61,6 +61,38 @@ export function pagesContract(engine: ContractEngine): void {
       ).toEqual(["c:Gamma", "a:alpha"]);
     });
 
+    test("findOldestAppIdByName matches the exact name, oldest first", async () => {
+      await app("y", "dup", T1);
+      await app("x", "dup", T1);
+      await app("w", "Dup", T0);
+      await app("v", "dupe", T0);
+      // Same created_at: the lower id wins. Case and prefixes do not match.
+      expect(await repo.findOldestAppIdByName("dup")).toBe("x");
+      expect(await repo.findOldestAppIdByName("du")).toBeNull();
+    });
+
+    test("appHasUserState sees a user config or a favorite of the app", async () => {
+      await app("a", "alpha", T0);
+      await app("b", "beta", T0);
+      expect(await repo.appHasUserState("a")).toBe(false);
+      await storage.repos.users.upsertAppUserConfigValues({
+        id: "c1",
+        appId: "a",
+        scope: "operator",
+        values: "{}",
+        now: T0,
+      });
+      expect(await repo.appHasUserState("a")).toBe(true);
+      await storage.executor.run(sql`INSERT INTO users (id, name) VALUES (${"u1"}, ${"u1"})`);
+      await storage.executor.run(sql`
+        INSERT INTO user_favorites (id, "favoriteScope", "userId", "itemType", "itemId", "createdAt")
+        VALUES (${"f1"}, ${"user:u1"}, ${"u1"}, 'app', ${"b"}, ${T0})`);
+      expect(await repo.appHasUserState("b")).toBe(true);
+      expect(await repo.appHasUserState("missing")).toBe(false);
+      expect(await storage.transaction(() => repo.lockApp("a"))).toBe(true);
+      expect(await storage.transaction(() => repo.lockApp("missing"))).toBe(false);
+    });
+
     test("apps: update, raw reads, favorites and delete", async () => {
       await app("a", "alpha", T0);
       expect(
@@ -184,6 +216,17 @@ export function pagesContract(engine: ContractEngine): void {
       ).toEqual(["c"]);
       expect(await repo.countObjects(filter)).toBe(3);
       expect(await repo.countObjects({ ...filter, prefix: "x/" })).toBe(2);
+      // Boards a, b (T1), d, e (T0): every drive counts.
+      expect(await repo.countObjectsActivity("board", T1)).toEqual({
+        total: 4,
+        created: 2,
+        edited: 2,
+      });
+      expect(await repo.countObjectsActivity("chart", T0)).toEqual({
+        total: 0,
+        created: 0,
+        edited: 0,
+      });
       expect(await repo.listObjectPaths("org", "drive", "board")).toEqual([
         "x/%1.excalidraw",
         "x/2.excalidraw",
@@ -197,6 +240,12 @@ export function pagesContract(engine: ContractEngine): void {
 
       await repo.setObjectFileVersion("a", 7, T2);
       expect(await repo.findObjectById("a")).toMatchObject({ fileVersion: 7, updatedAt: T2 });
+      // An edit moves only `edited`.
+      expect(await repo.countObjectsActivity("board", T2)).toEqual({
+        total: 4,
+        created: 0,
+        edited: 1,
+      });
       await repo.setObjectEditor("a", null);
       expect((await repo.findObjectById("a"))?.updated_by).toBeNull();
     });

@@ -28,6 +28,26 @@ declare module "swarm-sdk" {
         }
       | { agentId?: never; routingReason?: never; routingNote?: string }
     );
+  export type PlanDependencyRef = string | { key: string };
+  export type TaskPlanItemArgs = Record<string, unknown> & {
+    key?: string;
+    task: string;
+    dependsOn?: PlanDependencyRef[];
+    assetKey?: string;
+  } & (
+      | {
+          agentId: string;
+          routingReason: RoutingReason;
+          /** At least 10 characters after trim; maximum 200. */
+          routingNote: string;
+        }
+      | { agentId?: never; routingReason?: never; routingNote?: string }
+    );
+  export type TaskCreatePlanArgs = {
+    tasks: TaskPlanItemArgs[];
+    idempotencyKey?: string;
+    parentTaskId?: string;
+  };
   export type AgentTaskStepConfig = {
     template?: string;
     task?: string;
@@ -694,6 +714,8 @@ declare module "swarm-sdk" {
     slack_listChannels(args?: {
       types?: Array<"public" | "private" | "dm" | "mpim">;
       limit?: number;
+      name?: string;
+      cursor?: string;
     }): Promise<unknown>;
     // --- chat sdk ---
     chat_readThread(args: { threadId: string; limit?: number }): Promise<unknown>;
@@ -786,6 +808,7 @@ declare module "swarm-sdk" {
 
     // --- write: tasks ---
     task_send(args: TaskSendArgs): Promise<unknown>;
+    task_createPlan(args: TaskCreatePlanArgs): Promise<unknown>;
     task_cancel(args: { taskId: string }): Promise<unknown>;
     task_steer(args: {
       taskId: string;
@@ -794,6 +817,15 @@ declare module "swarm-sdk" {
       onUnsupported?: "degrade" | "fail";
     }): Promise<unknown>;
     task_action(args: Record<string, unknown>): Promise<unknown>;
+    /** Built-in task action, authorized by the task verbs. `swarm:task.reopen` records the caller's origin chain on the task. */
+    task_actionRun(
+      args:
+        | { action: "swarm:task.cancel"; input: { task: string; reason?: string } }
+        | {
+            action: "swarm:task.reopen";
+            input: { task: string; agentId?: string; unassign?: boolean };
+          },
+    ): Promise<unknown>;
 
     // --- write: config ---
     config_set(args: {
@@ -957,6 +989,10 @@ declare module "swarm-sdk" {
     extension_enable(args: { id: string }): Promise<unknown>;
     extension_disable(args: { id: string }): Promise<unknown>;
     extension_activate_version(args: { id: string; version: number }): Promise<unknown>;
+    extension_asset_detach(args: {
+      kind: "script" | "schedule" | "workflow" | "skill";
+      id: string;
+    }): Promise<unknown>;
 
     // --- runtime pools ---
     runtime_pool_list(args?: Record<string, never>): Promise<unknown>;
@@ -970,6 +1006,7 @@ declare module "swarm-sdk" {
       harnessProvider?: string;
       maxTasks?: number;
       templateId?: string;
+      agentProfile?: { id: string; revision: number; includeSetupScript?: boolean };
     }): Promise<unknown>;
     runtime_controller_list(args?: Record<string, never>): Promise<unknown>;
 
@@ -1089,6 +1126,13 @@ declare module "swarm-sdk" {
       forceElementBreak?: string[];
     }): Promise<unknown>;
     app_sync(args: { appId: string; model?: string; source?: string }): Promise<unknown>;
+    /** Run a declared app action as this script's owner. Type `input` with `App_<Name>.ActionInputs["<action>"]`. */
+    app_actionRun(args: {
+      appId: string;
+      action: string;
+      input?: Record<string, unknown>;
+      waitSeconds?: number;
+    }): Promise<unknown>;
     app_upsert(args: {
       name: string;
       description?: string;

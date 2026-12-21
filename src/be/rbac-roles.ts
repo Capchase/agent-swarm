@@ -1,7 +1,7 @@
 import type { RoleRow, RoleSummaryRow, Storage } from "@desplega/storage";
 import type { PermissionVerb } from "../rbac";
 import { isRbacEnabled, PermissionVerbSchema } from "../rbac";
-import { type AreaId, deriveLevels, type Level } from "../rbac/permission-areas";
+import { type AreaId, deriveLevels, isAreaPage, type Level } from "../rbac/permission-areas";
 import {
   DASHBOARD_SECTION_IDS,
   type DashboardSectionId,
@@ -14,7 +14,7 @@ import { invalidateTelemetryUserRole } from "../telemetry-identity";
 import type { WorkflowDefinition } from "../types";
 import { isEnvFlagEnabled } from "../utils/env-flag";
 import { scrubSecrets } from "../utils/secret-scrubber";
-import { getSwarmConfigs } from "./db";
+import { getSwarmConfigs, upsertSwarmConfig } from "./db";
 import { getStorage } from "./storage";
 import { openTitleReportStorage } from "./storage-root";
 import { RBAC_DEFAULT_ROLE_KEY } from "./swarm-config-guard";
@@ -22,8 +22,10 @@ import { isLiveUserToken, revokeAllUserCredentials } from "./users";
 
 const rbacRepo = () => getStorage().repos.rbac;
 
-export const DEFAULT_ROLE_ID = "rbac-role-admin";
+export const ADMIN_ROLE_ID = "rbac-role-admin";
+export const DEFAULT_ROLE_ID = "rbac-role-requester";
 const VIEWER_ROLE_ID = "rbac-role-viewer";
+const DEFAULT_ROLE_UPGRADE_MARKER = "rbac-default-role-v2";
 
 type BuiltinRoleDefinition = {
   id: string;
@@ -36,16 +38,16 @@ type BuiltinRoleDefinition = {
 
 export const BUILTIN_ROLES = [
   {
-    id: DEFAULT_ROLE_ID,
+    id: ADMIN_ROLE_ID,
     name: "admin",
-    description: "Full access including verb-less routes (legacy-equivalent default).",
+    description: "Full access including verb-less routes.",
     isBuiltin: true,
     grantsAll: true,
     sections: null,
     verbs: [] as PermissionVerb[],
   },
   {
-    id: "rbac-role-requester",
+    id: DEFAULT_ROLE_ID,
     name: "requester",
     description: "Own-task lifecycle: what legacy policy grants user principals.",
     isBuiltin: true,
@@ -148,14 +150,16 @@ export async function findEligibleDefaultRole(name: string): Promise<RoleRow | n
   return restricted.length === 0 ? role : null;
 }
 
-/** The stored global row, then the deployment env value, then admin. */
+/** The stored global row, then the deployment env value, then requester. */
 async function readDefaultRole(): Promise<{ name: string; source: DefaultRoleSource }> {
   const configs = await getSwarmConfigs({ scope: "global", key: RBAC_DEFAULT_ROLE_KEY });
   const stored = configs.find((config) => config.scopeId === null);
   if (stored) return { name: stored.value, source: "config" };
   const { getDeploymentEnvValue } = await import("../http/core");
   const env = getDeploymentEnvValue(RBAC_DEFAULT_ROLE_KEY);
-  return env === undefined ? { name: "admin", source: "builtin" } : { name: env, source: "env" };
+  return env === undefined
+    ? { name: "requester", source: "builtin" }
+    : { name: env, source: "env" };
 }
 
 export async function getDefaultRoleName(): Promise<string> {
@@ -173,17 +177,39 @@ export async function describeDefaultRole(): Promise<{
   return { configured: name, effective: eligible ? name : "viewer", source };
 }
 
-/** Apply inside the transaction that attaches the user's initial admin role. */
+/** Apply inside the transaction that inserts a new user. */
 export async function applyDefaultRole(userId: string): Promise<void> {
+  const repo = rbacRepo();
+  const name =
+    (await repo.countOtherActiveGrantAllUsers(userId)) === 0 ? "admin" : await getDefaultRoleName();
+  const targetRoleId =
+    name === "admin"
+      ? ADMIN_ROLE_ID
+      : ((await findEligibleDefaultRole(name))?.id ?? VIEWER_ROLE_ID);
+
+  if (targetRoleId !== ADMIN_ROLE_ID) await repo.detachUserRole(userId, ADMIN_ROLE_ID);
+  if (targetRoleId !== DEFAULT_ROLE_ID) await repo.detachUserRole(userId, DEFAULT_ROLE_ID);
+  await repo.attachUserRole(userId, targetRoleId, null);
+}
+
+/** Repair one roleless user at boot: keep one active admin, otherwise never grant admin. */
+async function healRolelessUser(userId: string): Promise<void> {
+  const storage = getStorage();
+  const repo = storage.repos.rbac;
+  const user = await storage.repos.users.findUserById(userId);
+  const canBootstrapAdmin = user?.status === "active" && !user.mergedIntoUserId;
+  if (canBootstrapAdmin && (await repo.countOtherActiveGrantAllUsers(userId)) === 0) {
+    await repo.detachUserRole(userId, DEFAULT_ROLE_ID);
+    await repo.attachUserRole(userId, ADMIN_ROLE_ID, null);
+    return;
+  }
   const name = await getDefaultRoleName();
   if (name === "admin") return;
-
-  const repo = rbacRepo();
-  if ((await repo.countOtherActiveGrantAllUsers(userId)) === 0) return;
   const role = await findEligibleDefaultRole(name);
-
+  const targetRoleId = role?.id ?? VIEWER_ROLE_ID;
+  if (targetRoleId === DEFAULT_ROLE_ID) return;
   await repo.detachUserRole(userId, DEFAULT_ROLE_ID);
-  await repo.attachUserRole(userId, role?.id ?? VIEWER_ROLE_ID, null);
+  await repo.attachUserRole(userId, targetRoleId, null);
 }
 
 export type EffectiveGrant = {
@@ -397,11 +423,17 @@ export async function listUserRoles(userId: string): Promise<UserRole[]> {
   return rows.map(roleRowToUserRole);
 }
 
+/**
+ * The pages a stored role lists. A page that no area owns any more (Debug) is
+ * dropped, so a role saved with it loses it without a migration.
+ */
 function parseRoleSections(stored: string | null): DashboardSectionId[] {
   if (stored === null) return [];
   try {
     const parsed: unknown = JSON.parse(stored);
-    return Array.isArray(parsed) ? parsed.filter(isSectionId) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((page): page is DashboardSectionId => isSectionId(page) && isAreaPage(page))
+      : [];
   } catch {
     return [];
   }
@@ -412,6 +444,38 @@ export async function getUserSections(userId: string): Promise<DashboardSectionI
   if (roles.some((role) => role.grantsAll === 1)) return [...DASHBOARD_SECTION_IDS];
 
   return [...new Set(roles.flatMap((role) => parseRoleSections(role.sections)))];
+}
+
+/** A person's role names and what those roles add up to. */
+export type UserAccess = {
+  /** Role names, sorted by name. */
+  roles: string[];
+  grantsAll: boolean;
+  /** Verbs the roles store. A grant-all role stores none. */
+  verbs: ReadonlySet<PermissionVerb>;
+  sections: DashboardSectionId[];
+};
+
+export async function getUserAccess(userId: string): Promise<UserAccess> {
+  const repo = rbacRepo();
+  const [roles, grantRows] = await Promise.all([
+    repo.listUserRoles(userId),
+    repo.listUserGrantRows(userId),
+  ]);
+  const verbs = new Set<PermissionVerb>();
+  for (const row of grantRows) {
+    const verb = row.verb ? parseDatabaseGrantVerb(row.roleId, row.verb) : null;
+    if (verb) verbs.add(verb);
+  }
+  const grantsAll = roles.some((role) => role.grantsAll === 1);
+  return {
+    roles: roles.map((role) => role.name),
+    grantsAll,
+    verbs,
+    sections: grantsAll
+      ? [...DASHBOARD_SECTION_IDS]
+      : [...new Set(roles.flatMap((role) => parseRoleSections(role.sections)))],
+  };
 }
 
 export type RbacRoleCatalogEntry = UserRole & {
@@ -662,9 +726,32 @@ export async function ensureRbacSeedsSynced(opts?: {
 
     await rbac.ensureDefaultRoleTrigger();
 
+    if ((await storage.repos.maintenance.getState(DEFAULT_ROLE_UPGRADE_MARKER)) === null) {
+      const existingUsers = await storage.repos.users.listUsers();
+      const storedConfigs = await getSwarmConfigs({
+        scope: "global",
+        key: RBAC_DEFAULT_ROLE_KEY,
+      });
+      const hasStoredDefault = storedConfigs.some((config) => config.scopeId === null);
+      const { getDeploymentEnvValue } = await import("../http/core");
+      const hasEnvDefault = getDeploymentEnvValue(RBAC_DEFAULT_ROLE_KEY) !== undefined;
+      if (existingUsers.length > 0 && !hasStoredDefault && !hasEnvDefault) {
+        await upsertSwarmConfig({
+          scope: "global",
+          key: RBAC_DEFAULT_ROLE_KEY,
+          value: "admin",
+          description:
+            "Preserved on upgrade: previous versions defaulted new users to admin. Change or delete this entry to use requester.",
+        });
+        await storage.repos.maintenance.setState(DEFAULT_ROLE_UPGRADE_MARKER, "preserved-admin");
+      } else {
+        await storage.repos.maintenance.setState(DEFAULT_ROLE_UPGRADE_MARKER, "noop");
+      }
+    }
+
     const healedUserIds = await rbac.attachRoleToRolelessUsers(DEFAULT_ROLE_ID);
     for (const userId of healedUserIds) {
-      await applyDefaultRole(userId);
+      await healRolelessUser(userId);
     }
     stats.usersBackfilled += healedUserIds.length;
     return stats;

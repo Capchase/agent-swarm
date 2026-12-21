@@ -1,4 +1,12 @@
 import { validateChatSdkAdaptersValue } from "../integrations/chat-sdk/schema";
+import {
+  normalizeTelegramReactionEmoji,
+  TELEGRAM_DM_THREAD_REPLY_KEY,
+  TELEGRAM_FOLD_CHARS_KEY,
+  TELEGRAM_FOLD_CHARS_MAX,
+  TELEGRAM_REACTION_CONFIG_KEYS,
+  TELEGRAM_TASK_TAG_KEY,
+} from "../integrations/chat-sdk/telegram-settings";
 import { parseTelemetryRanking, TELEMETRY_RANKING_KEY } from "../ranking/telemetry-ranking";
 import { RoleNameSchema } from "../rbac/role-name";
 import { validateQuickJSPoolSize } from "../scripts-runtime/executors/quickjs-pool-config";
@@ -11,12 +19,14 @@ import {
 } from "../ui-spec/script-allowlist";
 import { API_DRAIN_MAX_MS_LIMIT } from "../utils/api-drain";
 import {
+  ACQUISITION_PROMPT_MAX,
   COMPANY_ACQUISITION_SOURCES,
+  COMPANY_AI_ASSISTANTS,
   COMPANY_TEAM_SIZES,
   COMPANY_USE_CASES,
+  LEGACY_AI_ASSISTANTS,
 } from "../utils/company-profile";
 import { envExportRestrictedError, isEnvExportRestrictedKey } from "../utils/config-env-export";
-import { isValidTimezone } from "../utils/deferral-time";
 import { validateEgressAllowlist } from "../utils/egress-guard";
 import { parseEnabledTools } from "../utils/enabled-tools";
 import {
@@ -28,6 +38,7 @@ import { CREDENTIAL_SELECTION_STRATEGIES } from "../utils/key-usage";
 import { normalizeOrgWebsite } from "../utils/org-website";
 import { systemOneEndpointFromBase } from "../utils/system-one-url";
 import { parseTaskToolManifest } from "../utils/task-tool-manifest";
+import { TEST_MODE_ENV_KEY } from "../utils/test-mode";
 import { isTierConfigKey, validateTierConfigValue } from "./model-tier-keys";
 
 /**
@@ -73,6 +84,8 @@ const RESERVED_KEYS = new Set([
   "API_KEY",
   // getApiKey() reads this name before API_KEY, so it is just as env-only.
   "AGENT_SWARM_API_KEY",
+  // Fast polling is a deployment-only switch for disposable e2e stacks.
+  TEST_MODE_ENV_KEY,
   "SECRETS_ENCRYPTION_KEY",
   "CORS_ALLOW_ANY_ORIGIN",
   "EXTENSION_ALLOW_LEAD_ACTIVATION",
@@ -81,6 +94,10 @@ const RESERVED_KEYS = new Set([
   // config writer must not be able to point the Codex device login or the telemetry
   // relay at a host of their choosing.
   "CODEX_OAUTH_DEVICE_BASE_URL",
+  "ANTIGRAVITY_OAUTH_BASE_URL",
+  "ANTIGRAVITY_OAUTH_CLIENT_ID",
+  "ANTIGRAVITY_OAUTH_CLIENT_SECRET",
+  "ANTIGRAVITY_OAUTH_REDIRECT_URI",
   "DESPLEGA_TELEMETRY_ENDPOINT",
   "CLOUDFLARE_API_BASE_URL",
   // GitHub host (GHES): the API base receives the PAT, the App JWT and installation
@@ -127,6 +144,9 @@ const API_PROCESS_CONTROL_ENV_KEYS = new Set([
   // Names the executable the API runs for its own `claude -p` calls
   // (`defaultSpawnClaudeCli`). Workers read it from their config overlay.
   "CLAUDE_BINARY",
+  // Names the executable the API runs for interactive `agy acp --login`.
+  "AGY_BINARY",
+  "ANTIGRAVITY_BINARY",
 ]);
 const API_PROCESS_CONTROL_ENV_PREFIXES = ["LD_", "DYLD_", "BASH_", "BUN_INSPECT"];
 
@@ -333,7 +353,7 @@ export const SCHEDULER_INTERVAL_MS_BOUNDS = { min: 1, max: 2_147_483_647 } as co
  * module's credential readers would pull the LLM stack into every `db.ts` import.
  * A test keeps the two lists equal.
  */
-export const SYSTEM_ONE_DEFAULT_PROVIDER_OPTIONS = [
+const SYSTEM_ONE_DEFAULT_PROVIDER_OPTIONS = [
   "typesafe",
   "openrouter",
   "laya",
@@ -347,7 +367,7 @@ export const SYSTEM_ONE_DEFAULT_PROVIDER_OPTIONS = [
  * module's credential readers would pull the LLM stack into every `db.ts` import.
  * A test keeps the two lists equal.
  */
-export const SYSTEM_ONE_EXTRACT_DEFAULT_PROVIDER_OPTIONS = ["cloudflare"] as const;
+const SYSTEM_ONE_EXTRACT_DEFAULT_PROVIDER_OPTIONS = ["cloudflare"] as const;
 
 /** Build `{ KEY: validator }` entries accepting only boolean literals. */
 function booleanValidators(keys: string[]): Record<string, ConfigValidator> {
@@ -396,6 +416,22 @@ function shortcodeValidators(keys: string[]): Record<string, ConfigValidator> {
       (value: unknown) =>
         typeof value === "string" &&
         (value.trim() === "" || normalizeSlackReactionShortcode(value) !== null)
+          ? null
+          : message(key),
+    ]),
+  );
+}
+
+/** Build `{ KEY: validator }` entries accepting one Telegram reaction emoji, or empty. */
+function telegramReactionValidators(keys: string[]): Record<string, ConfigValidator> {
+  const message = (key: string) =>
+    `Invalid ${key} (must be empty to disable, or one emoji from the Telegram Bot API ReactionTypeEmoji list, such as 👀 👍 👎 ⚡ ✍ 🔥 🎉 🤔 🫡; ✅ and ❌ are not allowed)`;
+  return Object.fromEntries(
+    keys.map((key) => [
+      key,
+      (value: unknown) =>
+        typeof value === "string" &&
+        (value.trim() === "" || normalizeTelegramReactionEmoji(value) !== null)
           ? null
           : message(key),
     ]),
@@ -558,8 +594,6 @@ const VALIDATED_KEYS: Record<string, ConfigValidator> = {
     RoleNameSchema.safeParse(value).success
       ? null
       : "RBAC_DEFAULT_ROLE must be a lowercase role name of at most 40 characters",
-  SLACK_DEFAULT_TIMEZONE: (value) =>
-    isValidTimezone(value) ? null : "SLACK_DEFAULT_TIMEZONE must be a valid IANA timezone",
   ...booleanValidators(["RESTRICT_WORKER_WRITES"]),
   WORKFLOW_INPUT_ENV_ALLOWLIST: validateWorkflowInputEnvAllowlist,
   [UI_SPEC_SCRIPT_ACTIONS_KEY]: validateScriptActionAllowlist,
@@ -750,11 +784,22 @@ const VALIDATED_KEYS: Record<string, ConfigValidator> = {
   ...enumValidator("SWARM_ORG_TEAM_SIZE", ["", ...COMPANY_TEAM_SIZES]),
   ...enumValidator("SWARM_ORG_USE_CASE", ["", ...COMPANY_USE_CASES]),
   ...enumValidator("SWARM_ORG_ACQUISITION_SOURCE", ["", ...COMPANY_ACQUISITION_SOURCES]),
+  ...enumValidator("SWARM_ORG_ACQUISITION_ASSISTANT", [
+    "",
+    ...COMPANY_AI_ASSISTANTS,
+    ...LEGACY_AI_ASSISTANTS,
+  ]),
+  // Free text behind "Other" or "An AI assistant" (the longer cap). Never read into telemetry.
+  SWARM_ORG_ACQUISITION_DETAIL: (value) =>
+    typeof value === "string" && value.length <= ACQUISITION_PROMPT_MAX
+      ? null
+      : `Invalid SWARM_ORG_ACQUISITION_DETAIL (must be text of at most ${ACQUISITION_PROMPT_MAX} characters)`,
   ...booleanValidators([
     "SWARM_USED_BY_CONSENT",
     "PUBLIC_RANKING_ENABLED",
     "SWARM_DEV_MODE",
     "MULTI_RUNTIME_ENABLED",
+    "CLAUDE_PROMPT_CACHE_TTL_DYNAMIC",
     "STEERING_ENABLED",
     "MEMORY_HYBRID_SEARCH",
     "MEMORY_GRAPH_EXPANSION",
@@ -770,6 +815,8 @@ const VALIDATED_KEYS: Record<string, ConfigValidator> = {
     "CURSOR_NATIVE_SYSTEM_PROMPT",
     "SLACK_DISABLE",
     "CHAT_SDK_ENABLED",
+    TELEGRAM_TASK_TAG_KEY,
+    TELEGRAM_DM_THREAD_REPLY_KEY,
     "SLACK_RENDER_V2",
     "SLACK_RENDER_V2_TASK_TREE_ENABLED",
     "SLACK_REPLY_FOOTER_ENABLED",
@@ -906,6 +953,7 @@ const VALIDATED_KEYS: Record<string, ConfigValidator> = {
       "EVENTS_RETENTION_DAYS",
       "SCRIPT_RUNS_RETENTION_DAYS",
       "WORKFLOW_RUNS_RETENTION_DAYS",
+      "SESSION_TOKENS_RETENTION_DAYS",
       // A kept-version count, not days. The floor of 1 is what guarantees the
       // sweep never deletes the newest version of any (agentId, field).
       "CONTEXT_VERSIONS_KEEP_LATEST",
@@ -929,6 +977,9 @@ const VALIDATED_KEYS: Record<string, ConfigValidator> = {
   // Minutes a Chat SDK thread keeps its owner after the owner's task ends.
   // 0 keeps it only while the task is open; a day is the longest useful window.
   ...boundedIntegerValidators(["CHAT_SDK_OWNER_WINDOW_MIN"], 0, 1440),
+  // Telegram answer fold threshold in characters. 0 never folds.
+  ...boundedIntegerValidators([TELEGRAM_FOLD_CHARS_KEY], 0, TELEGRAM_FOLD_CHARS_MAX),
+  ...telegramReactionValidators(Object.values(TELEGRAM_REACTION_CONFIG_KEYS)),
   // Below ~100 tokens the preamble can't fit a useful summary; above 20000
   // (~80k chars) it risks the SIGTERM-143 context-saturation failure mode
   // the cap exists to prevent (see context-preamble.ts).

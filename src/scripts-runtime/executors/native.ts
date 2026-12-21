@@ -356,8 +356,15 @@ interface WarmHarness {
 
 // Depth > 1 because callers (app sync passes, scheduled scripts) fire bursts of
 // runs of one spec: with a single spare, every run after the first waits on a
-// cold spawn. Each idle spare costs one loaded bun process.
+// cold spawn. Each idle spare costs one loaded bun process. Local test runs can
+// set SWARM_SCRIPT_WARM_DEPTH=0 to avoid spawning idle spares per test worker.
 const WARM_DEPTH = 3;
+function warmDepth(): number {
+  const raw = process.env.SWARM_SCRIPT_WARM_DEPTH;
+  if (raw === undefined || raw === "") return WARM_DEPTH;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : WARM_DEPTH;
+}
 const WARM_IDLE_MS = 90_000;
 const MAX_WARM_SPECS = 4;
 const warmHarnesses = new Map<string, WarmHarness[]>();
@@ -385,6 +392,52 @@ function harnessAlive(proc: HarnessProcess): boolean {
   return proc.exitCode === null && proc.signalCode === null && !proc.killed;
 }
 
+const WARM_EOF_GRACE_MS = 500;
+const TERMINATE_ERROR_LOG_INTERVAL_MS = 60_000;
+let lastTerminateErrorLogAt = 0;
+let suppressedTerminateErrors = 0;
+
+function isEsrchError(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "ESRCH";
+}
+
+function logTerminateError(context: string, pid: number, error: unknown): void {
+  if (isEsrchError(error)) return;
+  const now = Date.now();
+  if (
+    lastTerminateErrorLogAt !== 0 &&
+    now - lastTerminateErrorLogAt < TERMINATE_ERROR_LOG_INTERVAL_MS
+  ) {
+    suppressedTerminateErrors++;
+    return;
+  }
+  const suppressed = suppressedTerminateErrors;
+  suppressedTerminateErrors = 0;
+  lastTerminateErrorLogAt = now;
+  const suffix = suppressed > 0 ? ` (${suppressed} earlier errors suppressed)` : "";
+  const message = error instanceof Error ? error.message : String(error);
+  console.warn(`[scripts] failed to terminate ${context} pid=${pid}: ${message}${suffix}`);
+}
+
+async function waitForHarnessExit(proc: HarnessProcess, timeoutMs: number): Promise<boolean> {
+  if (!harnessAlive(proc)) return true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      proc.exited.then(
+        () => true,
+        () => true,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function discardWarmHarness(entry: WarmHarness): void {
   clearTimeout(entry.idleTimer);
   const pool = warmHarnesses.get(entry.key);
@@ -393,9 +446,25 @@ function discardWarmHarness(entry: WarmHarness): void {
     if (rest.length > 0) warmHarnesses.set(entry.key, rest);
     else warmHarnesses.delete(entry.key);
   }
-  void terminateProcessGroup(entry.proc.pid)
-    .catch(() => {})
-    .finally(() => rm(entry.tmpdir, { recursive: true, force: true }).catch(() => {}));
+  // Close stdin first so an idle spare exits cleanly on EOF without needing
+  // kill(2) / CAP_KILL when the API drops children to an unprivileged UID.
+  try {
+    void Promise.resolve(entry.proc.stdin.end()).catch(() => {});
+  } catch {
+    // Stdin may already be closed if the child exited early.
+  }
+  void (async () => {
+    try {
+      const exited = await waitForHarnessExit(entry.proc, WARM_EOF_GRACE_MS);
+      if (!exited) {
+        await terminateProcessGroup(entry.proc.pid);
+      }
+    } catch (error) {
+      logTerminateError("warm harness", entry.proc.pid, error);
+    } finally {
+      await rm(entry.tmpdir, { recursive: true, force: true }).catch(() => {});
+    }
+  })();
 }
 
 /** Removes and returns a spare for `key` that is still waiting on stdin. */
@@ -421,14 +490,18 @@ export function warmPoolPids(): number[] {
   return [...warmHarnesses.values()].flat().map((e) => e.proc.pid);
 }
 
-/** Tops the pool for `key` up to WARM_DEPTH, counting spares still starting. */
+/** Tops the pool for `key` up to warmDepth(), counting spares still starting. */
 function startWarmHarnesses(key: string, spec: HarnessSpec): void {
-  const missing = WARM_DEPTH - (warmHarnesses.get(key)?.length ?? 0) - (warmingSpecs.get(key) ?? 0);
+  const depth = warmDepth();
+  if (depth === 0) return;
+  const missing = depth - (warmHarnesses.get(key)?.length ?? 0) - (warmingSpecs.get(key) ?? 0);
   for (let i = 0; i < missing; i++) void startWarmHarness(key, spec);
 }
 
 async function startWarmHarness(key: string, spec: HarnessSpec): Promise<void> {
   if (process.platform === "win32") return;
+  const depth = warmDepth();
+  if (depth === 0) return;
   warmingSpecs.set(key, (warmingSpecs.get(key) ?? 0) + 1);
   const tmpdir = `${spec.baseTmpDir}/swarm-script-${crypto.randomUUID()}`;
   let started = false;
@@ -437,7 +510,7 @@ async function startWarmHarness(key: string, spec: HarnessSpec): Promise<void> {
     // above): no chown here.
     await mkdir(tmpdir, { recursive: true, mode: 0o755 });
     await linkOrWriteBareImportShims(spec.baseTmpDir, tmpdir);
-    if ((warmHarnesses.get(key)?.length ?? 0) >= WARM_DEPTH) return;
+    if ((warmHarnesses.get(key)?.length ?? 0) >= depth) return;
     const proc = spawnHarness(spec, tmpdir);
     // A spare must not keep the API (or a CLI / test process) alive.
     proc.unref();
@@ -530,7 +603,12 @@ export class NativeScriptExecutor implements ScriptExecutor {
       // must stop the spawn, not land between the writes and the listener.
       const onExternalAbort = () => {
         killed = true;
-        if (proc) void terminateProcessGroup(proc.pid);
+        if (proc) {
+          const pid = proc.pid;
+          void terminateProcessGroup(pid).catch((error) => {
+            logTerminateError("script", pid, error);
+          });
+        }
       };
       input.signal?.addEventListener("abort", onExternalAbort, { once: true });
       removeAbortListener = () => input.signal?.removeEventListener("abort", onExternalAbort);
@@ -557,7 +635,12 @@ export class NativeScriptExecutor implements ScriptExecutor {
 
       const timeout = setTimeout(() => {
         timedOut = true;
-        if (proc) void terminateProcessGroup(proc.pid);
+        if (proc) {
+          const pid = proc.pid;
+          void terminateProcessGroup(pid).catch((error) => {
+            logTerminateError("script", pid, error);
+          });
+        }
       }, input.resources.wallClockMs);
 
       const child = proc ?? spawnHarness(spec, tmpdir);
@@ -624,8 +707,13 @@ export class NativeScriptExecutor implements ScriptExecutor {
     } finally {
       phase.end();
       removeAbortListener?.();
-      if (proc) await terminateProcessGroup(proc.pid);
-      await rm(tmpdir, { recursive: true, force: true });
+      try {
+        if (proc) await terminateProcessGroup(proc.pid);
+      } catch (error) {
+        if (proc) logTerminateError("script", proc.pid, error);
+      } finally {
+        await rm(tmpdir, { recursive: true, force: true });
+      }
     }
   }
 }

@@ -54,6 +54,10 @@ export const PERMISSIONS = {
     description: "Cancel any task (beyond tasks the caller created).",
     namespace: "task",
   },
+  "task.reopen.any": {
+    description: "Reopen any failed task (beyond tasks the caller created).",
+    namespace: "task",
+  },
   "approval.cancel.any": {
     description: "Cancel a pending approval request.",
     namespace: "approval",
@@ -307,7 +311,7 @@ export const PERMISSIONS = {
   },
   "models.groups.write": {
     description:
-      "Create, update, reorder, or delete model groups (named, ordered lists of model profiles). Lead, operator, or dashboard user.",
+      "Create, update, reorder, or delete model groups (named, ordered lists of model profiles). Lead, operator, or admin user.",
     namespace: "models",
   },
   "config.read.secrets": {
@@ -515,6 +519,11 @@ export const PERMISSIONS = {
     description: "Bind an agent to an existing runtime pool, or create an agent in one.",
     namespace: "runtime_pool",
   },
+  "agent_profile.read": {
+    description:
+      "List and preview installed agent profiles, and select one to create a worker from (creating the worker also needs runtime_pool.bind). A role with runtime_pool.bind and this verb can create a worker that carries the instruction text of a profile that an administrator installed. It cannot choose or change that text.",
+    namespace: "agent_profile",
+  },
   "runtime_controller.write": {
     description: "Create, update, or delete runtime controllers.",
     namespace: "runtime_controller",
@@ -527,9 +536,24 @@ export const PERMISSIONS = {
     description: "Enable, disable, or activate a version of a swarm extension.",
     namespace: "extension",
   },
+  "extension.asset.detach": {
+    description:
+      "Detach an asset from the swarm extension that manages it: the asset becomes editable, and extension upgrades skip it.",
+    namespace: "extension",
+  },
   "extension.install.inline": {
     description:
       "Install a swarm extension from an inline manifest and files instead of the catalog.",
+    namespace: "extension",
+  },
+  "extension.grant": {
+    description:
+      "Grant or revoke the runtime operations of the active version of a swarm extension.",
+    namespace: "extension",
+  },
+  "extension.runtime": {
+    description:
+      "Run one runtime operation as an installed extension. Only an extension principal with an administrator grant for the operation passes. No user, agent or operator key passes.",
     namespace: "extension",
   },
 } as const satisfies Record<string, { description: string; namespace: string }>;

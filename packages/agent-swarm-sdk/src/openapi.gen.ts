@@ -34,6 +34,11 @@ export interface paths {
                         tags?: string[];
                         priority?: number;
                         dependsOn?: string[];
+                        /**
+                         * @description Policy when a dependency in `dependsOn` fails or is cancelled: `cascade` (default) cascade-fails this task; `hold` leaves this task open so reopening and completing the failed dependency can unblock it.
+                         * @enum {string}
+                         */
+                        onDependencyFailed?: "cascade" | "hold";
                         offeredTo?: string;
                         dir?: string;
                         /** @description A registered repo (`swarm_repos`), as `owner/repo` or its URL. The worker clones or refreshes it and loads its `CLAUDE.md`. Stored as the registered repo's URL; an unregistered or ambiguous repo is a 400. */
@@ -44,6 +49,10 @@ export interface paths {
                         /** @enum {string} */
                         source?: "mcp" | "slack" | "api" | "ui" | "github" | "gitlab" | "azure-devops" | "bitbucket" | "agentmail" | "system" | "schedule" | "workflow" | "linear" | "jira" | "comb" | "chat" | "alert";
                         outputSchema?: {
+                            [key: string]: unknown;
+                        };
+                        /** @description Optional caller-supplied JSON object for harness-agnostic task metadata (for example `{ nativeAgent: 'reviewer' }`). */
+                        metadata?: {
                             [key: string]: unknown;
                         };
                         contextKey?: string;
@@ -60,6 +69,11 @@ export interface paths {
                         /** @description Retry a terminal parent's current profile on the same agent, preserving its model group and fallback history. Requires parentTaskId, profile and agentId matching that parent; exclusive with model, modelTier, modelGroup and offeredTo. Continuation state is read from the authorized parent, never supplied by the caller. */
                         continueModelGroup?: boolean;
                         draft?: boolean;
+                        /**
+                         * @description Initial status. `backlog` parks the task with no owner (no Lead default): no agent can claim it from the pool until it is moved out of the backlog. Exclusive with agentId, offeredTo, draft and continueModelGroup.
+                         * @enum {string}
+                         */
+                        status?: "backlog";
                         /** @description Slack channel the task's progress and outcome post to. Set together with `slackThreadTs`. Needs `task.slack.thread.bind`. */
                         slackChannelId?: string;
                         /** @description Slack thread ts in `slackChannelId` the task posts into. */
@@ -179,6 +193,7 @@ export interface paths {
                                 label?: string | null;
                                 quote?: string | null;
                                 general?: boolean;
+                                verifies?: string | null;
                                 resolvedUrl: string | null;
                                 /** @enum {string} */
                                 verified: "true" | "false" | "unchecked";
@@ -423,6 +438,8 @@ export interface components {
             runtimePoolId?: string | null;
             runtimeProvisionAttempts?: number;
             runtimeProvisionRetryAt?: string | null;
+            sourceAgentProfileId?: string | null;
+            sourceAgentProfileRevision?: number | null;
             description?: string;
             role?: string;
             /** @default [] */
@@ -438,9 +455,9 @@ export interface components {
             /** Format: date-time */
             lastActivityAt?: string;
             /** @enum {string} */
-            provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+            provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
             /** @enum {string|null} */
-            harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
+            harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
             credentialMissing?: string[] | null;
             credStatus?: components["schemas"]["AgentCredStatus"] | null;
             avatar?: {
@@ -568,7 +585,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            harnessProvider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
+            harnessProvider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
             reportedAt: number;
             /** @enum {string} */
             reasoningEffort?: "off" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -577,7 +594,7 @@ export interface components {
             /** Format: uuid */
             id: string;
             /** @enum {string} */
-            eventType: "agent_joined" | "agent_status_change" | "agent_left" | "task_created" | "task_status_change" | "task_progress" | "task_steering" | "task_offered" | "task_accepted" | "task_rejected" | "task_claimed" | "task_claim_rejected_affinity" | "task_dispatch_rejected_affinity" | "task_authorization_rejected" | "task_recovery_authorization" | "task_model_group_resolved" | "task_dependency_repointed" | "task_released" | "task_deferred_wait_woke" | "task_follow_up_suppressed" | "task_follow_up_gate_shadow" | "task_citation_check_refused" | "task_ui_spec_check_refused" | "task_ui_script_action_failed" | "channel_message" | "service_registered" | "service_unregistered" | "service_status_change" | "budget.upserted" | "budget.deleted" | "pricing.inserted" | "pricing.deleted" | "pricing.refresh" | "pricing.refresh.failed" | "task_superseded" | "slack_delivery";
+            eventType: "agent_joined" | "agent_status_change" | "agent_left" | "task_created" | "task_status_change" | "task_progress" | "task_steering" | "task_offered" | "task_accepted" | "task_rejected" | "task_claimed" | "task_claim_rejected_affinity" | "task_dispatch_rejected_affinity" | "task_authorization_rejected" | "task_recovery_authorization" | "task_model_group_resolved" | "task_dependency_repointed" | "task_dependency_held" | "task_reopened" | "task_released" | "task_deferred_wait_woke" | "task_follow_up_suppressed" | "task_follow_up_gate_shadow" | "task_citation_check_refused" | "task_verification_check_refused" | "task_ui_spec_check_refused" | "task_ui_script_action_failed" | "channel_message" | "service_registered" | "service_unregistered" | "service_status_change" | "budget.upserted" | "budget.deleted" | "pricing.inserted" | "pricing.deleted" | "pricing.refresh" | "pricing.refresh.failed" | "task_superseded" | "slack_delivery";
             agentId?: string;
             taskId?: string;
             oldValue?: string;
@@ -637,6 +654,16 @@ export interface components {
             priority: number;
             /** @default [] */
             dependsOn: string[];
+            /**
+             * @description Policy when a dependency in `dependsOn` fails or is cancelled: `cascade` (default) cascade-fails this task; `hold` leaves this task open so reopening and completing the failed dependency can unblock it.
+             * @default cascade
+             * @enum {string}
+             */
+            onDependencyFailed: "cascade" | "hold";
+            /** @description Monotonic claim/reopen epoch incremented on each start, claim, and reopen. */
+            claimEpoch?: number;
+            /** @description Number of times this task has been reopened in place after failure. */
+            reopenCount?: number;
             offeredTo?: string;
             /** Format: date-time */
             offeredAt?: string;
@@ -721,6 +748,8 @@ export interface components {
                     profile: string;
                     reason: string;
                 }[];
+                /** @enum {boolean} */
+                crossHarness?: true;
             }[];
             scheduleId?: string;
             /** Format: uuid */
@@ -732,12 +761,26 @@ export interface components {
                 [key: string]: unknown;
             };
             followUpConfig?: components["schemas"]["FollowUpConfig"];
+            metadata?: {
+                [key: string]: unknown;
+            };
             /** @default false */
             wasPaused: boolean;
             /** Format: date-time */
             deferredAt?: string;
             /** Format: date-time */
             deferredUntil?: string;
+            deferredWait?: {
+                /** @enum {string} */
+                kind: "event";
+                source: string;
+                event: string;
+                repo?: string;
+                number?: number;
+            } | {
+                /** @enum {string} */
+                kind: "tasks";
+            };
             compactionCount?: number;
             peakContextPercent?: number;
             peakContextTokens?: number;
@@ -747,7 +790,7 @@ export interface components {
             requestedByUserId?: string;
             swarmVersion?: string;
             /** @enum {string} */
-            provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+            provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
             providerMeta?: {
                 [key: string]: unknown;
             };
@@ -774,7 +817,7 @@ export interface components {
             sourceAgentId?: string;
             role?: string;
             /** @enum {string} */
-            harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+            harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
             /** @default [] */
             capabilities: string[];
             leadOnly?: boolean;

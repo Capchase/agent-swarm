@@ -2,8 +2,15 @@
 // OpenAPI components (`.openapi("AgentTask")`) so route response schemas that
 // reference them emit `$ref`s and SDK generators produce named types.
 
+import {
+  AgentProfilePayloadSchema,
+  type ExtensionIntegrationIdSchema,
+  ExtensionManifestSchema,
+  type ExtensionModelTierSchema,
+  ExtensionNameSchema,
+  ExtensionPlaceholderNameSchema,
+} from "@desplega/extensions/schemas";
 import { normalizeAssetKey } from "./assets/key";
-import { isSafeBundlePath } from "./extensions/bundle-path";
 import { THEME_IMPORT_FORMATS } from "./themes/import";
 import { MAX_PROFILE_FILE_LENGTH } from "./utils/constants";
 import { z } from "./utils/zod-openapi";
@@ -137,7 +144,7 @@ export const DEFAULT_MODEL_TIER_MAP: Record<ProviderName, Record<ModelTier, stri
     smol: "gpt-6-luna",
     regular: "gpt-6.1-terra",
     smart: "gpt-6.2-sol",
-    ultra: "gpt-6.2-astra",
+    ultra: "gpt-6.3-astra",
   },
   pi: {
     smol: "openrouter/deepseek/deepseek-v4.1-flash-1017",
@@ -196,6 +203,13 @@ export const DEFAULT_MODEL_TIER_MAP: Record<ProviderName, Record<ModelTier, stri
     regular: "openrouter/deepseek/deepseek-v4.1-flash-1017",
     smart: "openrouter/moonshotai/kimi-k3.1-pro",
     ultra: "openrouter/anthropic/claude-opus-5.5",
+  },
+  // Google Antigravity CLI (`agy models`). Effort rides on `--effort`.
+  antigravity: {
+    smol: "gemini-4-hydrogen",
+    regular: "gemini-4-carbon",
+    smart: "gemini-4-neon",
+    ultra: "claude-opus-5-5",
   },
   // ACP has no portable tier-to-model mapping. Operators may set an explicit
   // MODEL_OVERRIDE, which the adapter applies through an advertised `model`
@@ -531,6 +545,7 @@ export const ProviderNameSchema = z.enum([
   "cursor",
   "grok",
   "fx",
+  "antigravity",
 ]);
 export type ProviderName = z.infer<typeof ProviderNameSchema>;
 
@@ -662,9 +677,10 @@ export const ProviderErrorClassSchema = z.enum([
 export type ProviderErrorClass = z.infer<typeof ProviderErrorClassSchema>;
 
 /**
- * One same-agent fallback hop: the task left `from` on `errorClass` and its
- * resume runs `profile`. `skipped` lists the fallbacks passed over because
- * they failed the profile check on the agent.
+ * One fallback hop: the task left `from` on `errorClass` and its resume runs
+ * `profile`. `skipped` lists the fallbacks passed over because they failed
+ * the profile check. `crossHarness` marks a model group hop to a member on
+ * another harness, whose resume went to the pool instead of the same agent.
  */
 export const FallbackHopSchema = z.object({
   from: z.string(),
@@ -672,6 +688,7 @@ export const FallbackHopSchema = z.object({
   errorClass: ProviderErrorClassSchema,
   at: z.string(),
   skipped: z.array(z.object({ profile: z.string(), reason: z.string() })).optional(),
+  crossHarness: z.literal(true).optional(),
 });
 export type FallbackHop = z.infer<typeof FallbackHopSchema>;
 
@@ -873,6 +890,9 @@ export const PROVIDER_STEER_CAPABILITIES: Record<ProviderName, SteerMode[]> = {
   // running turn lands at the next tool boundary without cancelling it (fx
   // 0.0.15 probe, 2026-10-29). Queue is not measured, so it is not advertised.
   fx: ["steer"],
+  // `agy --input-format stream-json --output-format stream-json` queues a
+  // follow-up user turn on stdin after the running turn emits `result`.
+  antigravity: ["queue"],
 };
 
 export type DevinProviderMeta = {
@@ -890,14 +910,24 @@ export type ProviderMetaMap = {
   codex: NoProviderMeta;
   pi: NoProviderMeta;
   "claude-managed": NoProviderMeta;
-  opencode: NoProviderMeta;
+  opencode: { nativeAgent?: string };
   acp: NoProviderMeta;
   dsh: NoProviderMeta;
   amp: NoProviderMeta;
   cursor: NoProviderMeta;
   grok: NoProviderMeta;
   fx: NoProviderMeta;
+  antigravity: NoProviderMeta;
 };
+
+export const TASK_METADATA_MAX_BYTES = 16_384;
+
+export const TaskMetadataSchema = z
+  .record(z.string(), z.unknown())
+  .refine(
+    (value) => Buffer.byteLength(JSON.stringify(value), "utf8") <= TASK_METADATA_MAX_BYTES,
+    `Task metadata must not exceed ${TASK_METADATA_MAX_BYTES} bytes.`,
+  );
 
 export const FollowUpConfigSchema = z
   .object({
@@ -955,6 +985,27 @@ export const TaskSlackParticipantsSchema = z.object({
 });
 export type TaskSlackParticipants = z.infer<typeof TaskSlackParticipantsSchema>;
 
+export const TaskDependencyFailurePolicySchema = z.enum(["cascade", "hold"]);
+export type TaskDependencyFailurePolicy = z.infer<typeof TaskDependencyFailurePolicySchema>;
+
+/**
+ * A deferred task's wait: an external event (with the PR target when the match
+ * names one), or other tasks. Written by `defer-task` from the wait it books,
+ * never from the human-facing output text.
+ */
+export const DeferredWaitSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("event"),
+    source: z.string(),
+    event: z.string(),
+    /** `owner/name`, when the wait's match names a repo. */
+    repo: z.string().optional(),
+    number: z.number().int().optional(),
+  }),
+  z.object({ kind: z.literal("tasks") }),
+]);
+export type DeferredWait = z.infer<typeof DeferredWaitSchema>;
+
 export const AgentTaskSchema = z
   .object({
     id: z.uuid(),
@@ -983,6 +1034,21 @@ export const AgentTaskSchema = z
     // body accepts arbitrary strings and the DB stores them verbatim, so a
     // uuid pin here would make response validation reject honest rows.
     dependsOn: z.array(z.string()).default([]),
+    onDependencyFailed: TaskDependencyFailurePolicySchema.default("cascade").describe(
+      "Policy when a dependency in `dependsOn` fails or is cancelled: `cascade` (default) cascade-fails this task; `hold` leaves this task open so reopening and completing the failed dependency can unblock it.",
+    ),
+    claimEpoch: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe("Monotonic claim/reopen epoch incremented on each start, claim, and reopen."),
+    reopenCount: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe("Number of times this task has been reopened in place after failure."),
 
     // Acceptance tracking
     offeredTo: z.string().optional(), // Agent the task was offered to
@@ -1102,6 +1168,9 @@ export const AgentTaskSchema = z
     // Lead follow-up control (optional — null/undefined preserves default behavior)
     followUpConfig: FollowUpConfigSchema.optional(),
 
+    // Caller-supplied, harness-agnostic task metadata (optional JSON object)
+    metadata: TaskMetadataSchema.optional(),
+
     // Pause tracking
     wasPaused: z.boolean().default(false),
 
@@ -1112,6 +1181,9 @@ export const AgentTaskSchema = z
     deferredAt: z.iso.datetime().optional(),
     // The wake-up ceiling `defer-task` booked; the wake event can come sooner.
     deferredUntil: z.iso.datetime().optional(),
+    // What the deferral waits on, stored on the task when it defers so it
+    // outlives the reaped schedule. Absent for time-only deferrals.
+    deferredWait: DeferredWaitSchema.optional(),
 
     // Context usage aggregates
     compactionCount: z.number().int().min(0).optional(),
@@ -1178,6 +1250,7 @@ export const CreateTaskOptionsSchema = z.object({
   tags: z.array(z.string()).optional(),
   priority: z.number().int().min(0).max(100).optional(),
   dependsOn: z.array(z.string()).optional(),
+  onDependencyFailed: TaskDependencyFailurePolicySchema.optional(),
   offeredTo: z.string().optional(),
   /** Explicitly set initial status. */
   status: z.enum(["draft", "backlog", "unassigned"]).optional(),
@@ -1237,6 +1310,8 @@ export const CreateTaskOptionsSchema = z.object({
    * a schema'd task should be defensive about JSON parsing.
    */
   outputSchema: z.record(z.string(), z.unknown()).optional(),
+  /** Caller-supplied, harness-agnostic metadata JSON object (max 16KB). */
+  metadata: TaskMetadataSchema.optional(),
   /**
    * When a `parentTaskId` is set, the child inherits the parent's `outputSchema`
    * by default. Set this to `false` to opt out — used by control-plane children
@@ -1265,6 +1340,8 @@ export const CreateTaskOptionsSchema = z.object({
    * `followUpConfig` always wins.
    */
   inheritParentFollowUpConfig: z.boolean().optional(),
+  /** Same continuation rule as `inheritParentFollowUpConfig`: carry parent `metadata` unless explicitly set. */
+  inheritParentMetadata: z.boolean().optional(),
   followUpConfig: FollowUpConfigSchema.optional(),
   requestedByUserId: z.string().optional(),
   contextKey: z.string().optional(),
@@ -1770,6 +1847,10 @@ export const AgentSchema = z
     runtimePoolId: z.string().nullable().optional(),
     runtimeProvisionAttempts: z.number().int().min(0).optional(),
     runtimeProvisionRetryAt: z.string().nullable().optional(),
+    // The agent profile this worker was created from, and the revision it copied. The values
+    // stay when the profile changes or goes: the worker's own fields are an independent copy.
+    sourceAgentProfileId: z.string().nullable().optional(),
+    sourceAgentProfileRevision: z.number().int().positive().nullable().optional(),
 
     // Profile fields
     description: z.string().optional(),
@@ -2167,6 +2248,10 @@ export const AgentLogEventTypeSchema = z.enum([
   "task_model_group_resolved",
   // Reboot sweep moved a never-started dependent from the swept task to its retry
   "task_dependency_repointed",
+  // A dependent with onDependencyFailed="hold" stayed open when a dependency failed or was cancelled
+  "task_dependency_held",
+  // A failed task was reopened in place back to pending or unassigned
+  "task_reopened",
   "task_released",
   // A settled task's settlement fired a deferred wait (metadata names the waiter)
   "task_deferred_wait_woke",
@@ -2176,6 +2261,7 @@ export const AgentLogEventTypeSchema = z.enum([
   "task_follow_up_gate_shadow",
   // store-progress refused a completion once because its citations were inaccurate
   "task_citation_check_refused",
+  "task_verification_check_refused",
   // store-progress refused a completion once because its uiSpec was invalid
   "task_ui_spec_check_refused",
   // A card `script` action ran and failed; the old card stays
@@ -2816,6 +2902,12 @@ export const RuntimePoolWorkspaceSchema = z
   .object({ sizeGb: z.number().int().min(1).max(1024).optional() })
   .strict();
 
+const poolIdentitySchema = z
+  .string()
+  .min(1)
+  .max(253, "Pool identity must be a Kubernetes service account name")
+  .nullable();
+
 export const RuntimePoolCreateSchema = z
   .object({
     name: z.string().min(1).max(200),
@@ -2832,6 +2924,8 @@ export const RuntimePoolCreateSchema = z
     resources: RuntimeResourcesSchema.nullable().default(null),
     cache: RuntimePoolCacheSchema.nullable().default(null),
     workspace: RuntimePoolWorkspaceSchema.nullable().default(null),
+    /** Workload identity the pool's runtimes run as. Needs the provider's workloadIdentity trait. */
+    identity: poolIdentitySchema.default(null),
     ttlSec: z.number().int().positive().nullable().default(null),
     enabled: z.boolean().default(true),
   })
@@ -2847,6 +2941,7 @@ export const RuntimePoolUpdateSchema = RuntimePoolCreateSchema.partial().extend(
   resources: RuntimeResourcesSchema.nullable().optional(),
   cache: RuntimePoolCacheSchema.nullable().optional(),
   workspace: RuntimePoolWorkspaceSchema.nullable().optional(),
+  identity: poolIdentitySchema.optional(),
   ttlSec: z.number().int().positive().nullable().optional(),
   enabled: z.boolean().optional(),
 });
@@ -2868,10 +2963,76 @@ export const RuntimePoolCreateAgentSchema = z
     name: z.string().min(1),
     isLead: z.boolean().optional(),
     harnessProvider: ProviderNameSchema.optional(),
-    maxTasks: z.number().int().min(1).max(100).optional(),
+    maxTasks: z
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .optional()
+      .describe("With `agentProfile`, this value replaces the profile's maxTasks."),
     templateId: z.string().min(1).optional(),
+    agentProfile: z
+      .object({
+        id: z.string().min(1),
+        revision: z
+          .number()
+          .int()
+          .positive()
+          .describe(
+            "The revision you previewed with GET /api/agent-profiles/{id}. A different current revision answers 409.",
+          ),
+        includeSetupScript: z
+          .boolean()
+          .optional()
+          .describe(
+            "Copy the profile's setup script too. Default false. Needs the same right as writing a setup script.",
+          ),
+      })
+      .strict()
+      .optional()
+      .describe(
+        "Create a worker from an installed agent profile: copy its role, description, capabilities, maxTasks and instruction files once. Later profile changes never change this worker. Not with templateId or isLead: true.",
+      ),
   })
   .strict();
+
+/**
+ * The extension that owns an asset. `managed`: the package fields are read-only and upgrades
+ * update them. Operator settings stay editable. `replaced`: the asset was edited or detached.
+ * It is freely editable, and upgrades skip it. Absent when no extension owns the asset.
+ */
+export const ManagedBySchema = z
+  .object({
+    extensionId: z.string(),
+    extensionName: z.string(),
+    state: z.enum(["managed", "replaced"]),
+  })
+  .openapi("ManagedBy");
+export type ManagedBy = z.infer<typeof ManagedBySchema>;
+
+export const AgentProfileSummarySchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    description: z.string(),
+    revision: z.number().int().positive(),
+    /** False while the managing extension is disabled, or when the stored content is invalid. */
+    available: z.boolean(),
+    hasSetupScript: z.boolean(),
+    /** A profile is only ever `managed`: detach refuses the agent-profile kind. */
+    managedBy: ManagedBySchema.optional(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .openapi("AgentProfileSummary");
+export type AgentProfileSummary = z.infer<typeof AgentProfileSummarySchema>;
+
+export const AgentProfileSchema = AgentProfileSummarySchema.extend({
+  sourceTemplateName: z.string(),
+  agentDefaults: AgentProfilePayloadSchema.shape.agentDefaults,
+  files: AgentProfilePayloadSchema.shape.files,
+}).openapi("AgentProfile");
+export type AgentProfile = z.infer<typeof AgentProfileSchema>;
 
 /**
  * One worker process serving a logical agent. The `agents` row (AGENT_ID /
@@ -2960,7 +3121,29 @@ export type ExecutorMeta = z.infer<typeof ExecutorMetaSchema> & {
    * effect should forward it so a timed-out step stops instead of finishing.
    */
   signal?: AbortSignal;
+  /**
+   * Runtime-only. The swarm-script executor writes the script name it looked
+   * up and the source it ran here, so the attempt's history row records what
+   * ran even when the catalog changes or the step fails before any output.
+   */
+  scriptRun?: ScriptRunCapture;
+  /**
+   * Runtime-only. Set by a serial poller (the retry poller): a script node of an extension then
+   * never waits for a run slot of the extension, so the poller is never held by a wait.
+   */
+  noRunSlotWait?: boolean;
+  /**
+   * Runtime-only. The swarm-script executor writes how long the step waited for a run slot of
+   * its extension, so the step watchdog can name the wait when the budget runs out.
+   */
+  runSlotWaitMs?: number;
 };
+
+/** What one swarm-script execution resolved; see `ExecutorMeta.scriptRun`. */
+export interface ScriptRunCapture {
+  scriptName?: string;
+  source?: string;
+}
 
 // --- Validation ---
 
@@ -3335,8 +3518,28 @@ export const WORKFLOW_EVENT_TRIGGER_NAMES = [
   "jira.issue.assigned",
   "jira.issue.commented",
   "jira.issue.transitioned",
+  "app.row.created",
+  "app.row.updated",
+  "app.row.deleted",
+  "swarm:task.updated",
 ] as const;
 export type WorkflowEventTriggerName = (typeof WORKFLOW_EVENT_TRIGGER_NAMES)[number];
+
+/**
+ * App row and task record events. Dispatched after commit straight to event
+ * triggers, never onto the workflow bus, so no `wait` node can receive them.
+ */
+export const ONTOLOGY_EVENT_NAMES = [
+  "app.row.created",
+  "app.row.updated",
+  "app.row.deleted",
+  "swarm:task.updated",
+] as const satisfies readonly WorkflowEventTriggerName[];
+export type OntologyEventName = (typeof ONTOLOGY_EVENT_NAMES)[number];
+
+export function isOntologyEventName(name: string): name is OntologyEventName {
+  return (ONTOLOGY_EVENT_NAMES as readonly string[]).includes(name);
+}
 
 const matchValue = (what: string) =>
   z.string().trim().min(1).describe(`${what} Compared case-insensitively.`);
@@ -3352,6 +3555,21 @@ export const EventTriggerMatchSchema = z
       "Assignee. On an `assigned` event, the new assignee (GitHub login, Jira display name or accountId); otherwise any current assignee.",
     ),
     status: matchValue("Jira status the issue moved to (payload `status`)."),
+    appId: z
+      .string()
+      .trim()
+      .min(1)
+      .describe("App id (payload `appId`). Required on `app.row.*`. Compared exactly."),
+    model: z.string().trim().min(1).describe("Model name (payload `model`). Compared exactly."),
+    changed: z
+      .array(z.string().min(1))
+      .min(1)
+      .describe("Start when any of these columns changed (payload `changed`)."),
+    where: z
+      .union([z.record(z.string(), z.unknown()), z.string().max(2048)])
+      .describe(
+        'Wait-filter over the whole event payload: an object of dot paths compared by deep equality (`{"after.status": "failed"}`), or a JS predicate source `(payload) => boolean`.',
+      ),
   })
   .partial()
   .strict()
@@ -3365,6 +3583,8 @@ export type EventTriggerMatchField = keyof EventTriggerMatch;
 export function eventTriggerMatchFields(eventName: string): EventTriggerMatchField[] {
   if (eventName.startsWith("github.")) return ["repo", "label", "assignee"];
   if (eventName.startsWith("jira.")) return ["project", "label", "assignee", "status"];
+  if (eventName.startsWith("app.row.")) return ["appId", "model", "changed", "where"];
+  if (eventName === "swarm:task.updated") return ["changed", "where"];
   return [];
 }
 
@@ -3427,6 +3647,18 @@ export const TriggerConfigSchema = z
         }
       }
     }
+    if (
+      trigger.type === "event" &&
+      trigger.eventName.startsWith("app.row.") &&
+      !trigger.match?.appId
+    ) {
+      // Model names are app-local: without the app the trigger would fire on every app.
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `match.appId is required on ${trigger.eventName}`,
+        path: ["match", "appId"],
+      });
+    }
     if (trigger.type === "webhook" && trigger.verification && !trigger.hmacSecret) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -3487,7 +3719,7 @@ export type WorkflowTemplate = z.infer<typeof WorkflowTemplateSchema>;
 
 // --- Workflow Snapshot (for version history) ---
 
-export const WorkflowSnapshotSchema = z
+const WorkflowSnapshotSchema = z
   .object({
     name: z.string(),
     description: z.string().optional(),
@@ -3985,6 +4217,8 @@ export const WorkflowRunSchema = z
      * child with the next attempt. Unset on a top-level run.
      */
     parentStepAttempt: z.number().int().min(0).optional(),
+    /** Set when this run was triggered by a schedule. */
+    scheduleId: z.string().optional(),
   })
   .openapi("WorkflowRun");
 
@@ -4052,6 +4286,12 @@ export const ScriptRunSchema = z
     requestedByUserId: z.string().optional(),
     /** Task whose session launched the run; the follow-up re-delegation guard reads it. */
     sourceTaskId: z.string().optional(),
+    /** Workflow step that ran this script (`workflowRunId` set) or whose script called it. */
+    sourceStepId: z.string().optional(),
+    /** Set only on the row of a workflow swarm-script step: the run that step belongs to. */
+    workflowRunId: z.string().optional(),
+    /** Set when this script run was triggered by a schedule. */
+    scheduleId: z.string().optional(),
   })
   .openapi("ScriptRun");
 export type ScriptRun = z.infer<typeof ScriptRunSchema>;
@@ -4266,71 +4506,6 @@ export type ScriptVersionRecord = z.infer<typeof ScriptVersionRecordSchema>;
 // Extension Types
 // ============================================================================
 
-const ExtensionNameSchema = z
-  .string()
-  .min(1)
-  .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "must be a lowercase slug");
-
-const SemverSchema = z
-  .string()
-  .regex(
-    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/,
-    "must be a semantic version",
-  );
-
-const ExtensionBundlePathSchema = z
-  .string()
-  .min(1)
-  .refine(
-    isSafeBundlePath,
-    "Must be a relative POSIX file path without empty, dot, or parent segments, at most 256 characters",
-  );
-
-const ExtensionAssetNameSchema = z.string().min(1).max(200);
-
-export const ExtensionScriptAssetSchema = z
-  .object({
-    name: ExtensionAssetNameSchema.describe(
-      "Global script name. Must start with `<extension name>-`.",
-    ),
-    file: ExtensionBundlePathSchema.describe("Bundle path of the script source."),
-    description: z.string().min(1),
-    intent: z.string().min(1).optional().describe("Defaults to `description`."),
-  })
-  .strict();
-export type ExtensionScriptAsset = z.infer<typeof ExtensionScriptAssetSchema>;
-
-export const ExtensionScheduleAssetSchema = z
-  .object({
-    name: ExtensionAssetNameSchema.describe("Schedule name. Must start with `<extension name>-`."),
-    description: z.string().min(1).optional(),
-    script: ExtensionAssetNameSchema.describe("Name of a script declared in `assets.scripts`."),
-    cronExpression: z.string().min(1).optional(),
-    intervalMs: z.number().int().positive().optional(),
-    timezone: z.string().min(1).optional(),
-    args: z.record(z.string(), z.unknown()).optional(),
-  })
-  .strict();
-export type ExtensionScheduleAsset = z.infer<typeof ExtensionScheduleAssetSchema>;
-
-export const ExtensionWorkflowAssetSchema = z
-  .object({
-    file: ExtensionBundlePathSchema.describe(
-      "Bundle path of a YAML or JSON workflow file. Its `name` must start with `<extension name>-`.",
-    ),
-  })
-  .strict();
-export type ExtensionWorkflowAsset = z.infer<typeof ExtensionWorkflowAssetSchema>;
-
-export const ExtensionSkillAssetSchema = z
-  .object({
-    dir: ExtensionBundlePathSchema.describe(
-      "Bundle directory holding SKILL.md and optional files/**. The SKILL.md frontmatter `name` must start with `<extension name>-`.",
-    ),
-  })
-  .strict();
-export type ExtensionSkillAsset = z.infer<typeof ExtensionSkillAssetSchema>;
-
 /** The content of a workflow file an extension ships (`assets.workflows[].file`). */
 export const ExtensionWorkflowFileSchema = z
   .object({
@@ -4342,76 +4517,33 @@ export const ExtensionWorkflowFileSchema = z
     cooldown: CooldownConfigSchema.optional(),
     input: z.record(z.string(), InputValueSchema).optional(),
     triggerSchema: z.record(z.string(), z.unknown()).optional(),
+    placeholders: z
+      .array(ExtensionPlaceholderNameSchema)
+      .max(32)
+      .refine((names) => new Set(names).size === names.length, "must not repeat a name")
+      .optional()
+      .describe(
+        "Names of the parameters an operator must set (in `params`) before a run. `{{NAME}}` in the definition renders the value.",
+      ),
+    requires: z
+      .array(AutomationIntegrationIdSchema)
+      .refine((ids) => new Set(ids).size === ids.length, "must not repeat an integration")
+      .optional()
+      .describe("Integrations that must be set up before a run."),
   })
   .strict();
 export type ExtensionWorkflowFile = z.infer<typeof ExtensionWorkflowFileSchema>;
 
-export const ExtensionManifestSchema = z
-  .object({
-    $schema: z.string().optional(),
-    name: ExtensionNameSchema,
-    description: z.string(),
-    version: SemverSchema,
-    runtime: z.enum(["api", "worker"]),
-    assets: z
-      .object({
-        hooks: ExtensionBundlePathSchema,
-        // Readonly so a hooks file's `const manifest = {...} as const` satisfies the type.
-        scripts: z.array(ExtensionScriptAssetSchema).readonly().optional(),
-        schedules: z.array(ExtensionScheduleAssetSchema).readonly().optional(),
-        workflows: z.array(ExtensionWorkflowAssetSchema).readonly().optional(),
-        skills: z.array(ExtensionSkillAssetSchema).readonly().optional(),
-      })
-      .strict(),
-    homepage: z.string().url().optional(),
-    author: z.string().min(1).optional(),
-    toolSources: z
-      .array(z.enum(["mcp", "native"]))
-      .min(1)
-      .readonly()
-      .optional()
-      .describe(
-        'Which tool calls reach this extension\'s `pre.tool.call` and `post.tool.call` handlers: `"mcp"` for swarm MCP tools, `"native"` for harness built-ins (bash, read, write, edit) reported through `POST /api/tool-hooks`. Default `["mcp"]`.',
-      ),
-  })
-  .strict()
-  .superRefine((manifest, ctx) => {
-    const prefix = `${manifest.name}-`;
-    const scriptNames = new Set<string>();
-    const seen = new Set<string>();
-    const checkName = (kind: string, name: string, path: (string | number)[]) => {
-      if (!name.startsWith(prefix)) {
-        ctx.addIssue({ code: "custom", path, message: `${kind} name must start with "${prefix}"` });
-      }
-      const key = `${kind}:${name}`;
-      if (seen.has(key)) {
-        ctx.addIssue({ code: "custom", path, message: `duplicate ${kind} name "${name}"` });
-      }
-      seen.add(key);
-    };
-    for (const [index, script] of (manifest.assets.scripts ?? []).entries()) {
-      checkName("script", script.name, ["assets", "scripts", index, "name"]);
-      scriptNames.add(script.name);
-    }
-    for (const [index, schedule] of (manifest.assets.schedules ?? []).entries()) {
-      checkName("schedule", schedule.name, ["assets", "schedules", index, "name"]);
-      if (!scriptNames.has(schedule.script)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["assets", "schedules", index, "script"],
-          message: `schedule script "${schedule.script}" is not declared in assets.scripts`,
-        });
-      }
-      if ((schedule.cronExpression === undefined) === (schedule.intervalMs === undefined)) {
-        ctx.addIssue({
-          code: "custom",
-          path: ["assets", "schedules", index],
-          message: "schedule needs exactly one of cronExpression or intervalMs",
-        });
-      }
-    }
-  })
-  .openapi("ExtensionManifest");
+// The package keeps its own copies of these enums (it imports nothing from src/): keep them equal.
+type SameValues<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+const _integrationIdsMatch: SameValues<
+  z.infer<typeof ExtensionIntegrationIdSchema>,
+  AutomationIntegrationId
+> = true;
+const _modelTiersMatch: SameValues<z.infer<typeof ExtensionModelTierSchema>, ModelTier> = true;
+void _integrationIdsMatch;
+void _modelTiersMatch;
+
 const _manifestShapeGuard: import("./extensions/contract").ExtensionManifest = {} as z.infer<
   typeof ExtensionManifestSchema
 >;
@@ -4419,7 +4551,9 @@ const _manifestSchemaGuard: z.infer<typeof ExtensionManifestSchema> =
   {} as import("./extensions/contract").ExtensionManifest;
 void _manifestShapeGuard;
 void _manifestSchemaGuard;
-export type ExtensionManifest = z.infer<typeof ExtensionManifestSchema>;
+
+// Re-exported from @desplega/extensions for the src/ modules that import it from here.
+export { type ExtensionManifest, ExtensionManifestSchema } from "@desplega/extensions/schemas";
 
 export const ExtensionStatusSchema = z.enum(["disabled", "enabled", "error", "auto-disabled"]);
 export type ExtensionStatus = z.infer<typeof ExtensionStatusSchema>;
@@ -4442,6 +4576,11 @@ export const ExtensionSchema = z
     lastError: z.string().nullable(),
     agentId: z.string().nullable(),
     createdByAgentId: z.string().nullable(),
+    identityMode: z
+      .enum(["legacy", "principal"])
+      .describe(
+        "How the installation acts at run time. `principal`: as the extension itself, with the runtime grants of its active version. `legacy`: through its `ext:<name>` agent, as installations from before the extension principal do until they are converted.",
+      ),
     createdAt: z.string(),
     updatedAt: z.string(),
   })
@@ -4470,6 +4609,11 @@ export const ExtensionVersionSchema = z
     changedByAgentId: z.string().nullable(),
     changedAt: z.string(),
     changeReason: z.string().nullable(),
+    identityMode: z
+      .enum(["legacy", "principal"])
+      .describe(
+        "`principal` for a version stored since the extension principal: activating it runs the installation as the extension itself. `legacy` for an older version: activating it keeps a legacy installation on its `ext:<name>` agent.",
+      ),
   })
   .openapi("ExtensionVersion");
 export type ExtensionVersion = z.infer<typeof ExtensionVersionSchema>;
@@ -4489,6 +4633,16 @@ export const ExtensionRunSchema = z
   })
   .openapi("ExtensionRun");
 export type ExtensionRun = z.infer<typeof ExtensionRunSchema>;
+
+/** The extension asset kinds that a tracking row (`extension_assets`) can hold. */
+export const ExtensionAssetKindSchema = z.enum([
+  "script",
+  "schedule",
+  "workflow",
+  "skill",
+  "agent-profile",
+  "app",
+]);
 
 /**
  * An extension install names exactly one source: a catalog `template`, or an inline
@@ -4541,12 +4695,13 @@ export type ExtensionInstallBody = z.infer<typeof ExtensionInstallBodySchema>;
 export type ScriptListItem = Omit<
   ScriptRecord,
   "source" | "signatureJson" | "argsJsonSchema" | "contentHash"
-> & { kind: "function" | "durable" };
+> & { kind: "function" | "durable"; managedBy?: ManagedBy };
 
 /** Full record served by `GET /api/scripts/{id}` — includes `source` plus parsed `signature`/`argsJsonSchema`. */
 export type ScriptDetail = Omit<ScriptRecord, "argsJsonSchema"> & {
   signature: unknown;
   argsJsonSchema: unknown;
+  managedBy?: ManagedBy;
 };
 
 // ─── External script APIs (POST /api/x/script/<id>) ──────────────────────────
@@ -4872,6 +5027,7 @@ export const PricingProviderSchema = z.enum([
   "cursor",
   "grok",
   "fx",
+  "antigravity",
   // SystemOne decisions recorded on a task; model keys are `<host>/<model>`
   // (e.g. `cloudflare/clef`). No seeded rows: unpriced until an operator adds one.
   "system-one",

@@ -1,8 +1,6 @@
-import { renderAutomationTokens } from "../be/automation-preflight";
 import {
   detachTaskFromWorkflowRunStep,
   getLatestStepForNode,
-  getRunWorkflow,
   getTaskByWorkflowRunStepId,
   getWorkflowRun,
   getWorkflowRunStep,
@@ -14,7 +12,7 @@ import { getRunLineageBlock, getWorkflowRunStatus } from "../be/db/workflow-runs
 import { getStorage } from "../be/storage";
 import { recordWorkflowStep } from "../telemetry-activity";
 import type {
-  Workflow,
+  ScriptRunCapture,
   WorkflowDefinition,
   WorkflowNode,
   WorkflowRun,
@@ -49,6 +47,8 @@ import {
 } from "./foreach-join";
 import { getSecretInputKeys } from "./input";
 import { runWithNodeDeadline } from "./node-timeout";
+import { getRenderedRunWorkflow } from "./run-definition";
+import { recordSettledScriptStep } from "./script-step-runs";
 import { rebuildNodeExecutionInput } from "./step-input";
 import { claimAndOweWalk, type SuccessorWalkDebt } from "./successor-routing";
 
@@ -153,7 +153,7 @@ async function driveForeachOwed(
 ): Promise<ForeachDriveResult> {
   const run = await getWorkflowRun(runId);
   if (!run || (run.status !== "running" && run.status !== "waiting")) return NOT_JOINED;
-  const workflow = await getRenderedWorkflow(run);
+  const workflow = await getRenderedRunWorkflow(run);
   if (!workflow) return NOT_JOINED;
   const def = workflow.definition;
   const parentNode = def.nodes.find((node) => node.id === parentNodeId);
@@ -195,12 +195,15 @@ async function driveForeachOwed(
         // attempt row reaches an executor: never while pending, requeued or
         // cancelled. Each retry attempt is its own row and counts once.
         recordWorkflowStep(child.nodeType);
+        const attemptStartedAt = new Date().toISOString();
+        const scriptRun: ScriptRunCapture = {};
         const outcome = await startChild({
           def,
           child,
           registry,
           ctx,
           meta,
+          scriptRun: bodyType === "swarm-script" ? scriptRun : undefined,
           bodyType,
           item: items.find((candidate) => candidate[itemKeyField] === childItemKey(child)),
         });
@@ -211,6 +214,17 @@ async function driveForeachOwed(
           settleForeachChild(def, runId, child.id, outcome, ctx, { from: ["running"] }),
         );
         ownedChildren.delete(child.id);
+        // Each item attempt is its own step row; record it once settled.
+        if (bodyType === "swarm-script") {
+          await recordSettledScriptStep({
+            runId,
+            stepId: child.id,
+            config: resolveStepNode(def, child.nodeId)?.config ?? {},
+            capture: scriptRun,
+            startedAt: attemptStartedAt,
+            requestedByUserId: meta.requestedByUserId,
+          });
+        }
         if (settled.joined) {
           owed.debt = settled.successorDebt;
           return {
@@ -318,7 +332,7 @@ export async function runForeachDrive(
     // takes it over.
     debt = drive.successorDebt;
     const run = await getWorkflowRun(runId);
-    const workflow = run ? await getRenderedWorkflow(run) : null;
+    const workflow = run ? await getRenderedRunWorkflow(run) : null;
     if (!run || !workflow) return drive;
     const ctx = (run.context ?? {}) as Record<string, unknown>;
     if (drive.successors.length > 0) {
@@ -348,20 +362,6 @@ export async function drainForeachDrives(): Promise<void> {
   while (activeDrives.size > 0) {
     await Promise.allSettled([...activeDrives]);
   }
-}
-
-/**
- * The run's workflow with its install params rendered in, as
- * startWorkflowExecution rendered it before the walk. The driver and its
- * post-join walk reload the definition, so without this a `{{PARAM}}` token in
- * the body config or in `over` would reach the per-item pass unresolved.
- */
-async function getRenderedWorkflow(run: {
-  id: string;
-  workflowId: string;
-}): Promise<Workflow | null> {
-  const workflow = await getRunWorkflow(run);
-  return workflow ? renderAutomationTokens(workflow, workflow.params ?? {}) : null;
 }
 
 /** Whether a claimed child may still start: its run is live and its row is still claimed. */
@@ -480,10 +480,12 @@ async function startChild(input: {
     requestedByUserId?: string;
     inputCtx: Record<string, unknown>;
   };
+  /** This item attempt's own capture: never the parent's or a sibling's. */
+  scriptRun?: ScriptRunCapture;
   bodyType: string;
   item: Record<string, unknown> | undefined;
 }): Promise<ForeachChildOutcome | null> {
-  const { def, child, registry, ctx, meta, bodyType, item } = input;
+  const { def, child, registry, ctx, meta, bodyType, item, scriptRun } = input;
   if (!item) {
     return {
       status: "failed",
@@ -544,7 +546,7 @@ async function startChild(input: {
     result = await runWithNodeDeadline({ type: bodyType, config }, executor, {
       config,
       context: { ...ctx, ...bodyCtx },
-      meta: { ...meta, stepId: child.id, nodeId: child.nodeId },
+      meta: { ...meta, stepId: child.id, nodeId: child.nodeId, scriptRun },
     });
   } catch (err) {
     return { status: "failed", error: err instanceof Error ? err.message : String(err) };

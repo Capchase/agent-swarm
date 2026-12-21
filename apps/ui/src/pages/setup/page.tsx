@@ -47,6 +47,7 @@ import { StepHeader } from "./components/step-header";
 import { StepTransition } from "./components/step-transition";
 import type { StepProps } from "./step-contract";
 import { PRESENCE_KEYS } from "./steps/ai/model";
+import { canRetryFirstTask } from "./steps/first-task/recovery";
 import { StepAgents } from "./steps/step-agents";
 import { StepAi } from "./steps/step-ai";
 import { StepConnect, useIdentityPick } from "./steps/step-connect";
@@ -55,6 +56,7 @@ import { StepFirstTask } from "./steps/step-first-task";
 import { StepIntegrations } from "./steps/step-integrations";
 import { StepMemory } from "./steps/step-memory";
 import { StepName } from "./steps/step-name";
+import { StepSource } from "./steps/step-source";
 
 const STEP_COPY: Record<OnboardingStepId, { title: string; description: string }> = {
   connect: {
@@ -64,6 +66,10 @@ const STEP_COPY: Record<OnboardingStepId, { title: string; description: string }
   name: {
     title: "Name your swarm",
     description: "Your team sees it in the sidebar, in Slack, and on pages.",
+  },
+  source: {
+    title: "How did you hear about us?",
+    description: "One tap, optional. It helps us find more teams like yours.",
   },
   ai: {
     title: "Choose your AI providers",
@@ -111,6 +117,7 @@ const SKIP_HINT: Partial<Record<OnboardingStepId, string>> = {
 
 const STEP_BODIES: Record<Exclude<OnboardingStepId, "connect">, ComponentType<StepProps>> = {
   name: StepName,
+  source: StepSource,
   ai: StepAi,
   agents: StepAgents,
   memory: StepMemory,
@@ -540,6 +547,7 @@ function SetupFlow() {
   // Step 7 before its task is sent: Send in the composer is the primary
   // action, and Skip is the one exit in the footer.
   const firstTaskSent = Boolean(data?.state.firstTaskId);
+  const firstTaskCanRetry = data ? canRetryFirstTask(data) : false;
   const composing = stepId === "first_task" && !firstTaskSent && !finished;
   const primary = composing
     ? undefined
@@ -669,13 +677,13 @@ function SetupFlow() {
         busyAction={busyAction}
         onBack={index > 1 && data ? () => goTo(steps[index - 2].id) : undefined}
         skip={
-          // A done step has nothing to skip, and neither has a sent first task.
+          // Keep Skip available when the recorded first task ends unsuccessfully.
           // The swarm name is required: no Skip.
           data &&
           stepId !== "connect" &&
           stepId !== "name" &&
           status !== "done" &&
-          !(stepId === "first_task" && firstTaskSent)
+          !(stepId === "first_task" && firstTaskSent && !firstTaskCanRetry)
             ? {
                 label: status === "skipped" ? "Skipped" : "Skip",
                 // A pending save could fail after Skip and turn `skipped` into `failed`.

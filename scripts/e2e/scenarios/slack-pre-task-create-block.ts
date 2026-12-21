@@ -9,7 +9,6 @@ import {
   waitForEyes,
   waitForReaction,
 } from "./slack-helpers";
-
 import { setGlobalConfig } from "./workflow-helpers";
 
 async function setAdditiveSlack(ctx: ScenarioContext, enabled: boolean): Promise<void> {
@@ -117,6 +116,13 @@ export const slackPreTaskCreateBlock: Scenario = {
       });
       expectStatus(gate, [200], "install the Slack reply gate");
       extensionId = String(asRecord(asRecord(gate.json).extension).id);
+      // It runs as the extension itself. Its content is the catalog entry of this image, so the
+      // install grants what its code uses (install is consent), with no admin step.
+      expect(
+        JSON.stringify(asRecord(gate.json).autoGranted) ===
+          JSON.stringify(["kv-namespace:ext:slack-reply-gate", "system-one-decide"]),
+        `the catalog install was not granted what its code uses: ${JSON.stringify(gate.json)}`,
+      );
       expectStatus(
         await ctx.api("POST", `/api/extensions/${extensionId}/enable`),
         [200],

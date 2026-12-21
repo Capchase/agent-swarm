@@ -164,11 +164,30 @@ bunx @desplega.ai/agent-swarm codex-login --api-url https://swarm.example.com
 
 See [Provider Auth: Codex OAuth](/docs/guides/provider-auth/codex-oauth) for the full ChatGPT OAuth flow.
 
+### antigravity-login
+
+Authenticate Google Antigravity (the `antigravity` harness, driving the native `agy` CLI) via OAuth: local browser callback, remote code paste, or import of an existing token file. Stores credentials in the swarm API config store (`antigravity_oauth_<n>`) for deployed workers. Run from your laptop, **not** inside a worker container.
+
+```bash
+bunx @desplega.ai/agent-swarm antigravity-login
+bunx @desplega.ai/agent-swarm antigravity-login --remote --api-url https://swarm.example.com
+bunx @desplega.ai/agent-swarm antigravity-login --from-file
+```
+
+| Option | Description |
+|--------|-------------|
+| `--api-url <url>` | Swarm API URL (default: `MCP_BASE_URL` or `http://localhost:3013`) |
+| `--api-key <key>` | Swarm API key (default: `AGENT_SWARM_API_KEY` or `API_KEY`, falling back to `123123`) |
+| `--slot <n>` | Target pool slot (`0-100`; default: next free slot) |
+| `--remote` | Use remote code paste instead of the local browser callback |
+| `--from-file [path]` | Import an existing `antigravity-oauth-token` file |
+
 ### rbac bootstrap
 
-Seed the built-in RBAC roles and backfill the default role onto any zero-role
-users. This is idempotent and is the operator-side bootstrap step before
-turning `RBAC_ENABLED=true`.
+Seed the built-in RBAC roles and backfill role-less users (`admin` only when no
+other active user holds full access, otherwise the configured default role or
+`requester`, never `admin`). This is idempotent and is the operator-side
+bootstrap step before turning `RBAC_ENABLED=true`.
 
 ```bash
 bunx @desplega.ai/agent-swarm rbac bootstrap
@@ -380,6 +399,28 @@ requirements and is not normally invoked by operators.
 ```bash
 agent-swarm codex-hook
 ```
+
+## API behind an identity proxy
+
+When the swarm API sits behind an identity proxy (for example Cloudflare Access, Google IAP, Pomerium or oauth2-proxy), the commands that call it from your machine (`codex-login`, `antigravity-login`, `claude-managed-setup`, `worker-token`, `ui-dev`) can send the headers the proxy needs. Set `AGENT_SWARM_API_HEADERS` to a JSON object of header name to string value.
+
+- The CLI sends the headers only to the `--api-url` origin (scheme, host and port), and does not follow a redirect on those requests.
+- When the variable is not set or blank, requests do not change.
+- When the variable is set, an error answer shows only its HTTP status. The CLI and the `ui-dev` browser proxy never show the response body, because a proxy can echo the header it refused.
+- An invalid value (not JSON, not an object, a non-string value, an invalid header name) stops the command with an error. The error never shows the value.
+- A header the CLI sets itself (`Authorization`, `Content-Type`, `X-Swarm-User-Id`, `Cookie`, `Host`, `Content-Length`) cannot be replaced. The command stops with an error instead.
+
+Example with Cloudflare Access:
+
+1. Log in once: `cloudflared access login https://swarm.example.com`
+2. Run the command with the token in the header map:
+
+```bash
+AGENT_SWARM_API_HEADERS='{"cf-access-token":"'"$(cloudflared access token -app=https://swarm.example.com)"'"}' \
+  agent-swarm codex-login --api-url https://swarm.example.com
+```
+
+Google IAP reads its credential from `Proxy-Authorization: Bearer <id-token>` when the application uses `Authorization` itself, so use `{"Proxy-Authorization":"Bearer <id-token>"}` there.
 
 ## Development Commands
 

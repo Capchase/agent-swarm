@@ -71,6 +71,7 @@ jobs:
         id: check
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
           # --no-renames: with rename detection on (git's default), a move
@@ -82,6 +83,13 @@ jobs:
           echo "Changed files:"
           echo "$CHANGED"
           echo "---"
+
+          if [[ "${EVENT_NAME:-}" == pull_request ]] && grep -Fxq 'CHANGELOG.md' <<<"$CHANGED"; then
+            if [[ ! "${PR_TITLE:-}" =~ ^release:[[:space:]]+v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]|$) ]]; then
+              echo 'Only release PRs can change CHANGELOG.md.' >&2
+              exit 1
+            fi
+          fi
 
           # Always re-run everything if the merge-gate workflow itself changed.
           GATE_CHANGED=$(echo "$CHANGED" | grep -E '^\.github/workflows/merge-gate\.yml$' || true)
@@ -105,13 +113,13 @@ jobs:
           # load-bearing for this job since the workspace migration. The Dockerfiles
           # feed the Bun version-pin check (check:bun-version); Dockerfile.worker and
           # packages/ui-e2e/package.json feed the Playwright pin check.
-          LINT=$(match '^(src/|packages/(model-catalog|model-routing|agent-swarm-sdk)/|apps/evals/|package\.json$|bun\.lock|bunfig\.toml$|turbo\.json$|konsistent\.json$|tsconfig\.json$|biome\.json$|oxlint\.config\.ts$|tools/oxlint/|\.dependency-cruiser\.cjs$|apps/(ui|templates-ui)/package\.json$|Dockerfile$|Dockerfile\.worker$|Dockerfile\.ui$|scripts/check-bun-version\.ts$|packages/ui-e2e/package\.json$|scripts/check-playwright-version\.ts$|\.text-columns\.json$|scripts/check-text-columns\.ts$|templates/extensions/|scripts/build-extension-(catalog|manifest-schema)\.ts$|scripts/(sync-telemetry-contract|gen-telemetry-docs)\.ts$|docs-site/content/docs/\(documentation\)/reference/telemetry\.mdx$)')
+          LINT=$(match '^(src/|packages/(extensions|model-catalog|model-routing|agent-swarm-sdk)/|apps/evals/|package\.json$|bun\.lock|bunfig\.toml$|turbo\.json$|konsistent\.json$|tsconfig\.json$|biome\.json$|oxlint\.config\.ts$|tools/oxlint/|\.dependency-cruiser\.cjs$|apps/(ui|templates-ui)/package\.json$|Dockerfile$|Dockerfile\.worker$|Dockerfile\.ui$|packages/storage-sqlite/src/boot/|scripts/storage-checks/scan\.ts$|(apps|packages|scripts)/.*[._](test|spec)\.[cm]?[jt]sx?$|scripts/check-(bun-version|worker-leaves|api-key-boundary|rbac-coverage|resource-writes|unit-test-allowlist|test-ports|(boot-transactions|business-use)(\.test)?)\.ts$|scripts/check-(api-key-boundary|async-db-seam)\.sh$|packages/ui-e2e/package\.json$|scripts/check-playwright-version\.ts$|\.text-columns\.json$|scripts/check-text-columns\.ts$|templates/extensions/|scripts/build-extension-(catalog|manifest-schema)\.ts$|scripts/(sync-telemetry-contract|gen-telemetry-docs)\.ts$|docs-site/content/docs/\(documentation\)/reference/telemetry\.mdx$)')
 
           # tests: src/ + scripts that tests import + lockfile/tsconfig + bunfig ([test]
           # preload + pathIgnorePatterns) + member manifests (root frozen install).
           # apps/ui/src/: the root run also globs apps/ui/**/*.test.tsx, so a ui-only
           # change can break it (a new `@/` import the root runner cannot resolve).
-          TEST=$(match '^(src/|packages/(model-catalog|model-routing|agent-swarm-sdk)/|scripts/|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|apps/ui/src/|apps/(ui|templates-ui|evals)/package\.json$)')
+          TEST=$(match '^(src/|packages/(extensions|model-catalog|model-routing|agent-swarm-sdk)/|scripts/|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|apps/ui/src/|apps/(ui|templates-ui|evals)/package\.json$)')
 
           # pi-skills freshness: generator inputs + outputs.
           PI_SKILLS=$(match '^(plugin/commands/|plugin/pi-skills/|plugin/build-pi-skills\.ts$)')
@@ -138,15 +146,16 @@ jobs:
           # Include source and dependency inputs, generators, and checked-in outputs.
           SCRIPT_TYPES=$(match '^(src/|packages/|package\.json$|bun\.lock$|bunfig\.toml$|tsconfig\.json$|scripts/(bundle-(script|extension)-types\.ts|check-script-types-freshness\.sh)$)')
 
-          # openapi freshness: routes, types, generator, version, generated artifacts.
-          OPENAPI=$(match '^(src/http/|src/types\.ts$|scripts/generate-openapi\.ts$|openapi\.json$|packages/agent-swarm-sdk/|docs-site/content/docs/api-reference/|package\.json$)')
+          # openapi freshness: routes, types (src/types.ts and the extension manifest schemas
+          # in packages/extensions/), generator, version, generated artifacts.
+          OPENAPI=$(match '^(src/http/|src/types\.ts$|packages/extensions/src/|scripts/generate-openapi\.ts$|openapi\.json$|packages/agent-swarm-sdk/|docs-site/content/docs/api-reference/|package\.json$)')
 
           VENDORED_OPENAPI=$(match '^(vendored-openapi/|src/be/vendored-openapi\.ts$|src/be/script-connections\.ts$|src/http/script-connections\.ts$|src/tools/script-connections/|scripts/(check|refresh)-vendored-openapi\.ts$|scripts/vendored-openapi-utils\.ts$|package\.json$)')
 
           # docker build test: mirrors docker-and-deploy.yml paths. All Dockerfiles now
           # COPY bunfig.toml + the member manifests, .dockerignore shapes the context,
           # and apps/evals/ feeds the evals-service image.
-          DOCKER_INPUTS='^(src/|vendored-openapi/|Dockerfile$|Dockerfile\.worker$|apps/evals/|\.dockerignore$|docker-entrypoint\.sh$|api-entrypoint\.sh$|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|scripts/|templates/|plugin/|deploy/|apps/(ui|templates-ui)/package\.json$)'
+          DOCKER_INPUTS='^(src/|packages/extensions/|vendored-openapi/|Dockerfile$|Dockerfile\.worker$|apps/evals/|\.dockerignore$|docker-entrypoint\.sh$|api-entrypoint\.sh$|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|scripts/|templates/|plugin/|deploy/|apps/(ui|templates-ui)/package\.json$)'
           DOCKER=$(match "$DOCKER_INPUTS")
 
           # ui app lint + typecheck. ui's dependency tree is resolved by the ROOT
@@ -156,10 +165,10 @@ jobs:
           # Playwright: the UI paths plus the API it boots (src/http/, src/be/) and the e2e
           # SUT it boots through (scripts/e2e/). Same set ui-e2e.yml filtered pull requests on.
           # The merge queue honours it too: a group with no such path skips Playwright.
-          UI_E2E=$(match '^(apps/ui/|packages/ui-e2e/|scripts/e2e/|src/http/|src/be/|bun\.lock|package\.json$|bunfig\.toml$|\.github/workflows/ui-e2e(-shards|-report)?\.yml$)')
+          UI_E2E=$(match '^(apps/ui/|packages/ui-e2e/|packages/extensions/src/|scripts/e2e/|src/http/|src/be/|bun\.lock|package\.json$|bunfig\.toml$|\.github/workflows/ui-e2e(-shards|-report)?\.yml$)')
 
           # dashboard image: everything Dockerfile.ui copies, plus its smoke test.
-          UI_IMAGE_INPUTS='^(Dockerfile\.ui$|apps/ui/|packages/model-catalog/|src/|apps/templates-ui/package\.json$|apps/evals/package\.json$|packages/model-routing/package\.json$|package\.json$|bun\.lock|bunfig\.toml$|\.dockerignore$|scripts/smoke-ui-image\.sh$)'
+          UI_IMAGE_INPUTS='^(Dockerfile\.ui$|apps/ui/|packages/extensions/|packages/model-catalog/|src/|apps/templates-ui/package\.json$|apps/evals/package\.json$|packages/model-routing/package\.json$|package\.json$|bun\.lock|bunfig\.toml$|\.dockerignore$|scripts/smoke-ui-image\.sh$)'
           UI_IMAGE=$(match "$UI_IMAGE_INPUTS")
 
           # A pull request builds images only when its diff touches what assembles one:
@@ -325,6 +334,11 @@ jobs:
           bun run tsc
           bun run build
 
+      # The root tsc checks only the package files that src/ imports, not the package tests.
+      - name: Type check packages/extensions
+        working-directory: packages/extensions
+        run: bun run tsc
+
       - name: Check extension catalog and manifest schema freshness
         # Also templates/import/*.schema.json, generated from src/be/import/schema.ts.
         # templates/extensions/ is embedded as src/extensions/catalog.generated.json and
@@ -421,6 +435,9 @@ jobs:
           echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
+
+      - name: Check fixed listener ports in tests
+        run: bun run check:test-ports
 
       - name: Check test spawnSync boundary
         id: test-spawn-sync-boundary
@@ -554,8 +571,20 @@ jobs:
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
 
+      - name: Check resource writes (HTTP and MCP write through src/be/resources)
+        run: bun run check:resource-writes
+
       - name: Check OpenAPI response-schema coverage
         run: bun scripts/check-openapi-response-coverage.ts
+
+      - name: Check serialized business-use callbacks
+        run: bun run check:business-use
+
+      - name: Test boot transactions, serialized callbacks and resource writes
+        run: bun test scripts/check-boot-transactions.test.ts scripts/check-business-use.test.ts scripts/check-resource-writes.test.ts
+
+      - name: Check worker image stages
+        run: bun scripts/check-worker-leaves.ts
 
       # Dockerfile `FROM oven/bun:<tag>` pins must equal package.json packageManager
       # (the version setup-bun installs in every job above).
@@ -756,18 +785,6 @@ jobs:
     env:
       E2E_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     # Postgres 18 with pgvector (storage engine, decision D17): a real server, no PGlite.
-    services:
-      postgres:
-        image: pgvector/pgvector:pg18
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     strategy:
       fail-fast: false
       matrix:
@@ -776,6 +793,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A step, not a `services:` block: it retries the Docker Hub pull (403 bursts) and
+      # falls back to the Google mirror. See scripts/start-ci-postgres.sh.
+      - name: Start Postgres
+        run: |
+          bash scripts/start-ci-postgres.sh pgvector/pgvector:pg18 5432 ci-pg18
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -915,18 +938,6 @@ jobs:
     env:
       E2E_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     # Postgres 18 with pgvector (storage engine, decision D17): a real server, no PGlite.
-    services:
-      postgres:
-        image: pgvector/pgvector:pg18
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     strategy:
       fail-fast: false
       matrix:
@@ -935,6 +946,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A step, not a `services:` block: it retries the Docker Hub pull (403 bursts) and
+      # falls back to the Google mirror. See scripts/start-ci-postgres.sh.
+      - name: Start Postgres
+        run: |
+          bash scripts/start-ci-postgres.sh pgvector/pgvector:pg18 5432 ci-pg18
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1009,31 +1026,6 @@ jobs:
     env:
       STORAGE_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
     # Postgres 18 with pgvector (storage engine, decision D17): a real server, no PGlite.
-    services:
-      postgres:
-        image: pgvector/pgvector:pg18
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-      # Postgres 16, the oldest version the API supports: the contract suite runs here too,
-      # so SQL that needs 17 or 18 fails in CI (runbooks/postgres.md, "Requirements").
-      postgres16:
-        image: pgvector/pgvector:pg16
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5433:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
 
     steps:
       # Full history: check:no-new-triggers diffs against the storage base commit.
@@ -1041,6 +1033,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      # A step, not a `services:` block: it retries the Docker Hub pull (403 bursts) and
+      # falls back to the Google mirror. See scripts/start-ci-postgres.sh.
+      - name: Start Postgres (18 and 16)
+        run: |
+          bash scripts/start-ci-postgres.sh pgvector/pgvector:pg18 5432 ci-pg18
+          bash scripts/start-ci-postgres.sh pgvector/pgvector:pg16 5433 ci-pg16
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1211,18 +1210,6 @@ jobs:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     # Real Postgres for the read-only checks in src/tests/script-connections-sql.test.ts.
     # Without SQL_CONNECTION_TEST_URL those tests skip, so read-only would go unverified.
-    services:
-      postgres:
-        image: postgres:18-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
 
     steps:
       - name: Checkout repository
@@ -1230,6 +1217,12 @@ jobs:
         with:
           # The merge commit plus its parents: `--changed` diffs against the first parent.
           fetch-depth: 2
+
+      # A step, not a `services:` block: it retries the Docker Hub pull (403 bursts) and
+      # falls back to the Google mirror. See scripts/start-ci-postgres.sh.
+      - name: Start Postgres
+        run: |
+          bash scripts/start-ci-postgres.sh postgres:18-alpine 5432 ci-pg18
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1242,7 +1235,27 @@ jobs:
       # The per-file durations resolved once by restore-timings (see that job for
       # why every shard must read the SAME files). Each shard writes only its own
       # durations to next/N.json; save-timings merges them into the next cache.
+      #
+      # The download sometimes dies on the runner's own network ("Failed to
+      # ListArtifacts: Unable to make request: ENOTFOUND"), which failed the shard
+      # and, through the gate's needs, the whole run. A shard must not run without
+      # the snapshot (the shards would split the files differently and some could
+      # be skipped or run twice), so one retry under the same name is the safe
+      # fix; if it fails too, the shard fails as before.
       - name: Download test timings
+        id: timings
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: timings-snapshot
+          path: .bun-test-timings
+
+      - name: Wait before retrying the timings download
+        if: steps.timings.outcome == 'failure'
+        run: sleep 15
+
+      - name: Download test timings (retry)
+        if: steps.timings.outcome == 'failure'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: timings-snapshot
@@ -1304,8 +1317,11 @@ jobs:
           df -h || true
           sudo dmesg | tail -50 || true
 
+      # Timings only balance the next run's shards, so an artifact-service
+      # outage here must never fail the gate; save-timings merges whatever landed.
       - name: Upload this shard's test timings
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-timings-${{ matrix.shard }}
@@ -1314,9 +1330,11 @@ jobs:
           if-no-files-found: ignore
 
       # Per-test results for this shard (CI only: local `bun test` keeps the
-      # console reporter). The JUnit file is the full-fidelity record.
+      # console reporter). The JUnit file is the full-fidelity record. No job
+      # downloads it, so an artifact-service outage here must not fail the gate.
       - name: Upload this shard's test results
         if: ${{ !cancelled() }}
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unit-test-results-${{ matrix.shard }}
@@ -1488,7 +1506,7 @@ jobs:
       - name: Run skill seeder tests
         # LINT/TEST do not match templates/, so these would not otherwise run for
         # a templates/skills-only change.
-        run: bun run test:root -- src/tests/seed-skills-bundled-files.test.ts src/tests/system-default-skills.test.ts src/tests/skill-fs-writer.test.ts src/tests/skill-sync.test.ts src/tests/sync-ai-toolbox-skills.test.ts src/tests/skill-parser.test.ts src/tests/docs-index.test.ts
+        run: bun run test:root -- src/tests/seed-skills-bundled-files.test.ts src/tests/system-default-skills.test.ts src/tests/skill-fs-writer.test.ts src/tests/skill-sync.test.ts src/tests/sync-ai-toolbox-skills.test.ts src/tests/skill-parser.test.ts
 
   script-types-freshness:
     name: Script SDK Types Freshness Check
@@ -1610,7 +1628,8 @@ jobs:
         # See agent-fs docs/ci-metrics.md for the script contract.
         # `cache-from` reads the amd64 BuildKit cache docker-and-deploy.yml pushes to
         # GHCR on main (public packages, so fork PRs read it anonymously). Read-only:
-        # no cache-to here. A miss is non-fatal; buildx just builds cold.
+        # no cache-to here. A miss is non-fatal; buildx just builds cold. A registry error
+        # (GHCR 503) is fatal to the build, so the build step falls back to a cold rebuild.
         include:
           - dockerfile: Dockerfile
             target: ""
@@ -1644,7 +1663,12 @@ jobs:
         id: docker-timer
         run: echo "started_at=$(date +%s%3N)" >> "$GITHUB_OUTPUT"
 
+      # A GHCR 503 while buildx reads the registry cache fails the whole build ("failed
+      # to compute cache key"), not just the cache. So a leg with a cache tries it first
+      # and, if that build fails, rebuilds cold below. A real Dockerfile break fails both.
       - name: Build Docker image
+        id: build
+        continue-on-error: ${{ matrix.cache-from != '' }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -1655,6 +1679,17 @@ jobs:
           load: ${{ matrix.dockerfile == 'Dockerfile' || (matrix.metric != '' && github.event_name == 'pull_request') }}
           tags: test-image:latest
           cache-from: ${{ matrix.cache-from }}
+
+      - name: Build Docker image without the registry cache
+        if: steps.build.outcome == 'failure' && matrix.cache-from != ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          push: false
+          load: ${{ matrix.dockerfile == 'Dockerfile' || (matrix.metric != '' && github.event_name == 'pull_request') }}
+          tags: test-image:latest
 
       # Each matrix leg reports independently. See agent-fs docs/ci-timings.md.
       # Skipped on merge_group events and forks (no secret); never blocks the gate.
@@ -1743,7 +1778,10 @@ jobs:
           # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
           cleanup: false
 
+      # Same cache-503 fallback as Docker Build Test: a failed cache read fails the build.
       - name: Build Docker image
+        id: build
+        continue-on-error: true
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -1752,6 +1790,16 @@ jobs:
           load: true
           tags: test-ui-image:latest
           cache-from: type=registry,ref=ghcr.io/desplega-ai/agent-swarm-ui:buildcache-ui
+
+      - name: Build Docker image without the registry cache
+        if: steps.build.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.ui
+          push: false
+          load: true
+          tags: test-ui-image:latest
 
       - name: Smoke test
         run: bash scripts/smoke-ui-image.sh test-ui-image:latest

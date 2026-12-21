@@ -104,7 +104,10 @@ export interface paths {
         /** Delete active session by task ID */
         delete: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Optional runner session ID guard so a finishing prior attempt cannot delete a newer reopened attempt's active session. */
+                    runnerSessionId?: string;
+                };
                 header?: never;
                 path: {
                     taskId: string;
@@ -396,3654 +399,6 @@ export interface paths {
                 };
             };
         };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/delete": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Delete an agent into agent_history
-         * @description Appends the agent row to `agent_history`, revokes its session tokens, and deletes the row. Refused with 409 while the agent is the lead, an extension identity, not offline, pool-bound, holds open tasks or enabled schedules, or owns skills, MCP servers or inboxes.
-         */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        reason: string;
-                    };
-                };
-            };
-            responses: {
-                /** @description Agent deleted */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            event: components["schemas"]["AgentHistoryEvent"];
-                        };
-                    };
-                };
-                /** @description Validation error */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Operator or user credentials required */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description A blocker refuses the delete */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            error: string;
-                            code: string;
-                            blockers: {
-                                code: string;
-                                message: string;
-                            }[];
-                        };
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/restore": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Restore a deleted agent from agent_history
-         * @description Reinserts the latest deleted snapshot under the same id. Rows a cascading foreign key removed on delete do not come back.
-         */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        reason: string;
-                        newName?: string;
-                    };
-                };
-            };
-            responses: {
-                /** @description Agent restored */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            agent: components["schemas"]["Agent"];
-                            event: components["schemas"]["AgentHistoryEvent"];
-                        };
-                    };
-                };
-                /** @description Validation error */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Operator or user credentials required */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description No deleted agent with this id */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description The agent exists, or its name is taken */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            error: string;
-                            code: string;
-                            blockers: {
-                                code: string;
-                                message: string;
-                            }[];
-                        };
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agent-history": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List agent delete and restore events
-         * @description Newest first, at most 500. Filter by `agentId`.
-         */
-        get: {
-            parameters: {
-                query?: {
-                    agentId?: string;
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Events */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            events: components["schemas"]["AgentHistoryEvent"][];
-                        };
-                    };
-                };
-                /** @description Operator or user credentials required */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/mcp-bridge": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Generic MCP tool proxy for the scripts SDK bridge */
-        post: {
-            parameters: {
-                query?: never;
-                header?: {
-                    /** @description Identifies the concrete runtime instance (worker process) making the call, as generated at its boot. Required to acquire work through bridged tools when multi-runtime mode (MULTI_RUNTIME_ENABLED) is on; ignored otherwise. */
-                    "X-Runtime-Instance-ID"?: string;
-                    /** @description Optional key, 1-255 visible ASCII characters, scoped to the caller and the tool. The first successful call of a tool that is not read-only runs it and records its result; a later call with the same key and tool returns that result (with `Idempotent-Replayed: true`) and runs nothing, whatever its args. A call that fails or that the tool refuses records nothing. A second call while the first still runs waits for it, then gets a 409. Read-only tools ignore the key. Records expire after 7 days. Durable script runs send one on every ctx.swarm call. */
-                    "Idempotency-Key"?: string;
-                };
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        tool: string;
-                        /** @default {} */
-                        args?: {
-                            [key: string]: unknown;
-                        };
-                        parentScriptRunId?: string;
-                    };
-                };
-            };
-            responses: {
-                /** @description Tool result */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-                /** @description Invalid tool name or args */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Tool not in SDK allowlist */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Tool not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description A call with the same Idempotency-Key is still running */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/ping": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Report agent liveness
-         * @description Refreshes the calling agent's status. Workers may send `X-Runtime-Instance-ID`, the per-boot identifier of the calling process. It is ignored unless MULTI_RUNTIME_ENABLED is set. With multi-runtime mode on, the header must identify a live runtime of this agent; an absent, unknown, offline, or foreign identifier makes the call a no-op instead of an error, so workers predating the flag keep running. While the API is draining after SIGTERM, every response (this one included) carries `X-Swarm-Draining: 1`: workers hand off in-flight tasks and take no new work.
-         */
-        post: {
-            parameters: {
-                query?: never;
-                header?: {
-                    /** @description Identifies the concrete runtime instance (worker process) making the call, as generated at its boot. Required to refresh a runtime's liveness when multi-runtime mode (MULTI_RUNTIME_ENABLED) is on; ignored otherwise. */
-                    "X-Runtime-Instance-ID"?: string;
-                };
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Liveness recorded (or accepted as a no-op) */
-                204: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-                /** @description Missing X-Agent-ID header */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Liveness update conflicted after retries. Retry after the delay in `Retry-After`. */
-                503: {
-                    headers: {
-                        /** @description Seconds to wait before retrying the ping. */
-                        "Retry-After": number;
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/close": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * End a session or terminate an agent runtime
-         * @description Closes the calling session. Workers may send `X-Runtime-Instance-ID`, the per-boot identifier of the calling process. It is ignored unless MULTI_RUNTIME_ENABLED is set. Pooled runtimes remain active unless runtimeShutdown is true. With multi-runtime mode on, the header is required and static runtimes retire independently. With the flag off, static agents are marked offline.
-         */
-        post: {
-            parameters: {
-                query?: never;
-                header?: {
-                    /** @description Identifies the concrete runtime instance (worker process) making the call, as generated at its boot. Required to retire a runtime when multi-runtime mode (MULTI_RUNTIME_ENABLED) is on; ignored otherwise. */
-                    "X-Runtime-Instance-ID"?: string;
-                };
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        runtimeShutdown?: boolean;
-                    };
-                };
-            };
-            responses: {
-                /** @description Session closed or runtime retired */
-                204: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-                /** @description Missing X-Agent-ID, or missing X-Runtime-Instance-ID in multi-runtime mode */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/user-config": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get app user configuration
-         * @description Returns the current definition schema and this principal's tolerantly merged values.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Merged user configuration */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            values: {
-                                [key: string]: string | number | boolean | null;
-                            };
-                            schema: {
-                                [key: string]: {
-                                    /** @enum {string} */
-                                    kind: "string" | "number" | "boolean" | "date" | "enum";
-                                    default?: string | number | boolean;
-                                    enum?: string[];
-                                    label?: string;
-                                };
-                            };
-                        };
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App definition needs repair */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        /**
-         * Set app user configuration
-         * @description Stores validated per-user values outside the versioned app definition. The reserved `$theme` key (a preset-theme slug) is accepted on every app, even one that declares no userConfig schema.
-         */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        values: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-            responses: {
-                /** @description Stored user configuration */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            values: {
-                                [key: string]: string | number | boolean | null;
-                            };
-                            schema: {
-                                [key: string]: {
-                                    /** @enum {string} */
-                                    kind: "string" | "number" | "boolean" | "date" | "enum";
-                                    default?: string | number | boolean;
-                                    enum?: string[];
-                                    label?: string;
-                                };
-                            };
-                        };
-                    };
-                };
-                /** @description Invalid user configuration */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App definition needs repair */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Request exceeds 64 KB or serialized values exceed 16 KB */
-                413: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List apps */
-        get: {
-            parameters: {
-                query?: {
-                    q?: string;
-                    limit?: number;
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description App summaries without definitions */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            apps: {
-                                id: string;
-                                name: string;
-                                description?: string;
-                                icon?: {
-                                    /** @enum {string} */
-                                    type: "lucide";
-                                    icon: string;
-                                    color?: string;
-                                } | {
-                                    /** @enum {string} */
-                                    type: "url";
-                                    /** Format: uri */
-                                    url: string;
-                                } | {
-                                    /** @enum {string} */
-                                    type: "agent-fs";
-                                    path: string;
-                                    orgId?: string;
-                                    driveId?: string;
-                                };
-                                createdAt: string;
-                                updatedAt: string;
-                                favorite: boolean;
-                            }[];
-                        };
-                    };
-                };
-            };
-        };
-        put?: never;
-        /** Create an app */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        name: string;
-                        description?: string;
-                        definition?: unknown;
-                        forceElementBreak?: string[];
-                    };
-                };
-            };
-            responses: {
-                /** @description Created app */
-                201: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            app: {
-                                id: string;
-                                name: string;
-                                description?: string;
-                                definition: {
-                                    [key: string]: unknown;
-                                } | unknown[] | string | number | boolean | null;
-                                definitionError?: {
-                                    path: string;
-                                    message: string;
-                                }[];
-                                createdAt: string;
-                                updatedAt: string;
-                            };
-                            /** @description Advisory findings: quickjs-executor compatibility of the app's scripts, and whether the app lost its generated script types to the type budget. */
-                            warnings?: string[];
-                        };
-                    };
-                };
-                /** @description Invalid app definition */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/catalog": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Read the app component catalog
-         * @description No query: every component (one line, child slots) and action type. `component` returns its props schema (`prop` drills into one prop), `action` an action step's params, `topic=expressions` the binding reference.
-         */
-        get: {
-            parameters: {
-                query?: {
-                    component?: string;
-                    prop?: string;
-                    action?: string;
-                    topic?: "expressions";
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Catalog entry */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-                /** @description More than one of component, action and topic, or prop without component */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Unknown component, prop or action; names the closest */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/versions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List app definition versions */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description App definition versions */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            versions: {
-                                id: string;
-                                appId: string;
-                                version: number;
-                                snapshot?: unknown;
-                                changedByAgentId?: string;
-                                createdAt: string;
-                            }[];
-                        };
-                    };
-                };
-                /** @description App not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/versions/{version}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get an app definition version */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                    version: number;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description App definition version */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            version: {
-                                id: string;
-                                appId: string;
-                                version: number;
-                                snapshot?: unknown;
-                                changedByAgentId?: string;
-                                createdAt: string;
-                            };
-                        };
-                    };
-                };
-                /** @description App or version not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/rollback": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Rollback an app definition
-         * @description Restores a snapshot through the ordinary schema migration engine. Lossy restores require migration directives.
-         */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        version: number;
-                        migration?: {
-                            [key: string]: {
-                                set: string | number | boolean | {
-                                    [key: string]: unknown;
-                                } | unknown[];
-                            } | {
-                                from: string;
-                                map?: {
-                                    [key: string]: string | number | boolean | {
-                                        [key: string]: unknown;
-                                    } | unknown[];
-                                };
-                                else?: string | number | boolean | {
-                                    [key: string]: unknown;
-                                } | unknown[] | null;
-                            } | {
-                                /** @enum {boolean} */
-                                coerce: true;
-                                else?: string | number | boolean | {
-                                    [key: string]: unknown;
-                                } | unknown[] | null;
-                            } | {
-                                /** @enum {boolean} */
-                                purge: true;
-                            };
-                        };
-                        forceElementBreak?: string[];
-                    };
-                };
-            };
-            responses: {
-                /** @description Rolled back app */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            app: {
-                                id: string;
-                                name: string;
-                                description?: string;
-                                definition: {
-                                    [key: string]: unknown;
-                                } | unknown[] | string | number | boolean | null;
-                                definitionError?: {
-                                    path: string;
-                                    message: string;
-                                }[];
-                                createdAt: string;
-                                updatedAt: string;
-                            };
-                            migration: {
-                                scanned: number;
-                                backfilled: number;
-                                coerced: number;
-                                mapped: number;
-                                elsed: number;
-                                purgedValues: number;
-                                idxRebuilt: number;
-                                detachedRows: number;
-                                orphanFields: string[];
-                                userConfigChanged: string[];
-                            };
-                            /** @description Advisory findings: quickjs-executor compatibility of the app's scripts, and whether the app lost its generated script types to the type budget. */
-                            warnings?: string[];
-                        };
-                    };
-                };
-                /** @description Invalid rollback definition or schema migration */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App or app version not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/export": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Export an app as a bundle
-         * @description The definition, every row of every model (no list cap) and the scripts the definition references. POST the response body to /api/apps/import to copy the app.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description App bundle */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            /** @enum {string} */
-                            format: "swarm-app-bundle/v1";
-                            exportedAt?: string;
-                            app: {
-                                id: string;
-                                name: string;
-                                description?: string;
-                                definition: {
-                                    [key: string]: unknown;
-                                };
-                            };
-                            rows: {
-                                [key: string]: ({
-                                    id: string;
-                                    createdAt: string;
-                                    updatedAt: string;
-                                    createdBy?: string;
-                                    updatedBy?: string;
-                                } & {
-                                    [key: string]: unknown;
-                                })[];
-                            };
-                            scripts: {
-                                id: string;
-                                name: string;
-                                description: string;
-                                intent: string;
-                                source: string;
-                                argsSchema?: unknown;
-                                /** @enum {string} */
-                                fsMode?: "none" | "workspace-rw";
-                                /** @enum {string|null} */
-                                executor?: "native" | "quickjs" | null;
-                            }[];
-                            warnings?: string[];
-                        };
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App definition needs repair */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App has more rows than one export carries */
-                413: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/import": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Import an app bundle
-         * @description Creates a new app from a bundle that GET /api/apps/{id}/export produced: scripts first (reused by id or by name and source, created in the caller's scope otherwise), then the definition with script ids rewritten, then the rows with their ids. A warning names each script action or sync source that needs a connection, credential binding or config key this swarm lacks.
-         */
-        post: {
-            parameters: {
-                query?: {
-                    /** @description Keep the bundle's app id instead of minting a new one (409 when it exists) */
-                    keepId?: "0" | "1" | "true" | "false";
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        /** @enum {string} */
-                        format: "swarm-app-bundle/v1";
-                        exportedAt?: string;
-                        app: {
-                            id: string;
-                            name: string;
-                            description?: string;
-                            definition: {
-                                [key: string]: unknown;
-                            };
-                        };
-                        rows: {
-                            [key: string]: {
-                                [key: string]: unknown;
-                            }[];
-                        };
-                        scripts: {
-                            id: string;
-                            name: string;
-                            description: string;
-                            intent: string;
-                            source: string;
-                            argsSchema?: unknown;
-                            /** @enum {string} */
-                            fsMode?: "none" | "workspace-rw";
-                            /** @enum {string|null} */
-                            executor?: "native" | "quickjs" | null;
-                        }[];
-                    };
-                };
-            };
-            responses: {
-                /** @description Imported app */
-                201: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            app: {
-                                id: string;
-                                name: string;
-                                description?: string;
-                                definition: {
-                                    [key: string]: unknown;
-                                } | unknown[] | string | number | boolean | null;
-                                definitionError?: {
-                                    path: string;
-                                    message: string;
-                                }[];
-                                createdAt: string;
-                                updatedAt: string;
-                            };
-                            /** @description Bundle script id to the local script id */
-                            scriptIds: {
-                                [key: string]: string;
-                            };
-                            /** @description Rows written per model */
-                            rows: {
-                                [key: string]: number;
-                            };
-                            warnings: string[];
-                        };
-                    };
-                };
-                /** @description Invalid bundle, definition, scripts or rows */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App id or script name conflict */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Bundle too large */
-                413: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description This caller already has an import in flight */
-                429: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get an app */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description App including its definition */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            app: {
-                                id: string;
-                                name: string;
-                                description?: string;
-                                definition: {
-                                    [key: string]: unknown;
-                                } | unknown[] | string | number | boolean | null;
-                                definitionError?: {
-                                    path: string;
-                                    message: string;
-                                }[];
-                                createdAt: string;
-                                updatedAt: string;
-                            };
-                            syncStatus?: {
-                                [key: string]: {
-                                    lastStartedAt: string;
-                                    lastFinishedAt: string;
-                                    ok: boolean;
-                                    created: number;
-                                    updated: number;
-                                    refreshed: number;
-                                    markedStale: number;
-                                    error?: string;
-                                };
-                            };
-                        };
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        /** Update an app */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        name?: string;
-                        description?: string;
-                        definition?: unknown;
-                        migration?: {
-                            [key: string]: {
-                                set: string | number | boolean | {
-                                    [key: string]: unknown;
-                                } | unknown[];
-                            } | {
-                                from: string;
-                                map?: {
-                                    [key: string]: string | number | boolean | {
-                                        [key: string]: unknown;
-                                    } | unknown[];
-                                };
-                                else?: string | number | boolean | {
-                                    [key: string]: unknown;
-                                } | unknown[] | null;
-                            } | {
-                                /** @enum {boolean} */
-                                coerce: true;
-                                else?: string | number | boolean | {
-                                    [key: string]: unknown;
-                                } | unknown[] | null;
-                            } | {
-                                /** @enum {boolean} */
-                                purge: true;
-                            };
-                        };
-                        forceElementBreak?: string[];
-                    };
-                };
-            };
-            responses: {
-                /** @description Updated app */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            app: {
-                                id: string;
-                                name: string;
-                                description?: string;
-                                definition: {
-                                    [key: string]: unknown;
-                                } | unknown[] | string | number | boolean | null;
-                                definitionError?: {
-                                    path: string;
-                                    message: string;
-                                }[];
-                                createdAt: string;
-                                updatedAt: string;
-                            };
-                            migration: {
-                                scanned: number;
-                                backfilled: number;
-                                coerced: number;
-                                mapped: number;
-                                elsed: number;
-                                purgedValues: number;
-                                idxRebuilt: number;
-                                detachedRows: number;
-                                orphanFields: string[];
-                                userConfigChanged: string[];
-                            };
-                            /** @description Advisory findings: quickjs-executor compatibility of the app's scripts, and whether the app lost its generated script types to the type budget. */
-                            warnings?: string[];
-                        };
-                    };
-                };
-                /** @description Invalid app definition */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        post?: never;
-        /** Delete an app and all of its rows */
-        delete: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description App deleted */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            /** @enum {boolean} */
-                            ok: true;
-                        };
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        options?: never;
-        head?: never;
-        /**
-         * Patch an app
-         * @description Applies an RFC 7396 merge patch to the definition, with reusable elements, app actions, page elements, and model columns treated as atomic entries. `ops` applies JSON-pointer add/replace/remove/test ops instead; the first failing op stores nothing.
-         */
-        patch: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        name?: string;
-                        description?: string | null;
-                        definition?: {
-                            [key: string]: unknown;
-                        };
-                        ops?: {
-                            /** @enum {string} */
-                            op: "add" | "replace" | "remove" | "test";
-                            path: string;
-                            value?: unknown;
-                        }[];
-                        migration?: {
-                            [key: string]: {
-                                set: string | number | boolean | {
-                                    [key: string]: unknown;
-                                } | unknown[];
-                            } | {
-                                from: string;
-                                map?: {
-                                    [key: string]: string | number | boolean | {
-                                        [key: string]: unknown;
-                                    } | unknown[];
-                                };
-                                else?: string | number | boolean | {
-                                    [key: string]: unknown;
-                                } | unknown[] | null;
-                            } | {
-                                /** @enum {boolean} */
-                                coerce: true;
-                                else?: string | number | boolean | {
-                                    [key: string]: unknown;
-                                } | unknown[] | null;
-                            } | {
-                                /** @enum {boolean} */
-                                purge: true;
-                            };
-                        };
-                        forceElementBreak?: string[];
-                    };
-                };
-            };
-            responses: {
-                /** @description Patched app */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            app: {
-                                id: string;
-                                name: string;
-                                description?: string;
-                                definition: {
-                                    [key: string]: unknown;
-                                } | unknown[] | string | number | boolean | null;
-                                definitionError?: {
-                                    path: string;
-                                    message: string;
-                                }[];
-                                createdAt: string;
-                                updatedAt: string;
-                            };
-                            migration: {
-                                scanned: number;
-                                backfilled: number;
-                                coerced: number;
-                                mapped: number;
-                                elsed: number;
-                                purgedValues: number;
-                                idxRebuilt: number;
-                                detachedRows: number;
-                                orphanFields: string[];
-                                userConfigChanged: string[];
-                            };
-                            /** @description Advisory findings: quickjs-executor compatibility of the app's scripts, and whether the app lost its generated script types to the type budget. */
-                            warnings?: string[];
-                        };
-                    };
-                };
-                /** @description Invalid app definition */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        trace?: never;
-    };
-    "/api/apps/{id}/models/{model}/rows": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List app model rows */
-        get: {
-            parameters: {
-                query?: {
-                    sort?: string;
-                    limit?: number;
-                };
-                header?: never;
-                path: {
-                    id: string;
-                    model: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Filtered app model rows */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            rows: ({
-                                id: string;
-                                createdAt: string;
-                                updatedAt: string;
-                                createdBy?: string;
-                                updatedBy?: string;
-                            } & {
-                                [key: string]: unknown;
-                            })[];
-                            total: number;
-                        };
-                    };
-                };
-                /** @description Invalid filter or sort */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App or model not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        /** Create an app model row */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                    model: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        values: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-            responses: {
-                /** @description Created row */
-                201: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            row: {
-                                id: string;
-                                createdAt: string;
-                                updatedAt: string;
-                                createdBy?: string;
-                                updatedBy?: string;
-                            } & {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-                /** @description Invalid row values */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App or model not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/models/{model}/rows/bulk": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Bulk-create app model rows */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                    model: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        rows: {
-                            values: {
-                                [key: string]: unknown;
-                            };
-                        }[];
-                    };
-                };
-            };
-            responses: {
-                /** @description Created rows */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            rows: ({
-                                id: string;
-                                createdAt: string;
-                                updatedAt: string;
-                                createdBy?: string;
-                                updatedBy?: string;
-                            } & {
-                                [key: string]: unknown;
-                            })[];
-                        };
-                    };
-                };
-                /** @description Invalid row values */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App or model not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/models/{model}/rows/{rowId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get an app model row */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                    model: string;
-                    rowId: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description App model row */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            row: {
-                                id: string;
-                                createdAt: string;
-                                updatedAt: string;
-                                createdBy?: string;
-                                updatedBy?: string;
-                            } & {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App, model, or row not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        /** Delete an app model row */
-        delete: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                    model: string;
-                    rowId: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Row deleted */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            /** @enum {boolean} */
-                            ok: true;
-                        };
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App, model, or row not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        options?: never;
-        head?: never;
-        /** Patch an app model row */
-        patch: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                    model: string;
-                    rowId: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        values: {
-                            [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-            responses: {
-                /** @description Updated row */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            row: {
-                                id: string;
-                                createdAt: string;
-                                updatedAt: string;
-                                createdBy?: string;
-                                updatedBy?: string;
-                            } & {
-                                [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-                /** @description Invalid row values */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App, model, or row not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        trace?: never;
-    };
-    "/api/apps/{id}/queries/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Run a named app query */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                    name: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Named query rows */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            rows: ({
-                                id: string;
-                                createdAt: string;
-                                updatedAt: string;
-                                createdBy?: string;
-                                updatedBy?: string;
-                            } & {
-                                [key: string]: unknown;
-                            })[];
-                        };
-                    };
-                };
-                /** @description Missing or invalid named query parameters */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App or query not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App definition needs repair */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/actions/{name}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Run a custom app action
-         * @description Runs the saved script, or creates the agent task, named by the app definition.
-         */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                    name: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        input?: {
-                            [key: string]: unknown;
-                        };
-                        parentTaskId?: string;
-                        followUp?: boolean;
-                        requestedByUserId?: string;
-                        session?: {
-                            key: string;
-                            /** @enum {string} */
-                            scope?: "user" | "shared";
-                        };
-                    };
-                };
-            };
-            responses: {
-                /** @description Action invoked */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            ok: boolean;
-                            result?: unknown;
-                            stdout: string;
-                            error?: string;
-                            durationMs: number;
-                            run?: {
-                                id: string;
-                            };
-                        } | {
-                            /** @enum {boolean} */
-                            ok: true;
-                            taskId: string;
-                            /** @enum {string} */
-                            status: "draft" | "backlog" | "unassigned" | "offered" | "reviewing" | "pending" | "in_progress" | "paused" | "completed" | "failed" | "cancelled" | "superseded" | "skipped";
-                            run: {
-                                id: string;
-                            };
-                        } | {
-                            ok: boolean;
-                            result: {
-                                passes: {
-                                    model: string;
-                                    source: string;
-                                    /** @enum {string} */
-                                    connector: "script" | "swarm-tasks";
-                                    pulled: number;
-                                    created: number;
-                                    updated: number;
-                                    refreshed: number;
-                                    unchanged: number;
-                                    markedStale: number;
-                                    staleSweepSkipped?: boolean;
-                                    warnings: string[];
-                                    durationMs: number;
-                                    invokedBy?: string;
-                                    error?: string;
-                                    /** @enum {boolean} */
-                                    skipped?: true;
-                                    /** @enum {boolean} */
-                                    alreadyRunning?: true;
-                                }[];
-                            };
-                            error?: string;
-                            durationMs: number;
-                        };
-                    };
-                };
-                /** @description Invalid action input, stale script reference, or parentTaskId on a non-task action */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App, action, or parent task not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App definition needs repair */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/action-runs/{runId}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Read or wait on an app action run
-         * @description `runId` is the `run.id` an action returned. A script action's run settles when it and every run its script launched or called have finished; a task action's run settles with its task. `waitSeconds` (0-25) holds the request until the run settles or the wait ends.
-         */
-        get: {
-            parameters: {
-                query?: {
-                    waitSeconds?: number | null;
-                };
-                header?: never;
-                path: {
-                    id: string;
-                    runId: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Action run state */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            id: string;
-                            taskId?: string;
-                            /** @enum {string} */
-                            state: "running" | "succeeded" | "failed";
-                            settled: boolean;
-                            runs?: {
-                                total: number;
-                                running: number;
-                                completed: number;
-                                failed: number;
-                                truncated: boolean;
-                            };
-                            failures?: {
-                                id: string;
-                                scriptName: string | null;
-                                error: string | null;
-                            }[];
-                            status?: string;
-                            elapsedMs: number;
-                            next?: string;
-                        };
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App or action run not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/apps/{id}/sync": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Sync an app's declared sources
-         * @description Runs every (model x source) pair the body selects. Each pass pulls outside the row mutation lock and reconciles inside it.
-         */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        model?: string;
-                        source?: string;
-                    };
-                };
-            };
-            responses: {
-                /** @description Sync passes */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            ok: boolean;
-                            passes: {
-                                model: string;
-                                source: string;
-                                /** @enum {string} */
-                                connector: "script" | "swarm-tasks";
-                                pulled: number;
-                                created: number;
-                                updated: number;
-                                refreshed: number;
-                                unchanged: number;
-                                markedStale: number;
-                                staleSweepSkipped?: boolean;
-                                warnings: string[];
-                                durationMs: number;
-                                invokedBy?: string;
-                                error?: string;
-                                /** @enum {boolean} */
-                                skipped?: true;
-                                /** @enum {boolean} */
-                                alreadyRunning?: true;
-                            }[];
-                        };
-                    };
-                };
-                /** @description Unknown model or source, or no model declares a source */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Permission denied */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description App definition needs repair */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/db-query": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Execute a read-only SQL query */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        sql?: string;
-                        /** @description Deprecated runtime alias for sql. */
-                        query?: string;
-                        /** @default [] */
-                        params?: unknown[];
-                    };
-                };
-            };
-            responses: {
-                /** @description Query results */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            columns: string[];
-                            rows: unknown[][];
-                            elapsed: number;
-                            total: number;
-                            truncated: boolean;
-                            rowLimit: number | null;
-                            /**
-                             * @description SQL dialect of the storage engine that ran the query
-                             * @enum {string}
-                             */
-                            dialect: "sqlite" | "postgres";
-                        };
-                    };
-                };
-                /** @description Invalid or disallowed SQL, including queries that read credential tables */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Query exceeded its wall-clock budget and was terminated */
-                408: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Too many concurrent bounded db-query executions; retry shortly */
-                429: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List all agents
-         * @description Returns agents WITHOUT the six identity-markdown blobs (`claudeMd`/`soulMd`/`identityMd`/`toolsMd`/`heartbeatMd`/`setupScript`) by default — they bloat the list by ~16 KB/agent and the overview never renders them. Pass `fields=full` to restore them, or fetch a single agent via `GET /api/agents/{id}`. Extension identities (`ext:<name>`, role `extension`) are never listed; they are API principals, not workers.
-         */
-        get: {
-            parameters: {
-                query?: {
-                    include?: "tasks";
-                    q?: string;
-                    limit?: number;
-                    fields?: "full" | "slim";
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Agent list with capacity info */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            agents: (components["schemas"]["Agent"] & {
-                                /** @default [] */
-                                tasks: components["schemas"]["AgentTask"][];
-                                capacity: {
-                                    current: number;
-                                    max: number;
-                                    available: number;
-                                };
-                                /** @enum {string} */
-                                claudeTransport?: "cli" | "sdk";
-                                onDemand?: boolean;
-                            })[];
-                        };
-                    };
-                };
-            };
-        };
-        put?: never;
-        /** Register or re-register an agent */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        name: string;
-                        isLead?: boolean;
-                        description?: string;
-                        role?: string;
-                        capabilities?: string[];
-                        maxTasks?: number;
-                        /** @enum {string} */
-                        provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
-                        /** @enum {string} */
-                        harness_provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
-                        runtimeInstanceId?: string;
-                        modelTierOverrides?: {
-                            [key: string]: {
-                                [key: string]: string;
-                            };
-                        };
-                        harnessCliVersion?: string;
-                    };
-                };
-            };
-            responses: {
-                /** @description Agent re-registered (already existed). Response includes `enabledCapabilities` — the server's capability flags (registered MCP tool groups), not the agent's declared skill tags. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Agent"] & {
-                            enabledCapabilities: ("core" | "task-pool" | "scripts" | "config" | "prompt-templates" | "mcp" | "profiles" | "scheduling" | "memory" | "workflows" | "pages" | "metrics" | "kv" | "slack" | "tracker" | "skills" | "messaging" | "repo" | "agentmail" | "kapso" | "chat-sdk" | "swarm-x" | "primitives")[];
-                            /** @enum {string} */
-                            deliveryMode: "poll" | "push";
-                            pollRequired?: boolean;
-                        };
-                    };
-                };
-                /** @description Agent created. Response includes `enabledCapabilities` (see 200). */
-                201: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Agent"] & {
-                            enabledCapabilities: ("core" | "task-pool" | "scripts" | "config" | "prompt-templates" | "mcp" | "profiles" | "scheduling" | "memory" | "workflows" | "pages" | "metrics" | "kv" | "slack" | "tracker" | "skills" | "messaging" | "repo" | "agentmail" | "kapso" | "chat-sdk" | "swarm-x" | "primitives")[];
-                            /** @enum {string} */
-                            deliveryMode: "poll" | "push";
-                            pollRequired?: boolean;
-                        };
-                    };
-                };
-                /** @description Validation error */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description An operator deleted this agent id (`agent_deleted`); the worker must stop */
-                410: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/harness-provider": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /**
-         * Re-assign an agent's harness_provider (live)
-         * @description Updates `agents.harness_provider` and upserts `swarm_config` (scope=agent, key=HARNESS_PROVIDER) so the worker's poll-loop reconciliation picks up the new provider within ~10s. No restart required. The swarm_config row is what actually drives the worker; the column mirrors the latest set value for dashboards.
-         */
-        patch: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        /** @enum {string} */
-                        harness_provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
-                    };
-                };
-            };
-            responses: {
-                /** @description Updated agent row */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Agent"] & {
-                            capacity: {
-                                current: number;
-                                max: number;
-                                available: number;
-                            };
-                        };
-                    };
-                };
-                /** @description Validation error (unknown provider) */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        trace?: never;
-    };
-    "/api/agents/{id}/runtime": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get an agent's runtime configuration
-         * @description Returns the agent's explicit Claude transport override, the effective transport after config precedence, and whether Claude Bridge is effective. Values never include credentials.
-         */
-        get: {
-            parameters: {
-                query?: {
-                    repoId?: string;
-                };
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Agent runtime configuration */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            claude: {
-                                /** @enum {string|null} */
-                                transport: "cli" | "sdk" | null;
-                                /** @enum {string} */
-                                effectiveTransport: "cli" | "sdk";
-                                /** @enum {string} */
-                                inheritedTransport: "cli" | "sdk";
-                                bridgeEffective: boolean;
-                            };
-                        };
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /**
-         * Update an agent's runtime harness and default model
-         * @description Updates `agents.harness_provider` and agent-scoped runtime config. The settings apply to future provider sessions. For `model`, `reasoning_effort`, and `claude.transport`: omit the field to leave it unchanged, send `null` to clear the corresponding override, or send a value to set it. A `model` the model catalog does not list is a 400 unless `allow_custom_model` is true. A `latest:` alias is not accepted here (aliases resolve for a task's model and for `MODEL_TIER_*` values); `reasoning_effort` must be one the harness and model support. `profile` sets the agent's default model profile (same tri-state): it must exist, run on `harness_provider` and pass the profile check (`GET /api/agents/{id}/profile-check`) against it, and it cannot be sent with `model`. A failing check is a 400 `{ error, check }`; a passing one returns the result as `profileCheck`. Sending `model`, or changing the model or effort override by any path, clears the default profile.
-         */
-        patch: {
-            parameters: {
-                query?: {
-                    repoId?: string;
-                };
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        /** @enum {string} */
-                        harness_provider: "claude" | "codex" | "pi" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
-                        model?: string | null;
-                        /** @default false */
-                        allow_custom_model?: boolean;
-                        /** @enum {string|null} */
-                        reasoning_effort?: "off" | "low" | "medium" | "high" | "xhigh" | "max" | null;
-                        profile?: string | null;
-                        acp?: {
-                            /** @enum {string} */
-                            target: "opencode" | "gemini" | "copilot" | "qwen" | "kiro" | "goose" | "custom";
-                            command?: string | null;
-                            args?: string[];
-                            envKeys?: string[];
-                            modelEnvKey?: string | null;
-                            options?: {
-                                [key: string]: string | boolean;
-                            };
-                        };
-                        claude?: {
-                            /** @enum {string|null} */
-                            transport?: "cli" | "sdk" | null;
-                        };
-                    };
-                };
-            };
-            responses: {
-                /** @description Updated agent row. `profileCheck` is set when the body set `profile`, so warnings show. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Agent"] & {
-                            capacity: {
-                                current: number;
-                                max: number;
-                                available: number;
-                            };
-                            profileCheck?: components["schemas"]["ProfileCheckResult"];
-                        };
-                    };
-                };
-                /** @description Validation error, or `{ error, check }` when the profile check fails */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        trace?: never;
-    };
-    "/api/agents/{id}/name": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Update agent name */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        name: string;
-                    };
-                };
-            };
-            responses: {
-                /** @description Agent updated */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Agent"] & {
-                            capacity: {
-                                current: number;
-                                max: number;
-                                available: number;
-                            };
-                        };
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Name conflict */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/setup-script": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Fetch agent + global setup scripts for Docker entrypoint */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Setup scripts */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            setupScript: string | null;
-                            globalSetupScript: string | null;
-                        };
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/runtime-instances": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List runtime instances serving an agent
-         * @description Read-only view of the worker processes currently registered for a logical agent. Rows exist only for multi-runtime registrations (MULTI_RUNTIME_ENABLED), so the list is empty when the flag is disabled. `isLive` combines `status` with `lastSeenAt` freshness against the server's staleness cutoff (`staleThresholdMinutes`); `reportedSlots` is each process's self-reported capacity, distinct from the agent's logical `maxTasks` policy.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Runtime instances for the agent (empty when none are registered) */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            runtimeInstances: {
-                                id: string;
-                                agentId: string;
-                                /** @enum {string} */
-                                status: "active" | "offline" | "provisioning";
-                                poolId?: string | null;
-                                controllerId?: string | null;
-                                externalHandle?: {
-                                    [key: string]: unknown;
-                                } | null;
-                                provisionAttempts?: number;
-                                provisionError?: string | null;
-                                provisionRequestedAt?: string | null;
-                                draining?: boolean;
-                                idleSince?: string | null;
-                                leaseExpiresAt?: string | null;
-                                taskId?: string | null;
-                                workspaceSlot?: number | null;
-                                reportedSlots: number;
-                                credentialReady?: boolean | null;
-                                /** Format: date-time */
-                                lastSeenAt: string;
-                                /** Format: date-time */
-                                createdAt: string;
-                                /** Format: date-time */
-                                updatedAt: string;
-                                isLive: boolean;
-                            }[];
-                            staleThresholdMinutes: number;
-                        };
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/task-activity": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Daily task counts for an agent
-         * @description Number of tasks created for the agent per UTC day over the last `days` days (default 365, max 730), oldest first. Days with no tasks are omitted. Backs the activity heatmap on the agent page.
-         */
-        get: {
-            parameters: {
-                query?: {
-                    days?: number;
-                };
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Daily task counts */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            days: {
-                                date: string;
-                                count: number;
-                            }[];
-                        };
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/profile": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Update agent profile (role, description, capabilities, etc.) */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        role?: string;
-                        description?: string;
-                        capabilities?: string[];
-                        claudeMd?: string;
-                        soulMd?: string;
-                        identityMd?: string;
-                        setupScript?: string;
-                        toolsMd?: string;
-                        heartbeatMd?: string;
-                        avatar?: {
-                            /** @enum {string} */
-                            type: "lucide";
-                            icon: string;
-                            color?: string;
-                        } | {
-                            /** @enum {string} */
-                            type: "url";
-                            /** Format: uri */
-                            url: string;
-                        } | {
-                            /** @enum {string} */
-                            type: "agent-fs";
-                            path: string;
-                            orgId?: string;
-                            driveId?: string;
-                        } | null;
-                        slackIcon?: components["schemas"]["AgentSlackIcon"] | null;
-                        changeSource?: string;
-                        changedByAgentId?: string;
-                        changeReason?: string;
-                        expectedHashes?: {
-                            soulMd?: string;
-                            identityMd?: string;
-                            toolsMd?: string;
-                            claudeMd?: string;
-                            setupScript?: string;
-                            heartbeatMd?: string;
-                        };
-                    };
-                };
-            };
-            responses: {
-                /** @description Profile updated */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Agent"] & {
-                            capacity: {
-                                current: number;
-                                max: number;
-                                available: number;
-                            };
-                        };
-                    };
-                };
-                /** @description Validation or identity-field budget error */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            error: string;
-                            profileSyncRejection?: {
-                                /** @enum {string} */
-                                field: "soulMd" | "identityMd" | "claudeMd" | "toolsMd";
-                                diskSize: number;
-                                dbSize: number;
-                                budget: number;
-                                delta: number;
-                                reason: string;
-                            };
-                        };
-                    };
-                };
-                /** @description A person without 'agent.setup-script.write' changed the setup script */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Agent not found, or changedByAgentId names no agent */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/activity": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Update agent last activity timestamp */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Activity updated */
-                204: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get a single agent */
-        get: {
-            parameters: {
-                query?: {
-                    include?: "tasks";
-                };
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Agent with capacity info */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Agent"] & {
-                            /** @default [] */
-                            tasks: components["schemas"]["AgentTask"][];
-                            capacity: {
-                                current: number;
-                                max: number;
-                                available: number;
-                            };
-                            /** @enum {string} */
-                            claudeTransport?: "cli" | "sdk";
-                            onDemand?: boolean;
-                        };
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/credential-status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Single-agent credential-status snapshot for the dashboard */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Credential status payload */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            agentId: string;
-                            name: string;
-                            /** @enum {string} */
-                            status: "idle" | "busy" | "offline" | "waiting_for_credentials";
-                            missing: string[];
-                            /** @enum {string|null} */
-                            provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
-                            /** @enum {string|null} */
-                            harnessProvider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
-                            credStatus: components["schemas"]["AgentCredStatus"] | null;
-                            lastCheckedAt: string;
-                        };
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        /** Worker self-report of credential readiness (Phase 3 boot loop) */
-        put: {
-            parameters: {
-                query?: never;
-                header?: {
-                    /** @description Identifies the concrete runtime instance (worker process) making the call, as generated at its boot. Required to report credential readiness when multi-runtime mode (MULTI_RUNTIME_ENABLED) is on; ignored otherwise. */
-                    "X-Runtime-Instance-ID"?: string;
-                };
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": {
-                        ready?: boolean;
-                        missing?: string[] | null;
-                        cred_status?: components["schemas"]["AgentCredStatus"] | null;
-                        latest_model?: components["schemas"]["AgentLatestModel"];
-                        acp?: components["schemas"]["AgentAcpStatus"];
-                    };
-                };
-            };
-            responses: {
-                /** @description State updated; returns the agent row. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Agent"] & {
-                            capacity: {
-                                current: number;
-                                max: number;
-                                available: number;
-                            };
-                        };
-                    };
-                };
-                /** @description Missing X-Runtime-Instance-ID in multi-runtime mode */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-                /** @description Agent not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/{id}/profile-check": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Check whether an agent can run a model profile
-         * @description Read-only. Judges the profile's harness, model, the agent's credential report and the profile's credential allowlist. Each row is pass, warn, fail or unverified; `ok` is false only when a row fails. Never returns a secret value.
-         */
-        get: {
-            parameters: {
-                query: {
-                    profile: string;
-                };
-                header?: never;
-                path: {
-                    id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description The check result */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ProfileCheckResult"];
-                    };
-                };
-                /** @description Agent or profile not found */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ErrorResponse"];
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/agents/credential-status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Bulk credential-status across all agents (powers the dashboard) */
-        get: {
-            parameters: {
-                query?: {
-                    status?: "idle" | "busy" | "offline" | "waiting_for_credentials";
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description List of {agentId, status, missing[], lastCheckedAt} */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            agents: {
-                                agentId: string;
-                                name: string;
-                                /** @enum {string} */
-                                status: "idle" | "busy" | "offline" | "waiting_for_credentials";
-                                missing: string[];
-                                /** @enum {string|null} */
-                                provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
-                                /** @enum {string|null} */
-                                harnessProvider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
-                                credStatus: components["schemas"]["AgentCredStatus"] | null;
-                                lastCheckedAt: string;
-                            }[];
-                        };
-                    };
-                };
-            };
-        };
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4834,9 +1189,13 @@ export interface paths {
                                 expiresAt: string | null;
                                 notificationChannels: {
                                     /** @enum {string} */
-                                    channel: "slack" | "email";
+                                    channel: "slack" | "email" | "telegram";
                                     target: string;
                                     messageTs?: string;
+                                    /** @description Telegram: the Chat SDK thread the card was posted in. */
+                                    threadId?: string;
+                                    /** @description Telegram: the card's message id. */
+                                    messageId?: string;
                                 }[] | null;
                                 createdBy?: string;
                                 createdAt: string;
@@ -4963,7 +1322,7 @@ export interface paths {
                         /** @description Where to announce the request. A Slack target (channel or user ID) gets a card with the title, the questions and a link to the dashboard page that answers it. Slack targets need a lead agent caller (403 otherwise). Email is not supported yet and is skipped. */
                         notifications?: {
                             /** @enum {string} */
-                            channel: "slack" | "email";
+                            channel: "slack" | "email" | "telegram";
                             target: string;
                         }[];
                     };
@@ -5077,9 +1436,13 @@ export interface paths {
                                 expiresAt: string | null;
                                 notificationChannels: {
                                     /** @enum {string} */
-                                    channel: "slack" | "email";
+                                    channel: "slack" | "email" | "telegram";
                                     target: string;
                                     messageTs?: string;
+                                    /** @description Telegram: the Chat SDK thread the card was posted in. */
+                                    threadId?: string;
+                                    /** @description Telegram: the card's message id. */
+                                    messageId?: string;
                                 }[] | null;
                                 createdBy?: string;
                                 createdAt: string;
@@ -5255,9 +1618,13 @@ export interface paths {
                                 expiresAt: string | null;
                                 notificationChannels: {
                                     /** @enum {string} */
-                                    channel: "slack" | "email";
+                                    channel: "slack" | "email" | "telegram";
                                     target: string;
                                     messageTs?: string;
+                                    /** @description Telegram: the Chat SDK thread the card was posted in. */
+                                    threadId?: string;
+                                    /** @description Telegram: the card's message id. */
+                                    messageId?: string;
                                 }[] | null;
                                 createdBy?: string;
                                 createdAt: string;
@@ -5436,9 +1803,13 @@ export interface paths {
                                 expiresAt: string | null;
                                 notificationChannels: {
                                     /** @enum {string} */
-                                    channel: "slack" | "email";
+                                    channel: "slack" | "email" | "telegram";
                                     target: string;
                                     messageTs?: string;
+                                    /** @description Telegram: the Chat SDK thread the card was posted in. */
+                                    threadId?: string;
+                                    /** @description Telegram: the card's message id. */
+                                    messageId?: string;
                                 }[] | null;
                                 createdBy?: string;
                                 createdAt: string;
@@ -5635,9 +2006,13 @@ export interface paths {
                                 expiresAt: string | null;
                                 notificationChannels: {
                                     /** @enum {string} */
-                                    channel: "slack" | "email";
+                                    channel: "slack" | "email" | "telegram";
                                     target: string;
                                     messageTs?: string;
+                                    /** @description Telegram: the Chat SDK thread the card was posted in. */
+                                    threadId?: string;
+                                    /** @description Telegram: the card's message id. */
+                                    messageId?: string;
                                 }[] | null;
                                 createdBy?: string;
                                 createdAt: string;
@@ -5687,6 +2062,3799 @@ export interface paths {
                 };
             };
         };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ping": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report agent liveness
+         * @description Refreshes the calling agent's status. Workers may send `X-Runtime-Instance-ID`, the per-boot identifier of the calling process. It is ignored unless MULTI_RUNTIME_ENABLED is set. With multi-runtime mode on, the header must identify a live runtime of this agent; an absent, unknown, offline, or foreign identifier makes the call a no-op instead of an error, so workers predating the flag keep running. While the API is draining after SIGTERM, every response (this one included) carries `X-Swarm-Draining: 1`: workers hand off in-flight tasks and take no new work.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Identifies the concrete runtime instance (worker process) making the call, as generated at its boot. Required to refresh a runtime's liveness when multi-runtime mode (MULTI_RUNTIME_ENABLED) is on; ignored otherwise. */
+                    "X-Runtime-Instance-ID"?: string;
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Liveness recorded (or accepted as a no-op) */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Missing X-Agent-ID header */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Liveness update conflicted after retries. Retry after the delay in `Retry-After`. */
+                503: {
+                    headers: {
+                        /** @description Seconds to wait before retrying the ping. */
+                        "Retry-After": number;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * End a session or terminate an agent runtime
+         * @description Closes the calling session. Workers may send `X-Runtime-Instance-ID`, the per-boot identifier of the calling process. It is ignored unless MULTI_RUNTIME_ENABLED is set. Pooled runtimes remain active unless runtimeShutdown is true. With multi-runtime mode on, the header is required and static runtimes retire independently. With the flag off, static agents are marked offline.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Identifies the concrete runtime instance (worker process) making the call, as generated at its boot. Required to retire a runtime when multi-runtime mode (MULTI_RUNTIME_ENABLED) is on; ignored otherwise. */
+                    "X-Runtime-Instance-ID"?: string;
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        runtimeShutdown?: boolean;
+                    };
+                };
+            };
+            responses: {
+                /** @description Session closed or runtime retired */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Missing X-Agent-ID, or missing X-Runtime-Instance-ID in multi-runtime mode */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/user-config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get app user configuration
+         * @description Returns the current definition schema and this principal's tolerantly merged values.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Merged user configuration */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            values: {
+                                [key: string]: string | number | boolean | null;
+                            };
+                            schema: {
+                                [key: string]: {
+                                    /** @enum {string} */
+                                    kind: "string" | "number" | "boolean" | "date" | "enum";
+                                    default?: string | number | boolean;
+                                    enum?: string[];
+                                    label?: string;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App definition needs repair */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        /**
+         * Set app user configuration
+         * @description Stores validated per-user values outside the versioned app definition. The reserved `$theme` key (a preset-theme slug) is accepted on every app, even one that declares no userConfig schema.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        values: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            responses: {
+                /** @description Stored user configuration */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            values: {
+                                [key: string]: string | number | boolean | null;
+                            };
+                            schema: {
+                                [key: string]: {
+                                    /** @enum {string} */
+                                    kind: "string" | "number" | "boolean" | "date" | "enum";
+                                    default?: string | number | boolean;
+                                    enum?: string[];
+                                    label?: string;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Invalid user configuration */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App definition needs repair */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Request exceeds 64 KB or serialized values exceed 16 KB */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List apps */
+        get: {
+            parameters: {
+                query?: {
+                    q?: string;
+                    limit?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description App summaries without definitions */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            apps: {
+                                id: string;
+                                name: string;
+                                description?: string;
+                                icon?: {
+                                    /** @enum {string} */
+                                    type: "lucide";
+                                    icon: string;
+                                    color?: string;
+                                } | {
+                                    /** @enum {string} */
+                                    type: "url";
+                                    /** Format: uri */
+                                    url: string;
+                                } | {
+                                    /** @enum {string} */
+                                    type: "agent-fs";
+                                    path: string;
+                                    orgId?: string;
+                                    driveId?: string;
+                                };
+                                createdAt: string;
+                                updatedAt: string;
+                                favorite: boolean;
+                            }[];
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Create an app */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        name: string;
+                        description?: string;
+                        definition?: unknown;
+                        forceElementBreak?: string[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Created app */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            app: {
+                                id: string;
+                                name: string;
+                                description?: string;
+                                definition: {
+                                    [key: string]: unknown;
+                                } | unknown[] | string | number | boolean | null;
+                                definitionError?: {
+                                    path: string;
+                                    message: string;
+                                }[];
+                                createdAt: string;
+                                updatedAt: string;
+                            };
+                            /** @description Advisory findings: quickjs-executor compatibility of the app's scripts, and whether the app lost its generated script types to the type budget. */
+                            warnings?: string[];
+                        };
+                    };
+                };
+                /** @description Invalid app definition */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the app component catalog
+         * @description No query: every component (one line, child slots) and action type. `component` returns its props schema (`prop` drills into one prop), `action` an action step's params, `topic=expressions` the binding reference.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    component?: string;
+                    prop?: string;
+                    action?: string;
+                    topic?: "expressions";
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Catalog entry */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+                /** @description More than one of component, action and topic, or prop without component */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Unknown component, prop or action; names the closest */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List app definition versions */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description App definition versions */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            versions: {
+                                id: string;
+                                appId: string;
+                                version: number;
+                                snapshot?: unknown;
+                                changedByAgentId?: string;
+                                createdAt: string;
+                            }[];
+                        };
+                    };
+                };
+                /** @description App not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get an app definition version */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    version: number;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description App definition version */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            version: {
+                                id: string;
+                                appId: string;
+                                version: number;
+                                snapshot?: unknown;
+                                changedByAgentId?: string;
+                                createdAt: string;
+                            };
+                        };
+                    };
+                };
+                /** @description App or version not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rollback an app definition
+         * @description Restores a snapshot through the ordinary schema migration engine. Lossy restores require migration directives.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        version: number;
+                        migration?: {
+                            [key: string]: {
+                                set: string | number | boolean | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                            } | {
+                                from: string;
+                                map?: {
+                                    [key: string]: string | number | boolean | {
+                                        [key: string]: unknown;
+                                    } | unknown[];
+                                };
+                                else?: string | number | boolean | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                            } | {
+                                /** @enum {boolean} */
+                                coerce: true;
+                                else?: string | number | boolean | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                            } | {
+                                /** @enum {boolean} */
+                                purge: true;
+                            };
+                        };
+                        forceElementBreak?: string[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Rolled back app */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            app: {
+                                id: string;
+                                name: string;
+                                description?: string;
+                                definition: {
+                                    [key: string]: unknown;
+                                } | unknown[] | string | number | boolean | null;
+                                definitionError?: {
+                                    path: string;
+                                    message: string;
+                                }[];
+                                createdAt: string;
+                                updatedAt: string;
+                            };
+                            migration: {
+                                scanned: number;
+                                backfilled: number;
+                                coerced: number;
+                                mapped: number;
+                                elsed: number;
+                                purgedValues: number;
+                                idxRebuilt: number;
+                                detachedRows: number;
+                                orphanFields: string[];
+                                userConfigChanged: string[];
+                            };
+                            /** @description Advisory findings: quickjs-executor compatibility of the app's scripts, and whether the app lost its generated script types to the type budget. */
+                            warnings?: string[];
+                        };
+                    };
+                };
+                /** @description Invalid rollback definition or schema migration */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App or app version not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export an app as a bundle
+         * @description The definition, every row of every model (no list cap) and the scripts the definition references. POST the response body to /api/apps/import to copy the app.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description App bundle */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @enum {string} */
+                            format: "swarm-app-bundle/v1";
+                            exportedAt?: string;
+                            app: {
+                                id: string;
+                                name: string;
+                                description?: string;
+                                definition: {
+                                    [key: string]: unknown;
+                                };
+                            };
+                            rows: {
+                                [key: string]: ({
+                                    id: string;
+                                    createdAt: string;
+                                    updatedAt: string;
+                                    createdBy?: string;
+                                    updatedBy?: string;
+                                } & {
+                                    [key: string]: unknown;
+                                })[];
+                            };
+                            scripts: {
+                                id: string;
+                                name: string;
+                                description: string;
+                                intent: string;
+                                source: string;
+                                argsSchema?: unknown;
+                                /** @enum {string} */
+                                fsMode?: "none" | "workspace-rw";
+                                /** @enum {string|null} */
+                                executor?: "native" | "quickjs" | null;
+                            }[];
+                            warnings?: string[];
+                        };
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App definition needs repair */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App has more rows than one export carries */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import an app bundle
+         * @description Creates a new app from a bundle that GET /api/apps/{id}/export produced: scripts first (reused by id or by name and source, created in the caller's scope otherwise), then the definition with script ids rewritten, then the rows with their ids. A warning names each script action or sync source that needs a connection, credential binding or config key this swarm lacks.
+         */
+        post: {
+            parameters: {
+                query?: {
+                    /** @description Keep the bundle's app id instead of minting a new one (409 when it exists) */
+                    keepId?: "0" | "1" | "true" | "false";
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        format: "swarm-app-bundle/v1";
+                        exportedAt?: string;
+                        app: {
+                            id: string;
+                            name: string;
+                            description?: string;
+                            definition: {
+                                [key: string]: unknown;
+                            };
+                        };
+                        rows: {
+                            [key: string]: {
+                                [key: string]: unknown;
+                            }[];
+                        };
+                        scripts: {
+                            id: string;
+                            name: string;
+                            description: string;
+                            intent: string;
+                            source: string;
+                            argsSchema?: unknown;
+                            /** @enum {string} */
+                            fsMode?: "none" | "workspace-rw";
+                            /** @enum {string|null} */
+                            executor?: "native" | "quickjs" | null;
+                        }[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Imported app */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            app: {
+                                id: string;
+                                name: string;
+                                description?: string;
+                                definition: {
+                                    [key: string]: unknown;
+                                } | unknown[] | string | number | boolean | null;
+                                definitionError?: {
+                                    path: string;
+                                    message: string;
+                                }[];
+                                createdAt: string;
+                                updatedAt: string;
+                            };
+                            /** @description Bundle script id to the local script id */
+                            scriptIds: {
+                                [key: string]: string;
+                            };
+                            /** @description Rows written per model */
+                            rows: {
+                                [key: string]: number;
+                            };
+                            warnings: string[];
+                        };
+                    };
+                };
+                /** @description Invalid bundle, definition, scripts or rows */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App id or script name conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Bundle too large */
+                413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description This caller already has an import in flight */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get an app */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description App including its definition */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            app: {
+                                id: string;
+                                name: string;
+                                description?: string;
+                                definition: {
+                                    [key: string]: unknown;
+                                } | unknown[] | string | number | boolean | null;
+                                definitionError?: {
+                                    path: string;
+                                    message: string;
+                                }[];
+                                createdAt: string;
+                                updatedAt: string;
+                                managedBy?: components["schemas"]["ManagedBy"];
+                            };
+                            syncStatus?: {
+                                [key: string]: {
+                                    lastStartedAt: string;
+                                    lastFinishedAt: string;
+                                    ok: boolean;
+                                    created: number;
+                                    updated: number;
+                                    refreshed: number;
+                                    markedStale: number;
+                                    error?: string;
+                                };
+                            };
+                        };
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        /** Update an app */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        name?: string;
+                        description?: string;
+                        definition?: unknown;
+                        migration?: {
+                            [key: string]: {
+                                set: string | number | boolean | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                            } | {
+                                from: string;
+                                map?: {
+                                    [key: string]: string | number | boolean | {
+                                        [key: string]: unknown;
+                                    } | unknown[];
+                                };
+                                else?: string | number | boolean | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                            } | {
+                                /** @enum {boolean} */
+                                coerce: true;
+                                else?: string | number | boolean | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                            } | {
+                                /** @enum {boolean} */
+                                purge: true;
+                            };
+                        };
+                        forceElementBreak?: string[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Updated app */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            app: {
+                                id: string;
+                                name: string;
+                                description?: string;
+                                definition: {
+                                    [key: string]: unknown;
+                                } | unknown[] | string | number | boolean | null;
+                                definitionError?: {
+                                    path: string;
+                                    message: string;
+                                }[];
+                                createdAt: string;
+                                updatedAt: string;
+                            };
+                            migration: {
+                                scanned: number;
+                                backfilled: number;
+                                coerced: number;
+                                mapped: number;
+                                elsed: number;
+                                purgedValues: number;
+                                idxRebuilt: number;
+                                detachedRows: number;
+                                orphanFields: string[];
+                                userConfigChanged: string[];
+                            };
+                            /** @description Advisory findings: quickjs-executor compatibility of the app's scripts, and whether the app lost its generated script types to the type budget. */
+                            warnings?: string[];
+                        };
+                    };
+                };
+                /** @description Invalid app definition */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Definition needs repair. An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /** Delete an app and all of its rows */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description App deleted */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @enum {boolean} */
+                            ok: true;
+                        };
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        /**
+         * Patch an app
+         * @description Applies an RFC 7396 merge patch to the definition, with reusable elements, app actions, page elements, and model columns treated as atomic entries. `ops` applies JSON-pointer add/replace/remove/test ops instead; the first failing op stores nothing.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        name?: string;
+                        description?: string | null;
+                        definition?: {
+                            [key: string]: unknown;
+                        };
+                        ops?: {
+                            /** @enum {string} */
+                            op: "add" | "replace" | "remove" | "test";
+                            path: string;
+                            value?: unknown;
+                        }[];
+                        migration?: {
+                            [key: string]: {
+                                set: string | number | boolean | {
+                                    [key: string]: unknown;
+                                } | unknown[];
+                            } | {
+                                from: string;
+                                map?: {
+                                    [key: string]: string | number | boolean | {
+                                        [key: string]: unknown;
+                                    } | unknown[];
+                                };
+                                else?: string | number | boolean | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                            } | {
+                                /** @enum {boolean} */
+                                coerce: true;
+                                else?: string | number | boolean | {
+                                    [key: string]: unknown;
+                                } | unknown[] | null;
+                            } | {
+                                /** @enum {boolean} */
+                                purge: true;
+                            };
+                        };
+                        forceElementBreak?: string[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Patched app */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            app: {
+                                id: string;
+                                name: string;
+                                description?: string;
+                                definition: {
+                                    [key: string]: unknown;
+                                } | unknown[] | string | number | boolean | null;
+                                definitionError?: {
+                                    path: string;
+                                    message: string;
+                                }[];
+                                createdAt: string;
+                                updatedAt: string;
+                            };
+                            migration: {
+                                scanned: number;
+                                backfilled: number;
+                                coerced: number;
+                                mapped: number;
+                                elsed: number;
+                                purgedValues: number;
+                                idxRebuilt: number;
+                                detachedRows: number;
+                                orphanFields: string[];
+                                userConfigChanged: string[];
+                            };
+                            /** @description Advisory findings: quickjs-executor compatibility of the app's scripts, and whether the app lost its generated script types to the type budget. */
+                            warnings?: string[];
+                        };
+                    };
+                };
+                /** @description Invalid app definition */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Definition needs repair. An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/api/apps/{id}/models/{model}/rows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List app model rows */
+        get: {
+            parameters: {
+                query?: {
+                    sort?: string;
+                    limit?: number;
+                    /** @description Comma-separated ref columns; each row gets `$expand.<column>`. */
+                    expand?: string;
+                    /** @description Comma-separated `<model>.<via>[:<limit>]`; each row gets `$backlinks["<model>.<via>"]` as `{rows, hasMore}`. */
+                    backlinks?: string;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                    model: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Filtered app model rows */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            rows: ({
+                                id: string;
+                                createdAt: string;
+                                updatedAt: string;
+                                createdBy?: string;
+                                updatedBy?: string;
+                            } & {
+                                [key: string]: unknown;
+                            })[];
+                            total: number;
+                        };
+                    };
+                };
+                /** @description Invalid filter or sort */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App or model not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Create an app model row */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    model: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        values: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            responses: {
+                /** @description Created row */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            row: {
+                                id: string;
+                                createdAt: string;
+                                updatedAt: string;
+                                createdBy?: string;
+                                updatedBy?: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description Invalid row values */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App or model not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/models/{model}/rows/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Bulk-create app model rows */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    model: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        rows: {
+                            values: {
+                                [key: string]: unknown;
+                            };
+                        }[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Created rows */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            rows: ({
+                                id: string;
+                                createdAt: string;
+                                updatedAt: string;
+                                createdBy?: string;
+                                updatedBy?: string;
+                            } & {
+                                [key: string]: unknown;
+                            })[];
+                        };
+                    };
+                };
+                /** @description Invalid row values */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App or model not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/models/{model}/rows/{rowId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get an app model row */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    model: string;
+                    rowId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description App model row */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            row: {
+                                id: string;
+                                createdAt: string;
+                                updatedAt: string;
+                                createdBy?: string;
+                                updatedBy?: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App, model, or row not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        /** Delete an app model row */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    model: string;
+                    rowId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Row deleted */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @enum {boolean} */
+                            ok: true;
+                        };
+                    };
+                };
+                /** @description A ref with onDelete restrict still points at the row */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App, model, or row not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        /** Patch an app model row */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    model: string;
+                    rowId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        values: {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            responses: {
+                /** @description Updated row */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            row: {
+                                id: string;
+                                createdAt: string;
+                                updatedAt: string;
+                                createdBy?: string;
+                                updatedBy?: string;
+                            } & {
+                                [key: string]: unknown;
+                            };
+                        };
+                    };
+                };
+                /** @description Invalid row values */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App, model, or row not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/api/apps/{id}/queries/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Run a named app query */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    name: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Named query rows */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            rows: ({
+                                id: string;
+                                createdAt: string;
+                                updatedAt: string;
+                                createdBy?: string;
+                                updatedBy?: string;
+                            } & {
+                                [key: string]: unknown;
+                            })[];
+                        };
+                    };
+                };
+                /** @description Missing or invalid named query parameters */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App or query not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App definition needs repair */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/actions/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run a custom app action
+         * @description Runs the saved script, or creates the agent task, named by the app definition.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    name: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        input?: {
+                            [key: string]: unknown;
+                        };
+                        parentTaskId?: string;
+                        followUp?: boolean;
+                        requestedByUserId?: string;
+                        session?: {
+                            key: string;
+                            /** @enum {string} */
+                            scope?: "user" | "shared";
+                        };
+                    };
+                };
+            };
+            responses: {
+                /** @description Action invoked */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            ok: boolean;
+                            result?: unknown;
+                            stdout: string;
+                            error?: string;
+                            durationMs: number;
+                            run?: {
+                                id: string;
+                            };
+                        } | {
+                            /** @enum {boolean} */
+                            ok: true;
+                            taskId: string;
+                            /** @enum {string} */
+                            status: "draft" | "backlog" | "unassigned" | "offered" | "reviewing" | "pending" | "in_progress" | "paused" | "completed" | "failed" | "cancelled" | "superseded" | "skipped";
+                            run: {
+                                id: string;
+                            };
+                        } | {
+                            ok: boolean;
+                            result: {
+                                passes: {
+                                    model: string;
+                                    source: string;
+                                    /** @enum {string} */
+                                    connector: "script" | "swarm-tasks";
+                                    pulled: number;
+                                    created: number;
+                                    updated: number;
+                                    refreshed: number;
+                                    unchanged: number;
+                                    markedStale: number;
+                                    staleSweepSkipped?: boolean;
+                                    warnings: string[];
+                                    durationMs: number;
+                                    invokedBy?: string;
+                                    error?: string;
+                                    /** @enum {boolean} */
+                                    skipped?: true;
+                                    /** @enum {boolean} */
+                                    alreadyRunning?: true;
+                                }[];
+                            };
+                            error?: string;
+                            durationMs: number;
+                        };
+                    };
+                };
+                /** @description Invalid action input, stale script reference, or parentTaskId on a non-task action */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App, action, or parent task not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App definition needs repair, or the origin guard refused the call (the action is already in the caller's origin chain, or the chain is at its hop limit) */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/action-runs/{runId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read or wait on an app action run
+         * @description `runId` is the `run.id` an action returned. A script action's run settles when it and every run its script launched or called have finished; a task action's run settles with its task. `waitSeconds` (0-25) holds the request until the run settles or the wait ends.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    waitSeconds?: number | null;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                    runId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Action run state */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            id: string;
+                            taskId?: string;
+                            /** @enum {string} */
+                            state: "running" | "succeeded" | "failed";
+                            settled: boolean;
+                            runs?: {
+                                total: number;
+                                running: number;
+                                completed: number;
+                                failed: number;
+                                truncated: boolean;
+                            };
+                            failures?: {
+                                id: string;
+                                scriptName: string | null;
+                                error: string | null;
+                            }[];
+                            status?: string;
+                            elapsedMs: number;
+                            next?: string;
+                        };
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App or action run not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/apps/{id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync an app's declared sources
+         * @description Runs every (model x source) pair the body selects. Each pass pulls outside the row mutation lock and reconciles inside it.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        model?: string;
+                        source?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Sync passes */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            ok: boolean;
+                            passes: {
+                                model: string;
+                                source: string;
+                                /** @enum {string} */
+                                connector: "script" | "swarm-tasks";
+                                pulled: number;
+                                created: number;
+                                updated: number;
+                                refreshed: number;
+                                unchanged: number;
+                                markedStale: number;
+                                staleSweepSkipped?: boolean;
+                                warnings: string[];
+                                durationMs: number;
+                                invokedBy?: string;
+                                error?: string;
+                                /** @enum {boolean} */
+                                skipped?: true;
+                                /** @enum {boolean} */
+                                alreadyRunning?: true;
+                            }[];
+                        };
+                    };
+                };
+                /** @description Unknown model or source, or no model declares a source. `code: extension_script_not_runnable` when a selected source names a package script of a principal-mode extension */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Permission denied */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description App definition needs repair */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/db-query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Execute a read-only SQL query */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        sql?: string;
+                        /** @description Deprecated runtime alias for sql. */
+                        query?: string;
+                        /** @default [] */
+                        params?: unknown[];
+                    };
+                };
+            };
+            responses: {
+                /** @description Query results */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            columns: string[];
+                            rows: unknown[][];
+                            elapsed: number;
+                            total: number;
+                            truncated: boolean;
+                            rowLimit: number | null;
+                            /**
+                             * @description SQL dialect of the storage engine that ran the query
+                             * @enum {string}
+                             */
+                            dialect: "sqlite" | "postgres";
+                        };
+                    };
+                };
+                /** @description Invalid or disallowed SQL, including queries that read credential tables */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Query exceeded its wall-clock budget and was terminated */
+                408: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Too many concurrent bounded db-query executions; retry shortly */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp-bridge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Generic MCP tool proxy for the scripts SDK bridge */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Identifies the concrete runtime instance (worker process) making the call, as generated at its boot. Required to acquire work through bridged tools when multi-runtime mode (MULTI_RUNTIME_ENABLED) is on; ignored otherwise. */
+                    "X-Runtime-Instance-ID"?: string;
+                    /** @description Optional key, 1-255 visible ASCII characters, scoped to the caller and the tool. The first successful call of a tool that is not read-only runs it and records its result; a later call with the same key and tool returns that result (with `Idempotent-Replayed: true`) and runs nothing, whatever its args. A call that fails or that the tool refuses records nothing. A second call while the first still runs waits for it, then gets a 409. Read-only tools ignore the key. Records expire after 7 days. Durable script runs send one on every ctx.swarm call. */
+                    "Idempotency-Key"?: string;
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        tool: string;
+                        /** @default {} */
+                        args?: {
+                            [key: string]: unknown;
+                        };
+                        parentScriptRunId?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Tool result */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Invalid tool name or args */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Tool not in SDK allowlist */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Tool not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description A call with the same Idempotency-Key is still running */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Delete an agent into agent_history
+         * @description Appends the agent row to `agent_history`, revokes its session tokens, and deletes the row. Refused with 409 while the agent is the lead, an extension identity, not offline, pool-bound, holds open tasks or enabled schedules, or owns skills, MCP servers or inboxes.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        reason: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Agent deleted */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            event: components["schemas"]["AgentHistoryEvent"];
+                        };
+                    };
+                };
+                /** @description Validation error */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Operator or user credentials required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description A blocker refuses the delete */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: string;
+                            code: string;
+                            blockers: {
+                                code: string;
+                                message: string;
+                            }[];
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restore a deleted agent from agent_history
+         * @description Reinserts the latest deleted snapshot under the same id. Rows a cascading foreign key removed on delete do not come back.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        reason: string;
+                        newName?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Agent restored */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            agent: components["schemas"]["Agent"];
+                            event: components["schemas"]["AgentHistoryEvent"];
+                        };
+                    };
+                };
+                /** @description Validation error */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Operator or user credentials required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description No deleted agent with this id */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description The agent exists, or its name is taken */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: string;
+                            code: string;
+                            blockers: {
+                                code: string;
+                                message: string;
+                            }[];
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent-history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List agent delete and restore events
+         * @description Newest first, at most 500. Filter by `agentId`.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    agentId?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Events */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            events: components["schemas"]["AgentHistoryEvent"][];
+                        };
+                    };
+                };
+                /** @description Operator or user credentials required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List installed agent profiles
+         * @description Reusable worker profiles that extensions install. No file text: read one profile for its defaults and files. `available` is false while the managing extension is disabled.
+         */
+        get: operations["agentProfiles_list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agent-profiles/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preview an agent profile
+         * @description The exact defaults and file text of the current revision: what a worker created from it with this revision gets. The setup script is copied only when the creator asks for it.
+         */
+        get: operations["agentProfiles_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List all agents
+         * @description Returns agents WITHOUT the six identity-markdown blobs (`claudeMd`/`soulMd`/`identityMd`/`toolsMd`/`heartbeatMd`/`setupScript`) by default — they bloat the list by ~16 KB/agent and the overview never renders them. Pass `fields=full` to restore them, or fetch a single agent via `GET /api/agents/{id}`. Extension identities (`ext:<name>`, role `extension`) are never listed; they are API principals, not workers.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    include?: "tasks";
+                    q?: string;
+                    limit?: number;
+                    fields?: "full" | "slim";
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Agent list with capacity info */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            agents: (components["schemas"]["Agent"] & {
+                                /** @default [] */
+                                tasks: components["schemas"]["AgentTask"][];
+                                capacity: {
+                                    current: number;
+                                    max: number;
+                                    available: number;
+                                };
+                                /** @enum {string} */
+                                claudeTransport?: "cli" | "sdk";
+                                onDemand?: boolean;
+                            })[];
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Register or re-register an agent */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        name: string;
+                        isLead?: boolean;
+                        description?: string;
+                        role?: string;
+                        capabilities?: string[];
+                        maxTasks?: number;
+                        /** @enum {string} */
+                        provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
+                        /** @enum {string} */
+                        harness_provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
+                        runtimeInstanceId?: string;
+                        modelTierOverrides?: {
+                            [key: string]: {
+                                [key: string]: string;
+                            };
+                        };
+                        harnessCliVersion?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Agent re-registered (already existed). Response includes `enabledCapabilities` — the server's capability flags (registered MCP tool groups), not the agent's declared skill tags. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Agent"] & {
+                            enabledCapabilities: ("core" | "task-pool" | "scripts" | "config" | "prompt-templates" | "mcp" | "profiles" | "scheduling" | "memory" | "workflows" | "pages" | "metrics" | "kv" | "slack" | "tracker" | "skills" | "messaging" | "repo" | "agentmail" | "kapso" | "chat-sdk" | "swarm-x" | "primitives")[];
+                            /** @enum {string} */
+                            deliveryMode: "poll" | "push";
+                            pollRequired?: boolean;
+                        };
+                    };
+                };
+                /** @description Agent created. Response includes `enabledCapabilities` (see 200). */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Agent"] & {
+                            enabledCapabilities: ("core" | "task-pool" | "scripts" | "config" | "prompt-templates" | "mcp" | "profiles" | "scheduling" | "memory" | "workflows" | "pages" | "metrics" | "kv" | "slack" | "tracker" | "skills" | "messaging" | "repo" | "agentmail" | "kapso" | "chat-sdk" | "swarm-x" | "primitives")[];
+                            /** @enum {string} */
+                            deliveryMode: "poll" | "push";
+                            pollRequired?: boolean;
+                        };
+                    };
+                };
+                /** @description Validation error */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An operator deleted this agent id (`agent_deleted`); the worker must stop */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/harness-provider": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Re-assign an agent's harness_provider (live)
+         * @description Updates `agents.harness_provider` and upserts `swarm_config` (scope=agent, key=HARNESS_PROVIDER) so the worker's poll-loop reconciliation picks up the new provider within ~10s. No restart required. The swarm_config row is what actually drives the worker; the column mirrors the latest set value for dashboards.
+         */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        harness_provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
+                    };
+                };
+            };
+            responses: {
+                /** @description Updated agent row */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Agent"] & {
+                            capacity: {
+                                current: number;
+                                max: number;
+                                available: number;
+                            };
+                        };
+                    };
+                };
+                /** @description Validation error (unknown provider) */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/api/agents/{id}/runtime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get an agent's runtime configuration
+         * @description Returns the agent's explicit Claude transport override, the effective transport after config precedence, and whether Claude Bridge is effective. Values never include credentials.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    repoId?: string;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Agent runtime configuration */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            claude: {
+                                /** @enum {string|null} */
+                                transport: "cli" | "sdk" | null;
+                                /** @enum {string} */
+                                effectiveTransport: "cli" | "sdk";
+                                /** @enum {string} */
+                                inheritedTransport: "cli" | "sdk";
+                                bridgeEffective: boolean;
+                            };
+                        };
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Update an agent's runtime harness and default model
+         * @description Updates `agents.harness_provider` and agent-scoped runtime config. The settings apply to future provider sessions. For `model`, `reasoning_effort`, and `claude.transport`: omit the field to leave it unchanged, send `null` to clear the corresponding override, or send a value to set it. A `model` the model catalog does not list is a 400 unless `allow_custom_model` is true. A `latest:` alias is not accepted here (aliases resolve for a task's model and for `MODEL_TIER_*` values); `reasoning_effort` must be one the harness and model support. `profile` sets the agent's default model profile (same tri-state): it must exist, run on `harness_provider` and pass the profile check (`GET /api/agents/{id}/profile-check`) against it, and it cannot be sent with `model`. A failing check is a 400 `{ error, check }`; a passing one returns the result as `profileCheck`. Sending `model`, or changing the model or effort override by any path, clears the default profile.
+         */
+        patch: {
+            parameters: {
+                query?: {
+                    repoId?: string;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        harness_provider: "claude" | "codex" | "pi" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
+                        model?: string | null;
+                        /** @default false */
+                        allow_custom_model?: boolean;
+                        /** @enum {string|null} */
+                        reasoning_effort?: "off" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+                        profile?: string | null;
+                        acp?: {
+                            /** @enum {string} */
+                            target: "opencode" | "gemini" | "copilot" | "qwen" | "kiro" | "goose" | "custom";
+                            command?: string | null;
+                            args?: string[];
+                            envKeys?: string[];
+                            modelEnvKey?: string | null;
+                            options?: {
+                                [key: string]: string | boolean;
+                            };
+                        };
+                        claude?: {
+                            /** @enum {string|null} */
+                            transport?: "cli" | "sdk" | null;
+                        };
+                    };
+                };
+            };
+            responses: {
+                /** @description Updated agent row. `profileCheck` is set when the body set `profile`, so warnings show. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Agent"] & {
+                            capacity: {
+                                current: number;
+                                max: number;
+                                available: number;
+                            };
+                            profileCheck?: components["schemas"]["ProfileCheckResult"];
+                        };
+                    };
+                };
+                /** @description Validation error, or `{ error, check }` when the profile check fails */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/api/agents/{id}/name": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update agent name */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        name: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Agent updated */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Agent"] & {
+                            capacity: {
+                                current: number;
+                                max: number;
+                                available: number;
+                            };
+                        };
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Name conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/setup-script": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetch agent + global setup scripts for Docker entrypoint */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Setup scripts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            setupScript: string | null;
+                            globalSetupScript: string | null;
+                        };
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/prompt-cache-ttl": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Prompt cache TTL for a Claude session of this agent that starts now */
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Task of the starting session; its own row is ignored */
+                    taskId?: string;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description ttl is null when CLAUDE_PROMPT_CACHE_TTL_DYNAMIC is off for the agent or an explicit TTL row exists */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @enum {string|null} */
+                            ttl: "5m" | "1h" | null;
+                            /** @enum {string} */
+                            reason: "disabled" | "explicit" | "recent-activity" | "live-session" | "cold";
+                        };
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/runtime-instances": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List runtime instances serving an agent
+         * @description Read-only view of the worker processes currently registered for a logical agent. Rows exist only for multi-runtime registrations (MULTI_RUNTIME_ENABLED), so the list is empty when the flag is disabled. `isLive` combines `status` with `lastSeenAt` freshness against the server's staleness cutoff (`staleThresholdMinutes`); `reportedSlots` is each process's self-reported capacity, distinct from the agent's logical `maxTasks` policy.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Runtime instances for the agent (empty when none are registered) */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            runtimeInstances: {
+                                id: string;
+                                agentId: string;
+                                /** @enum {string} */
+                                status: "active" | "offline" | "provisioning";
+                                poolId?: string | null;
+                                controllerId?: string | null;
+                                externalHandle?: {
+                                    [key: string]: unknown;
+                                } | null;
+                                provisionAttempts?: number;
+                                provisionError?: string | null;
+                                provisionRequestedAt?: string | null;
+                                draining?: boolean;
+                                idleSince?: string | null;
+                                leaseExpiresAt?: string | null;
+                                taskId?: string | null;
+                                workspaceSlot?: number | null;
+                                reportedSlots: number;
+                                credentialReady?: boolean | null;
+                                /** Format: date-time */
+                                lastSeenAt: string;
+                                /** Format: date-time */
+                                createdAt: string;
+                                /** Format: date-time */
+                                updatedAt: string;
+                                isLive: boolean;
+                            }[];
+                            staleThresholdMinutes: number;
+                        };
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/task-activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Daily task counts for an agent
+         * @description Number of tasks created for the agent per UTC day over the last `days` days (default 365, max 730), oldest first. Days with no tasks are omitted. Backs the activity heatmap on the agent page.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    days?: number;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Daily task counts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            days: {
+                                date: string;
+                                count: number;
+                            }[];
+                        };
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update agent profile (role, description, capabilities, etc.) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        role?: string;
+                        description?: string;
+                        capabilities?: string[];
+                        claudeMd?: string;
+                        soulMd?: string;
+                        identityMd?: string;
+                        setupScript?: string;
+                        toolsMd?: string;
+                        heartbeatMd?: string;
+                        avatar?: {
+                            /** @enum {string} */
+                            type: "lucide";
+                            icon: string;
+                            color?: string;
+                        } | {
+                            /** @enum {string} */
+                            type: "url";
+                            /** Format: uri */
+                            url: string;
+                        } | {
+                            /** @enum {string} */
+                            type: "agent-fs";
+                            path: string;
+                            orgId?: string;
+                            driveId?: string;
+                        } | null;
+                        slackIcon?: components["schemas"]["AgentSlackIcon"] | null;
+                        changeSource?: string;
+                        changedByAgentId?: string;
+                        changeReason?: string;
+                        expectedHashes?: {
+                            soulMd?: string;
+                            identityMd?: string;
+                            toolsMd?: string;
+                            claudeMd?: string;
+                            setupScript?: string;
+                            heartbeatMd?: string;
+                        };
+                    };
+                };
+            };
+            responses: {
+                /** @description Profile updated */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Agent"] & {
+                            capacity: {
+                                current: number;
+                                max: number;
+                                available: number;
+                            };
+                        };
+                    };
+                };
+                /** @description Validation or identity-field budget error */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: string;
+                            profileSyncRejection?: {
+                                /** @enum {string} */
+                                field: "soulMd" | "identityMd" | "claudeMd" | "toolsMd";
+                                diskSize: number;
+                                dbSize: number;
+                                budget: number;
+                                delta: number;
+                                reason: string;
+                            };
+                        };
+                    };
+                };
+                /** @description A person without 'agent.setup-script.write' changed the setup script */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Agent not found, or changedByAgentId names no agent */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/activity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update agent last activity timestamp */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Activity updated */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a single agent */
+        get: {
+            parameters: {
+                query?: {
+                    include?: "tasks";
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Agent with capacity info */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Agent"] & {
+                            /** @default [] */
+                            tasks: components["schemas"]["AgentTask"][];
+                            capacity: {
+                                current: number;
+                                max: number;
+                                available: number;
+                            };
+                            /** @enum {string} */
+                            claudeTransport?: "cli" | "sdk";
+                            onDemand?: boolean;
+                        };
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/credential-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Single-agent credential-status snapshot for the dashboard */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Credential status payload */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            agentId: string;
+                            name: string;
+                            /** @enum {string} */
+                            status: "idle" | "busy" | "offline" | "waiting_for_credentials";
+                            missing: string[];
+                            /** @enum {string|null} */
+                            provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
+                            /** @enum {string|null} */
+                            harnessProvider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
+                            credStatus: components["schemas"]["AgentCredStatus"] | null;
+                            lastCheckedAt: string;
+                        };
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        /** Worker self-report of credential readiness (Phase 3 boot loop) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Identifies the concrete runtime instance (worker process) making the call, as generated at its boot. Required to report credential readiness when multi-runtime mode (MULTI_RUNTIME_ENABLED) is on; ignored otherwise. */
+                    "X-Runtime-Instance-ID"?: string;
+                };
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        ready?: boolean;
+                        missing?: string[] | null;
+                        cred_status?: components["schemas"]["AgentCredStatus"] | null;
+                        latest_model?: components["schemas"]["AgentLatestModel"];
+                        acp?: components["schemas"]["AgentAcpStatus"];
+                    };
+                };
+            };
+            responses: {
+                /** @description State updated; returns the agent row. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Agent"] & {
+                            capacity: {
+                                current: number;
+                                max: number;
+                                available: number;
+                            };
+                        };
+                    };
+                };
+                /** @description Missing X-Runtime-Instance-ID in multi-runtime mode */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Agent not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/{id}/profile-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check whether an agent can run a model profile
+         * @description Read-only. Judges the profile's harness, model, the agent's credential report and the profile's credential allowlist. Each row is pass, warn, fail or unverified; `ok` is false only when a row fails. Never returns a secret value.
+         */
+        get: {
+            parameters: {
+                query: {
+                    profile: string;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The check result */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ProfileCheckResult"];
+                    };
+                };
+                /** @description Agent or profile not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/agents/credential-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Bulk credential-status across all agents (powers the dashboard) */
+        get: {
+            parameters: {
+                query?: {
+                    status?: "idle" | "busy" | "offline" | "waiting_for_credentials";
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description List of {agentId, status, missing[], lastCheckedAt} */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            agents: {
+                                agentId: string;
+                                name: string;
+                                /** @enum {string} */
+                                status: "idle" | "busy" | "offline" | "waiting_for_credentials";
+                                missing: string[];
+                                /** @enum {string|null} */
+                                provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
+                                /** @enum {string|null} */
+                                harnessProvider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
+                                credStatus: components["schemas"]["AgentCredStatus"] | null;
+                                lastCheckedAt: string;
+                            }[];
+                        };
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6150,6 +6318,26 @@ export interface paths {
                 };
             };
         };
+        trace?: never;
+    };
+    "/api/assets/{kind}/{id}/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Detach an asset from its extension
+         * @description Takes a script, schedule, workflow or skill out of the extension that manages it. An agent profile cannot be detached (400): only its extension updates or removes it. Its tracking state becomes `replaced`: the package fields become editable, and extension upgrades skip the asset. Deletes and copies nothing. Idempotent: `detached` is false when the asset was already replaced. Needs `extension.asset.detach`: the agent that installed the extension, a lead, the operator or a user (with RBAC on, an admin user). Recorded in the RBAC audit and in the extension's run log (`asset.detach`).
+         */
+        post: operations["assets_detach_from_extension"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/budgets": {
@@ -6808,6 +6996,432 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/antigravity-oauth/auth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start an Antigravity Google OAuth sign-in flow */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            responses: {
+                /** @description OAuth sign-in flow started */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** Format: uuid */
+                            flowId: string;
+                            /** Format: uri */
+                            authorizationUrl: string;
+                            /** Format: date-time */
+                            expiresAt: string;
+                            /** @enum {string} */
+                            mode: "cli" | "direct";
+                        };
+                    };
+                };
+                /** @description Config administration required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Interactive Antigravity sign-in is unavailable on this API host */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Too many Antigravity sign-in flows are starting concurrently */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Failed to start Antigravity sign-in */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/antigravity-oauth/auth/{flowId}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Complete an Antigravity Google OAuth flow with the pasted authorization code or URL */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    flowId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        code: string;
+                        slot?: number;
+                    };
+                };
+            };
+            responses: {
+                /** @description Antigravity OAuth completion status */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @enum {string} */
+                            status: "complete" | "failed" | "expired";
+                            slot?: number;
+                            email?: string | null;
+                            error?: string;
+                        };
+                    };
+                };
+                /** @description Invalid code or state mismatch */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Config administration required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Unknown sign-in flow */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Antigravity sign-in flow was cancelled */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Google token exchange failed */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/antigravity-oauth/auth/{flowId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Cancel an in-progress Antigravity Google OAuth flow */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    flowId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Flow cancelled */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            cancelled: boolean;
+                        };
+                    };
+                };
+                /** @description Config administration required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/antigravity-oauth/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List stored Antigravity Google accounts */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Stored account metadata */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            accounts: {
+                                slot: number;
+                                configKey: string;
+                                suffix: string | null;
+                                email: string | null;
+                                /** @enum {string|null} */
+                                authMethod: "consumer" | "enterprise" | null;
+                                tier: string | null;
+                                /** @enum {string} */
+                                status: "ok" | "needs_login" | "unchecked";
+                            }[];
+                        };
+                    };
+                };
+                /** @description Caller cannot read all secrets */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Store an Antigravity Google account, allocating the first free slot atomically */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        credentials: string | {
+                            [key: string]: unknown;
+                        };
+                        slot?: number;
+                    };
+                };
+            };
+            responses: {
+                /** @description Stored account slot and updated account list */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            slot: number;
+                            configKey: string;
+                            duplicateSlots: number[];
+                            accounts: {
+                                slot: number;
+                                configKey: string;
+                                suffix: string | null;
+                                email: string | null;
+                                /** @enum {string|null} */
+                                authMethod: "consumer" | "enterprise" | null;
+                                tier: string | null;
+                                /** @enum {string} */
+                                status: "ok" | "needs_login" | "unchecked";
+                            }[];
+                        };
+                    };
+                };
+                /** @description Invalid Antigravity OAuth credentials payload */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Config administration and permission to read all secrets required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description No Antigravity OAuth slots are available */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/antigravity-oauth/accounts/{slot}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Remove a stored Antigravity Google account */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    slot: number | null;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Remaining accounts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            accounts: {
+                                slot: number;
+                                configKey: string;
+                                suffix: string | null;
+                                email: string | null;
+                                /** @enum {string|null} */
+                                authMethod: "consumer" | "enterprise" | null;
+                                tier: string | null;
+                                /** @enum {string} */
+                                status: "ok" | "needs_login" | "unchecked";
+                            }[];
+                        };
+                    };
+                };
+                /** @description Config administration and permission to read all secrets required */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Account slot does not exist */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/comb/review-batches": {
         parameters: {
             query?: never;
@@ -7348,7 +7962,7 @@ export interface paths {
                                 };
                                 durationMins?: number;
                                 /** @enum {string} */
-                                source?: "claude" | "codex";
+                                source?: "claude" | "codex" | "antigravity";
                                 limitId?: string;
                                 label?: string;
                                 normalModelSlug?: string;
@@ -7585,6 +8199,7 @@ export interface paths {
                     scopeId?: string;
                     model?: "fable" | "opus" | "sonnet" | "haiku";
                     keySuffixes?: string;
+                    taskId?: string;
                 };
                 header?: never;
                 path?: never;
@@ -7614,6 +8229,8 @@ export interface paths {
                             /** @enum {string} */
                             selectionStrategy: "pace" | "usage";
                             activeSessions: number[];
+                            extensionOrdered?: boolean;
+                            extensionDroppedIndices?: number[];
                         };
                     };
                 };
@@ -7713,7 +8330,7 @@ export interface paths {
                                         };
                                         durationMins?: number;
                                         /** @enum {string} */
-                                        source?: "claude" | "codex";
+                                        source?: "claude" | "codex" | "antigravity";
                                         limitId?: string;
                                         label?: string;
                                         normalModelSlug?: string;
@@ -9121,7 +9738,7 @@ export interface paths {
         put?: never;
         /**
          * Install an extension from the catalog or an inline bundle
-         * @description Installs the named `template` from `GET /api/extensions/catalog`, or an inline `manifest` plus `files`. Inline bundles are rejected with `inline_install_disabled` unless `EXTENSION_ALLOW_INLINE_INSTALL` is on, and then only lead, operator, and dashboard-user callers may send them (workers get 403). Any authenticated agent can install a catalog draft owned by its agent ID. Workers can update only their own bundles. A new extension is always disabled; activation remains lead/operator-only.
+         * @description Installs the named `template` from `GET /api/extensions/catalog`, or an inline `manifest` plus `files`. Inline bundles are rejected with `inline_install_disabled` unless `EXTENSION_ALLOW_INLINE_INSTALL` is on, and then only lead, operator, and dashboard-user callers may send them (workers get 403). Any authenticated agent can install a catalog draft owned by its agent ID. Workers can update only their own bundles. A new extension is always disabled; activation remains lead/operator-only. A new extension runs as itself (`identityMode: principal`), with only its runtime grants. Install is consent: when the caller may grant (`extension.grant`), or the content is exactly the catalog entry of its name in this image, the install grants the installed version the supported operations its code uses, in the same transaction (`autoGranted`). An installation from before the extension principal (`identityMode: legacy`) keeps acting through its `ext:` agent until a version stored since then becomes active. When the operator key or a dashboard user installs a new version of an enabled extension, it becomes active at once. A Lead that may activate does the same for catalog content. The new version stays staged instead, and the current version keeps running, when it would run as the extension with operations it is not granted after the install (`runtimeOperations.ungranted` or `.unsupported`): an unsupported operation, or a caller who may not grant with other content. An admin can then grant the staged version, or activate it with `POST /api/extensions/{id}/activate-version`.
          */
         post: operations["extensions_install"];
         delete?: never;
@@ -9291,13 +9908,45 @@ export interface paths {
         put?: never;
         /**
          * Activate an extension version
-         * @description Activates a stored version. Available to leads, operators, and dashboard users.
+         * @description Activates a stored version. Available to leads, operators, and dashboard users. The version runs with only its own runtime grants (`runtimeOperations`), when the installation is in principal mode or becomes it: a legacy installation (`identityMode: legacy`) moves to principal mode when the version was stored since the extension principal (`identityMode: principal` in `GET /api/extensions/{id}/versions`), and its KV state moves with it. It never moves back, and activating an older legacy version keeps a legacy installation legacy. Activation is consent: without `force`, when the caller may grant (`extension.grant`), or the version is exactly the catalog entry of its name in this image, the version first gets the supported operations its code uses and is not granted, in the same transaction (`autoGranted`). A version that would still run as the extension with operations it is not granted (an unsupported operation, or a caller who may not grant with other content) is refused with 409 `runtime_grants_missing`, which lists them: an admin grants them to that version first with `PUT /api/extensions/{id}/runtime-grants`, or send `force: true` to activate it without them.
          */
         post: operations["extensions_activate_version"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/extensions/{id}/runtime-grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the runtime grants of an extension
+         * @description Returns the operations granted to the active version and its content hash, and those prepared for a staged version. Readable like the other extension routes. Supported operations: `db-query`, `get-config`, `get-tasks`, `slack-post`, `system-one-decide`, `send-task`, `get-task-details`, `list-workflows`, `get-workflow`, `list-workflow-runs`, `get-workflow-run`, `script-run`, and `kv-namespace:ext:<namespace>` for one exact shared KV namespace. An extension in principal mode (`identityMode: principal`) gets exactly these operations, plus its own KV state, which needs no grant. A legacy installation still acts through its `ext:` agent and ignores them, until a version stored since the extension principal becomes active.
+         */
+        get: operations["extensions_runtime_grants_get"];
+        /**
+         * Replace the runtime grants of an extension
+         * @description Replaces the grants of one stored version with `operations` (at most 64). An empty list revokes that version's grants. Send `version` and `contentHash` of the version you reviewed: `activeVersion` and `activeContentHash` of `GET /api/extensions/{id}/runtime-grants`, its `staged` version before an upgrade, or any other stored version from `GET /api/extensions/{id}/versions` before a rollback. The grants bind to that version and content. When another version becomes active, the grants of every other version are deleted, and the grants prepared for the newly active version apply. An old version never gets its old grants back. With RBAC on, only a user with the admin role may call it: the operator key gets 403 (`requires an admin user`), so each change names a person. With RBAC off, the operator key and dashboard users may call it. Agents, Leads included, always get 403. Supported operations: `db-query`, `get-config`, `get-tasks`, `slack-post`, `system-one-decide`, `send-task`, `get-task-details`, `list-workflows`, `get-workflow`, `list-workflow-runs`, `get-workflow-run`, `script-run`, and `kv-namespace:ext:<namespace>` for one exact shared KV namespace. An extension in principal mode (`identityMode: principal`) gets exactly these operations, plus its own KV state, which needs no grant. A legacy installation still acts through its `ext:` agent and ignores them, until a version stored since the extension principal becomes active.
+         */
+        put: operations["extensions_runtime_grants_replace"];
+        post?: never;
+        /**
+         * Revoke the runtime grants of an extension
+         * @description Deletes every grant of the installation, for all versions. With RBAC on, only a user with the admin role may call it: the operator key gets 403 (`requires an admin user`), so each change names a person. With RBAC off, the operator key and dashboard users may call it. Agents, Leads included, always get 403.
+         */
+        delete: operations["extensions_runtime_grants_revoke"];
+        options?: never;
+        head?: never;
+        /**
+         * Add or remove runtime grants of an extension version
+         * @description Adds `add` to and removes `remove` from the grants of one stored version, in one write under the extension row lock. A grant that the call does not name stays as it is, also one that another admin set or revoked since you read the grants: a client that grants what is missing sends only the additions. The version and content hash rules are those of `PUT`. The version holds at most 64 grants after the change: a larger result changes nothing (400). With RBAC on, only a user with the admin role may call it: the operator key gets 403 (`requires an admin user`), so each change names a person. With RBAC off, the operator key and dashboard users may call it. Agents, Leads included, always get 403. Supported operations: `db-query`, `get-config`, `get-tasks`, `slack-post`, `system-one-decide`, `send-task`, `get-task-details`, `list-workflows`, `get-workflow`, `list-workflow-runs`, `get-workflow-run`, `script-run`, and `kv-namespace:ext:<namespace>` for one exact shared KV namespace. An extension in principal mode (`identityMode: principal`) gets exactly these operations, plus its own KV state, which needs no grant. A legacy installation still acts through its `ext:` agent and ignores them, until a version stored since the extension principal becomes active.
+         */
+        patch: operations["extensions_runtime_grants_change"];
         trace?: never;
     };
     "/api/favorites": {
@@ -10255,6 +10904,15 @@ export interface paths {
                 };
                 /** @description Upload exceeds 50 MiB */
                 413: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description agent-fs is configured but not provisioned yet */
+                503: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -12725,6 +13383,21 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
+                /** @description A `pre.memory.write` extension handler blocked the delete (`blockedBy` names it), or the memory changed while the handler ran */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: string;
+                            blockedBy?: {
+                                id: string;
+                                name: string;
+                            };
+                        };
+                    };
+                };
             };
         };
         options?: never;
@@ -13436,7 +14109,7 @@ export interface paths {
         put?: never;
         /**
          * Create a model group
-         * @description A group is an ordered list of model profiles that may span harnesses. Every member must be an existing profile, listed once. The name may not be a model profile's (groups and profiles share one name space; 409). Lead, operator or dashboard user.
+         * @description A group is an ordered list of model profiles that may span harnesses. Every member must be an existing profile, listed once. The name may not be a model profile's (groups and profiles share one name space; 409). Lead, operator or admin user.
          */
         post: {
             parameters: {
@@ -13583,7 +14256,7 @@ export interface paths {
         post?: never;
         /**
          * Delete a model group
-         * @description Refused (409) for a shipped tier group (`smol`, `regular`, `smart`, `ultra`; edit it instead, it would come back at the next boot), and while a schedule names the group or a task holds it (unfinished, or superseded and still owed its resume). Lead, operator or dashboard user.
+         * @description Refused (409) for a shipped tier group (`smol`, `regular`, `smart`, `ultra`; edit it instead, it would come back at the next boot), and while a schedule names the group or a task holds it (unfinished, or superseded and still owed its resume). Lead, operator or admin user.
          */
         delete: {
             parameters: {
@@ -13641,7 +14314,7 @@ export interface paths {
         head?: never;
         /**
          * Update a model group
-         * @description Changes the description (`null` clears it). The name is fixed; reorder or replace members with `PUT /api/model-groups/{name}/members`. Lead, operator or dashboard user.
+         * @description Changes the description (`null` clears it). The name is fixed; reorder or replace members with `PUT /api/model-groups/{name}/members`. Lead, operator or admin user.
          */
         patch: {
             parameters: {
@@ -13730,7 +14403,7 @@ export interface paths {
         get?: never;
         /**
          * Replace a model group's members
-         * @description Replaces the whole ordered member list in one transaction; send the full list to reorder. Every member must be an existing profile, listed once. Lead, operator or dashboard user.
+         * @description Replaces the whole ordered member list in one transaction; send the full list to reorder. Every member must be an existing profile, listed once. Lead, operator or admin user.
          */
         put: {
             parameters: {
@@ -13829,7 +14502,7 @@ export interface paths {
         get: {
             parameters: {
                 query?: {
-                    harness?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                    harness?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                 };
                 header?: never;
                 path?: never;
@@ -13848,7 +14521,7 @@ export interface paths {
                                 id: string;
                                 name: string;
                                 /** @enum {string} */
-                                harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                                harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                                 model: string;
                                 /** @enum {string|null} */
                                 effort: "off" | "low" | "medium" | "high" | "xhigh" | "max" | null;
@@ -13900,7 +14573,7 @@ export interface paths {
                     "application/json": {
                         name: string;
                         /** @enum {string} */
-                        harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                        harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                         model: string;
                         /** @enum {string|null} */
                         effort?: "off" | "low" | "medium" | "high" | "xhigh" | "max" | null;
@@ -13925,7 +14598,7 @@ export interface paths {
                             id: string;
                             name: string;
                             /** @enum {string} */
-                            harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                            harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                             model: string;
                             /** @enum {string|null} */
                             effort: "off" | "low" | "medium" | "high" | "xhigh" | "max" | null;
@@ -14021,7 +14694,7 @@ export interface paths {
                             id: string;
                             name: string;
                             /** @enum {string} */
-                            harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                            harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                             model: string;
                             /** @enum {string|null} */
                             effort: "off" | "low" | "medium" | "high" | "xhigh" | "max" | null;
@@ -14163,7 +14836,7 @@ export interface paths {
                             id: string;
                             name: string;
                             /** @enum {string} */
-                            harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                            harness: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                             model: string;
                             /** @enum {string|null} */
                             effort: "off" | "low" | "medium" | "high" | "xhigh" | "max" | null;
@@ -14326,7 +14999,7 @@ export interface paths {
                         "application/json": {
                             tiers: {
                                 /** @enum {string} */
-                                provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                                provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                                 /** @enum {string} */
                                 tier: "smol" | "regular" | "smart" | "ultra";
                                 key: string;
@@ -15778,10 +16451,10 @@ export interface paths {
                                 hint?: string;
                                 action_url?: string;
                                 /** @enum {string} */
-                                provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                                provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                                 providers?: {
                                     /** @enum {string} */
-                                    provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                                    provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                                     /** @enum {string} */
                                     state: "unverified" | "configured" | "verified";
                                     workers: number;
@@ -15903,7 +16576,7 @@ export interface paths {
                 content: {
                     "application/json": {
                         /** @enum {string} */
-                        provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                        provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                     };
                 };
             };
@@ -15977,7 +16650,7 @@ export interface paths {
                                 /** Format: date-time */
                                 startedAt: string;
                                 /** @enum {string} */
-                                currentStep: "connect" | "name" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
+                                currentStep: "connect" | "name" | "source" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
                                 /** Format: date-time */
                                 minimizedAt: string | null;
                                 /** Format: date-time */
@@ -16004,6 +16677,16 @@ export interface paths {
                                         at: string | null;
                                         /** @enum {string|null} */
                                         method: "custom_name" | "default_name" | null;
+                                        /** @enum {string|null} */
+                                        errorClass: "auth" | "network" | "timeout" | "dimension" | "model" | "endpoint" | "not_enabled" | "expired" | "unknown" | null;
+                                    };
+                                    source: {
+                                        /** @enum {string} */
+                                        status: "todo" | "done" | "skipped" | "failed";
+                                        /** Format: date-time */
+                                        at: string | null;
+                                        /** @enum {string|null} */
+                                        method: "search" | "github" | "social" | "colleague" | "newsletter" | "event" | "ai_assistant" | "hacker_news" | "other" | null;
                                         /** @enum {string|null} */
                                         errorClass: "auth" | "network" | "timeout" | "dimension" | "model" | "endpoint" | "not_enabled" | "expired" | "unknown" | null;
                                     };
@@ -16072,7 +16755,7 @@ export interface paths {
                             signals: {
                                 providers: {
                                     /** @enum {string} */
-                                    provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                                    provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                                     /** @enum {string} */
                                     state: "unverified" | "configured" | "verified";
                                     workers: number;
@@ -16130,7 +16813,7 @@ export interface paths {
                         /** @enum {string} */
                         action: "view";
                         /** @enum {string} */
-                        step: "connect" | "name" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
+                        step: "connect" | "name" | "source" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
                     } | {
                         /** @enum {string} */
                         action: "complete";
@@ -16145,6 +16828,13 @@ export interface paths {
                         step: "name";
                         /** @enum {string} */
                         method: "custom_name" | "default_name";
+                    } | {
+                        /** @enum {string} */
+                        action: "complete";
+                        /** @enum {string} */
+                        step: "source";
+                        /** @enum {string} */
+                        method: "search" | "github" | "social" | "colleague" | "newsletter" | "event" | "ai_assistant" | "hacker_news" | "other";
                     } | {
                         /** @enum {string} */
                         action: "complete";
@@ -16177,12 +16867,12 @@ export interface paths {
                         /** @enum {string} */
                         action: "skip";
                         /** @enum {string} */
-                        step: "name" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
+                        step: "name" | "source" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
                     } | {
                         /** @enum {string} */
                         action: "fail";
                         /** @enum {string} */
-                        step: "connect" | "name" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
+                        step: "connect" | "name" | "source" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
                         /** @enum {string} */
                         errorClass: "auth" | "network" | "timeout" | "dimension" | "model" | "endpoint" | "not_enabled" | "expired" | "unknown";
                     } | {
@@ -16217,7 +16907,7 @@ export interface paths {
                                 /** Format: date-time */
                                 startedAt: string;
                                 /** @enum {string} */
-                                currentStep: "connect" | "name" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
+                                currentStep: "connect" | "name" | "source" | "ai" | "agents" | "memory" | "integrations" | "files" | "first_task";
                                 /** Format: date-time */
                                 minimizedAt: string | null;
                                 /** Format: date-time */
@@ -16244,6 +16934,16 @@ export interface paths {
                                         at: string | null;
                                         /** @enum {string|null} */
                                         method: "custom_name" | "default_name" | null;
+                                        /** @enum {string|null} */
+                                        errorClass: "auth" | "network" | "timeout" | "dimension" | "model" | "endpoint" | "not_enabled" | "expired" | "unknown" | null;
+                                    };
+                                    source: {
+                                        /** @enum {string} */
+                                        status: "todo" | "done" | "skipped" | "failed";
+                                        /** Format: date-time */
+                                        at: string | null;
+                                        /** @enum {string|null} */
+                                        method: "search" | "github" | "social" | "colleague" | "newsletter" | "event" | "ai_assistant" | "hacker_news" | "other" | null;
                                         /** @enum {string|null} */
                                         errorClass: "auth" | "network" | "timeout" | "dimension" | "model" | "endpoint" | "not_enabled" | "expired" | "unknown" | null;
                                     };
@@ -16312,7 +17012,7 @@ export interface paths {
                             signals: {
                                 providers: {
                                     /** @enum {string} */
-                                    provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                                    provider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                                     /** @enum {string} */
                                     state: "unverified" | "configured" | "verified";
                                     workers: number;
@@ -17069,6 +17769,7 @@ export interface paths {
                     /** @description Search task text and title by word or phrase, with a prefix match on the last word, or a task id by prefix. Not a substring match: '2443' does not find '12443', and '%' and '_' are not wildcards. */
                     search?: string;
                     includeHeartbeat?: "true" | "false";
+                    readyOnly?: "true" | "false";
                     createdAfter?: string;
                     createdBefore?: string;
                     source?: string;
@@ -17138,7 +17839,7 @@ export interface paths {
                                 resolvedProfile?: string;
                                 modelGroup?: string;
                                 /** @enum {string} */
-                                provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                                provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                                 requestedByUserId?: string;
                                 progress?: string;
                                 /** Format: date-time */
@@ -17213,6 +17914,11 @@ export interface paths {
                         tags?: string[];
                         priority?: number;
                         dependsOn?: string[];
+                        /**
+                         * @description Policy when a dependency in `dependsOn` fails or is cancelled: `cascade` (default) cascade-fails this task; `hold` leaves this task open so reopening and completing the failed dependency can unblock it.
+                         * @enum {string}
+                         */
+                        onDependencyFailed?: "cascade" | "hold";
                         offeredTo?: string;
                         dir?: string;
                         /** @description A registered repo (`swarm_repos`), as `owner/repo` or its URL. The worker clones or refreshes it and loads its `CLAUDE.md`. Stored as the registered repo's URL; an unregistered or ambiguous repo is a 400. */
@@ -17223,6 +17929,10 @@ export interface paths {
                         /** @enum {string} */
                         source?: "mcp" | "slack" | "api" | "ui" | "github" | "gitlab" | "azure-devops" | "bitbucket" | "agentmail" | "system" | "schedule" | "workflow" | "linear" | "jira" | "comb" | "chat" | "alert";
                         outputSchema?: {
+                            [key: string]: unknown;
+                        };
+                        /** @description Optional caller-supplied JSON object for harness-agnostic task metadata (for example `{ nativeAgent: 'reviewer' }`). */
+                        metadata?: {
                             [key: string]: unknown;
                         };
                         contextKey?: string;
@@ -17239,6 +17949,11 @@ export interface paths {
                         /** @description Retry a terminal parent's current profile on the same agent, preserving its model group and fallback history. Requires parentTaskId, profile and agentId matching that parent; exclusive with model, modelTier, modelGroup and offeredTo. Continuation state is read from the authorized parent, never supplied by the caller. */
                         continueModelGroup?: boolean;
                         draft?: boolean;
+                        /**
+                         * @description Initial status. `backlog` parks the task with no owner (no Lead default): no agent can claim it from the pool until it is moved out of the backlog. Exclusive with agentId, offeredTo, draft and continueModelGroup.
+                         * @enum {string}
+                         */
+                        status?: "backlog";
                         /** @description Slack channel the task's progress and outcome post to. Set together with `slackThreadTs`. Needs `task.slack.thread.bind`. */
                         slackChannelId?: string;
                         /** @description Slack thread ts in `slackChannelId` the task posts into. */
@@ -17304,6 +18019,226 @@ export interface paths {
                                 id: string;
                                 name: string;
                             };
+                        };
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tasks/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create a batch DAG of tasks atomically
+         * @description Creates 1-50 tasks with optional symbolic plan keys and intra-plan or external UUID dependencies in a single storage transaction. Validates unknown keys, duplicate keys, cycles, external dependencies, models, profiles, routing, and permissions before writing any task.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    /** @description Optional client-generated key, 1-255 visible ASCII characters (a UUID works). The first request the server accepts under a key creates all tasks in the plan atomically (a replay returns those tasks as they are now); a retry with the same key and an equivalent body gets that request's status and body back (with `Idempotent-Replayed: true`) and changes nothing. The key is scoped to the caller's identity and this operation; it is not a credential. The same key with a different body is a 409. A request rejected before it is accepted (validation, auth, not found, disabled) does not use up the key. Accepted keys do not expire. */
+                    "Idempotency-Key"?: string;
+                };
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        /** @description Ordered list of task specs forming a DAG (1-50 tasks). */
+                        tasks: {
+                            /** @description Optional symbolic local key within this plan (e.g. 'fix', 'review'). Unique within the plan and referenced by sibling tasks via dependsOn: [{ key }]. Distinct from assetKey (AgentTask.key). */
+                            key?: string;
+                            /** @description The task description. */
+                            task: string;
+                            /** @description Dependencies that must complete before this task starts (max 100): existing task UUID strings and/or { key } symbolic references to sibling tasks in this batch. */
+                            dependsOn?: (string | {
+                                /** @description Symbolic key of another task in this same plan. */
+                                key: string;
+                            })[];
+                            /**
+                             * @description Policy when a dependency in dependsOn fails or is cancelled: 'cascade' (default) cascade-fails this task; 'hold' leaves this task open so reopening and completing the failed dependency can unblock it.
+                             * @enum {string}
+                             */
+                            onDependencyFailed?: "cascade" | "hold";
+                            /** @description Explicit agent ID to assign or offer this task to. Omit to create an unassigned pool task. */
+                            agentId?: string;
+                            /**
+                             * @description Why this agent was selected. Required when agentId is supplied; omit for pool routing.
+                             * @enum {string}
+                             */
+                            routingReason?: "skill" | "continuity" | "overflow" | "human_pinned" | "reroute_fault";
+                            /** @description Why this worker fits the task. On MCP, required when agentId is supplied (10-200 chars trimmed). */
+                            routingNote?: string;
+                            /** @description If true, offer the task to agentId instead of direct assignment. Requires agentId. */
+                            offerMode?: boolean;
+                            /** @description Task type (e.g. 'bug', 'feature', 'review'). */
+                            taskType?: string;
+                            /** @description Tags for filtering. */
+                            tags?: string[];
+                            /** @description Capabilities required for pool routing. */
+                            requiredCapabilities?: string[];
+                            /** @description If true, only Lead agents may be assigned, offered, or claim this task. */
+                            leadOnly?: boolean;
+                            /** @description Priority 0-100 (default: 50). */
+                            priority?: number;
+                            /**
+                             * Format: uuid
+                             * @description Parent task ID for session and context inheritance. Overrides plan-level parentTaskId.
+                             */
+                            parentTaskId?: string;
+                            /** @description Working directory (absolute path). */
+                            dir?: string;
+                            /** @description VCS repo identifier (e.g. 'owner/repo' or repo URL). */
+                            vcsRepo?: string;
+                            /** @description Concrete model override for this task. */
+                            model?: string;
+                            /**
+                             * @description Deprecated portable model tier.
+                             * @enum {string}
+                             */
+                            modelTier?: "smol" | "regular" | "smart" | "ultra";
+                            /** @description Accept a model id not listed in the model catalog. */
+                            allowCustomModel?: boolean;
+                            /**
+                             * @description Reasoning effort override for this task.
+                             * @enum {string}
+                             */
+                            effort?: "off" | "low" | "medium" | "high" | "xhigh" | "max";
+                            /** @description Model profile name. */
+                            profile?: string;
+                            /** @description Model group name. */
+                            modelGroup?: string;
+                            /** @description Slack channel ID for progress updates. Set together with slackThreadTs. */
+                            slackChannelId?: string;
+                            /** @description Slack thread timestamp. Required with slackChannelId. */
+                            slackThreadTs?: string;
+                            /** @description Slack user ID of the original requester. */
+                            slackUserId?: string;
+                            /** @description Explicitly route this task's Slack updates to a different channel/thread than its parent. Requires slackChannelId and slackThreadTs. */
+                            overrideSlackContext?: boolean;
+                            /** @description Registered requester ID (32 lowercase hexadecimal characters). */
+                            requestedByUserId?: string;
+                            followUpConfig?: components["schemas"]["FollowUpConfig"] & unknown;
+                            /** @description Optional JSON Schema the assignee's final output must satisfy. */
+                            outputSchema?: {
+                                [key: string]: unknown;
+                            };
+                            /** @description Optional caller-supplied JSON object for harness-agnostic task metadata (for example `{ nativeAgent: 'reviewer' }`). */
+                            metadata?: {
+                                [key: string]: unknown;
+                            };
+                            /** @description Logical asset namespace key stored on AgentTask.key (inherits parent namespace when omitted). Separate from symbolic plan key. */
+                            assetKey?: string;
+                            /**
+                             * @description Task origin source (default: 'api').
+                             * @enum {string}
+                             */
+                            source?: "mcp" | "slack" | "api" | "ui" | "github" | "gitlab" | "azure-devops" | "bitbucket" | "agentmail" | "system" | "schedule" | "workflow" | "linear" | "jira" | "comb" | "chat" | "alert";
+                            /** @description External conversation or tracker context key. */
+                            contextKey?: string;
+                        }[];
+                        /** @description Optional plan-level idempotency key (1-255 visible ASCII chars). May also be passed via the Idempotency-Key HTTP header. */
+                        idempotencyKey?: string;
+                        /**
+                         * Format: uuid
+                         * @description Optional default parentTaskId for tasks in this plan that omit parentTaskId.
+                         */
+                        parentTaskId?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Idempotent replay of an accepted task plan */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            tasks: components["schemas"]["AgentTask"][];
+                            keyMap: {
+                                [key: string]: string;
+                            };
+                            replayed: boolean;
+                        };
+                    };
+                };
+                /** @description Task plan created atomically */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            tasks: components["schemas"]["AgentTask"][];
+                            keyMap: {
+                                [key: string]: string;
+                            };
+                            replayed: boolean;
+                        };
+                    };
+                };
+                /** @description Validation error, unknown field, duplicate/unknown plan key, dependency cycle, missing/failed/cancelled dependency, unknown agent/model/repo, or malformed/conflicting Idempotency-Key */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Parent/session/dependency access denied, unauthorized chat-thread or Slack-thread binding, routing requirements reject an assignment, or an Idempotency-Key replay of tasks whose session the caller can no longer read */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Idempotency-Key was already used for a different request */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description One or more tasks created under this Idempotency-Key were deleted */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Task creation blocked by an extension */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            error: string;
+                            extension: {
+                                id: string;
+                                name: string;
+                            };
+                            taskIndex?: number;
                         };
                     };
                 };
@@ -17407,13 +18342,14 @@ export interface paths {
                     } | {
                         claudeSessionId: string;
                         /** @enum {string} */
-                        provider?: "claude" | "codex" | "pi" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                        provider?: "claude" | "codex" | "pi" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                         model?: string;
                         /** @enum {string|null} */
                         effort?: "off" | "low" | "medium" | "high" | "xhigh" | "max" | null;
                         providerMeta?: {
                             /** @enum {string} */
                             transport?: "cli" | "sdk";
+                            nativeAgent?: string;
                         };
                         harnessVariant?: string;
                         harnessVariantMeta?: {
@@ -17503,6 +18439,86 @@ export interface paths {
                     };
                 };
                 /** @description Task not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tasks/{id}/reopen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reopen a failed task in place
+         * @description Transitions a `failed` task back to `pending` (if assigned to an existing agent, or when `agentId` is given) or `unassigned` (if unassigned, if the previous assignee no longer exists, or when `unassign: true`). Clears terminal fields (`finishedAt`, `failureReason`, `statusKind`, `output`, `notifiedAt`) while recording a `task_reopened` history entry. Refuses non-failed tasks and workflow-owned tasks (`workflowRunId` / `workflowRunStepId`).
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        reason?: string;
+                        unassign?: boolean;
+                        agentId?: string;
+                    };
+                };
+            };
+            responses: {
+                /** @description Task reopened */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @enum {boolean} */
+                            success: true;
+                            task: components["schemas"]["AgentTask"];
+                        };
+                    };
+                };
+                /** @description Validation error, task is not failed, task is workflow-owned, or target agent is an extension identity */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Caller does not own this task, agent caller is neither a lead nor the task creator, or target agent violates task routing affinity */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Task or target agent not found */
                 404: {
                     headers: {
                         [name: string]: unknown;
@@ -18001,6 +19017,7 @@ export interface paths {
                                 label?: string | null;
                                 quote?: string | null;
                                 general?: boolean;
+                                verifies?: string | null;
                                 resolvedUrl: string | null;
                                 /** @enum {string} */
                                 verified: "true" | "false" | "unchecked";
@@ -18137,7 +19154,7 @@ export interface paths {
                                 resolvedProfile?: string;
                                 modelGroup?: string;
                                 /** @enum {string} */
-                                provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                                provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                                 requestedByUserId?: string;
                                 progress?: string;
                                 /** Format: date-time */
@@ -18210,6 +19227,7 @@ export interface paths {
                 content: {
                     "application/json": {
                         progress: string;
+                        claimEpoch?: number;
                     };
                 };
             };
@@ -18237,6 +19255,15 @@ export interface paths {
                 };
                 /** @description Task not found */
                 404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Stale task claim epoch */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -18283,7 +19310,8 @@ export interface paths {
                         failureReason?: string;
                         force?: boolean;
                         /** @enum {string} */
-                        provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                        provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
+                        claimEpoch?: number;
                     };
                 };
             };
@@ -18398,8 +19426,12 @@ export interface paths {
                                     role?: string;
                                     notes?: string;
                                     comms?: components["schemas"]["UserCommsPrefs"];
+                                    accessRoles?: string[];
+                                    accessInactive?: boolean;
                                 };
                                 threadParticipants?: {
+                                    /** @enum {string} */
+                                    source?: "slack" | "session";
                                     total: number;
                                     more: number;
                                     people: {
@@ -18411,7 +19443,14 @@ export interface paths {
                                         asked?: boolean;
                                         language?: string;
                                         verbosity?: string;
+                                        roles?: string[];
+                                        inactive?: boolean;
+                                        /** @enum {string} */
+                                        access?: "owner" | "write" | "read" | "none";
                                     }[];
+                                    /** @enum {string} */
+                                    everyone?: "read" | "write";
+                                    commonAccess?: string;
                                     starterProfile?: {
                                         id?: string;
                                         name: string;
@@ -18425,6 +19464,8 @@ export interface paths {
                                         role?: string;
                                         notes?: string;
                                         comms?: components["schemas"]["UserCommsPrefs"];
+                                        accessRoles?: string[];
+                                        accessInactive?: boolean;
                                     };
                                 };
                                 credentialAllowlist?: {
@@ -18710,7 +19751,7 @@ export interface paths {
         put?: never;
         /**
          * Supersede an in-progress task (terminate + spawn resume follow-up)
-         * @description Marks the original task `superseded` (terminal) and creates a fresh `taskType="resume"` follow-up so a worker can pick up the work in a new provider session. Workflow-step tasks (those with `workflowRunStepId`) are carved out: the original is marked `failed` with reason `superseded_workflow_task` and no follow-up is created — the workflow engine's retry/failure policy applies, and the task moves to `superseded` once the engine queues the step's retry or the step ends without failing. With `reason: provider_fallback` (and its `errorClass`), the resume runs on the same agent: on the same profile while a key-scoped error (`rate_limit`, `credits`) leaves another unbenched key in its pool, else on the next fallback profile that passes the profile check; when none is left, or the task is a workflow step, nothing changes and `kind: noFallback` tells the worker to fail the task itself, led by `failureReason` when set.
+         * @description Marks the original task `superseded` (terminal) and creates a fresh `taskType="resume"` follow-up so a worker can pick up the work in a new provider session. Workflow-step tasks (those with `workflowRunStepId`) are carved out: the original is marked `failed` with reason `superseded_workflow_task` and no follow-up is created — the workflow engine's retry/failure policy applies, and the task moves to `superseded` once the engine queues the step's retry or the step ends without failing. With `reason: provider_fallback` (and its `errorClass`), the resume runs on the same agent: on the same profile while a key-scoped error (`rate_limit`, `credits`) leaves another unbenched key in its pool, else on the next fallback profile that passes the profile check. A model group task whose members on the agent's harness are used up moves to the next member on another harness, as a pool task only that harness's agents claim, when `workspace` shows no unsaved change since the work began on this agent; when none is left, or the task is a workflow step, nothing changes and `kind: noFallback` tells the worker to fail the task itself, led by `failureReason` when set.
          */
         post: {
             parameters: {
@@ -18728,6 +19769,11 @@ export interface paths {
                         reason: "graceful_shutdown" | "context_limits" | "manual_supersede" | "crash_recovery" | "provider_fallback";
                         /** @enum {string} */
                         errorClass?: "rate_limit" | "model_window" | "seat" | "credits" | "overloaded" | "server_error" | "auth" | "pool_empty";
+                        /** @description The worker's git workspace: `latestChangeAt` is its newest unsaved change (uncommitted or unpushed), null when there is none. Sent with `provider_fallback`; without it the resume never leaves the agent. */
+                        workspace?: {
+                            /** Format: date-time */
+                            latestChangeAt: string | null;
+                        };
                     };
                 };
             };
@@ -19308,6 +20354,81 @@ export interface paths {
                 };
             };
         };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pages/{id}/meta": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a page's metadata by ID
+         * @description The `/api/pages` list row of one page: title, slug, key, timestamps and share URLs, WITHOUT the `body`, `passwordHash` and design fields. For views that show a page's name, not the page.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Page list row */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            id: string;
+                            /** @description Non-unique asset directory namespace (for example shared/ or personal/<user-id>/drafts/). Runtime write boundaries normalize and validate the canonical form. */
+                            key: string;
+                            agentId: string;
+                            slug: string;
+                            title: string;
+                            description?: string;
+                            /** @enum {string} */
+                            contentType: "text/html" | "application/json" | "image/svg+xml";
+                            /** @enum {string} */
+                            authMode: "public" | "authed" | "password";
+                            passwordHash?: string;
+                            body?: string;
+                            needsCredentials?: string[];
+                            theme?: string | null;
+                            themeTokens?: components["schemas"]["PageThemeTokens"] | null;
+                            designVersion?: number;
+                            /** @default 0 */
+                            viewCount: number;
+                            createdAt: string;
+                            updatedAt: string;
+                            favorite: boolean;
+                            api_url: string;
+                            app_url: string;
+                        };
+                    };
+                };
+                /** @description Page not found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -20409,8 +21530,12 @@ export interface paths {
                                     role?: string;
                                     notes?: string;
                                     comms?: components["schemas"]["UserCommsPrefs"];
+                                    accessRoles?: string[];
+                                    accessInactive?: boolean;
                                 };
                                 threadParticipants?: {
+                                    /** @enum {string} */
+                                    source?: "slack" | "session";
                                     total: number;
                                     more: number;
                                     people: {
@@ -20422,7 +21547,14 @@ export interface paths {
                                         asked?: boolean;
                                         language?: string;
                                         verbosity?: string;
+                                        roles?: string[];
+                                        inactive?: boolean;
+                                        /** @enum {string} */
+                                        access?: "owner" | "write" | "read" | "none";
                                     }[];
+                                    /** @enum {string} */
+                                    everyone?: "read" | "write";
+                                    commonAccess?: string;
                                     starterProfile?: {
                                         id?: string;
                                         name: string;
@@ -20436,6 +21568,8 @@ export interface paths {
                                         role?: string;
                                         notes?: string;
                                         comms?: components["schemas"]["UserCommsPrefs"];
+                                        accessRoles?: string[];
+                                        accessInactive?: boolean;
                                     };
                                 };
                             } | {
@@ -20468,6 +21602,8 @@ export interface paths {
                                     role?: string;
                                     notes?: string;
                                     comms?: components["schemas"]["UserCommsPrefs"];
+                                    accessRoles?: string[];
+                                    accessInactive?: boolean;
                                 };
                                 checklistNudge?: {
                                     itemId: string;
@@ -20476,6 +21612,8 @@ export interface paths {
                                     href?: string;
                                 };
                                 threadParticipants?: {
+                                    /** @enum {string} */
+                                    source?: "slack" | "session";
                                     total: number;
                                     more: number;
                                     people: {
@@ -20487,7 +21625,14 @@ export interface paths {
                                         asked?: boolean;
                                         language?: string;
                                         verbosity?: string;
+                                        roles?: string[];
+                                        inactive?: boolean;
+                                        /** @enum {string} */
+                                        access?: "owner" | "write" | "read" | "none";
                                     }[];
+                                    /** @enum {string} */
+                                    everyone?: "read" | "write";
+                                    commonAccess?: string;
                                     starterProfile?: {
                                         id?: string;
                                         name: string;
@@ -20501,6 +21646,8 @@ export interface paths {
                                         role?: string;
                                         notes?: string;
                                         comms?: components["schemas"]["UserCommsPrefs"];
+                                        accessRoles?: string[];
+                                        accessInactive?: boolean;
                                     };
                                 };
                                 /** @enum {boolean} */
@@ -20666,7 +21813,7 @@ export interface paths {
                 query?: never;
                 header?: never;
                 path: {
-                    provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "system-one";
+                    provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | "system-one";
                     model: string;
                     tokenClass: "input" | "cached_input" | "output" | "cache_write" | "cache_write_1h" | "web_search" | "runtime_hour" | "acu";
                 };
@@ -20694,7 +21841,7 @@ export interface paths {
                 query?: never;
                 header?: never;
                 path: {
-                    provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "system-one";
+                    provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | "system-one";
                     model: string;
                     tokenClass: "input" | "cached_input" | "output" | "cache_write" | "cache_write_1h" | "web_search" | "runtime_hour" | "acu";
                 };
@@ -20757,7 +21904,7 @@ export interface paths {
                 query?: never;
                 header?: never;
                 path: {
-                    provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "system-one";
+                    provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | "system-one";
                     model: string;
                     tokenClass: "input" | "cached_input" | "output" | "cache_write" | "cache_write_1h" | "web_search" | "runtime_hour" | "acu";
                 };
@@ -20809,7 +21956,7 @@ export interface paths {
                 query?: never;
                 header?: never;
                 path: {
-                    provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "system-one";
+                    provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | "system-one";
                     model: string;
                     tokenClass: "input" | "cached_input" | "output" | "cache_write" | "cache_write_1h" | "web_search" | "runtime_hour" | "acu";
                     effectiveFrom: string;
@@ -21869,6 +23016,7 @@ export interface paths {
                                 updatedBy?: string;
                                 favorite: boolean;
                                 taskTemplatePreview: string;
+                                managedBy?: components["schemas"]["ManagedBy"];
                             }[] | {
                                 /** Format: uuid */
                                 id: string;
@@ -21937,6 +23085,7 @@ export interface paths {
                                 createdBy?: string;
                                 updatedBy?: string;
                                 favorite: boolean;
+                                managedBy?: components["schemas"]["ManagedBy"];
                             }[];
                             count: number;
                         };
@@ -22082,7 +23231,7 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
-                /** @description Duplicate name */
+                /** @description Duplicate name. An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -22219,6 +23368,15 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
+                /** @description An extension's pre.schedule.fire hook blocked the run */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -22320,6 +23478,7 @@ export interface paths {
                             createdBy?: string;
                             updatedBy?: string;
                             favorite?: boolean;
+                            managedBy?: components["schemas"]["ManagedBy"];
                         };
                     };
                 };
@@ -22458,6 +23617,7 @@ export interface paths {
                             createdBy?: string;
                             updatedBy?: string;
                             favorite?: boolean;
+                            managedBy?: components["schemas"]["ManagedBy"];
                         } | null;
                     };
                 };
@@ -22488,7 +23648,7 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
-                /** @description Duplicate name */
+                /** @description Duplicate name. An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -22526,6 +23686,15 @@ export interface paths {
                 };
                 /** @description Schedule not found */
                 404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -22664,6 +23833,7 @@ export interface paths {
                             createdBy?: string;
                             updatedBy?: string;
                             favorite?: boolean;
+                            managedBy?: components["schemas"]["ManagedBy"];
                         } | null;
                     };
                 };
@@ -22694,7 +23864,7 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
-                /** @description Duplicate name */
+                /** @description Duplicate name. An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -23506,7 +24676,7 @@ export interface paths {
                         credentialKeyType?: string | null;
                         credentialKeySuffix?: string | null;
                         /** @enum {string|null} */
-                        harness?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
+                        harness?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
                         totalCostUsd: number;
                         harnessCostBilled?: boolean;
                         estimated?: boolean;
@@ -23533,7 +24703,7 @@ export interface paths {
                         }[];
                         isError?: boolean;
                         /** @enum {string} */
-                        provider?: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "system-one";
+                        provider?: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | "system-one";
                         createdAt?: number;
                     };
                 };
@@ -24712,7 +25882,7 @@ export interface paths {
                                     /** @enum {string} */
                                     effort?: "off" | "low" | "medium" | "high" | "xhigh" | "max";
                                     /** @enum {string} */
-                                    provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                                    provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
                                     requestedByUserId?: string;
                                     progress?: string;
                                     /** Format: date-time */
@@ -25147,6 +26317,7 @@ export interface paths {
                                     label?: string | null;
                                     quote?: string | null;
                                     general?: boolean;
+                                    verifies?: string | null;
                                     resolvedUrl: string | null;
                                     /** @enum {string} */
                                     verified: "true" | "false" | "unchecked";
@@ -25179,6 +26350,8 @@ export interface paths {
                                 } | null;
                                 isLeadTask: boolean;
                                 supportedSteerModes: ("steer" | "queue")[];
+                                attachments?: components["schemas"]["TaskAttachment"][];
+                                steeringMessages?: components["schemas"]["SteeringMessage"][];
                             };
                             chain: (components["schemas"]["AgentTask"] & {
                                 citations: {
@@ -25189,6 +26362,7 @@ export interface paths {
                                     label?: string | null;
                                     quote?: string | null;
                                     general?: boolean;
+                                    verifies?: string | null;
                                     resolvedUrl: string | null;
                                     /** @enum {string} */
                                     verified: "true" | "false" | "unchecked";
@@ -25221,6 +26395,8 @@ export interface paths {
                                 } | null;
                                 isLeadTask: boolean;
                                 supportedSteerModes: ("steer" | "queue")[];
+                                attachments?: components["schemas"]["TaskAttachment"][];
+                                steeringMessages?: components["schemas"]["SteeringMessage"][];
                             })[];
                             /** @enum {string} */
                             access: "owner" | "write" | "read";
@@ -25236,6 +26412,7 @@ export interface paths {
                             /** @enum {string} */
                             readState?: "unread" | "read" | "later" | "done";
                             lastActivityAt?: string;
+                            shares?: components["schemas"]["SessionShares"];
                         };
                     };
                 };
@@ -25460,7 +26637,9 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            skills: components["schemas"]["Skill"][];
+                            skills: (components["schemas"]["Skill"] & {
+                                managedBy?: components["schemas"]["ManagedBy"];
+                            })[];
                             total: number;
                         };
                     };
@@ -25740,7 +26919,9 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["Skill"];
+                        "application/json": components["schemas"]["Skill"] & {
+                            managedBy?: components["schemas"]["ManagedBy"];
+                        };
                     };
                 };
                 /** @description Skill not found */
@@ -25779,7 +26960,9 @@ export interface paths {
                     };
                     content: {
                         "application/json": {
-                            skill: components["schemas"]["Skill"];
+                            skill: components["schemas"]["Skill"] & {
+                                managedBy?: components["schemas"]["ManagedBy"];
+                            };
                         };
                     };
                 };
@@ -25794,6 +26977,15 @@ export interface paths {
                 };
                 /** @description Skill not found */
                 404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -25839,6 +27031,15 @@ export interface paths {
                 };
                 /** @description Skill not found */
                 404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -25963,6 +27164,15 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -26065,6 +27275,15 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         post?: never;
@@ -26096,6 +27315,15 @@ export interface paths {
                 };
                 /** @description Skill or file not found */
                 404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -27554,6 +28782,23 @@ export interface paths {
                                     lastErrorAt?: string;
                                     lastSuccessAt?: string;
                                 };
+                                sessionTokens?: {
+                                    at: string;
+                                    rowsDeleted: number;
+                                    batches: number;
+                                    durationMs: number;
+                                    dryRun: boolean;
+                                    cumulativeRowsDeleted: number;
+                                    /** @enum {string} */
+                                    outcome: "converged" | "budget_exhausted" | "error";
+                                    drained: boolean;
+                                    backlogRemaining: number;
+                                    batchSize: number;
+                                    slowestStatementMs: number;
+                                    lastError?: string;
+                                    lastErrorAt?: string;
+                                    lastSuccessAt?: string;
+                                };
                             };
                         };
                     };
@@ -27673,6 +28918,7 @@ export interface paths {
                                 createdBy?: string;
                                 updatedBy?: string;
                                 favorite?: boolean;
+                                managedBy?: components["schemas"]["ManagedBy"];
                             }[] | {
                                 /** Format: uuid */
                                 id: string;
@@ -27741,6 +28987,7 @@ export interface paths {
                                 updatedBy?: string;
                                 favorite: boolean;
                                 taskTemplatePreview: string;
+                                managedBy?: components["schemas"]["ManagedBy"];
                             }[];
                         };
                     };
@@ -31437,6 +32684,94 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/vcs/link-states": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Get the live state of VCS links
+         * @description For each PR/MR or issue ref, in order: what it is, open/draft/merged/closed, and the CI of an open PR/MR. Answers come from a server cache that provider webhooks invalidate. `unknown` when the provider has no token, the host is not the configured one, or the read failed. ACP task tokens are refused: they may not spend the swarm's VCS tokens on arbitrary repos. Uncached refs spend a per-caller lookup budget; past it, or when the shared lookup queue is full, the call gets 429.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        refs: {
+                            /** @enum {string} */
+                            provider: "github" | "gitlab" | "azure-devops" | "bitbucket";
+                            repo: string;
+                            /** @enum {string} */
+                            kind: "pull" | "issue" | "ref";
+                            number: number;
+                        }[];
+                    };
+                };
+            };
+            responses: {
+                /** @description One state per ref */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            states: {
+                                /** @enum {string} */
+                                kind: "pull" | "issue" | "unknown";
+                                /** @enum {string} */
+                                state: "open" | "draft" | "merged" | "closed" | "unknown";
+                                /** @enum {string} */
+                                ci: "pending" | "pass" | "fail" | "none" | "unknown";
+                            }[];
+                        };
+                    };
+                };
+                /** @description Malformed refs */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description The caller authenticated with an ACP task token */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description The caller's provider-lookup budget, or the shared lookup queue, is full */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/github/webhook": {
         parameters: {
             query?: never;
@@ -32100,6 +33435,7 @@ export interface paths {
                     /** @description Non-unique asset directory namespace (for example shared/ or personal/<user-id>/drafts/). Runtime write boundaries normalize and validate the canonical form. */
                     keyPrefix?: string;
                     q?: string;
+                    scheduleId?: string;
                     limit?: number;
                     fields?: "full" | "slim";
                 };
@@ -32138,7 +33474,10 @@ export interface paths {
                             updatedBy?: string;
                             favorite: boolean;
                             nodeCount: number;
-                        }[] | (components["schemas"]["Workflow"] & Record<string, never>)[];
+                            managedBy?: components["schemas"]["ManagedBy"];
+                        }[] | (components["schemas"]["Workflow"] & {
+                            managedBy?: components["schemas"]["ManagedBy"];
+                        })[];
                     };
                 };
             };
@@ -32252,7 +33591,7 @@ export interface paths {
                             /** @enum {string} */
                             type: "event";
                             /** @enum {string} */
-                            eventName: "slack.message" | "azure-devops.work_item.assigned" | "azure-devops.work_item.commented" | "github.pull_request.opened" | "github.pull_request.ready_for_review" | "github.pull_request.synchronize" | "github.pull_request.closed" | "github.issue.opened" | "github.issue.assigned" | "github.issue.labeled" | "github.issue_comment.created" | "github.check_suite.completed" | "jira.issue.assigned" | "jira.issue.commented" | "jira.issue.transitioned";
+                            eventName: "slack.message" | "azure-devops.work_item.assigned" | "azure-devops.work_item.commented" | "github.pull_request.opened" | "github.pull_request.ready_for_review" | "github.pull_request.synchronize" | "github.pull_request.closed" | "github.issue.opened" | "github.issue.assigned" | "github.issue.labeled" | "github.issue_comment.created" | "github.check_suite.completed" | "jira.issue.assigned" | "jira.issue.commented" | "jira.issue.transitioned" | "app.row.created" | "app.row.updated" | "app.row.deleted" | "swarm:task.updated";
                             /** @description Start a run only when every given field matches the event payload. A field the payload lacks never matches. */
                             match?: {
                                 /** @description GitHub repository `owner/name` (payload `repo`). Compared case-insensitively. */
@@ -32265,6 +33604,16 @@ export interface paths {
                                 assignee?: string;
                                 /** @description Jira status the issue moved to (payload `status`). Compared case-insensitively. */
                                 status?: string;
+                                /** @description App id (payload `appId`). Required on `app.row.*`. Compared exactly. */
+                                appId?: string;
+                                /** @description Model name (payload `model`). Compared exactly. */
+                                model?: string;
+                                /** @description Start when any of these columns changed (payload `changed`). */
+                                changed?: string[];
+                                /** @description Wait-filter over the whole event payload: an object of dot paths compared by deep equality (`{"after.status": "failed"}`), or a JS predicate source `(payload) => boolean`. */
+                                where?: {
+                                    [key: string]: unknown;
+                                } | string;
                             };
                         })[];
                         cooldown?: {
@@ -32300,6 +33649,7 @@ export interface paths {
                     content: {
                         "application/json": components["schemas"]["Workflow"] & {
                             warnings?: string[];
+                            managedBy?: components["schemas"]["ManagedBy"];
                         };
                     };
                 };
@@ -32373,6 +33723,7 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["Workflow"] & {
+                            managedBy?: components["schemas"]["ManagedBy"];
                             edges: components["schemas"]["WorkflowEdge"][];
                         };
                     };
@@ -32495,7 +33846,7 @@ export interface paths {
                             /** @enum {string} */
                             type: "event";
                             /** @enum {string} */
-                            eventName: "slack.message" | "azure-devops.work_item.assigned" | "azure-devops.work_item.commented" | "github.pull_request.opened" | "github.pull_request.ready_for_review" | "github.pull_request.synchronize" | "github.pull_request.closed" | "github.issue.opened" | "github.issue.assigned" | "github.issue.labeled" | "github.issue_comment.created" | "github.check_suite.completed" | "jira.issue.assigned" | "jira.issue.commented" | "jira.issue.transitioned";
+                            eventName: "slack.message" | "azure-devops.work_item.assigned" | "azure-devops.work_item.commented" | "github.pull_request.opened" | "github.pull_request.ready_for_review" | "github.pull_request.synchronize" | "github.pull_request.closed" | "github.issue.opened" | "github.issue.assigned" | "github.issue.labeled" | "github.issue_comment.created" | "github.check_suite.completed" | "jira.issue.assigned" | "jira.issue.commented" | "jira.issue.transitioned" | "app.row.created" | "app.row.updated" | "app.row.deleted" | "swarm:task.updated";
                             /** @description Start a run only when every given field matches the event payload. A field the payload lacks never matches. */
                             match?: {
                                 /** @description GitHub repository `owner/name` (payload `repo`). Compared case-insensitively. */
@@ -32508,6 +33859,16 @@ export interface paths {
                                 assignee?: string;
                                 /** @description Jira status the issue moved to (payload `status`). Compared case-insensitively. */
                                 status?: string;
+                                /** @description App id (payload `appId`). Required on `app.row.*`. Compared exactly. */
+                                appId?: string;
+                                /** @description Model name (payload `model`). Compared exactly. */
+                                model?: string;
+                                /** @description Start when any of these columns changed (payload `changed`). */
+                                changed?: string[];
+                                /** @description Wait-filter over the whole event payload: an object of dot paths compared by deep equality (`{"after.status": "failed"}`), or a JS predicate source `(payload) => boolean`. */
+                                where?: {
+                                    [key: string]: unknown;
+                                } | string;
                             };
                         })[];
                         cooldown?: {
@@ -32543,6 +33904,7 @@ export interface paths {
                     content: {
                         "application/json": components["schemas"]["Workflow"] & {
                             warnings?: string[];
+                            managedBy?: components["schemas"]["ManagedBy"];
                         };
                     };
                 };
@@ -32566,6 +33928,15 @@ export interface paths {
                 };
                 /** @description Workflow not found */
                 404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -32604,6 +33975,15 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         options?: never;
@@ -32635,6 +34015,7 @@ export interface paths {
                     content: {
                         "application/json": components["schemas"]["Workflow"] & {
                             warnings?: string[];
+                            managedBy?: components["schemas"]["ManagedBy"];
                         };
                     };
                 };
@@ -32658,6 +34039,15 @@ export interface paths {
                 };
                 /** @description Workflow not found */
                 404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -32734,6 +34124,7 @@ export interface paths {
                     content: {
                         "application/json": components["schemas"]["Workflow"] & {
                             warnings?: string[];
+                            managedBy?: components["schemas"]["ManagedBy"];
                         };
                     };
                 };
@@ -32757,6 +34148,15 @@ export interface paths {
                 };
                 /** @description Workflow or node not found */
                 404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -32938,6 +34338,7 @@ export interface paths {
             parameters: {
                 query?: {
                     status?: "running" | "waiting" | "completed" | "failed" | "skipped" | "cancelled";
+                    scheduleId?: string;
                     limit?: number;
                     offset?: number | null;
                 };
@@ -33016,6 +34417,15 @@ export interface paths {
                             steps: components["schemas"]["WorkflowRunStepSlim"][];
                             parent?: components["schemas"]["WorkflowRunParent"];
                         };
+                    };
+                };
+                /** @description A row or task event run whose record the caller may not read */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
                 /** @description Run not found */
@@ -33595,7 +35005,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Create an offline agent in a pool */
+        /**
+         * Create an offline agent in a pool
+         * @description With `agentProfile`, the new worker copies the selected revision of an installed agent profile once (GET /api/agent-profiles/{id}): 403 without agent_profile.read or from a page session, 404 for an unknown profile, 409 when the revision is no longer current or its extension is disabled, 422 when the stored profile content is invalid. The setup script is copied only with `includeSetupScript`, which needs the right to write a setup script.
+         */
         post: operations["runtime_createAgent"];
         delete?: never;
         options?: never;
@@ -33790,6 +35203,16 @@ export interface components {
             priority: number;
             /** @default [] */
             dependsOn: string[];
+            /**
+             * @description Policy when a dependency in `dependsOn` fails or is cancelled: `cascade` (default) cascade-fails this task; `hold` leaves this task open so reopening and completing the failed dependency can unblock it.
+             * @default cascade
+             * @enum {string}
+             */
+            onDependencyFailed: "cascade" | "hold";
+            /** @description Monotonic claim/reopen epoch incremented on each start, claim, and reopen. */
+            claimEpoch?: number;
+            /** @description Number of times this task has been reopened in place after failure. */
+            reopenCount?: number;
             offeredTo?: string;
             /** Format: date-time */
             offeredAt?: string;
@@ -33874,6 +35297,8 @@ export interface components {
                     profile: string;
                     reason: string;
                 }[];
+                /** @enum {boolean} */
+                crossHarness?: true;
             }[];
             scheduleId?: string;
             /** Format: uuid */
@@ -33885,12 +35310,26 @@ export interface components {
                 [key: string]: unknown;
             };
             followUpConfig?: components["schemas"]["FollowUpConfig"];
+            metadata?: {
+                [key: string]: unknown;
+            };
             /** @default false */
             wasPaused: boolean;
             /** Format: date-time */
             deferredAt?: string;
             /** Format: date-time */
             deferredUntil?: string;
+            deferredWait?: {
+                /** @enum {string} */
+                kind: "event";
+                source: string;
+                event: string;
+                repo?: string;
+                number?: number;
+            } | {
+                /** @enum {string} */
+                kind: "tasks";
+            };
             compactionCount?: number;
             peakContextPercent?: number;
             peakContextTokens?: number;
@@ -33900,7 +35339,7 @@ export interface components {
             requestedByUserId?: string;
             swarmVersion?: string;
             /** @enum {string} */
-            provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+            provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
             providerMeta?: {
                 [key: string]: unknown;
             };
@@ -33921,10 +35360,32 @@ export interface components {
             sourceAgentId?: string;
             role?: string;
             /** @enum {string} */
-            harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+            harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
             /** @default [] */
             capabilities: string[];
             leadOnly?: boolean;
+        };
+        SwarmConfig: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            scope: "global" | "agent" | "repo";
+            scopeId: string | null;
+            key: string;
+            value: string;
+            isSecret: boolean;
+            envPath: string | null;
+            description: string | null;
+            createdAt: string;
+            lastUpdatedAt: string;
+            encrypted: boolean;
+            exportToEnv: boolean;
+        };
+        ManagedBy: {
+            extensionId: string;
+            extensionName: string;
+            /** @enum {string} */
+            state: "managed" | "replaced";
         };
         AgentHistoryEvent: {
             id: string;
@@ -33948,6 +35409,8 @@ export interface components {
             runtimePoolId?: string | null;
             runtimeProvisionAttempts?: number;
             runtimeProvisionRetryAt?: string | null;
+            sourceAgentProfileId?: string | null;
+            sourceAgentProfileRevision?: number | null;
             description?: string;
             role?: string;
             /** @default [] */
@@ -33963,9 +35426,9 @@ export interface components {
             /** Format: date-time */
             lastActivityAt?: string;
             /** @enum {string} */
-            provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+            provider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
             /** @enum {string|null} */
-            harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
+            harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
             credentialMissing?: string[] | null;
             credStatus?: components["schemas"]["AgentCredStatus"] | null;
             avatar?: {
@@ -34045,7 +35508,7 @@ export interface components {
              * @default null
              * @enum {string|null}
              */
-            harnessProvider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
+            harnessProvider: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
             reportedAt: number;
             /** @enum {string} */
             reasoningEffort?: "off" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -34117,6 +35580,33 @@ export interface components {
             /** @enum {string} */
             type: "app";
         };
+        AgentProfileSummary: {
+            id: string;
+            name: string;
+            description: string;
+            revision: number;
+            available: boolean;
+            hasSetupScript: boolean;
+            managedBy?: components["schemas"]["ManagedBy"];
+            createdAt: string;
+            updatedAt: string;
+        };
+        AgentProfile: components["schemas"]["AgentProfileSummary"] & {
+            sourceTemplateName: string;
+            agentDefaults: {
+                role: string;
+                capabilities: string[];
+                maxTasks: number;
+            };
+            files: {
+                claudeMd: string;
+                soulMd: string;
+                identityMd: string;
+                toolsMd: string;
+                heartbeatMd: string;
+                setupScript: string;
+            };
+        };
         ProfileCheckResult: {
             agentId: string;
             ok: boolean;
@@ -34131,22 +35621,6 @@ export interface components {
                     detail?: string;
                 }[];
             }[];
-        };
-        SwarmConfig: {
-            /** Format: uuid */
-            id: string;
-            /** @enum {string} */
-            scope: "global" | "agent" | "repo";
-            scopeId: string | null;
-            key: string;
-            value: string;
-            isSecret: boolean;
-            envPath: string | null;
-            description: string | null;
-            createdAt: string;
-            lastUpdatedAt: string;
-            encrypted: boolean;
-            exportToEnv: boolean;
         };
         AssetSummary: {
             /** @enum {string} */
@@ -34304,6 +35778,11 @@ export interface components {
             lastError: string | null;
             agentId: string | null;
             createdByAgentId: string | null;
+            /**
+             * @description How the installation acts at run time. `principal`: as the extension itself, with the runtime grants of its active version. `legacy`: through its `ext:<name>` agent, as installations from before the extension principal do until they are converted.
+             * @enum {string}
+             */
+            identityMode: "legacy" | "principal";
             createdAt: string;
             updatedAt: string;
         };
@@ -34315,7 +35794,8 @@ export interface components {
             /** @enum {string} */
             runtime: "api" | "worker";
             assets: {
-                hooks: string;
+                /** @description Bundle path of the hooks file. Optional: a package can ship only assets. */
+                hooks?: string;
                 scripts?: {
                     /** @description Global script name. Must start with `<extension name>-`. */
                     name: string;
@@ -34329,14 +35809,32 @@ export interface components {
                     /** @description Schedule name. Must start with `<extension name>-`. */
                     name: string;
                     description?: string;
-                    /** @description Name of a script declared in `assets.scripts`. */
-                    script: string;
+                    /** @description Target: the name of a script declared in `assets.scripts`. Exactly one of `script`, `workflow` and `task`. */
+                    script?: string;
+                    /** @description Target: the `name` of a workflow file declared in `assets.workflows`. */
+                    workflow?: string;
+                    /** @description Target: the bundle path of a Markdown (`.md`) file that holds the prompt of the agent task the schedule creates. */
+                    task?: string;
+                    /** @description `task` targets only: the type of the task the schedule creates. */
+                    taskType?: string;
+                    /** @description `task` targets only: the tags the schedule starts with. Its tasks carry them. The operator can change them. */
+                    tags?: string[];
+                    /**
+                     * @description `task` targets only: the model tier the schedule starts with. The operator can change it, or pick a model, a profile or an agent.
+                     * @enum {string}
+                     */
+                    modelTier?: "smol" | "regular" | "smart" | "ultra";
                     cronExpression?: string;
                     intervalMs?: number;
                     timezone?: string;
+                    /** @description `script` targets only: the script arguments. */
                     args?: {
                         [key: string]: unknown;
                     };
+                    /** @description Names of the parameters an operator must set (in `params`) before it runs. `{{NAME}}` in the content renders the value. */
+                    placeholders?: string[];
+                    /** @description Integrations that must be set up before it runs. */
+                    requires?: ("slack" | "github" | "linear" | "jira" | "gsc" | "agentmail" | "agentfs")[];
                 }[];
                 workflows?: {
                     /** @description Bundle path of a YAML or JSON workflow file. Its `name` must start with `<extension name>-`. */
@@ -34346,6 +35844,18 @@ export interface components {
                     /** @description Bundle directory holding SKILL.md and optional files/**. The SKILL.md frontmatter `name` must start with `<extension name>-`. */
                     dir: string;
                 }[];
+                /** @description Reusable worker profiles. Installing one creates no agent and runs no setup script. */
+                agentProfiles?: {
+                    /** @description Agent profile name. Must start with `<extension name>-`. The swarm stores the profile under this name. */
+                    name: string;
+                    /** @description Bundle directory holding the template `config.json` and the files that its `files` map declares. */
+                    dir: string;
+                }[];
+                /** @description Swarm Apps. Install creates each app, an upgrade migrates its definition and keeps its rows. */
+                apps?: {
+                    /** @description Bundle path of a Swarm App bundle (`swarm-app-bundle/v1`, the format of GET /api/apps/{id}/export) with empty `rows`. Its `app.name` must start with `<extension name>-`. Each entry of its `scripts` names a script of `assets.scripts`. */
+                    file: string;
+                }[];
             };
             /** Format: uri */
             homepage?: string;
@@ -34353,6 +35863,19 @@ export interface components {
             /** @description Which tool calls reach this extension's `pre.tool.call` and `post.tool.call` handlers: `"mcp"` for swarm MCP tools, `"native"` for harness built-ins (bash, read, write, edit) reported through `POST /api/tool-hooks`. Default `["mcp"]`. */
             toolSources?: ("mcp" | "native")[];
         };
+        /** @description What the installed version uses and is granted (`runtimeOperations.version`): the stored version that holds the installed content. That is the newest one, or the active one when the install repeats its content after a rollback. Null when its snapshot is missing. */
+        ExtensionVersionRuntimeOperations: {
+            version: number;
+            contentHash: string;
+            /** @description Grantable runtime operations that the version's hook and script code calls on a `swarm` receiver (`ctx.swarm.<method>(` or `swarm.<method>(`), from a syntax scan of its source: comments and strings name nothing. A shared `kv-namespace:ext:<namespace>` counts only as the `namespace` argument of a KV call, as a string literal or a `const` with one. An install or activation with consent grants these operations. The grants decide each call at run time: a call that the scan misses is denied. */
+            used: string[];
+            /** @description Operations granted to this version and content hash */
+            granted: string[];
+            /** @description Used operations without a grant. In principal mode each call to one is denied, and the denial counts toward auto-disable. An install or activation with consent (an admin caller, or catalog content of this image) grants them in the same step. An admin can also grant them with PUT /api/extensions/{id}/runtime-grants, also before activating a version. */
+            ungranted: string[];
+            /** @description Operations that the code names and no grant allows. They are always denied in principal mode. */
+            unsupported: string[];
+        } | null;
         ExtensionInstallBody: {
             /** @description Name of a predefined extension in the catalog (`GET /api/extensions/catalog`). Mutually exclusive with `manifest` and `files`. */
             template?: string;
@@ -34383,6 +35906,18 @@ export interface components {
                 enabled: boolean;
             } | null;
         };
+        ExtensionLiveAsset: {
+            /** @enum {string} */
+            kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
+            id: string;
+            /** @description The live name */
+            name: string;
+            /**
+             * @description `managed`: the extension owns the package fields, and upgrades update them. `replaced`: detached, edited or renamed. The asset is the user's, and upgrades skip it.
+             * @enum {string}
+             */
+            state: "managed" | "replaced";
+        };
         ExtensionVersion: {
             id: string;
             extensionId: string;
@@ -34393,6 +35928,11 @@ export interface components {
             changedByAgentId: string | null;
             changedAt: string;
             changeReason: string | null;
+            /**
+             * @description `principal` for a version stored since the extension principal: activating it runs the installation as the extension itself. `legacy` for an older version: activating it keeps a legacy installation on its `ext:<name>` agent.
+             * @enum {string}
+             */
+            identityMode: "legacy" | "principal";
         };
         ExtensionRun: {
             id: string;
@@ -34406,6 +35946,24 @@ export interface components {
             agentId: string | null;
             subject: string | null;
             createdAt: string;
+        };
+        ExtensionRuntimeGrants: {
+            extensionId: string;
+            activeVersion: number;
+            /** @description Content hash of the active version snapshot. Send it with `activeVersion` to grant. Null when the snapshot is missing. */
+            activeContentHash: string | null;
+            /** @description Granted operations of the active version and content hash, sorted */
+            operations: string[];
+            /** @description User who set the grants. Null for the operator key or without grants. */
+            grantedBy: string | null;
+            /** @description When the grants were set. Null without grants. */
+            grantedAt: string | null;
+            /** @description The newest version above the active one (installed, not active yet) and the grants prepared for it. They apply when it becomes active. Null without a staged version. */
+            staged: {
+                version: number;
+                contentHash: string;
+                operations: string[];
+            } | null;
         };
         UserFavorite: {
             id: string;
@@ -34668,7 +36226,7 @@ export interface components {
             /** Format: uuid */
             id: string;
             /** @enum {string} */
-            eventType: "agent_joined" | "agent_status_change" | "agent_left" | "task_created" | "task_status_change" | "task_progress" | "task_steering" | "task_offered" | "task_accepted" | "task_rejected" | "task_claimed" | "task_claim_rejected_affinity" | "task_dispatch_rejected_affinity" | "task_authorization_rejected" | "task_recovery_authorization" | "task_model_group_resolved" | "task_dependency_repointed" | "task_released" | "task_deferred_wait_woke" | "task_follow_up_suppressed" | "task_follow_up_gate_shadow" | "task_citation_check_refused" | "task_ui_spec_check_refused" | "task_ui_script_action_failed" | "channel_message" | "service_registered" | "service_unregistered" | "service_status_change" | "budget.upserted" | "budget.deleted" | "pricing.inserted" | "pricing.deleted" | "pricing.refresh" | "pricing.refresh.failed" | "task_superseded" | "slack_delivery";
+            eventType: "agent_joined" | "agent_status_change" | "agent_left" | "task_created" | "task_status_change" | "task_progress" | "task_steering" | "task_offered" | "task_accepted" | "task_rejected" | "task_claimed" | "task_claim_rejected_affinity" | "task_dispatch_rejected_affinity" | "task_authorization_rejected" | "task_recovery_authorization" | "task_model_group_resolved" | "task_dependency_repointed" | "task_dependency_held" | "task_reopened" | "task_released" | "task_deferred_wait_woke" | "task_follow_up_suppressed" | "task_follow_up_gate_shadow" | "task_citation_check_refused" | "task_verification_check_refused" | "task_ui_spec_check_refused" | "task_ui_script_action_failed" | "channel_message" | "service_registered" | "service_unregistered" | "service_status_change" | "budget.upserted" | "budget.deleted" | "pricing.inserted" | "pricing.deleted" | "pricing.refresh" | "pricing.refresh.failed" | "task_superseded" | "slack_delivery";
             agentId?: string;
             taskId?: string;
             oldValue?: string;
@@ -34771,7 +36329,7 @@ export interface components {
         };
         PricingRow: {
             /** @enum {string} */
-            provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "system-one";
+            provider: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "gemini" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | "system-one";
             model: string;
             /** @enum {string} */
             tokenClass: "input" | "cached_input" | "output" | "cache_write" | "cache_write_1h" | "web_search" | "runtime_hour" | "acu";
@@ -34896,6 +36454,9 @@ export interface components {
             idempotencyKey?: string;
             requestedByUserId?: string;
             sourceTaskId?: string;
+            sourceStepId?: string;
+            workflowRunId?: string;
+            scheduleId?: string;
         };
         ScriptRunJournalEntry: {
             /** Format: uuid */
@@ -34939,7 +36500,7 @@ export interface components {
             credentialKeyType?: string | null;
             credentialKeySuffix?: string | null;
             /** @enum {string|null} */
-            harness?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | null;
+            harness?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity" | null;
             totalCostUsd: number;
             /** @default 0 */
             inputTokens: number;
@@ -35381,7 +36942,7 @@ export interface components {
                 /** @enum {string} */
                 type: "event";
                 /** @enum {string} */
-                eventName: "slack.message" | "azure-devops.work_item.assigned" | "azure-devops.work_item.commented" | "github.pull_request.opened" | "github.pull_request.ready_for_review" | "github.pull_request.synchronize" | "github.pull_request.closed" | "github.issue.opened" | "github.issue.assigned" | "github.issue.labeled" | "github.issue_comment.created" | "github.check_suite.completed" | "jira.issue.assigned" | "jira.issue.commented" | "jira.issue.transitioned";
+                eventName: "slack.message" | "azure-devops.work_item.assigned" | "azure-devops.work_item.commented" | "github.pull_request.opened" | "github.pull_request.ready_for_review" | "github.pull_request.synchronize" | "github.pull_request.closed" | "github.issue.opened" | "github.issue.assigned" | "github.issue.labeled" | "github.issue_comment.created" | "github.check_suite.completed" | "jira.issue.assigned" | "jira.issue.commented" | "jira.issue.transitioned" | "app.row.created" | "app.row.updated" | "app.row.deleted" | "swarm:task.updated";
                 /** @description Start a run only when every given field matches the event payload. A field the payload lacks never matches. */
                 match?: {
                     /** @description GitHub repository `owner/name` (payload `repo`). Compared case-insensitively. */
@@ -35394,6 +36955,16 @@ export interface components {
                     assignee?: string;
                     /** @description Jira status the issue moved to (payload `status`). Compared case-insensitively. */
                     status?: string;
+                    /** @description App id (payload `appId`). Required on `app.row.*`. Compared exactly. */
+                    appId?: string;
+                    /** @description Model name (payload `model`). Compared exactly. */
+                    model?: string;
+                    /** @description Start when any of these columns changed (payload `changed`). */
+                    changed?: string[];
+                    /** @description Wait-filter over the whole event payload: an object of dot paths compared by deep equality (`{"after.status": "failed"}`), or a JS predicate source `(payload) => boolean`. */
+                    where?: {
+                        [key: string]: unknown;
+                    } | string;
                 };
             })[];
             cooldown?: {
@@ -35499,6 +37070,7 @@ export interface components {
             finishedAt?: string;
             parentStepId?: string;
             parentStepAttempt?: number;
+            scheduleId?: string;
         };
         WorkflowRun: {
             /** Format: uuid */
@@ -35518,6 +37090,7 @@ export interface components {
             finishedAt?: string;
             parentStepId?: string;
             parentStepAttempt?: number;
+            scheduleId?: string;
         };
         WorkflowRunStep: {
             /** Format: uuid */
@@ -35673,7 +37246,7 @@ export interface components {
                 /** @enum {string} */
                 type: "event";
                 /** @enum {string} */
-                eventName: "slack.message" | "azure-devops.work_item.assigned" | "azure-devops.work_item.commented" | "github.pull_request.opened" | "github.pull_request.ready_for_review" | "github.pull_request.synchronize" | "github.pull_request.closed" | "github.issue.opened" | "github.issue.assigned" | "github.issue.labeled" | "github.issue_comment.created" | "github.check_suite.completed" | "jira.issue.assigned" | "jira.issue.commented" | "jira.issue.transitioned";
+                eventName: "slack.message" | "azure-devops.work_item.assigned" | "azure-devops.work_item.commented" | "github.pull_request.opened" | "github.pull_request.ready_for_review" | "github.pull_request.synchronize" | "github.pull_request.closed" | "github.issue.opened" | "github.issue.assigned" | "github.issue.labeled" | "github.issue_comment.created" | "github.check_suite.completed" | "jira.issue.assigned" | "jira.issue.commented" | "jira.issue.transitioned" | "app.row.created" | "app.row.updated" | "app.row.deleted" | "swarm:task.updated";
                 /** @description Start a run only when every given field matches the event payload. A field the payload lacks never matches. */
                 match?: {
                     /** @description GitHub repository `owner/name` (payload `repo`). Compared case-insensitively. */
@@ -35686,6 +37259,16 @@ export interface components {
                     assignee?: string;
                     /** @description Jira status the issue moved to (payload `status`). Compared case-insensitively. */
                     status?: string;
+                    /** @description App id (payload `appId`). Required on `app.row.*`. Compared exactly. */
+                    appId?: string;
+                    /** @description Model name (payload `model`). Compared exactly. */
+                    model?: string;
+                    /** @description Start when any of these columns changed (payload `changed`). */
+                    changed?: string[];
+                    /** @description Wait-filter over the whole event payload: an object of dot paths compared by deep equality (`{"after.status": "failed"}`), or a JS predicate source `(payload) => boolean`. */
+                    where?: {
+                        [key: string]: unknown;
+                    } | string;
                 };
             })[];
             cooldown?: {
@@ -35751,6 +37334,8 @@ export interface components {
             workspace: {
                 sizeGb?: number;
             } | null;
+            /** @default null */
+            identity: string | null;
             /** @default null */
             ttlSec: number | null;
             /** @default true */
@@ -35831,6 +37416,143 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    agentProfiles_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Installed agent profiles, by name */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        profiles: components["schemas"]["AgentProfileSummary"][];
+                    };
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    agentProfiles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The current revision of the profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentProfile"];
+                };
+            };
+            /** @description Permission denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent profile not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The stored profile content is invalid */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    assets_detach_from_extension: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The asset is detached */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
+                        id: string;
+                        name: string;
+                        detached: boolean;
+                        managedBy: components["schemas"]["ManagedBy"];
+                    };
+                };
+            };
+            /** @description The kind is agent-profile, which cannot be detached */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not the extension's owner, a lead, the operator or a user */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Asset not found, or no extension manages it */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     extensions_install: {
         parameters: {
             query?: never;
@@ -35858,30 +37580,35 @@ export interface operations {
                         assets: {
                             created: {
                                 /** @enum {string} */
-                                kind: "script" | "schedule" | "workflow" | "skill";
+                                kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
                                 name: string;
                             }[];
                             updated: {
                                 /** @enum {string} */
-                                kind: "script" | "schedule" | "workflow" | "skill";
+                                kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
                                 name: string;
                             }[];
                             skipped: {
                                 /** @enum {string} */
-                                kind: "script" | "schedule" | "workflow" | "skill";
+                                kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
                                 name: string;
                             }[];
                             deleted: {
                                 /** @enum {string} */
-                                kind: "script" | "schedule" | "workflow" | "skill";
+                                kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
                                 name: string;
                             }[];
                             detached: {
                                 /** @enum {string} */
-                                kind: "script" | "schedule" | "workflow" | "skill";
+                                kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
                                 name: string;
                             }[];
                         } | null;
+                        runtimeOperations: components["schemas"]["ExtensionVersionRuntimeOperations"];
+                        /** @description Runtime operations that this call granted to the installed or activated version, sorted. Empty when it granted nothing. Install is consent: a caller who may grant (`extension.grant`: an admin user with RBAC on, the operator key or a dashboard user with RBAC off) grants the supported operations that the version's code uses. Content that is exactly the catalog entry of its name in this image gets them for any caller who may install or activate it. Grants that the version already has stay. */
+                        autoGranted: string[];
+                        /** @description Why this call granted nothing although someone consents: the version would hold more runtime grants than the limit. The install or activation then goes on as without consent. Null otherwise. */
+                        autoGrantSkipped: string | null;
                     };
                 };
             };
@@ -35912,7 +37639,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The ext:<name> agent name is held by an agent that is not an extension identity */
+            /** @description The ext:<name> agent name is held by an agent that is not an extension identity, or the apps of the extension changed while the install waited for their locks (retry) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36008,6 +37735,13 @@ export interface operations {
                         files: {
                             [key: string]: string;
                         };
+                        /** @description The live scripts, schedules, workflows and skills that the extension tracks, by kind and name. An asset that no longer exists is left out. */
+                        assets: components["schemas"]["ExtensionLiveAsset"][];
+                        /** @description What the active and a staged version use and are granted */
+                        runtimeOperations: {
+                            active: components["schemas"]["ExtensionVersionRuntimeOperations"];
+                            staged: components["schemas"]["ExtensionVersionRuntimeOperations"] & unknown;
+                        };
                     };
                 };
             };
@@ -36045,12 +37779,12 @@ export interface operations {
                         assets: {
                             deleted: {
                                 /** @enum {string} */
-                                kind: "script" | "schedule" | "workflow" | "skill";
+                                kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
                                 name: string;
                             }[];
                             detached: {
                                 /** @enum {string} */
-                                kind: "script" | "schedule" | "workflow" | "skill";
+                                kind: "script" | "schedule" | "workflow" | "skill" | "agent-profile" | "app";
                                 name: string;
                             }[];
                         };
@@ -36075,7 +37809,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Enabled extensions cannot be uninstalled */
+            /** @description Enabled extensions cannot be uninstalled, or the apps of the extension changed while the uninstall waited for their locks (retry) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -36330,6 +38064,8 @@ export interface operations {
             content: {
                 "application/json": {
                     version: number;
+                    /** @description Activate even when the version would run as the extension without a grant for operations its code uses, and grant nothing. Each call to one is then denied. */
+                    force?: boolean;
                 };
             };
         };
@@ -36342,6 +38078,11 @@ export interface operations {
                 content: {
                     "application/json": {
                         extension: components["schemas"]["Extension"];
+                        runtimeOperations: components["schemas"]["ExtensionVersionRuntimeOperations"] & unknown;
+                        /** @description Runtime operations that this call granted to the installed or activated version, sorted. Empty when it granted nothing. Install is consent: a caller who may grant (`extension.grant`: an admin user with RBAC on, the operator key or a dashboard user with RBAC off) grants the supported operations that the version's code uses. Content that is exactly the catalog entry of its name in this image gets them for any caller who may install or activate it. Grants that the version already has stay. */
+                        autoGranted: string[];
+                        /** @description Why this call granted nothing although someone consents: the version would hold more runtime grants than the limit. The install or activation then goes on as without consent. Null otherwise. */
+                        autoGrantSkipped: string | null;
                     };
                 };
             };
@@ -36372,7 +38113,228 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description The ext:<name> agent name is held by an agent that is not an extension identity */
+            /** @description `runtime_grants_missing`: the version would run as the extension without a grant for the listed `operations`, after the grants of this call, and `force` is not set. Nothing changed, and nothing was granted. Or the ext:<name> agent name is held by an agent that is not an extension identity, or the apps of the extension changed while the activation waited for their locks (retry) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        message?: string;
+                        version?: number;
+                        /** @description The operations that the version's code uses and that it would not be granted: the unsupported ones, and the ungranted ones when nobody consents to grant them */
+                        operations?: string[];
+                        /** @description The operations granted to the version now, to show them and to check the grant limit. Do not build a `PUT` list from them: another admin can change the grants meanwhile. Send the missing ones as `add` to `PATCH /api/extensions/{id}/runtime-grants` */
+                        granted?: string[];
+                        /** @description The supported operations that the version's code uses and is not granted now, also those that this call would have granted. `force` grants none of them: add them with `PATCH /api/extensions/{id}/runtime-grants` first to keep those calls working */
+                        ungranted?: string[];
+                    };
+                };
+            };
+        };
+    };
+    extensions_runtime_grants_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Runtime grants */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtensionRuntimeGrants"];
+                };
+            };
+            /** @description Extension not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    extensions_runtime_grants_replace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The stored version that the caller reviewed: the active one or another one */
+                    version: number;
+                    /** @description The content hash of that version */
+                    contentHash: string;
+                    /** @description The complete new list of granted operations */
+                    operations: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description The stored runtime grants */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtensionRuntimeGrants"];
+                };
+            };
+            /** @description Invalid body or an unknown operation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Permission denied: an agent, a user without the admin role, or the operator key while RBAC is on */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Extension not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The version is not stored, or the content hash is not its content hash */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    extensions_runtime_grants_revoke: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The runtime grants after the revoke */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtensionRuntimeGrants"];
+                };
+            };
+            /** @description Permission denied: an agent, a user without the admin role, or the operator key while RBAC is on */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Extension not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    extensions_runtime_grants_change: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The stored version that the caller reviewed: the active one or another one */
+                    version: number;
+                    /** @description The content hash of that version */
+                    contentHash: string;
+                    /** @description Operations to grant. A grant that exists keeps its row */
+                    add?: string[];
+                    /** @description Operations to revoke. Send each operation in add or in remove, not both */
+                    remove?: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description The stored runtime grants */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtensionRuntimeGrants"];
+                };
+            };
+            /** @description Invalid body, an unknown operation, no operation, an operation in both lists, or more grants than the limit after the change */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Permission denied: an agent, a user without the admin role, or the operator key while RBAC is on */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Extension not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The version is not stored, or the content hash is not its content hash */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -38201,6 +40163,8 @@ export interface operations {
                 scriptName?: string;
                 objectScriptId?: string;
                 objectId?: string;
+                scheduleId?: string;
+                source?: "workflow" | "direct";
                 limit?: number;
                 offset?: number | null;
             };
@@ -38236,6 +40200,9 @@ export interface operations {
                             lastHeartbeatAt?: string;
                             idempotencyKey?: string;
                             requestedByUserId?: string;
+                            sourceStepId?: string;
+                            workflowRunId?: string;
+                            scheduleId?: string;
                         }[];
                         total: number;
                     };
@@ -38973,6 +40940,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     scripts_run: {
@@ -39203,7 +41179,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Script is referenced by an app definition */
+            /** @description Script is referenced by an app definition. An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -39315,6 +41291,7 @@ export interface operations {
                             updatedAt: string;
                             /** @enum {string} */
                             kind: "function" | "durable";
+                            managedBy?: components["schemas"]["ManagedBy"];
                         }[];
                     };
                 };
@@ -39420,6 +41397,7 @@ export interface operations {
                             } | null;
                             created_by?: string | null;
                             updated_by?: string | null;
+                            managedBy?: components["schemas"]["ManagedBy"];
                         };
                     };
                 };
@@ -40276,6 +42254,8 @@ export interface operations {
                         sizeGb?: number;
                     } | null;
                     /** @default null */
+                    identity?: string | null;
+                    /** @default null */
                     ttlSec?: number | null;
                     /** @default true */
                     enabled?: boolean;
@@ -40485,6 +42465,7 @@ export interface operations {
                     workspace?: {
                         sizeGb?: number;
                     } | null;
+                    identity?: string | null;
                     ttlSec?: number | null;
                     enabled?: boolean;
                 };
@@ -40606,9 +42587,18 @@ export interface operations {
                     name: string;
                     isLead?: boolean;
                     /** @enum {string} */
-                    harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx";
+                    harnessProvider?: "claude" | "codex" | "pi" | "devin" | "claude-managed" | "opencode" | "acp" | "dsh" | "amp" | "cursor" | "grok" | "fx" | "antigravity";
+                    /** @description With `agentProfile`, this value replaces the profile's maxTasks. */
                     maxTasks?: number;
                     templateId?: string;
+                    /** @description Create a worker from an installed agent profile: copy its role, description, capabilities, maxTasks and instruction files once. Later profile changes never change this worker. Not with templateId or isLead: true. */
+                    agentProfile?: {
+                        id: string;
+                        /** @description The revision you previewed with GET /api/agent-profiles/{id}. A different current revision answers 409. */
+                        revision: number;
+                        /** @description Copy the profile's setup script too. Default false. Needs the same right as writing a setup script. */
+                        includeSetupScript?: boolean;
+                    };
                 };
             };
         };
@@ -40653,6 +42643,15 @@ export interface operations {
             };
             /** @description Entity is in use or already exists */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The stored agent profile content is invalid */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

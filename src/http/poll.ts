@@ -12,7 +12,7 @@ import {
   claimMentions,
   claimOfferedTask,
   claimTask,
-  getAgentById,
+  getAgentHeader,
   getAllChannelActivityCursors,
   getOfferedTasksForAgent,
   getPendingTaskForAgent,
@@ -241,7 +241,7 @@ async function attachmentsForTrigger(
 }
 
 /** A Lead task that is a person's ask: it has a requester and came from a person-facing surface. */
-function isLeadPersonAsk(task: AgentTask, agent: Agent): boolean {
+function isLeadPersonAsk(task: AgentTask, agent: Pick<Agent, "isLead">): boolean {
   return (
     !!agent.isLead &&
     !!task.requestedByUserId &&
@@ -249,7 +249,7 @@ function isLeadPersonAsk(task: AgentTask, agent: Agent): boolean {
   );
 }
 
-async function buildChecklistNudge(task: AgentTask, agent: Agent) {
+async function buildChecklistNudge(task: AgentTask, agent: Pick<Agent, "isLead">) {
   const userId = task.requestedByUserId;
   if (!userId || !isLeadPersonAsk(task, agent)) {
     return undefined;
@@ -398,6 +398,7 @@ export async function handlePoll(
     };
     type PollTxnResult = { error: string; status: number } | PollTriggerResult;
     let runtimeDraining = false;
+    let agentHarnessProvider: string | null = null;
     let result: PollTxnResult;
     try {
       // Runs twice at most. The probe pass (`probe: true`) runs in a read-only
@@ -411,10 +412,11 @@ export async function handlePoll(
         // time: capacity, offers, pending tasks, mentions and runtime rows are
         // all keyed by the agent.
         if (!probe) await getStorage().repos.agents.lockAgent(myAgentId);
-        const agent = await getAgentById(myAgentId);
+        const agent = await getAgentHeader(myAgentId);
         if (!agent) {
           return { error: "Agent not found", status: 404 };
         }
+        agentHarnessProvider = agent.harnessProvider ?? null;
 
         // The worker's parsed MODEL_TIER_* env overrides ride on every poll so
         // claim-time resolution can honor them (no write when unchanged).
@@ -536,6 +538,7 @@ export async function handlePoll(
                       slackChannelId: pendingTask.slackChannelId,
                       slackThreadTs: pendingTask.slackThreadTs,
                       slackUserId: pendingTask.slackUserId,
+                      creatorAgentId: pendingTask.creatorAgentId,
                     },
                     agentId: myAgentId,
                     date: utcDate,
@@ -554,7 +557,7 @@ export async function handlePoll(
             }
 
             // Mark task as in_progress immediately to prevent duplicate polling
-            await startTask(pendingTask.id);
+            const startedTask = (await startTask(pendingTask.id)) ?? pendingTask;
             await recordRuntimeTask(pendingTask.id);
             await updateAgentStatusFromCapacity(myAgentId);
 
@@ -587,9 +590,9 @@ export async function handlePoll(
 
             // Resolve requesting user if available (UNKNOWN sentinel handling
             // lives in buildTaskRequestedBy).
-            const assignedRequestedBy = await buildTaskRequestedBy(pendingTask);
-            const nudge = await buildChecklistNudge(pendingTask, agent);
-            const assignedThread = await buildTaskThreadParticipants(pendingTask);
+            const assignedRequestedBy = await buildTaskRequestedBy(startedTask);
+            const nudge = await buildChecklistNudge(startedTask, agent);
+            const assignedThread = await buildTaskThreadParticipants(startedTask);
             // The surface that started the whole chain, so the worker can tag
             // its session events with it (workers cannot read the task tree).
             const assignedTriggerSurface = await resolveTriggerSurface(
@@ -603,8 +606,8 @@ export async function handlePoll(
                 taskId: pendingTask.id,
                 triggerSurface: assignedTriggerSurface,
                 task: {
-                  ...pendingTask,
-                  ...(await claimModelFields(pendingTask, agent, getRequestAuth(req))),
+                  ...startedTask,
+                  ...(await claimModelFields(startedTask, agent, getRequestAuth(req))),
                   status: "in_progress",
                   attachments: await attachmentsForTrigger(pendingTask.id),
                 },
@@ -757,6 +760,7 @@ export async function handlePoll(
                             slackChannelId: candidateTask.slackChannelId,
                             slackThreadTs: candidateTask.slackThreadTs,
                             slackUserId: candidateTask.slackUserId,
+                            creatorAgentId: candidateTask.creatorAgentId,
                           },
                           agentId: myAgentId,
                           date: utcDate,
@@ -916,7 +920,7 @@ export async function handlePoll(
       isLeadChannelMonitoringEnabled() &&
       Date.now() - lastChannelActivityCheckAt >= CHANNEL_ACTIVITY_INTERVAL_MS
     ) {
-      const agent = await getAgentById(myAgentId);
+      const agent = await getAgentHeader(myAgentId);
       if (agent?.isLead) {
         lastChannelActivityCheckAt = Date.now();
         try {
@@ -980,6 +984,9 @@ export async function handlePoll(
       refusalSideEffects?: unknown;
       [key: string]: unknown;
     };
+    if (agentHarnessProvider) {
+      res.setHeader("X-Agent-Harness-Provider", agentHarnessProvider);
+    }
     pollTriggers.respond(res, 200, publicResult as z.infer<typeof pollResponseSchema>);
     return true;
   }

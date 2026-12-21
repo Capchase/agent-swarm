@@ -5,6 +5,7 @@ import {
   claimApprovalCancellationNotification,
   completeApprovalCancellationNotificationClaim,
   createTaskExtended,
+  enqueueChatRelay,
   getAllUsers,
   getApprovalRequestById,
   getTaskById,
@@ -13,6 +14,7 @@ import {
   updateApprovalRequestNotifications,
 } from "../be/db";
 import { approvalCancellationNotificationKey } from "../be/db/approvals";
+import { extensionCreatorOf } from "../extensions/dispatcher";
 import { resolveTemplate } from "../prompts/resolver";
 import { getSlackApp } from "../slack/app";
 import { buildApprovalAnswerButtons } from "../slack/approval-buttons";
@@ -22,6 +24,7 @@ import {
   getChannelBlockReason,
   isBlockExternalEnabled,
 } from "../slack/external-channel";
+import { chatThreadOfContextKey } from "../tasks/context-key";
 import { TERMINAL_TASK_STATUSES } from "../types";
 import { getAppUrl } from "../utils/constants";
 import { scrubSecrets } from "../utils/secret-scrubber";
@@ -75,8 +78,14 @@ function formatTimeout(seconds: number): string {
 }
 
 export interface ApprovalNotificationChannel {
-  channel: "slack" | "email";
+  channel: "slack" | "email" | "telegram";
   target: string;
+  /**
+   * Only the source task's requester may answer from this card's chat. Set on
+   * the card an agent's `request-human-input` posts into its task's chat; see
+   * `answerApprovalFromChat`.
+   */
+  answerer?: "requester";
 }
 
 export interface ApprovalNotificationsInput {
@@ -109,7 +118,12 @@ export async function dispatchApprovalNotifications(
 
   const approvalUrl = `${getAppUrl()}/approval-requests/${requestId}`;
   const updatedChannels: Array<
-    ApprovalNotificationChannel & { messageTs?: string; channelId?: string }
+    ApprovalNotificationChannel & {
+      messageTs?: string;
+      channelId?: string;
+      threadId?: string;
+      messageId?: string;
+    }
   > = [...notifications];
   let updated = false;
 
@@ -118,6 +132,43 @@ export async function dispatchApprovalNotifications(
 
     if (notification.channel === "email") {
       console.warn(`[HITL] Email notifications not yet supported (target: ${notification.target})`);
+      continue;
+    }
+
+    if (notification.channel === "telegram") {
+      try {
+        const { postChatMessage } = await import("../integrations/chat-sdk/outbound");
+        const { buildChatApprovalCard } = await import("../integrations/chat-sdk/approvals");
+        // A bare chat id is the chat's main thread; `telegram:<chat>:<topic>` names a forum topic.
+        const threadId = notification.target.startsWith("telegram:")
+          ? notification.target
+          : `telegram:${notification.target}`;
+        const posted = await postChatMessage({
+          adapter: "telegram",
+          threadId,
+          text: [],
+          card: buildChatApprovalCard({
+            requestId,
+            title,
+            questions,
+            approvalUrl,
+            timeoutText:
+              timeoutSeconds !== undefined
+                ? `Times out in ${formatTimeout(timeoutSeconds)} if not answered.`
+                : undefined,
+          }),
+        });
+        const messageId = posted.messageIds.at(-1);
+        if (messageId) {
+          updatedChannels[i] = { ...notification, threadId: posted.threadId, messageId };
+          updated = true;
+        }
+      } catch (err) {
+        console.error(
+          `[HITL] Failed to send Telegram notification to ${notification.target}:`,
+          scrubSecrets(err instanceof Error ? err.message : String(err)),
+        );
+      }
       continue;
     }
 
@@ -341,6 +392,9 @@ type ApprovalSlackEntry = {
   target: string;
   messageTs?: string;
   channelId?: string;
+  /** Chat SDK cards (Telegram): the thread and message the card was posted as. */
+  threadId?: string;
+  messageId?: string;
 };
 
 /**
@@ -429,6 +483,7 @@ export async function updateResolvedApprovalCards(
     | ApprovalCardSlackClient
     | undefined,
 ): Promise<void> {
+  await updateResolvedChatApprovalCards(approvals);
   if (!client) return;
   for (const approval of approvals) {
     const cards = ((approval.notificationChannels ?? []) as ApprovalSlackEntry[]).filter(
@@ -480,6 +535,59 @@ export async function updateResolvedApprovalCards(
 }
 
 /**
+ * Edit each resolved request's Chat SDK card (Telegram) in place, under the
+ * same one-claim-per-card rule as the Slack cards. Never throws.
+ */
+async function updateResolvedChatApprovalCards(
+  approvals: ReadonlyArray<Pick<ApprovalRequest, "id" | "notificationChannels">>,
+): Promise<void> {
+  for (const approval of approvals) {
+    const cards = ((approval.notificationChannels ?? []) as ApprovalSlackEntry[]).filter(
+      (n) => n.channel === "telegram" && n.threadId && n.messageId,
+    );
+    for (const card of cards) {
+      const key = `card:${card.threadId}:${card.messageId}`;
+      try {
+        const claim = await claimApprovalCancellationNotification(approval.id, key, {
+          anyTerminal: true,
+        });
+        if (!claim) continue;
+        try {
+          const rendered = await buildResolvedApprovalCard(claim.approval);
+          if (!rendered) throw new Error("approval is still pending");
+          const [{ editChatMessage }, { buildResolvedChatApprovalCard }] = await Promise.all([
+            import("../integrations/chat-sdk/outbound"),
+            import("../integrations/chat-sdk/approvals"),
+          ]);
+          await editChatMessage({
+            adapter: card.channel,
+            threadId: card.threadId!,
+            messageId: card.messageId!,
+            card: buildResolvedChatApprovalCard(
+              unescapeSlackMrkdwn(rendered.text),
+              `${getAppUrl()}/approval-requests/${approval.id}`,
+            ),
+          });
+          await completeApprovalCancellationNotificationClaim(approval.id, key, claim.leaseToken);
+        } catch (error) {
+          await releaseApprovalCancellationNotificationClaim(approval.id, key, claim.leaseToken);
+          throw error;
+        }
+      } catch (error) {
+        console.error(
+          `[HITL] Failed to update the ${card.channel} card for approval ${approval.id}:`,
+          scrubSecrets(error instanceof Error ? error.message : String(error)),
+        );
+      }
+    }
+  }
+}
+
+function unescapeSlackMrkdwn(text: string): string {
+  return text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+}
+
+/**
  * Create the `hitl-follow-up` task that tells the requesting agent how a
  * standalone approval request ended. Returns false when no task is created.
  */
@@ -517,14 +625,21 @@ export async function createApprovalFollowUpTask(
           reason: request.resolutionReason ?? "",
         });
 
-  await createTaskExtended(taskText, {
+  const followUp = await createTaskExtended(taskText, {
     agentId: sourceTask.agentId,
     routingReason: sourceTask.agentId ? "continuity" : undefined,
     routingSource: sourceTask.agentId ? "engine_default" : undefined,
     parentTaskId: request.sourceTaskId,
+    // The follow-up continues an extension's task, so it stays the extension's task.
+    creatorAgentId: extensionCreatorOf(sourceTask.creatorAgentId),
     source: "system",
     taskType: "hitl-follow-up",
     tags: ["hitl", "follow-up"],
+    // The follow-up continues the source task, which is often still live (it asked and is
+    // waiting). On a Linear tracker key that live parent would otherwise refuse its own
+    // continuation. One follow-up per request: only the call that moved the request out of
+    // `pending` (a compare-and-set in resolveApprovalRequest / respond) gets here.
+    bypassTrackerContextDedup: true,
     // Explicit Slack metadata — parentTaskId auto-inherits too,
     // but being explicit ensures the follow-up task always gets
     // the right thread context even if inheritance logic changes.
@@ -532,6 +647,20 @@ export async function createApprovalFollowUpTask(
     slackThreadTs: sourceTask.slackThreadTs ?? undefined,
     slackUserId: sourceTask.slackUserId ?? undefined,
   });
+  // On a Chat SDK thread the relay posts this task's answer once it ends, as Slack posts it in
+  // its thread: the card edit only says who clicked, not what the agent did next. The relay
+  // triggers only cover `follow-up`, and new rules go in code (decision D9), so enqueue here.
+  // shortcut: the relay gives up 24h after this row is created, so a follow-up that stays
+  // queued over a day is not posted; enqueue on the terminal transition if that bites.
+  if (chatThreadOfContextKey(followUp.contextKey)) {
+    try {
+      await enqueueChatRelay(followUp.id);
+    } catch (error) {
+      console.error(
+        `[approvals] Chat relay not enqueued for ${followUp.id}: ${scrubSecrets(String(error))}`,
+      );
+    }
+  }
   return true;
 }
 

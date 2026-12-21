@@ -1,4 +1,5 @@
 import type { AgentMemory, AgentMemoryScope, AgentMemorySource } from "@/types";
+import type { JudgedMemoryRow } from "./write-conflict";
 
 // ============================================================================
 // EmbeddingProvider — text to vector, swappable
@@ -45,15 +46,25 @@ export interface EmbeddingProvider {
 
 export interface MemoryStore {
   store(input: MemoryInput): Promise<AgentMemory>;
-  storeBatch(inputs: MemoryInput[]): Promise<AgentMemory[]>;
+  storeBatch(inputs: MemoryInput[], options?: MemoryWriteOptions): Promise<AgentMemory[]>;
   /**
    * In one transaction, delete every row of `document` (same key, scope,
    * owner and source) and insert `inputs`. Rows of other owners, scopes or
    * sources are never touched.
    */
-  replaceDocument(document: MemoryDocumentRef, inputs: MemoryInput[]): Promise<AgentMemory[]>;
+  replaceDocument(
+    document: MemoryDocumentRef,
+    inputs: MemoryInput[],
+    options?: Pick<MemoryWriteOptions, "actorAgentId">,
+  ): Promise<AgentMemory[]>;
   get(id: string): Promise<AgentMemory | null>;
   peek(id: string): Promise<AgentMemory | null>;
+  /** The first chunk of a keyed document, read the way `edit` resolves key+scope; no access bump. */
+  peekByKey(
+    key: string,
+    scope: AgentMemoryScope,
+    agentId: string | null,
+  ): Promise<AgentMemory | null>;
   search(
     embedding: Float32Array,
     agentId: string,
@@ -68,7 +79,9 @@ export interface MemoryStore {
     agentId?: string,
   ): Promise<{ id: string; source: string; name: string; createdAt: string }[]>;
   listForReembedding(options?: { agentId?: string }): Promise<{ id: string; content: string }[]>;
-  delete(id: string): Promise<boolean>;
+  /** `actorAgentId` is the agent deleting it, announced on `memory.deleted`. */
+  /** `judged`: refuse with MemoryWriteConflictError when the row moved past the judged version. */
+  delete(id: string, actorAgentId?: string | null, judged?: JudgedMemoryRow): Promise<boolean>;
   deleteBySourcePath(sourcePath: string, agentId: string): Promise<number>;
   purgeExpired(): Promise<number>;
   updateEmbedding(id: string, embedding: Float32Array, model: string): Promise<void>;
@@ -207,6 +220,14 @@ export interface MemorySearchOptions {
  */
 export type MemoryEditMode = "replace" | "exact";
 
+/** How a batch write is announced on `memory.stored`. Never stored on the rows. */
+export interface MemoryWriteOptions {
+  /** The agent making the write, which can differ from the rows' owner. Left out: none named. */
+  actorAgentId?: string | null;
+  /** The write replaced an existing document (same key or source path). */
+  replaced?: boolean;
+}
+
 export interface MemoryEditInput {
   id?: string;
   key?: string;
@@ -218,7 +239,18 @@ export interface MemoryEditInput {
   newString?: string;
   intent: string;
   expectedVersion?: number;
+  /**
+   * The row a `pre.memory.write` handler approved. The edit refuses with
+   * MemoryWriteConflictError when the row it resolves has another id or version.
+   */
+  judged?: JudgedMemoryRow;
   changedByAgentId?: string | null;
+  /**
+   * The agent making the edit, announced on `memory.edited`/`memory.moved`.
+   * Defaults to `changedByAgentId`; set it when the audit row names the owner
+   * but another agent wrote (a lead re-indexing a worker's file).
+   */
+  actorAgentId?: string | null;
   /**
    * Move the document to this key, on every chunk, in the same transaction.
    * Without content fields it is a pure move. Id, posteriors, access counters

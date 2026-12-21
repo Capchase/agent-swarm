@@ -1,3 +1,4 @@
+import { claimsExtensionActor } from "@desplega/extensions/runtime-operations";
 import { isInTransaction } from "../be/db-client";
 import { setAssetsEnabled } from "../be/extensions/assets";
 import { insertExtensionRun, recordExtensionFailure, setExtensionState } from "../be/extensions/db";
@@ -7,11 +8,22 @@ import { scrubSecrets } from "../utils/secret-scrubber";
 import type { SwarmEventMap, ToolSource } from "./contract";
 import { buildCtx } from "./ctx";
 import type { ExtensionHandler, LoadedExtension } from "./loader";
+import {
+  type ExtensionRunCredential,
+  extensionRunCredential,
+  isPrincipalMode,
+  principalAssetOwner,
+  revokeExtensionCredentials,
+} from "./principal";
 
 type PreEventName = Extract<keyof SwarmEventMap, `pre.${string}`>;
 type PostEventName = Extract<keyof SwarmEventMap, `post.${string}`>;
 type DispatchOptions = { skipExtensionId?: string };
 type PreDispatchOptions<E extends PreEventName> = DispatchOptions & {
+  /** Per-handler time limit for a hot path; never above `EXTENSION_HANDLER_TIMEOUT_MS`. */
+  timeoutMs?: number;
+  /** Hand each handler a deep copy, so an in-place edit reaches neither the next handler nor the boundary. */
+  isolatePayload?: boolean;
   /** Boundary-specific reshaping of a modify result (runs before validateModify). */
   transformModify?: (args: {
     data: Record<string, unknown>;
@@ -39,6 +51,12 @@ export type PreDispatchResult<E extends PreEventName> =
     };
 
 const registry = new Map<string, LoadedExtension>();
+/**
+ * The credential of each registered principal-mode installation: minted on its first
+ * `ctx.swarm` call, released when it unregisters (disable, version change, auto-disable,
+ * uninstall). Not per run: a hook may finish work it started after it returned.
+ */
+const runCredentials = new Map<string, ExtensionRunCredential>();
 const extensionAgentIds = new Set<string>();
 const extensionByAgent = new Map<string, string>();
 
@@ -80,12 +98,51 @@ export function extensionIdForAgent(agentId: string | null | undefined): string 
   return agentId && isExtensionAgentId(agentId) ? extensionByAgent.get(agentId) : undefined;
 }
 
+/**
+ * The extension that created a task, from its stored `creatorAgentId`: a legacy `ext:` agent or an
+ * `extensionActorId`, which only the principal path stores. Never pass a caller-supplied value.
+ */
+export function extensionIdForCreator(
+  creatorAgentId: string | null | undefined,
+): string | undefined {
+  return creatorAgentId?.match(/^extension:(.+)@\d+$/)?.[1] ?? extensionIdForAgent(creatorAgentId);
+}
+
+/**
+ * The creator that a retry, resume or follow-up of a task keeps: its stored `extensionActorId`.
+ * The copy then stays the extension's task for the memory gate, the self-skip above and the
+ * grant scope. Any other creator gives `undefined`: each path keeps its own rule for it.
+ */
+export function extensionCreatorOf(creatorAgentId: string | null | undefined): string | undefined {
+  return creatorAgentId && claimsExtensionActor(creatorAgentId) ? creatorAgentId : undefined;
+}
+
+/**
+ * The extension that owns a schedule, so it does not hear its own fire: the legacy `ext:`
+ * agent that created it, else the principal-mode extension whose package manages it.
+ */
+export async function scheduleOwnerExtensionId(schedule: {
+  id: string;
+  createdByAgentId?: string | null;
+}): Promise<string | undefined> {
+  return (
+    extensionIdForAgent(schedule.createdByAgentId) ??
+    (await principalAssetOwner("schedule", schedule.id))?.extensionId
+  );
+}
+
 class ExtensionTimeoutError extends Error {
   constructor() {
     super("Extension handler timed out");
     this.name = "ExtensionTimeoutError";
   }
 }
+
+/** One operation the swarm denied to a running handler. Holds no arguments and no values. */
+export type ExtensionDenial = { operation: string };
+export type ExtensionDenialRecorder = (denial: ExtensionDenial) => void;
+
+const MAX_RECORDED_DENIALS = 8;
 
 function positiveEnv(name: string, fallback: number): number {
   const value = Number(process.env[name]);
@@ -202,6 +259,34 @@ export function runContext(event: keyof SwarmEventMap, payload: unknown): RunCon
       subject = `${stringField(payload, "provider") ?? "?"} ${stringField(payload, "kind") ?? "?"}.${stringField(payload, "action") ?? "?"}: ${stringField(payload, "repo") ?? "?"}${typeof number === "number" ? `#${number}` : ""}`;
       break;
     }
+    // Ids only: a comment is personal content.
+    case "post.jira.issue":
+      subject = `jira ${stringField(payload, "action") ?? "?"}: ${stringField(payload, "issueKey") ?? "?"}`;
+      break;
+    case "pre.credential.select": {
+      agentId = stringField(payload, "agentId");
+      const taskId = stringField(payload, "taskId");
+      subject = `keys ${stringField(payload, "keyType") ?? "?"}${taskId ? `: task ${taskId}` : ""}`;
+      break;
+    }
+    // An agent-scoped memory is private: its id only, never its key.
+    case "pre.memory.write": {
+      agentId = stringField(payload, "writer", "agentId");
+      const scope = stringField(payload, "target", "scope") ?? "?";
+      const target =
+        stringField(payload, "target", "id") ??
+        (scope === "swarm" ? stringField(payload, "target", "key") : null) ??
+        "new";
+      subject = `memory ${stringField(payload, "operation") ?? "?"} ${scope}: ${target}`;
+      break;
+    }
+    case "pre.schedule.fire":
+    case "post.schedule.fired": {
+      agentId = stringField(payload, "schedule", "createdByAgentId");
+      const outcome = stringField(payload, "outcome");
+      subject = `schedule ${stringField(payload, "schedule", "name") ?? "?"}: ${stringField(payload, "trigger") ?? "?"}${outcome ? ` ${outcome}` : ""}`;
+      break;
+    }
     case "pre.heartbeat.remediate":
       agentId = stringField(payload, "task", "agentId");
       subject = `task ${stringField(payload, "task", "id") ?? "?"} ${stringField(payload, "classification") ?? ""} -> ${stringField(payload, "proposedAction") ?? ""}`;
@@ -242,6 +327,78 @@ async function writeRun(
   }
 }
 
+function deniedNames(operations: ReadonlySet<string>): string {
+  const names = [...operations].map((op) => JSON.stringify(op)).join(", ");
+  return `${operations.size === 1 ? "operation" : "operations"} ${names}`;
+}
+
+/**
+ * A run of a principal-mode extension that the swarm denied an operation. It fails like a thrown
+ * error: its result is ignored and it counts toward auto-disable.
+ */
+class ExtensionDeniedError extends Error {
+  constructor(extensionId: string, operations: ReadonlySet<string>) {
+    super(
+      `The swarm denied the extension ${deniedNames(operations)}. The run failed and counts toward auto-disable. An admin grants a supported operation with PUT /api/extensions/${extensionId}/runtime-grants.`,
+    );
+    this.name = "ExtensionDeniedError";
+  }
+}
+
+/**
+ * Whether a denial fails the run. A legacy installation (its `ext:` agent) only records it, as
+ * before step 6a. A principal-mode one fails the run, except a `pre` handler that still blocks
+ * or modifies: a gate that refuses or redacts after a denial keeps its result and counts no
+ * failure, so it can never auto-disable itself into letting everything pass.
+ */
+function denialFailsRun(loaded: LoadedExtension, event: string, result: unknown): boolean {
+  return isPrincipalMode(loaded) && !isKeptPreResult(event, result);
+}
+
+function isBlockResult(event: string, result: unknown): boolean {
+  return (
+    event.startsWith("pre.") &&
+    typeof result === "object" &&
+    result !== null &&
+    "action" in result &&
+    result.action === "block" &&
+    "reason" in result &&
+    typeof result.reason === "string"
+  );
+}
+
+/** A `pre` result that a denial never discards: a block, or a modify (a redaction). */
+function isKeptPreResult(event: string, result: unknown): boolean {
+  return (
+    isBlockResult(event, result) ||
+    (event.startsWith("pre.") && (result as { action?: unknown } | null)?.action === "modify")
+  );
+}
+
+/**
+ * One `error` row that names the operations the swarm denied during a handler run, also when
+ * the hook caught the denial or ignored the failed result. Record only: the run keeps its own
+ * outcome and row, and the failure count does not change. Used for a legacy installation, for a
+ * block or a modify that a principal-mode gate keeps, and next to a handler's own thrown error.
+ */
+async function recordDenials(
+  loaded: LoadedExtension,
+  event: keyof SwarmEventMap,
+  operations: ReadonlySet<string>,
+  durationMs: number,
+  payload: unknown,
+): Promise<void> {
+  if (operations.size === 0) return;
+  await writeRun(
+    loaded,
+    event,
+    "error",
+    durationMs,
+    `The swarm denied the extension ${deniedNames(operations)}. This entry records the denial only: the run keeps its result and no failure is counted.`,
+    runContext(event, payload),
+  );
+}
+
 async function markSuccess(loaded: LoadedExtension): Promise<void> {
   if (loaded.record.consecutiveFailures === 0 && loaded.record.lastError === null) return;
   try {
@@ -249,7 +406,8 @@ async function markSuccess(loaded: LoadedExtension): Promise<void> {
       consecutiveFailures: 0,
       lastError: null,
     });
-    if (next) loaded.record = next;
+    // Only a row of the version it runs as: `markFailure` counts against that version.
+    if (next?.activeVersion === loaded.record.activeVersion) loaded.record = next;
   } catch (error) {
     console.error(
       "[extensions] Failed to reset failure count:",
@@ -258,12 +416,19 @@ async function markSuccess(loaded: LoadedExtension): Promise<void> {
   }
 }
 
+/**
+ * Record a failed run. `counted: false` writes the run row only: the failure count and the
+ * auto-disable stay as they are. The count applies only while the version that the handler ran
+ * as (`loaded.record.activeVersion`, which only a row of that version replaces) is still active.
+ * A stale version's failure keeps its run row, counts nothing and leaves `loaded.record` as it is.
+ */
 async function markFailure(
   loaded: LoadedExtension,
   event: keyof SwarmEventMap,
   error: unknown,
   durationMs: number,
   payload?: unknown,
+  counted = true,
 ): Promise<void> {
   const timedOut = error instanceof ExtensionTimeoutError;
   const message = scrubSecrets(error instanceof Error ? error.message : String(error));
@@ -272,12 +437,16 @@ async function markFailure(
     event,
     timedOut ? "timeout" : "error",
     durationMs,
-    message,
+    counted
+      ? message
+      : `${message} This failure counts toward no auto-disable: the handler of a gate was denied an operation, and disabling the gate would let every event pass.`,
     runContext(event, payload),
   );
+  if (!counted) return;
   try {
     const next = await recordExtensionFailure(
       loaded.record.id,
+      loaded.record.activeVersion,
       message,
       positiveEnv("EXTENSION_MAX_CONSECUTIVE_FAILURES", 5),
     );
@@ -285,6 +454,8 @@ async function markFailure(
     loaded.record = next;
     if (next.status === "auto-disabled") {
       unregister(next.id);
+      // Its scheduled and workflow script runs stop acting too, as on a disable.
+      await revokeExtensionCredentials(next.id);
       await loaded.dispose();
       // Same rule as an explicit disable: its assets pause, and enable restores them.
       await setAssetsEnabled(next.id, false);
@@ -302,10 +473,18 @@ async function runHandler(
   handler: ExtensionHandler,
   event: keyof SwarmEventMap,
   payload: unknown,
+  timeoutMs?: number,
 ): Promise<{ ok: true; result: unknown; durationMs: number } | { ok: false }> {
   const controller = new AbortController();
   const startedAt = Date.now();
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  // Denials of this run only, recorded after it settles. A late call records nothing.
+  const denials = new Set<string>();
+  let recording = true;
+  const recordDenial: ExtensionDenialRecorder = ({ operation }) => {
+    if (recording && denials.size < MAX_RECORDED_DENIALS) denials.add(operation);
+  };
+  const run = runCredentials.get(loaded.record.id);
   try {
     const timeoutPromise = new Promise<never>((_, reject) => {
       timeout = setTimeout(
@@ -313,7 +492,7 @@ async function runHandler(
           controller.abort();
           reject(new ExtensionTimeoutError());
         },
-        positiveEnv("EXTENSION_HANDLER_TIMEOUT_MS", 5_000),
+        Math.min(positiveEnv("EXTENSION_HANDLER_TIMEOUT_MS", 5_000), timeoutMs ?? Infinity),
       );
       timeout.unref?.();
     });
@@ -323,19 +502,17 @@ async function runHandler(
         try {
           const result = await Promise.race([
             Promise.resolve().then(() =>
-              handler.handler(payload as never, buildCtx(loaded, event, controller.signal)),
+              handler.handler(
+                payload as never,
+                buildCtx(loaded, event, controller.signal, recordDenial, run),
+              ),
             ),
             timeoutPromise,
           ]);
-          const blocked =
-            event.startsWith("pre.") &&
-            typeof result === "object" &&
-            result !== null &&
-            "action" in result &&
-            result.action === "block" &&
-            "reason" in result &&
-            typeof result.reason === "string";
-          span.setAttribute("extension.outcome", blocked ? "blocked" : "ok");
+          if (denials.size > 0 && denialFailsRun(loaded, event, result)) {
+            throw new ExtensionDeniedError(loaded.record.id, denials);
+          }
+          span.setAttribute("extension.outcome", isBlockResult(event, result) ? "blocked" : "ok");
           return result;
         } catch (error) {
           span.setAttribute(
@@ -343,6 +520,9 @@ async function runHandler(
             error instanceof ExtensionTimeoutError ? "timeout" : "error",
           );
           throw error;
+        } finally {
+          // Operation names only, so traces can count denials.
+          if (denials.size > 0) span.setAttribute("extension.denials", [...denials].join(","));
         }
       },
       {
@@ -351,10 +531,42 @@ async function runHandler(
         "extension.event": event,
       },
     );
+    recording = false;
     const durationMs = Date.now() - startedAt;
+    await recordDenials(loaded, event, denials, durationMs, payload);
     return { ok: true, result, durationMs };
   } catch (error) {
-    await markFailure(loaded, event, error, Date.now() - startedAt, payload);
+    recording = false;
+    // A denial that failed the run is named in its failure row: no record-only row.
+    if (!(error instanceof ExtensionDeniedError)) {
+      await recordDenials(loaded, event, denials, Date.now() - startedAt, payload);
+    }
+    // The registration ended or went stale while the handler ran (a disable, or another version
+    // became active). That is a cancellation, not a failure of this code: it counts nothing. The
+    // version check in `markFailure` does not cover a disable, where the version stays the same,
+    // so a count would move a disabled extension to auto-disabled. A timeout counts.
+    if (error instanceof ExtensionAbortedError) {
+      await writeRun(
+        loaded,
+        event,
+        "error",
+        Date.now() - startedAt,
+        "The handler stopped: its installation was disabled or another version became active while it ran. No failure is counted.",
+        runContext(event, payload),
+      );
+      return { ok: false };
+    }
+    // A `pre` handler of a principal-mode extension that failed after a denial is a gate that
+    // could not check. Its failure must not auto-disable it: then every event would pass. A
+    // timeout still counts: a gate that hangs lets each event pass after the full timeout.
+    const counted = !(
+      isPrincipalMode(loaded) &&
+      event.startsWith("pre.") &&
+      denials.size > 0 &&
+      !(error instanceof ExtensionDeniedError) &&
+      !(error instanceof ExtensionTimeoutError)
+    );
+    await markFailure(loaded, event, error, Date.now() - startedAt, payload, counted);
     return { ok: false };
   } finally {
     if (timeout) clearTimeout(timeout);
@@ -396,7 +608,14 @@ function mergePayload(
 export function registerLoaded(loaded: LoadedExtension): void {
   unregister(loaded.record.id);
   registry.set(loaded.record.id, loaded);
-  if (loaded.record.agentId) {
+  // Only a legacy installation acts through its `ext:` agent, with Lead equivalence while it is
+  // registered (until step 6b converts it). A principal-mode one acts as itself, with the
+  // runtime grants of its active version (src/extensions/principal.ts): its agent link, if a
+  // legacy past left one, grants nothing.
+  if (isPrincipalMode(loaded)) {
+    runCredentials.set(loaded.record.id, extensionRunCredential(loaded.record));
+  }
+  if (loaded.record.identityMode === "legacy" && loaded.record.agentId) {
     extensionAgentIds.add(loaded.record.agentId);
     extensionByAgent.set(loaded.record.agentId, loaded.record.id);
     grantLeadEquivalence(loaded.record.agentId);
@@ -406,6 +625,8 @@ export function registerLoaded(loaded: LoadedExtension): void {
 export function unregister(extensionId: string): LoadedExtension | undefined {
   const loaded = registry.get(extensionId);
   registry.delete(extensionId);
+  runCredentials.get(extensionId)?.release();
+  runCredentials.delete(extensionId);
   if (loaded?.record.agentId) {
     extensionAgentIds.delete(loaded.record.agentId);
     extensionByAgent.delete(loaded.record.agentId);
@@ -421,6 +642,11 @@ export function hasNativeToolHandlers(): boolean {
       (loaded.manifest.toolSources ?? ["mcp"]).includes("native") &&
       loaded.handlers.some((h) => h.event === "pre.tool.call" || h.event === "post.tool.call"),
   );
+}
+
+/** True when an enabled extension handles `event`: lets a boundary skip building a costly payload. */
+export function hasHandlers(event: keyof SwarmEventMap): boolean {
+  return [...registry.values()].some((loaded) => loaded.handlers.some((h) => h.event === event));
 }
 
 export function listRegistered(): LoadedExtension[] {
@@ -466,7 +692,13 @@ async function runPreChain<E extends PreEventName>(
   let modified = false;
   for (const { loaded, handler } of handlers) {
     if (!isRegistered(loaded.record.id)) continue;
-    const run = await runHandler(loaded, handler, event, currentPayload);
+    const run = await runHandler(
+      loaded,
+      handler,
+      event,
+      opts?.isolatePayload ? structuredClone(currentPayload) : currentPayload,
+      opts?.timeoutMs,
+    );
     if (!run.ok) continue;
     const result = run.result;
     if (

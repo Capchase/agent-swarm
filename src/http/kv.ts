@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   countKv,
   deleteKv,
-  getAgentById,
+  getAgentHeader,
   getKv,
   getTaskById,
   incrKv,
@@ -11,7 +11,7 @@ import {
   listKv,
   upsertKv,
 } from "../be/db";
-import { canAccessUserNamespace, getUserGrant } from "../be/rbac-roles";
+import { canAccessUserNamespace } from "../be/rbac-roles";
 import { MAX_KV_BODY_BYTES } from "../kv-limits";
 import { mcpOverflowAuthError } from "../kv-overflow";
 import {
@@ -22,7 +22,7 @@ import {
   scrubReservedRead,
 } from "../kv-reserved-namespaces";
 import { hasKvViewArgs, resolveKvView } from "../kv-view";
-import { can, isRbacEnabled } from "../rbac";
+import { can } from "../rbac";
 import { agentContextKey, pageContextKey } from "../tasks/context-key";
 import { KvEntrySchema, KvKeySchema, KvNamespaceSchema, KvValueTypeSchema } from "../types";
 import { getRequestAuth } from "../utils/request-auth-context";
@@ -148,6 +148,7 @@ const putKvHeader = route({
   tags: ["KV"],
   params: z.object({ key: KvKeySchema }),
   body: kvSetBodySchema,
+  maxBodyBytes: MAX_KV_BODY_BYTES,
   responses: RESPONSES_PUT,
   rbac: { permission: "kv.write.any" },
 });
@@ -176,6 +177,7 @@ const incrKvHeader = route({
   tags: ["KV"],
   params: z.object({ key: KvKeySchema }),
   body: kvIncrBodySchema,
+  maxBodyBytes: MAX_KV_BODY_BYTES,
   responses: RESPONSES_PUT,
   rbac: { permission: "kv.write.any" },
 });
@@ -210,6 +212,7 @@ const putKvExplicit = route({
   tags: ["KV"],
   params: z.object({ namespace: KvNamespaceSchema, key: KvKeySchema }),
   body: kvSetBodySchema,
+  maxBodyBytes: MAX_KV_BODY_BYTES,
   responses: RESPONSES_PUT,
   rbac: { permission: "kv.write.any" },
 });
@@ -237,6 +240,7 @@ const incrKvExplicit = route({
   tags: ["KV"],
   params: z.object({ namespace: KvNamespaceSchema, key: KvKeySchema }),
   body: kvIncrBodySchema,
+  maxBodyBytes: MAX_KV_BODY_BYTES,
   responses: RESPONSES_PUT,
   rbac: { permission: "kv.write.any" },
 });
@@ -351,7 +355,7 @@ async function buildAuthCtx(req: IncomingMessage): Promise<AuthCtx> {
   const pageId = singleHeader(req, "x-page-id");
   let isLead = false;
   if (callerAgentId) {
-    const agent = await getAgentById(callerAgentId);
+    const agent = await getAgentHeader(callerAgentId);
     isLead = agent?.isLead === true;
   }
   return { callerAgentId, hasPageHeader: pageId !== undefined && pageId !== "", isLead };
@@ -435,22 +439,24 @@ async function authorizeRead(
   }
   // `apps:<appId>` holds app rows: apply the app row GET routes' admission and check.
   if (namespace === "apps" || namespace.startsWith("apps:")) {
-    const userId = authUserId(getRequestAuth(req));
-    if (userId && isRbacEnabled()) {
-      const grant = await getUserGrant(userId);
-      if (!grant.grantsAll && !grant.verbs.has("app.use") && !grant.verbs.has("app.read")) {
-        return { status: 403, message: "Forbidden: admission: missing permission 'app.use'" };
-      }
-    }
+    const principal = await requestPrincipal(req, ctx.callerAgentId, {
+      unauthenticatedFallback: "anonymous-agent",
+    });
+    const verb =
+      principal.kind === "user" &&
+      principal.grant &&
+      !principal.grant.grantsAll &&
+      !principal.grant.verbs.has("app.use") &&
+      principal.grant.verbs.has("app.read")
+        ? "app.read"
+        : "app.use";
     const decision = can({
-      principal: await requestPrincipal(req, ctx.callerAgentId, {
-        unauthenticatedFallback: "anonymous-agent",
-      }),
-      verb: "app.use",
+      principal,
+      verb,
       resource: { kind: "app", appId: namespace.slice("apps:".length) },
       source: "http",
     });
-    if (!decision.allow) return { status: 403, message: decision.reason };
+    if (!decision.allow) return { status: 403, message: `Forbidden: ${decision.reason}` };
   }
   return null;
 }

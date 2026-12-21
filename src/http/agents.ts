@@ -9,6 +9,7 @@ import {
   getActiveTaskCounts,
   getAgentById,
   getAgentDailyTaskCounts,
+  getAgentHeader,
   getAgentWithTasks,
   getAllAgents,
   getAllAgentsWithTasks,
@@ -51,6 +52,7 @@ import {
   setRuntimeCredentialReady,
   upsertRuntimeInstance,
 } from "../be/multi-runtime";
+import { choosePromptCacheTtl, PROMPT_CACHE_TTL_REASONS } from "../be/prompt-cache-ttl";
 import { getUserGrant } from "../be/rbac-roles";
 import { getPoolForAgent, resolvePoolDelivery } from "../be/runtime-pools/db";
 import { isAgentOnDemand, listOnDemandAgentIds } from "../be/runtime-pools/reachability";
@@ -163,7 +165,7 @@ const registerAgent = route({
     name: z.string().min(1),
     isLead: z.boolean().optional(),
     description: z.string().optional(),
-    role: z.string().optional(),
+    role: z.string().max(100).optional(),
     capabilities: z.array(z.string()).optional(),
     maxTasks: z.number().int().optional(),
     provider: ProviderNameSchema.optional(),
@@ -238,6 +240,7 @@ const LocalHarnessProviderSchema = z.enum([
   "cursor",
   "grok",
   "fx",
+  "antigravity",
 ]);
 const AcpRuntimeConfigSchema = z
   .object({
@@ -415,7 +418,7 @@ function withListExtras<T extends Agent>(
  * The agents whose name, role or id contains `q` (case-insensitive), at most
  * `limit` of them. A swarm has tens of agents, so filtering loaded rows is cheap.
  */
-export function searchAgents<T extends { id: string; name: string; role?: string | null }>(
+function searchAgents<T extends { id: string; name: string; role?: string | null }>(
   agents: T[],
   q: string | undefined,
   limit: number | undefined,
@@ -488,6 +491,30 @@ const getAgentSetupScript = route({
     },
     404: { description: "Agent not found" },
   },
+});
+
+const getAgentPromptCacheTtl = route({
+  method: "get",
+  path: "/api/agents/{id}/prompt-cache-ttl",
+  pattern: ["api", "agents", null, "prompt-cache-ttl"],
+  summary: "Prompt cache TTL for a Claude session of this agent that starts now",
+  tags: ["Agents"],
+  params: z.object({ id: z.string() }),
+  query: z.object({
+    taskId: z.string().optional().describe("Task of the starting session; its own row is ignored"),
+  }),
+  responses: {
+    200: {
+      description:
+        "ttl is null when CLAUDE_PROMPT_CACHE_TTL_DYNAMIC is off for the agent or an explicit TTL row exists",
+      schema: z.object({
+        ttl: z.enum(["5m", "1h"]).nullable(),
+        reason: z.enum(PROMPT_CACHE_TTL_REASONS),
+      }),
+    },
+    404: { description: "Agent not found" },
+  },
+  rbac: { ungated: "worker runner reads the cache TTL for its own new session; no user flow" },
 });
 
 /** Operator view of a runtime instance: internal `metadata` omitted, server-derived `isLive` added. */
@@ -735,7 +762,10 @@ export async function handleAgentRegister(
     const agentId = myAgentId || crypto.randomUUID();
     const auth = getRequestAuth(req);
     if (auth?.kind === "agent") {
-      parsed.body = { ...parsed.body, isLead: (await getAgentById(auth.agentId))?.isLead ?? false };
+      parsed.body = {
+        ...parsed.body,
+        isLead: (await getAgentHeader(auth.agentId))?.isLead ?? false,
+      };
       if (auth.runtimeId && parsed.body.runtimeInstanceId !== auth.runtimeId) {
         jsonError(res, "runtimeInstanceId does not match token", 403);
         return true;
@@ -1006,10 +1036,26 @@ export async function handleAgentsRest(
     return true;
   }
 
+  if (getAgentPromptCacheTtl.match(req.method, pathSegments)) {
+    const parsed = await getAgentPromptCacheTtl.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+    const agent = await getAgentById(parsed.params.id);
+    if (!agent) {
+      jsonError(res, "Agent not found", 404);
+      return true;
+    }
+    getAgentPromptCacheTtl.respond(
+      res,
+      200,
+      await choosePromptCacheTtl(agent, parsed.query.taskId),
+    );
+    return true;
+  }
+
   if (listAgentRuntimeInstances.match(req.method, pathSegments)) {
     const parsed = await listAgentRuntimeInstances.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    if (!(await getAgentById(parsed.params.id))) {
+    if (!(await getAgentHeader(parsed.params.id))) {
       jsonError(res, "Agent not found", 404);
       return true;
     }
@@ -1025,7 +1071,7 @@ export async function handleAgentsRest(
   if (getAgentTaskActivity.match(req.method, pathSegments)) {
     const parsed = await getAgentTaskActivity.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    if (!(await getAgentById(parsed.params.id))) {
+    if (!(await getAgentHeader(parsed.params.id))) {
       jsonError(res, "Agent not found", 404);
       return true;
     }
@@ -1081,7 +1127,7 @@ export async function handleAgentsRest(
     }
 
     // context_versions.changed_by_agent_id is a foreign key: answer 404 instead of a bare 500.
-    if (body.changedByAgentId && !(await getAgentById(body.changedByAgentId))) {
+    if (body.changedByAgentId && !(await getAgentHeader(body.changedByAgentId))) {
       jsonError(res, "changed_by_agent_not_found", 404);
       return true;
     }
@@ -1252,7 +1298,7 @@ export async function handleAgentsRest(
   if (getAgentRuntimeRoute.match(req.method, pathSegments)) {
     const parsed = await getAgentRuntimeRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    if (!(await getAgentById(parsed.params.id))) {
+    if (!(await getAgentHeader(parsed.params.id))) {
       jsonError(res, "Agent not found", 404);
       return true;
     }
@@ -1683,7 +1729,7 @@ export async function handleAgentsRest(
   if (getAgentProfileCheckRoute.match(req.method, pathSegments)) {
     const parsed = await getAgentProfileCheckRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    if (!(await getAgentById(parsed.params.id))) {
+    if (!(await getAgentHeader(parsed.params.id))) {
       jsonError(res, "Agent not found", 404);
       return true;
     }

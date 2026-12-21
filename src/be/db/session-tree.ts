@@ -171,8 +171,10 @@ async function threadRootCounts(): Promise<Map<string, number>> {
 
 /** A task's group with the list row's rule (`groupKey` on `GET /api/sessions`). */
 export async function getSessionGroupKey(task: { id: string; key: string }): Promise<string> {
+  const normalized = normalizeAssetKey(task.key);
+  if (!isSourceThreadKey(normalized)) return sessionGroupKey(normalized);
   const threadRoots = await sessionsRepo().findTaskThreadRoots(treeRules(), task.id);
-  return sessionThreadGroupKey(task.key, threadRoots ?? 0);
+  return sessionThreadGroupKey(normalized, threadRoots ?? 0);
 }
 
 /**
@@ -349,12 +351,13 @@ export function legacySessionSummaryQuery(opts: SessionFilters = {}): SqlFragmen
 
 /** One page of the session list: root rows with their summary columns (see the repository). */
 export function listSessionPageRows<T>(
-  opts: SessionFilters & { triage?: string; limit?: number; offset?: number },
+  opts: SessionFilters & { triage?: string; limit?: number; offset?: number; slim?: boolean },
 ): Promise<T[]> {
   return sessionsRepo().listSessionPage<T>(treeRules(), summarySpec(opts), {
     snoozeFirst: opts.triage === "later",
     limit: opts.limit ?? 25,
     offset: opts.offset ?? 0,
+    slim: opts.slim,
   });
 }
 

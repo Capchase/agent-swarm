@@ -1,3 +1,5 @@
+import { bundleContentHash, canonicalFiles } from "@desplega/extensions/hashes";
+import { extensionStateNamespace } from "@desplega/extensions/runtime-operations";
 import { getStorage } from "@/be/storage";
 import {
   type AssetPlan,
@@ -7,11 +9,13 @@ import {
   reconcileAssets,
   removeAssets,
   setAssetsEnabled,
+  withTrackedAppLocks,
 } from "../be/extensions/assets";
 import {
   activateExtensionVersionSnapshot,
   deleteExtension,
   getExtensionById,
+  getExtensionByName,
   getExtensionVersion,
   type InstallExtensionArgs,
   type InstallExtensionResult,
@@ -33,6 +37,17 @@ import {
   removeExtensionTmpRoot,
 } from "./loader";
 import { initExtensionPostBridge, teardownExtensionPostBridge } from "./post-bridge";
+import { revokeExtensionCredentials } from "./principal";
+import {
+  addRuntimeGrants,
+  type ConsentedGrant,
+  grantConsent,
+  grantedRuntimeOperations,
+  missingRuntimeGrants,
+  plannedRuntimeGrants,
+  storedVersionWithContent,
+  versionRuntimeOperations,
+} from "./runtime-grants";
 
 const EXTENSION_RELOAD_INTERVAL_MS = 30_000;
 
@@ -131,15 +146,24 @@ export async function enableExtension(
   if (!record) throw new ExtensionLifecycleError("Extension not found", 404);
 
   await recordLifecycleRequest(record, "enable", opts.agentId);
-  const agentId = await ensureExtensionAgent(record.name);
-  const identified = await setExtensionState(id, { agentId, updatedBy: opts.by });
-  if (!identified) throw new ExtensionLifecycleError("Extension not found", 404);
-  record = identified;
+  // Only a legacy installation acts through an `ext:` agent. A principal-mode one never gets,
+  // creates or reactivates one (src/extensions/principal.ts).
+  const agentId =
+    record.identityMode === "legacy" ? await ensureExtensionAgent(record.name) : undefined;
+  if (agentId) {
+    const identified = await setExtensionState(id, { agentId, updatedBy: opts.by });
+    if (!identified) throw new ExtensionLifecycleError("Extension not found", 404);
+    record = identified;
+  }
 
+  // Unregister first: the version that was loaded before may have hooks and this one none.
   await removeRegistered(id);
   attemptedFingerprints.set(id, extensionFingerprint(record));
-  const loaded = await loadExtension(await loadableExtension(record));
-  registerLoaded(loaded);
+  const loadable = await loadableExtension(record);
+  // A package without hooks has no handlers: enabling it turns on its assets only.
+  const loaded =
+    loadable.manifest.assets.hooks === undefined ? null : await loadExtension(loadable);
+  if (loaded) registerLoaded(loaded);
   try {
     // After the hooks load: a load error leaves the assets paused.
     await setAssetsEnabled(id, true, opts.by);
@@ -152,7 +176,9 @@ export async function enableExtension(
       updatedBy: opts.by,
     });
     if (!enabled) throw new ExtensionLifecycleError("Extension not found", 404);
-    loaded.record = enabled;
+    if (loaded) loaded.record = enabled;
+    // Also for a package without hooks: the reload poll skips an enabled extension that is not
+    // registered only when this fingerprint matches.
     attemptedFingerprints.set(id, extensionFingerprint(enabled));
     return enabled;
   } catch (error) {
@@ -171,7 +197,9 @@ export async function disableExtension(
   await setAssetsEnabled(id, false, opts.by);
   await removeRegistered(id);
   attemptedFingerprints.delete(id);
-  await deactivateExtensionAgent(record.name);
+  if (record.identityMode === "legacy") await deactivateExtensionAgent(record.name);
+  // Its scheduled and workflow script runs in flight stop acting as the extension.
+  await revokeExtensionCredentials(id);
   const disabled = await setExtensionState(id, {
     enabled: false,
     status: "disabled",
@@ -181,17 +209,71 @@ export async function disableExtension(
   return disabled;
 }
 
+/**
+ * An activation refused because the version would run as the extension without a grant for
+ * runtime operations its code uses, and nobody consented to grant them: the code names an
+ * operation that no grant allows (`unsupported`), or the caller may not grant and the version
+ * is not catalog content. Nothing changed. An admin grants them, or activate with `force`.
+ * `granted` is the current grant list of the version, to show: a client adds grants with a
+ * change (PATCH), never with a replace built from it.
+ * `ungranted` is what its code uses without a grant now: `force` grants none of it.
+ */
+export class ExtensionGrantsMissingError extends Error {
+  constructor(
+    readonly version: number,
+    readonly operations: string[],
+    readonly granted: string[],
+    readonly ungranted: string[],
+    detail?: string | null,
+  ) {
+    super(
+      `Version ${version} would run as the extension without a grant for: ${operations.join(", ")}. An admin activates it to grant the supported ones in the same step, or adds them to version ${version} with PATCH /api/extensions/{id}/runtime-grants first. An unsupported operation is never granted. Activate with force: true to run it without them (each call to one is then denied).${detail ? ` ${detail}` : ""}`,
+    );
+    this.name = "ExtensionGrantsMissingError";
+  }
+}
+
+/**
+ * Consent to grant at activation. `callerMayGrant` asks whether the caller has
+ * `extension.grant`. It runs only when the version is not catalog content and needs a grant.
+ */
+export type ActivationGrant = Omit<ConsentedGrant, "consent"> & { callerMayGrant: () => boolean };
+
 export async function activateVersion(
   id: string,
   version: number,
-  opts: { by?: string | null; agentId?: string } = {},
+  opts: { by?: string | null; agentId?: string; force?: boolean } = {},
 ): Promise<Extension> {
+  return (await activateVersionWithGrants(id, version, opts)).extension;
+}
+
+/** The content hash of a stored snapshot, computed from its manifest and files. Null when it does not match the stored hash. */
+function snapshotContentHash(snapshot: {
+  manifestJson: string;
+  filesJson: string;
+  contentHash: string;
+}): string | null {
+  const manifest = ExtensionManifestSchema.safeParse(JSON.parse(snapshot.manifestJson));
+  if (!manifest.success) return null;
+  const files = JSON.parse(snapshot.filesJson) as Record<string, string>;
+  const computed = bundleContentHash(manifest.data, canonicalFiles(files));
+  return computed === snapshot.contentHash ? computed : null;
+}
+
+/**
+ * Activate a stored version. Without `force`, and with `opts.grant`, the version first gets the
+ * grantable operations its code uses and is not granted yet, when someone consents
+ * (`grantConsent`: catalog content, or a caller who may grant), in the activation transaction.
+ * `autoGranted` lists the operations it added, sorted. `autoGrantSkipped` says why it granted
+ * nothing although someone consents (the grant limit), or is null.
+ */
+export async function activateVersionWithGrants(
+  id: string,
+  version: number,
+  opts: { by?: string | null; agentId?: string; force?: boolean; grant?: ActivationGrant } = {},
+): Promise<{ extension: Extension; autoGranted: string[]; autoGrantSkipped: string | null }> {
   const current = await getExtensionById(id);
   if (!current) throw new ExtensionLifecycleError("Extension not found", 404);
-  if (!(await getExtensionVersion(id, version))) {
-    throw new ExtensionLifecycleError(`Extension version ${version} was not found`, 404);
-  }
-
   const snapshot = await getExtensionVersion(id, version);
   if (!snapshot) {
     throw new ExtensionLifecycleError(`Extension version ${version} was not found`, 404);
@@ -200,19 +282,80 @@ export async function activateVersion(
     ExtensionManifestSchema.parse(JSON.parse(snapshot.manifestJson)),
     JSON.parse(snapshot.filesJson) as Record<string, string>,
   );
+  const missing = opts.force ? [] : ((await missingRuntimeGrants(current, version)) ?? []);
+  // The operations to grant: the ungranted ones, never an unsupported one.
+  const ungranted = missing.length
+    ? ((await versionRuntimeOperations(id, version))?.ungranted ?? [])
+    : [];
+  // The catalog check reads the content itself, not only the hash stored next to it.
+  const consent =
+    opts.grant && ungranted.length > 0
+      ? grantConsent(current.name, snapshotContentHash(snapshot), opts.grant.callerMayGrant)
+      : null;
+  const grantPlan = consent
+    ? plannedRuntimeGrants(
+        version,
+        await grantedRuntimeOperations(id, version, snapshot.contentHash),
+        ungranted,
+      )
+    : { operations: [], skipped: null };
+  const toGrant = grantPlan.operations;
+  // Another version would run as the extension: refuse while its code uses operations that it
+  // would not be granted, before anything changes. The active version keeps running.
+  if (version !== current.activeVersion) {
+    const left = missing.filter((operation) => !toGrant.includes(operation));
+    if (left.length > 0) {
+      const now = await versionRuntimeOperations(id, version);
+      throw new ExtensionGrantsMissingError(
+        version,
+        left,
+        now?.granted ?? [],
+        now?.ungranted ?? [],
+        grantPlan.skipped,
+      );
+    }
+  }
 
   await recordLifecycleRequest(current, "activate-version", opts.agentId, version);
   const wasEnabled = current.enabled;
   if (wasEnabled) await disableExtension(id, opts);
-  let activated: Extension | null;
+  let activated: {
+    extension: Extension;
+    autoGranted: string[];
+    autoGrantSkipped: string | null;
+  } | null;
   try {
-    activated = await getStorage().transaction(async () => {
-      const agentId = await ensureExtensionAgent(current.name);
-      const row = await activateExtensionVersionSnapshot(id, version, opts.by);
-      if (!row) return null;
-      await reconcileAssets({ extensionId: id, agentId, plan, actor: opts.by });
-      return row;
-    });
+    // The app locks first: an app migrates inside the transaction (withTrackedAppLocks).
+    activated = await withTrackedAppLocks(id, plan, (assertLocked) =>
+      getStorage().transaction(async () => {
+        await assertLocked(id);
+        const before = await getExtensionById(id);
+        // Before the activation: it keeps the grants of the version that becomes active.
+        const autoGranted =
+          consent && opts.grant && toGrant.length > 0
+            ? await addRuntimeGrants({
+                extension: current,
+                version,
+                contentHash: snapshot.contentHash,
+                operations: toGrant,
+                grant: { consent, actor: opts.grant.actor, agentId: opts.grant.agentId },
+              })
+            : [];
+        const row = await activateExtensionVersionSnapshot(id, version, opts.by);
+        if (!row) return null;
+        await carryLegacyState(before, row);
+        const agentId = await legacyAgentId(row);
+        await reconcileAssets({
+          extensionId: id,
+          agentId,
+          plan,
+          previousVersion: before?.activeVersion ?? null,
+          actor: opts.by,
+          actorAgentId: opts.agentId,
+        });
+        return { extension: row, autoGranted, autoGrantSkipped: grantPlan.skipped };
+      }),
+    );
     if (!activated)
       throw new ExtensionLifecycleError(`Extension version ${version} was not found`, 404);
   } catch (error) {
@@ -220,7 +363,7 @@ export async function activateVersion(
     if (wasEnabled) await restoreEnabled(id, opts);
     throw error;
   }
-  return wasEnabled ? await enableExtension(id, opts) : activated;
+  return wasEnabled ? { ...activated, extension: await enableExtension(id, opts) } : activated;
 }
 
 async function restoreEnabled(
@@ -256,42 +399,112 @@ export class ExtensionAssetsInvalidError extends Error {
 
 export type InstallWithAssetsResult = InstallExtensionResult & {
   assets: ReconcileResult | null;
+  /** The operations that `grant` added to the installed version, sorted. */
+  autoGranted: string[];
 };
+
+/** Operations to grant to the installed version, with the consent for them. */
+export type InstallGrant = ConsentedGrant & { operations: readonly string[] };
 
 /**
  * Install a validated bundle and the assets it declares in one transaction:
- * the `ext:<name>` agent, the extension rows, then every asset (created disabled).
- * Asset checks run first, outside the transaction. Assets are written only when the
- * installed version is the active one; a staged version gets them on activation.
+ * the extension rows, the `ext:<name>` agent of a legacy installation, the grants of `grant`
+ * for the stored version that holds the installed content (the newest one, or the active one
+ * after a rollback), then every asset (created disabled).
+ * Asset checks run first, outside the transaction. Assets are written only when the installed
+ * version is the active one; a staged version gets them on activation. A failed grant write
+ * rolls back the install.
  */
 export async function installExtensionWithAssets(
-  args: InstallExtensionArgs,
+  args: InstallExtensionArgs & { grant?: InstallGrant },
 ): Promise<InstallWithAssetsResult> {
   const plan = await planAssets(args.manifest, args.files);
-  return await getStorage().transaction(async () => {
-    const agentId = await ensureExtensionAgent(args.manifest.name);
-    const installed = await installExtension(args);
-    const extension = installed.extension;
-    const assets =
-      extension.activeVersion === extension.version
-        ? await reconcileAssets({
-            extensionId: extension.id,
-            agentId,
-            plan,
-            actor: args.createdBy ?? null,
-          })
-        : null;
-    return { ...installed, assets };
-  });
+  // The app locks first: an app migrates inside the transaction (withTrackedAppLocks).
+  const existing = await getExtensionByName(args.manifest.name);
+  return await withTrackedAppLocks(existing?.id, plan, (assertLocked) =>
+    getStorage().transaction(async () => {
+      const before = await getExtensionByName(args.manifest.name);
+      await assertLocked(before?.id);
+      // A new install is in principal mode. An existing legacy installation moves to it only when
+      // this install activates a version stored from migration 463 on.
+      const installed = await installExtension(args);
+      const extension = installed.extension;
+      const contentHash = bundleContentHash(args.manifest, canonicalFiles(args.files));
+      const target = args.grant ? await storedVersionWithContent(extension, contentHash) : null;
+      const autoGranted =
+        args.grant && target !== null
+          ? await addRuntimeGrants({
+              extension,
+              version: target,
+              contentHash,
+              operations: args.grant.operations,
+              grant: args.grant,
+            })
+          : [];
+      await carryLegacyState(before, extension);
+      const previousVersion = before?.activeVersion ?? null;
+      const agentId = await legacyAgentId(extension);
+      const assets =
+        extension.activeVersion === extension.version
+          ? await reconcileAssets({
+              extensionId: extension.id,
+              agentId,
+              plan,
+              previousVersion,
+              actor: args.createdBy ?? null,
+              actorAgentId: args.agentId,
+            })
+          : null;
+      return { ...installed, assets, autoGranted };
+    }),
+  );
 }
 
-/** Uninstall: remove pristine assets, detach edited ones, and delete the extension. */
-export async function uninstallExtension(id: string, ownerOnly?: string): Promise<RemoveResult> {
-  return await getStorage().transaction(async () => {
-    const assets = await removeAssets(id);
-    await deleteExtension(id, ownerOnly);
-    return assets;
-  });
+/**
+ * The `ext:` agent that writes the assets of a legacy installation, as before step 6a. Null in
+ * principal mode: the assets then record no agent, and no agent is created.
+ */
+async function legacyAgentId(extension: Extension): Promise<string | null> {
+  return extension.identityMode === "legacy" ? await ensureExtensionAgent(extension.name) : null;
+}
+
+/**
+ * A legacy installation keeps its state in the KV namespace of its `ext:` agent
+ * (`task:agent:<agentId>`). A principal-mode one keeps it in `extension:<id>`. When an
+ * activation moves an installation from legacy to principal mode, copy every live entry of the
+ * old namespace into the new one, with its expiry, in the transaction of the activation, so
+ * that its hooks and scripts keep their counters and cursors. A key that already exists in the
+ * new namespace keeps its value, so a retried copy changes nothing. The old namespace stays.
+ */
+async function carryLegacyState(before: Extension | null, after: Extension): Promise<void> {
+  if (before?.identityMode !== "legacy" || after.identityMode !== "principal") return;
+  if (!before.agentId) return;
+  await getStorage().repos.kv.copyNamespace(
+    `task:agent:${before.agentId}`,
+    extensionStateNamespace(after.id),
+    Date.now(),
+  );
+}
+
+/**
+ * Uninstall: remove pristine assets, detach edited ones, and delete the extension. `agentId` is
+ * the agent that uninstalls, if any: each schedule and workflow that stays becomes its asset
+ * (`takeOverAsset` in src/be/extensions/assets.ts). Uninstalled by a person or the operator key,
+ * they stay creator-less.
+ */
+export async function uninstallExtension(
+  id: string,
+  opts: { ownerOnly?: string; agentId?: string | null } = {},
+): Promise<RemoveResult> {
+  // The app locks first: an empty app is deleted inside the transaction (withTrackedAppLocks).
+  return await withTrackedAppLocks(id, null, (assertLocked) =>
+    getStorage().transaction(async () => {
+      await assertLocked(id);
+      const assets = await removeAssets(id, opts.agentId);
+      await deleteExtension(id, opts.ownerOnly);
+      return assets;
+    }),
+  );
 }
 
 export async function reloadExtension(

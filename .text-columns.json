@@ -243,6 +243,32 @@
       "exempt": "identifier"
     }
   },
+  "agent_profiles": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "payload": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
   "agent_skills": {
     "id": {
       "exempt": "identifier"
@@ -285,6 +311,9 @@
     },
     "dependsOn": {
       "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "onDependencyFailed": {
+      "exempt": "enum or fixed-format value"
     },
     "offeredTo": {
       "pending": "unassigned: no batch yet scrubs this writer"
@@ -378,6 +407,10 @@
     },
     "outputSchema": {
       "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "metadata": "scrubbed",
+    "originChain": {
+      "exempt": "identifier"
     },
     "credentialKeySuffix": {
       "pending": "unassigned: no batch yet scrubs this writer"
@@ -498,6 +531,9 @@
     },
     "sourceScriptRunId": {
       "exempt": "identifier"
+    },
+    "deferredWait": {
+      "exempt": "JSON wait descriptor written by the API: a kind enum, a provider id, an event enum, a GitHub owner/name repo and a PR number"
     }
   },
   "agentmail_inbox_mappings": {
@@ -604,6 +640,9 @@
     },
     "runtime_provision_retry_at": {
       "exempt": "timestamp"
+    },
+    "sourceAgentProfileId": {
+      "exempt": "identifier"
     }
   },
   "api_key_status": {
@@ -1177,6 +1216,9 @@
     "seededHash": {
       "exempt": "hash or digest"
     },
+    "state": {
+      "exempt": "enum or fixed-format value"
+    },
     "created_by": {
       "exempt": "identifier"
     },
@@ -1211,6 +1253,55 @@
     },
     "updated_by": {
       "exempt": "identifier"
+    }
+  },
+  "extension_permissions": {
+    "extensionId": {
+      "exempt": "identifier"
+    },
+    "operation": {
+      "exempt": "enum or fixed-format value"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "extension_run_credentials": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "tokenHash": {
+      "exempt": "hash or digest"
+    },
+    "extensionId": {
+      "exempt": "identifier"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "sourceStepId": {
+      "exempt": "identifier"
+    },
+    "sourceScriptRunId": {
+      "exempt": "identifier"
+    },
+    "objectChain": {
+      "exempt": "JSON array of origin chain entries written by the API from the workflow run; re-entry checks compare it byte-exact"
+    },
+    "expiresAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
     }
   },
   "extension_runs": {
@@ -1269,6 +1360,9 @@
     },
     "updated_by": {
       "exempt": "identifier"
+    },
+    "identityMode": {
+      "exempt": "enum or fixed-format value"
     }
   },
   "extensions": {
@@ -1304,6 +1398,9 @@
     },
     "createdByAgentId": {
       "exempt": "identifier"
+    },
+    "identityMode": {
+      "exempt": "enum or fixed-format value"
     },
     "created_by": {
       "exempt": "identifier"
@@ -2661,6 +2758,12 @@
     "parentScriptRunId": {
       "exempt": "identifier"
     },
+    "workflowRunId": {
+      "exempt": "identifier"
+    },
+    "scheduleId": {
+      "exempt": "identifier"
+    },
     "objectScriptId": {
       "exempt": "identifier"
     },
@@ -3279,6 +3382,9 @@
     },
     "merged_into_id": {
       "exempt": "identifier"
+    },
+    "rendered_finished_at": {
+      "exempt": "timestamp"
     }
   },
   "slack_relay_obligations": {
@@ -3478,6 +3584,9 @@
       "pending": "unassigned: no batch yet scrubs this writer"
     },
     "verified": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "verifies": {
       "pending": "unassigned: no batch yet scrubs this writer"
     },
     "created_at": {
@@ -3965,6 +4074,9 @@
     "workflowId": {
       "exempt": "identifier"
     },
+    "originChain": {
+      "exempt": "identifier"
+    },
     "status": {
       "exempt": "enum or fixed-format value"
     },
@@ -4006,6 +4118,9 @@
     },
     "principal": {
       "exempt": "server-built WorkflowRunPrincipal JSON: agent ids plus the workflow name, which workflows.name already exempts"
+    },
+    "scheduleId": {
+      "exempt": "identifier"
     }
   },
   "workflow_versions": {
@@ -4184,6 +4299,9 @@
     },
     "workspace": {
       "exempt": "JSON workspace mount path, slot count and size"
+    },
+    "identity": {
+      "exempt": "workload identity name, a provider account reference"
     },
     "resolved_image": {
       "exempt": "provider artifact reference"
@@ -4378,6 +4496,32 @@
       "exempt": "identifier"
     }
   },
+  "task_batch_idempotency_keys": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "principal": {
+      "exempt": "identifier (user:/agent:/controller:<id> or operator)"
+    },
+    "keyHash": {
+      "exempt": "hash or digest"
+    },
+    "requestFingerprint": {
+      "exempt": "hash or digest"
+    },
+    "entriesJson": {
+      "exempt": "JSON array of task UUIDs and symbolic plan keys (identifiers only)"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
   "workflow_idempotency_keys": {
     "id": {
       "exempt": "identifier"
@@ -4548,7 +4692,9 @@
     "userId": { "exempt": "identifier" },
     "tokenId": { "exempt": "identifier" },
     "eventName": { "exempt": "enum or fixed-format value" },
-    "argumentsJson": { "exempt": "canonical JSON of validated subscription arguments (an optional task id)" },
+    "argumentsJson": {
+      "exempt": "canonical JSON of validated subscription arguments (an optional task id)"
+    },
     "url": { "exempt": "client-supplied callback URL, must round-trip byte-exact for delivery" },
     "secretSealed": { "exempt": "ciphertext (encryptSecret)" },
     "previousSecretSealed": { "exempt": "ciphertext (encryptSecret)" },

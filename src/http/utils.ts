@@ -1,5 +1,12 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { gzip } from "node:zlib";
 import { getActiveTaskCount } from "../be/db";
+import {
+  ResourceForbiddenError,
+  ResourceInvalidError,
+  ResourceManagedError,
+  ResourceNotFoundError,
+} from "../be/resources/errors";
 import type { SwarmSpan } from "../otel";
 import { isEnvFlagEnabled } from "../utils/env-flag";
 import { getNodeEnv } from "../utils/node-env";
@@ -106,6 +113,9 @@ export function allowedCredentialRedirect(raw: string | undefined): string | und
   }
 }
 
+/** Chrome caps preflight caching at 2 h; Firefox allows 24 h. */
+export const CORS_PREFLIGHT_MAX_AGE_SECONDS = "7200";
+
 export function setCorsHeaders(req: IncomingMessage, res: ServerResponse) {
   // Echo the request Origin (rather than emitting `*`) so credentialed fetches
   // — e.g. the SPA's `credentials: 'include'` calls to `/p/:id.json` and the
@@ -141,6 +151,8 @@ export function setCorsHeaders(req: IncomingMessage, res: ServerResponse) {
     );
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
     res.setHeader("Access-Control-Expose-Headers", "Content-Type, Content-Length, ETag, Location");
+    // Cache the preflight. Without it Chrome re-preflights after 5 s, i.e. every dashboard poll.
+    res.setHeader("Access-Control-Max-Age", CORS_PREFLIGHT_MAX_AGE_SECONDS);
   } else {
     // No Origin (curl / direct browser nav) — wildcards are fine and avoid
     // breaking non-browser callers.
@@ -174,10 +186,7 @@ export function getPathSegments(url: string): string[] {
  * terminated early, so this path proves the response did not complete — not
  * that the client was the actor.
  */
-export function abortedStatusCodeAttribute(
-  headersSent: boolean,
-  statusCode: number,
-): number | undefined {
+function abortedStatusCodeAttribute(headersSent: boolean, statusCode: number): number | undefined {
   return headersSent ? statusCode : undefined;
 }
 
@@ -185,7 +194,7 @@ export function abortedStatusCodeAttribute(
  * Minimal `ServerResponse` surface `wireHttpSpanLifecycle` needs — narrowed so
  * tests can pass a plain mock instead of a real Node response.
  */
-export interface SpanLifecycleResponse {
+interface SpanLifecycleResponse {
   readonly headersSent: boolean;
   on(event: "finish" | "error" | "close", listener: (err?: Error) => void): unknown;
 }
@@ -528,10 +537,75 @@ export async function readWebhookBody(
   return tooLarge ? null : Buffer.concat(chunks).toString();
 }
 
+/** Bodies below this are sent as is: gzip saves too little to pay its header and CPU. */
+export const GZIP_MIN_BYTES = 1024;
+
+/** Whether an `Accept-Encoding` value allows gzip (an explicit `q=0` refuses it). */
+export function acceptsGzip(acceptEncoding: string | string[] | undefined): boolean {
+  const raw = Array.isArray(acceptEncoding) ? acceptEncoding.join(",") : acceptEncoding;
+  if (!raw) return false;
+  let star: boolean | undefined;
+  for (const part of raw.split(",")) {
+    const [coding = "", ...params] = part.trim().toLowerCase().split(";");
+    const q = params.map((p) => p.trim()).find((p) => p.startsWith("q="));
+    const allowed = q === undefined || Number(q.slice(2)) > 0;
+    if (coding.trim() === "gzip" || coding.trim() === "x-gzip") return allowed;
+    if (coding.trim() === "*") star = allowed;
+  }
+  return star === true;
+}
+
+/** Last gzip of a `cacheGzip` body: the static OpenAPI spec is served unauthenticated. */
+let gzipCache: { body: string; gzipped: Buffer } | undefined;
+
+/**
+ * Write a serialized JSON body, gzipped when it is large enough and the request
+ * allows it. The request comes from `res.req`; a response without one (unit
+ * fakes) is sent uncompressed. `cacheGzip` reuses the last compressed bytes for
+ * an identical body; pass it only for a body that rarely changes.
+ */
+export function writeJsonBody(
+  res: ServerResponse,
+  status: number,
+  body: string,
+  cacheGzip = false,
+): void {
+  if (!res.req || Buffer.byteLength(body) < GZIP_MIN_BYTES) {
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(body);
+    return;
+  }
+  // The body now depends on Accept-Encoding; keep any Vary the CORS layer set.
+  const vary = res.getHeader("Vary");
+  res.setHeader("Vary", vary ? `${vary}, Accept-Encoding` : "Accept-Encoding");
+  if (acceptsGzip(res.req?.headers["accept-encoding"])) {
+    const send = (gzipped: Buffer) => {
+      res.writeHead(status, { "Content-Type": "application/json", "Content-Encoding": "gzip" });
+      res.end(gzipped);
+    };
+    if (cacheGzip && gzipCache?.body === body) {
+      send(gzipCache.gzipped);
+      return;
+    }
+    // Async gzip runs on the zlib thread pool, so a large body never blocks the event loop.
+    gzip(body, (error, gzipped) => {
+      if (error) {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(body);
+        return;
+      }
+      if (cacheGzip) gzipCache = { body, gzipped };
+      send(gzipped);
+    });
+    return;
+  }
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(body);
+}
+
 /** Send JSON response */
 export function json(res: ServerResponse, data: unknown, status = 200) {
-  res.writeHead(status, { "Content-Type": "application/json" });
-  res.end(JSON.stringify(data));
+  writeJsonBody(res, status, JSON.stringify(data));
 }
 
 /**
@@ -543,6 +617,37 @@ export function json(res: ServerResponse, data: unknown, status = 200) {
 export function jsonError(res: ServerResponse, error: string, status = 400) {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ error: scrubSecrets(error) }));
+}
+
+/**
+ * Answer a refused resource operation (src/be/resources): 404 or 403 with the
+ * operation's message, or 409 with `code: "managed_by_extension"` from the managed
+ * lock. False when `error` is not one of its refusals.
+ */
+export function respondResourceError(res: ServerResponse, error: unknown): boolean {
+  if (error instanceof ResourceNotFoundError) jsonError(res, error.message, 404);
+  else if (error instanceof ResourceInvalidError) jsonError(res, error.message, 400);
+  else if (error instanceof ResourceForbiddenError) jsonError(res, error.message, 403);
+  else if (error instanceof ResourceManagedError) json(res, managedErrorBody(error), 409);
+  else return false;
+  return true;
+}
+
+/** The 409 of a write that the managed lock refuses, for route `responses`. */
+export const MANAGED_ASSET_CONFLICT =
+  "An extension manages the asset, and the write changes a package field or deletes it (`code: managed_by_extension`). Detach it first: POST /api/assets/{kind}/{id}/detach";
+
+/** The 409 body of the managed lock. `fields` is empty for a delete. */
+function managedErrorBody(error: ResourceManagedError) {
+  return {
+    error: scrubSecrets(error.message),
+    code: error.code,
+    kind: error.kind,
+    id: error.asset.id,
+    extensionId: error.extension.id,
+    extensionName: error.extension.name,
+    fields: [...error.fields],
+  };
 }
 
 /**

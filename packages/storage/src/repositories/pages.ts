@@ -1,4 +1,4 @@
-import { jsonText, likeAsciiCi } from "../dialect";
+import { forUpdate, jsonText, likeAsciiCi } from "../dialect";
 import type { SqlExecutor } from "../executor";
 import { EMPTY, type SqlQuery, sql, sqlJoin, sqlWhere } from "../sql";
 
@@ -165,6 +165,15 @@ export interface PagesRepository {
   deleteAppFavorites(appId: string): Promise<void>;
   deleteApp(id: string): Promise<number>;
   appExists(id: string): Promise<boolean>;
+  /** The oldest app with exactly this name (names are not unique), or null. */
+  findOldestAppIdByName(name: string): Promise<string | null>;
+  /** A person keeps state on the app: a saved user config (any scope) or a favorite. */
+  appHasUserState(appId: string): Promise<boolean>;
+  /**
+   * Lock the app row until the transaction ends (Postgres `FOR UPDATE`; SQLite holds its write
+   * lock already). A concurrent user-config insert waits on its foreign key. False: no such app.
+   */
+  lockApp(appId: string): Promise<boolean>;
   getAppDefinition(id: string): Promise<string | null>;
   /** The columns a recovery snapshot copies, read raw. */
   getStoredApp(
@@ -207,6 +216,11 @@ export interface PagesRepository {
     offset: number,
   ): Promise<PrimitiveObjectRow[]>;
   countObjects(filter: PrimitiveObjectFilter): Promise<number>;
+  /** Live objects of `kind` on every drive: all, created since `since`, and created or changed since `since`. */
+  countObjectsActivity(
+    kind: string,
+    since: string,
+  ): Promise<{ total: number; created: number; edited: number }>;
   /** Every path of the kind on the drive (tombstones included), ordered by path. */
   listObjectPaths(orgId: string, driveId: string, kind: string): Promise<string[]>;
   /** Distinct drives that hold objects, ordered by orgId, then driveId. */
@@ -356,6 +370,25 @@ export abstract class BasePagesRepository implements PagesRepository {
     return (await this.db.get(sql`SELECT 1 AS present FROM apps WHERE id = ${id}`)) !== null;
   }
 
+  async findOldestAppIdByName(name: string): Promise<string | null> {
+    const row = await this.db.get<{ id: string }>(
+      sql`SELECT id FROM apps WHERE name = ${name} ORDER BY created_at ASC, id ASC LIMIT 1`,
+    );
+    return row?.id ?? null;
+  }
+
+  async lockApp(appId: string): Promise<boolean> {
+    return (await this.db.get(sql`SELECT id FROM apps WHERE id = ${appId}${forUpdate}`)) !== null;
+  }
+
+  async appHasUserState(appId: string): Promise<boolean> {
+    const row = await this.db.get(sql`
+      SELECT 1 AS present WHERE
+        EXISTS (SELECT 1 FROM app_user_config WHERE "appId" = ${appId})
+        OR EXISTS (SELECT 1 FROM user_favorites WHERE "itemType" = 'app' AND "itemId" = ${appId})`);
+    return row !== null;
+  }
+
   async getAppDefinition(id: string): Promise<string | null> {
     const row = await this.db.get<{ definition: string }>(
       sql`SELECT definition FROM apps WHERE id = ${id}`,
@@ -473,6 +506,23 @@ export abstract class BasePagesRepository implements PagesRepository {
       sql`SELECT COUNT(*) AS n FROM primitive_objects${sqlWhere(objectConditions(filter))}`,
     );
     return Number(row?.n ?? 0);
+  }
+
+  async countObjectsActivity(
+    kind: string,
+    since: string,
+  ): Promise<{ total: number; created: number; edited: number }> {
+    const row = await this.db.get<{ total: number; created: number; edited: number }>(sql`
+      SELECT COUNT(*) AS total,
+        SUM(CASE WHEN "createdAt" >= ${since} THEN 1 ELSE 0 END) AS created,
+        SUM(CASE WHEN "updatedAt" >= ${since} THEN 1 ELSE 0 END) AS edited
+      FROM primitive_objects WHERE kind = ${kind} AND "deletedAt" IS NULL`);
+    // Postgres returns COUNT/SUM as strings, and SUM over no rows as null.
+    return {
+      total: Number(row?.total ?? 0),
+      created: Number(row?.created ?? 0),
+      edited: Number(row?.edited ?? 0),
+    };
   }
 
   async listObjectPaths(orgId: string, driveId: string, kind: string): Promise<string[]> {
@@ -702,7 +752,7 @@ export abstract class BasePagesRepository implements PagesRepository {
     const sets: SqlQuery[] = [];
     if (u.title !== undefined) sets.push(sql`title = ${u.title}`);
     if (u.description !== undefined) sets.push(sql`description = ${u.description}`);
-    if (u.definition !== undefined) sets.push(sql`definition = ${u.definition}`);
+    if (u.definition !== undefined) sets.push(sql`definition = ${jsonText(u.definition)}`);
     if (u.slug !== undefined) sets.push(sql`slug = ${u.slug}`);
     sets.push(sql`"updatedAt" = ${updatedAt}`);
     return this.db.get<MetricRow>(

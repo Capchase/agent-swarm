@@ -70,7 +70,7 @@ export const SESSION_SECTIONS = ["inbox", "working", "later", "done", "nogroup"]
 export type SessionSection = (typeof SESSION_SECTIONS)[number];
 
 /** `?tabs=` as a list: trimmed, no blanks, no repeats, in URL order. */
-export function parseTabs(value: string | null): string[] {
+function parseTabs(value: string | null): string[] {
   if (!value) return [];
   const tabs: string[] = [];
   for (const raw of value.split(",")) {
@@ -185,7 +185,7 @@ export function withGroupTab(tabs: string[], focused: string): string[] {
 /** Why the only tab of the main pane cannot go to the split while no split is open. */
 export const SPLIT_NEEDS_SECOND_TAB = "Open a second session first. Then split.";
 /** Why the group tab cannot go to the split. */
-export const SPLIT_KEEPS_GROUP_TAB = "The group tab stays in the main pane.";
+const SPLIT_KEEPS_GROUP_TAB = "The group tab stays in the main pane.";
 
 /** A tab list without `id`, and the focus after it: the right neighbor, else the left one. */
 function without(
@@ -330,6 +330,27 @@ export function closePaneTab(panes: Panes, id: string): Panes {
   return settle(main.tabs, main.focused, side.tabs, side.focused);
 }
 
+/**
+ * The panes after closing every other tab in `id`'s pane. `id` stays and takes
+ * the focus there; the other pane is unchanged.
+ */
+export function closeOtherPaneTabs(panes: Panes, id: string): Panes {
+  const pane = paneOf(panes, id);
+  if (pane === 0) return settle([id], id, panes.split, panes.splitFocused);
+  if (pane === 1) return settle(panes.tabs, panes.focused, [id], id);
+  return panes;
+}
+
+/**
+ * The panes after closing every tab in `pane`. Closing the main pane moves any
+ * split tabs into it (or leaves a New session tab); closing the split pane
+ * leaves the main pane untouched.
+ */
+export function closeAllPaneTabs(panes: Panes, pane: PaneIndex): Panes {
+  if (pane === 0) return settle([], null, panes.split, panes.splitFocused);
+  return settle(panes.tabs, panes.focused, [], null);
+}
+
 /** The panes with `from` turned into `to`, in its pane (Send turns the New session tab into its session). */
 export function replacePaneTab(panes: Panes, from: string, to: string): Panes {
   const at = paneOf(panes, from);
@@ -364,7 +385,7 @@ export function closeSplitPane(panes: Panes, keep: boolean): Panes {
 }
 
 /** The narrowest a pane of the split may get. */
-export const SPLIT_PANE_MIN_WIDTH = 320;
+const SPLIT_PANE_MIN_WIDTH = 320;
 /** The main pane's share of the row when no size is stored: half. */
 export const SPLIT_DEFAULT_RATIO = 0.5;
 /** One arrow key press on the split's drag edge. */

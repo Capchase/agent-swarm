@@ -78,11 +78,28 @@ export async function startScriptRunProcess(
     throw err;
   }
   managed.set(run.id, { execution });
-  await updateScriptRun(run.id, {
+  // Guarded: `start` and the credential mint above await, so a pause or cancel
+  // posted meanwhile already moved the row off `running` while this process was
+  // still spawning (`terminateScriptRunProcess` found nothing to stop). Writing
+  // `running` over that would resurrect the run, so stop the orphan instead.
+  const claimed = await updateScriptRunIfRunning(run.id, {
     status: "running",
     pid: execution.pid,
     lastHeartbeatAt: new Date().toISOString(),
   });
+  if (!claimed) {
+    managed.delete(run.id);
+    try {
+      await execution.terminate("SIGTERM");
+    } finally {
+      try {
+        await credential.release();
+      } finally {
+        await execution.cleanup();
+      }
+    }
+    return;
+  }
 
   execution.exited
     .then(async ({ exitCode, stderr, terminated }) => {
@@ -121,7 +138,15 @@ export async function startScriptRunProcess(
     });
 }
 
-export async function terminateScriptRunProcess(runId: string): Promise<boolean> {
+/**
+ * Stops the run's process. `knownPid` is the PID a caller captured before it
+ * cleared the row's `pid` (a limit abort commits `pid: null` first); `null`
+ * means none was captured. Omit it to read the row's `pid`.
+ */
+export async function terminateScriptRunProcess(
+  runId: string,
+  knownPid?: number | null,
+): Promise<boolean> {
   const managedRun = managed.get(runId);
   const run = await getScriptRun(runId);
   if (managedRun) {
@@ -129,8 +154,11 @@ export async function terminateScriptRunProcess(runId: string): Promise<boolean>
     managed.delete(runId);
     return true;
   }
-  if (run?.pid && scriptExecutor.isRunning(run.pid)) {
-    await scriptExecutor.terminatePid(run.pid, "SIGTERM");
+  // An explicit null means the caller captured no PID: do not reload `pid`
+  // from the row after COMMIT. Only an omitted argument falls back to it.
+  const pid = knownPid === undefined ? run?.pid : knownPid;
+  if (pid && scriptExecutor.isRunning(pid)) {
+    await scriptExecutor.terminatePid(pid, "SIGTERM");
     return true;
   }
   return false;
@@ -143,12 +171,27 @@ export async function pauseScriptRunProcess(runId: string): Promise<void> {
 
 export async function abortScriptRunLimit(runId: string, reason: string): Promise<void> {
   await terminateScriptRunProcess(runId);
+  await markScriptRunAbortedLimit(runId, reason);
+}
+
+/**
+ * The database half of a limit abort, with no process work: it can join the
+ * transaction that wrote the over-limit journal step. It clears `pid` and
+ * returns the PID it cleared: pass that to `terminateScriptRunProcess` after
+ * COMMIT, which can no longer read it from the row.
+ */
+export async function markScriptRunAbortedLimit(
+  runId: string,
+  reason: string,
+): Promise<number | null> {
+  const pid = (await getScriptRun(runId))?.pid ?? null;
   await updateScriptRun(runId, {
     status: "aborted_limit",
     pid: null,
     finishedAt: new Date().toISOString(),
     error: reason,
   });
+  return pid;
 }
 
 export async function reconcileScriptRuns(baseUrl: string): Promise<void> {
@@ -165,7 +208,8 @@ export async function reconcileScriptRuns(baseUrl: string): Promise<void> {
     }
     if (!current && (!run.pid || !scriptExecutor.isRunning(run.pid))) {
       startScriptRunProcess(run, baseUrl).catch(async (err) => {
-        await updateScriptRun(run.id, {
+        // Running-guarded: a pause or cancel that won during the spawn stays.
+        await updateScriptRunIfRunning(run.id, {
           status: "failed",
           pid: null,
           finishedAt: new Date().toISOString(),

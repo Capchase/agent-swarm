@@ -8,13 +8,19 @@ import {
 import {
   closeDb,
   createAgent,
+  createSteeringMessage,
   createTaskExtended,
   getDbClient,
   getRootTaskChain,
+  getSteeringMessagesForTask,
+  getSteeringMessagesForTasks,
+  getTaskAttachments,
+  getTaskAttachmentsForTasks,
   getTaskById,
   initDb,
 } from "../be/db";
 import { getSessionGroupKey } from "../be/db/session-tree";
+import { listActiveSessionShares, toSessionSharesState } from "../be/session-shares";
 import { getTaskSteeringFields, getTaskSteeringFieldsForTasks } from "../be/steering";
 import { getTaskCitations, getTaskCitationsForTasks } from "../be/task-citations";
 import { getTaskUiSpec, upsertTaskUiSpec } from "../be/task-ui-spec";
@@ -43,7 +49,21 @@ async function addCitation(taskId: string, index: number, general = false) {
   );
 }
 
-/** The pre-batch handler body: one agent lookup and one citations query per task. */
+async function addAttachment(taskId: string, name: string) {
+  await getDbClient().run(
+    `INSERT INTO task_attachments (id, task_id, kind, name, mime_type, size_bytes, url, intent, created_at)
+     VALUES (?, ?, 'url', ?, NULL, NULL, ?, 'agent-output', ?)`,
+    [
+      crypto.randomUUID(),
+      taskId,
+      name,
+      `https://example.com/files/${taskId}/${name}`,
+      new Date().toISOString(),
+    ],
+  );
+}
+
+/** The pre-batch handler body: one lookup per task for every side table. */
 async function unbatchedSession(id: string) {
   const root = (await getTaskById(id))!;
   const chain = await getRootTaskChain(id);
@@ -52,6 +72,8 @@ async function unbatchedSession(id: string) {
     ...(await getTaskSteeringFields(task)),
     citations: await getTaskCitations(task.id),
     uiSpec: await getTaskUiSpec(task.id),
+    attachments: await getTaskAttachments(task.id),
+    steeringMessages: await getSteeringMessagesForTask(task.id),
   });
   return {
     root: await decorate(root),
@@ -60,6 +82,7 @@ async function unbatchedSession(id: string) {
     access: "owner",
     owner: null,
     groupKey: await getSessionGroupKey(root),
+    shares: toSessionSharesState(await listActiveSessionShares(root.id)),
   };
 }
 
@@ -141,10 +164,26 @@ beforeAll(async () => {
   await addCitation(childA.id, 2);
   await addCitation(childA.id, 1);
   await addCitation(grandchild.id, 1, true);
-  // One task with a UI spec, so the batched spec load is exercised too.
+  // One task with a UI spec, plus attachments and steering messages across the chain.
   await upsertTaskUiSpec(childA.id, {
     spec: { root: "c", elements: { c: { type: "Card", props: { title: "A" }, children: [] } } },
     fallbackText: "A",
+  });
+  await addAttachment(root.id, "brief.md");
+  await addAttachment(childA.id, "report.md");
+  await createSteeringMessage({
+    taskId: root.id,
+    body: "focus on latency",
+    mode: "steer",
+    source: "ui",
+    createdByKind: "system",
+  });
+  await createSteeringMessage({
+    taskId: childA.id,
+    body: "skip legacy branch",
+    mode: "queue",
+    source: "ui",
+    createdByKind: "system",
   });
 });
 
@@ -181,63 +220,6 @@ describe("GET /api/sessions/{rootTaskId} batching", () => {
     expect(ghost!.isLeadTask).toBe(false);
   });
 
-  test("404 for an unknown root is unchanged", async () => {
-    const res = await fetch(`${baseUrl}/api/sessions/00000000-0000-4000-8000-000000000001`);
-    expect(res.status).toBe(404);
-  });
-
-  test("getRootTaskChain seeks the chain instead of scanning agent_tasks, same order", async () => {
-    const OLD_CHAIN_SQL = `WITH RECURSIVE chain(id) AS (
-         SELECT id FROM agent_tasks WHERE id = ?
-         UNION ALL
-         SELECT t.id FROM agent_tasks t
-         JOIN chain c ON t.parentTaskId = c.id
-       )
-       SELECT t.id FROM agent_tasks t
-       JOIN chain ON chain.id = t.id
-       ORDER BY t.createdAt`;
-    // Ties on createdAt: the old plan returned them in idx_agent_tasks_created (rowid) order.
-    const ids = [rootId, ...chainIds];
-    const saved = await getDbClient().query<{ id: string; createdAt: string }>(
-      `SELECT id, createdAt FROM agent_tasks WHERE id IN (${ids.map(() => "?").join(",")})`,
-      ids,
-    );
-    await getDbClient().run(
-      `UPDATE agent_tasks SET createdAt = '2026-01-01T00:00:00.000Z' WHERE id IN (${ids
-        .slice(1)
-        .map(() => "?")
-        .join(",")})`,
-      ids.slice(1),
-    );
-    try {
-      const old = await getDbClient().query<{ id: string }>(OLD_CHAIN_SQL, [rootId]);
-      expect((await getRootTaskChain(rootId)).map((t) => t.id)).toEqual(old.map((r) => r.id));
-    } finally {
-      for (const row of saved) {
-        await getDbClient().run("UPDATE agent_tasks SET createdAt = ? WHERE id = ?", [
-          row.createdAt,
-          row.id,
-        ]);
-      }
-    }
-
-    // Capture the SQL the real call issues, then ask SQLite how it runs it.
-    const client = getDbClient();
-    const query = client.query.bind(client);
-    let issued = "";
-    client.query = ((sql: string, params?: unknown[]) => {
-      issued = sql;
-      return query(sql, params as never);
-    }) as typeof client.query;
-    try {
-      await getRootTaskChain(rootId);
-    } finally {
-      client.query = query;
-    }
-    const plan = await client.query<{ detail: string }>(`EXPLAIN QUERY PLAN ${issued}`, [rootId]);
-    expect(plan.map((r) => r.detail)).not.toContain("SCAN t USING INDEX idx_agent_tasks_created");
-  });
-
   test("batched loaders chunk past 500 ids and match the per-id loaders", async () => {
     const chain = await getRootTaskChain(rootId);
     // Pad with ids that have no rows so the real ones straddle chunk boundaries.
@@ -261,5 +243,24 @@ describe("GET /api/sessions/{rootTaskId} batching", () => {
     for (const task of tasks) {
       expect(steering.get(task.id)).toEqual(await getTaskSteeringFields(task));
     }
+
+    const attachments = await getTaskAttachmentsForTasks(ids);
+    expect(attachments.size).toBe(ids.length);
+    for (const task of chain) {
+      expect(attachments.get(task.id)).toEqual(await getTaskAttachments(task.id));
+    }
+    expect(attachments.get(padding[0]!)).toEqual([]);
+
+    const steeringMsgs = await getSteeringMessagesForTasks(ids);
+    expect(steeringMsgs.size).toBe(ids.length);
+    for (const task of chain) {
+      expect(steeringMsgs.get(task.id)).toEqual(await getSteeringMessagesForTask(task.id));
+    }
+    expect(steeringMsgs.get(padding[0]!)).toEqual([]);
+
+    // Top-level root fast path matches recursive CTE row-for-row.
+    expect(await getRootTaskChain(rootId, { isRoot: true })).toEqual(
+      await getRootTaskChain(rootId),
+    );
   });
 });

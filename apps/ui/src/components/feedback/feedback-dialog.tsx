@@ -1,6 +1,7 @@
 import { ExternalLink, X } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { useSubmitAcquisitionSource } from "@/api/hooks/use-acquisition-feedback";
 import { useCompanyProfile } from "@/api/hooks/use-company-profile";
 import { useConfigs } from "@/api/hooks/use-config-api";
 import { useSubmitFeedback } from "@/api/hooks/use-feedback";
@@ -24,8 +25,11 @@ import { useCurrentUser } from "@/contexts/current-user-context";
 import { useConfig } from "@/hooks/use-config";
 import { promptShownThisLoad, useOtherDialogOpen } from "@/hooks/use-other-dialog-open";
 import {
+  ACQUISITION_DETAIL_MAX,
+  ACQUISITION_PROMPT_MAX,
   ACQUISITION_SOURCES,
   type AcquisitionSource,
+  AI_ASSISTANTS,
   optionLabel,
   optionValue,
   type ProfileOption,
@@ -56,6 +60,8 @@ const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
  * it. Counted in UTF-8 bytes: an emoji or an accented letter takes more than one.
  */
 const MESSAGE_MAX_BYTES = 6000;
+/** "What would you tell a colleague?" (score 9-10) is post-length, like an X post. */
+const COLLEAGUE_MESSAGE_MAX = 150;
 
 /** The one-tap profile questions, in order. A question the swarm already stores is skipped. */
 const PROFILE_QUESTIONS = [
@@ -68,6 +74,32 @@ const PROFILE_QUESTIONS = [
   options: readonly ProfileOption[];
 }>;
 type ProfileQuestionId = (typeof PROFILE_QUESTIONS)[number]["id"];
+
+/** Shown under "How did you hear about us?" once "Other" is picked, as in the setup step (the card adds "Optional"). */
+const ACQUISITION_DETAIL_QUESTION: ApprovalQuestion = {
+  id: "acquisition_detail",
+  type: "text",
+  label: "Where?",
+  placeholder: "A friend's Discord server",
+  maxLength: ACQUISITION_DETAIL_MAX,
+};
+
+/** Shown under "How did you hear about us?" once "An AI assistant" is picked, as in the setup step. */
+const AI_ASSISTANT_QUESTIONS: ApprovalQuestion[] = [
+  {
+    id: "acquisition_assistant",
+    type: "single-select",
+    label: "Which one?",
+    options: [...AI_ASSISTANTS],
+  },
+  {
+    id: "acquisition_prompt",
+    type: "text",
+    label: "What did you ask?",
+    placeholder: "Open-source tool to run a team of coding agents",
+    maxLength: ACQUISITION_PROMPT_MAX,
+  },
+];
 
 /** What the follow-up Submit sends, beyond the score. */
 interface FollowUpAnswers {
@@ -502,7 +534,8 @@ export function FeedbackDialog() {
 /**
  * The follow-up on the shared QuestionFlow. Admins also store the profile
  * answers in the swarm (surface `feedback`), so no surface asks them again.
- * Non-admins send them in the feedback only.
+ * Non-admins send them in the feedback only. "Other" adds the setup step's
+ * optional "Where?" text, posted to the feedback channel like the setup answer.
  */
 function FeedbackFollowUp({
   score,
@@ -520,6 +553,10 @@ function FeedbackFollowUp({
   const currentUser = useCurrentUser();
   const profile = useCompanyProfile();
   const canSave = useCan("config.write.any");
+  const acquisition = useSubmitAcquisitionSource("feedback");
+  const [sourcePicked, setSourcePicked] = useState<unknown>(null);
+  const [messageLength, setMessageLength] = useState(0);
+  const colleague = score >= 9;
   // Pinned on mount: a later config poll does not add or drop a card mid-flow.
   const [asked] = useState(() =>
     PROFILE_QUESTIONS.filter((question) => {
@@ -538,20 +575,31 @@ function FeedbackFollowUp({
   const [saved, setSaved] = useState<OrgProfileField[]>([]);
 
   const questions: ApprovalQuestion[] = [
-    ...asked.map(
-      (question): ApprovalQuestion => ({
+    ...asked.flatMap((question): ApprovalQuestion[] => {
+      const card: ApprovalQuestion = {
         id: question.id,
         type: "single-select",
         label: question.label,
         options: [...question.options],
-      }),
-    ),
+      };
+      if (question.id !== "acquisition_source") return [card];
+      if (sourcePicked === "other") return [card, ACQUISITION_DETAIL_QUESTION];
+      if (sourcePicked === "ai_assistant") return [card, ...AI_ASSISTANT_QUESTIONS];
+      return [card];
+    }),
     {
       id: "message",
       type: "text",
       multiline: true,
       label: followUpQuestion(score),
-      description: `Keep it under about ${MESSAGE_MAX_BYTES.toLocaleString("en-US")} characters.`,
+      ...(colleague
+        ? {
+            maxLength: COLLEAGUE_MESSAGE_MAX,
+            description: `${messageLength}/${COLLEAGUE_MESSAGE_MAX}`,
+          }
+        : {
+            description: `Keep it under about ${MESSAGE_MAX_BYTES.toLocaleString("en-US")} characters.`,
+          }),
     },
   ];
 
@@ -561,6 +609,10 @@ function FeedbackFollowUp({
       // Short, so the submit bar shows it whole.
       throw new Error("Too long to send. Shorten it.");
     }
+    // A score changed to 9-10 after typing keeps the longer text: maxLength only stops new input.
+    if (colleague && message.length > COLLEAGUE_MESSAGE_MAX) {
+      throw new Error(`Keep it to ${COLLEAGUE_MESSAGE_MAX} characters.`);
+    }
     const picked = <V extends string>(
       id: ProfileQuestionId,
       options: readonly ProfileOption<V>[],
@@ -568,6 +620,21 @@ function FeedbackFollowUp({
     const useCase = picked("use_case", USE_CASES);
     const teamSize = picked("team_size", TEAM_SIZES);
     const acquisitionSource = picked("acquisition_source", ACQUISITION_SOURCES);
+    const ai = acquisitionSource === "ai_assistant";
+    const detailValue = ai ? values.acquisition_prompt : values.acquisition_detail;
+    const acquisitionDetail =
+      (acquisitionSource === "other" || ai) && typeof detailValue === "string"
+        ? detailValue.trim()
+        : "";
+    const [detailLabel, detailMax] = ai
+      ? ["What did you ask?", ACQUISITION_PROMPT_MAX]
+      : ["Where?", ACQUISITION_DETAIL_MAX];
+    if (acquisitionDetail.length > detailMax) {
+      throw new Error(`Keep "${detailLabel}" under ${detailMax} characters.`);
+    }
+    const acquisitionAssistant = ai
+      ? optionValue(AI_ASSISTANTS, values.acquisition_assistant)
+      : null;
     const contactEmail = email.trim();
     if (reply && !EMAIL_PATTERN.test(contactEmail)) {
       throw new Error("Enter a valid email, so we can reply.");
@@ -582,6 +649,9 @@ function FeedbackFollowUp({
         : undefined,
       answered: [useCase, teamSize, acquisitionSource].filter(Boolean).length,
     });
+    if (acquisitionSource && (acquisitionDetail || acquisitionAssistant)) {
+      acquisition.notify(acquisitionSource, acquisitionDetail, acquisitionAssistant);
+    }
     if (!canSave || !(useCase || teamSize || acquisitionSource)) return;
     try {
       setSaved(
@@ -590,6 +660,8 @@ function FeedbackFollowUp({
             useCase: useCase ?? undefined,
             teamSize: teamSize ?? undefined,
             acquisitionSource: acquisitionSource ?? undefined,
+            acquisitionDetail: acquisitionSource ? acquisitionDetail : undefined,
+            acquisitionAssistant: acquisitionSource ? acquisitionAssistant : undefined,
           },
           "feedback",
         ),
@@ -610,6 +682,10 @@ function FeedbackFollowUp({
     <QuestionFlow
       foldAnswered
       questions={questions}
+      onChange={(values) => {
+        setSourcePicked(values.acquisition_source);
+        setMessageLength(typeof values.message === "string" ? values.message.length : 0);
+      }}
       onSubmit={submit}
       footer={
         <div className="space-y-2 rounded-lg border bg-surface p-3">

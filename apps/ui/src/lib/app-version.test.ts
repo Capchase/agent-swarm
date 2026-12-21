@@ -1,96 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
-  DISMISSED_BUILD_ID_STORAGE_KEY,
+  appUpdateText,
   isChunkLoadError,
-  parseBuildId,
-  readDismissedBuildId,
-  shouldPromptForVersion,
-  writeDismissedBuildId,
+  manifestReadOrder,
+  parseVersionManifest,
+  pendingAfterChunkError,
+  pendingAfterManifest,
+  shouldLoadUpdateOnNavigation,
 } from "./app-version";
-
-function memoryStorage() {
-  const data = new Map<string, string>();
-  return {
-    getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => {
-      data.set(key, value);
-    },
-  };
-}
-
-const throwingStorage = {
-  getItem: (): string | null => {
-    throw new Error("SecurityError");
-  },
-  setItem: () => {
-    throw new Error("QuotaExceededError");
-  },
-};
-
-describe("parseBuildId", () => {
-  test("reads a non-empty buildId string", () => {
-    expect(parseBuildId({ buildId: "abc123" })).toBe("abc123");
-    expect(parseBuildId({ buildId: "  abc123 " })).toBe("abc123");
-  });
-
-  test("rejects anything else", () => {
-    expect(parseBuildId(null)).toBeNull();
-    expect(parseBuildId("abc123")).toBeNull();
-    expect(parseBuildId({})).toBeNull();
-    expect(parseBuildId({ buildId: "" })).toBeNull();
-    expect(parseBuildId({ buildId: 42 })).toBeNull();
-  });
-});
-
-describe("shouldPromptForVersion", () => {
-  test("prompts when the deployed build differs from the running one", () => {
-    expect(shouldPromptForVersion({ running: "a", deployed: "b", dismissed: null })).toBe(true);
-  });
-
-  test("stays quiet when the builds match", () => {
-    expect(shouldPromptForVersion({ running: "a", deployed: "a", dismissed: null })).toBe(false);
-  });
-
-  test("a dismissal silences that deployed build only", () => {
-    expect(shouldPromptForVersion({ running: "a", deployed: "b", dismissed: "b" })).toBe(false);
-    expect(shouldPromptForVersion({ running: "a", deployed: "c", dismissed: "b" })).toBe(true);
-  });
-
-  test("never prompts without both ids (dev server, failed fetch)", () => {
-    expect(shouldPromptForVersion({ running: null, deployed: "b", dismissed: null })).toBe(false);
-    expect(shouldPromptForVersion({ running: "a", deployed: null, dismissed: null })).toBe(false);
-  });
-});
-
-describe("dismissed build id storage", () => {
-  test("round-trips through storage under a stable key", () => {
-    const storage = memoryStorage();
-    expect(readDismissedBuildId(storage)).toBeNull();
-    writeDismissedBuildId(storage, "b");
-    expect(readDismissedBuildId(storage)).toBe("b");
-    expect(storage.getItem(DISMISSED_BUILD_ID_STORAGE_KEY)).toBe("b");
-  });
-
-  test("dismissing once keeps the same deployed build quiet on every later check", () => {
-    const storage = memoryStorage();
-    writeDismissedBuildId(storage, "b");
-    for (let poll = 0; poll < 5; poll++) {
-      expect(
-        shouldPromptForVersion({
-          running: "a",
-          deployed: "b",
-          dismissed: readDismissedBuildId(storage),
-        }),
-      ).toBe(false);
-    }
-  });
-
-  test("tolerates storage that throws or is missing", () => {
-    expect(readDismissedBuildId(throwingStorage)).toBeNull();
-    expect(() => writeDismissedBuildId(throwingStorage, "b")).not.toThrow();
-    expect(readDismissedBuildId(undefined)).toBeNull();
-  });
-});
 
 describe("isChunkLoadError", () => {
   test("matches the MIME-type error from a missing chunk served as index.html", () => {
@@ -100,30 +17,159 @@ describe("isChunkLoadError", () => {
     expect(isChunkLoadError(error)).toBe(true);
   });
 
-  test("matches each browser's failed dynamic import message", () => {
-    for (const message of [
-      "Failed to fetch dynamically imported module: https://app.agent-swarm.dev/assets/page-x.js",
-      "error loading dynamically imported module: https://app.agent-swarm.dev/assets/page-x.js",
-      "Importing a module script failed.",
-      "Failed to load module script: Expected a JavaScript module script",
-      "Unable to preload CSS for /assets/page-x.css",
-      "Loading chunk 42 failed.",
-      "Loading CSS chunk 7 failed.",
-    ]) {
-      expect(isChunkLoadError(new Error(message))).toBe(true);
-    }
-  });
-
-  test("matches a ChunkLoadError by name", () => {
-    const error = new Error("whatever");
-    error.name = "ChunkLoadError";
-    expect(isChunkLoadError(error)).toBe(true);
-  });
-
   test("ignores ordinary render errors and non-errors", () => {
     expect(isChunkLoadError(new TypeError("Cannot read properties of undefined"))).toBe(false);
     expect(isChunkLoadError(new Error("Failed to fetch"))).toBe(false);
     expect(isChunkLoadError("Failed to fetch dynamically imported module")).toBe(false);
     expect(isChunkLoadError(null)).toBe(false);
+  });
+});
+
+describe("parseVersionManifest", () => {
+  test("reads buildId and version", () => {
+    expect(parseVersionManifest({ buildId: "abc", version: "2.19.6" })).toEqual({
+      buildId: "abc",
+      version: "2.19.6",
+    });
+  });
+
+  test("tolerates manifests written before version was added", () => {
+    expect(parseVersionManifest({ buildId: "abc" })).toEqual({ buildId: "abc", version: null });
+    expect(parseVersionManifest({ buildId: "abc", version: 3 })).toEqual({
+      buildId: "abc",
+      version: null,
+    });
+  });
+
+  test("rejects bodies without a buildId", () => {
+    expect(parseVersionManifest({ version: "2.19.6" })).toBeNull();
+    expect(parseVersionManifest({ buildId: "  " })).toBeNull();
+    expect(parseVersionManifest("<html>")).toBeNull();
+    expect(parseVersionManifest(null)).toBeNull();
+  });
+});
+
+describe("appUpdateText", () => {
+  test("names the version jump when versions differ", () => {
+    expect(appUpdateText("2.19.6", "2.20.0")).toBe("Dashboard update: v2.19.6 → v2.20.0");
+  });
+
+  test("calls a same-version deploy a new build", () => {
+    expect(appUpdateText("2.19.6", "2.19.6")).toBe("Dashboard update: new build of v2.19.6");
+  });
+
+  test("falls back to generic copy when the deployed version is unknown", () => {
+    expect(appUpdateText("2.19.6", null)).toBe("Dashboard update available");
+  });
+});
+
+describe("pendingAfterManifest", () => {
+  const manifestB = { buildId: "build-b", version: "2.20.0" };
+  const manifestA = { buildId: "build-a", version: "2.19.6" };
+
+  test("a different build marks the update pending with its version", () => {
+    expect(pendingAfterManifest(null, manifestB, "build-a")).toEqual({
+      version: "2.20.0",
+      chunkFailed: false,
+    });
+  });
+
+  test("a rollback to the running build clears a manifest-only update", () => {
+    const pending = pendingAfterManifest(null, manifestB, "build-a");
+    expect(pendingAfterManifest(pending, manifestA, "build-a")).toBeNull();
+  });
+
+  test("a rollback keeps an update a chunk failure proved, without the stale version", () => {
+    const pending = pendingAfterChunkError(pendingAfterManifest(null, manifestB, "build-a"));
+    expect(pendingAfterManifest(pending, manifestA, "build-a")).toEqual({
+      version: null,
+      chunkFailed: true,
+    });
+  });
+
+  test("an unreadable manifest changes nothing", () => {
+    const pending = { version: "2.20.0", chunkFailed: false };
+    expect(pendingAfterManifest(pending, null, "build-a")).toBe(pending);
+    expect(pendingAfterManifest(null, null, "build-a")).toBeNull();
+  });
+});
+
+describe("manifestReadOrder", () => {
+  test("reads that answer in order all apply", () => {
+    const order = manifestReadOrder();
+    const first = order.start();
+    expect(order.apply(first)).toBe(true);
+    const second = order.start();
+    expect(order.apply(second)).toBe(true);
+  });
+
+  test("an answer that lands after a newer read applied is dropped", () => {
+    const order = manifestReadOrder();
+    const slow = order.start();
+    const fast = order.start();
+    expect(order.apply(fast)).toBe(true);
+    expect(order.apply(slow)).toBe(false);
+  });
+
+  test("an older answer still applies while the newer read has not applied", () => {
+    const order = manifestReadOrder();
+    const slow = order.start();
+    order.start(); // gave no manifest: never applied
+    expect(order.apply(slow)).toBe(true);
+  });
+});
+
+describe("pendingAfterChunkError", () => {
+  test("keeps a known version and marks the chunk failure", () => {
+    expect(pendingAfterChunkError({ version: "2.20.0", chunkFailed: false })).toEqual({
+      version: "2.20.0",
+      chunkFailed: true,
+    });
+    expect(pendingAfterChunkError(null)).toEqual({ version: null, chunkFailed: true });
+  });
+});
+
+describe("shouldLoadUpdateOnNavigation", () => {
+  const pending = { version: "2.20.0", chunkFailed: false };
+
+  test("loads on a new pathname with an update pending", () => {
+    expect(
+      shouldLoadUpdateOnNavigation({
+        pending,
+        fromPathname: "/sessions/1",
+        toPathname: "/schedules",
+        sending: false,
+      }),
+    ).toBe(true);
+  });
+
+  test("stays client-side while a send is in flight", () => {
+    expect(
+      shouldLoadUpdateOnNavigation({
+        pending,
+        fromPathname: "/sessions/1",
+        toPathname: "/schedules",
+        sending: true,
+      }),
+    ).toBe(false);
+  });
+
+  test("stays client-side for search-only changes and without an update", () => {
+    expect(
+      shouldLoadUpdateOnNavigation({
+        pending,
+        fromPathname: "/tasks",
+        toPathname: "/tasks",
+        sending: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldLoadUpdateOnNavigation({
+        pending: null,
+        fromPathname: "/tasks",
+        toPathname: "/schedules",
+        sending: false,
+      }),
+    ).toBe(false);
   });
 });
