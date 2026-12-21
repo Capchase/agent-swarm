@@ -23,7 +23,7 @@ Capture before and after screenshots if the icon appearance changes.`;
 
 export const sendTaskDedup: Scenario = {
   name: "send-task-dedup",
-  order: 226,
+  order: 698,
   async run(ctx) {
     const creatorId = await registerWorker(ctx, "dedup-creator");
     await withMcp(ctx, creatorId, async (creator) => {
