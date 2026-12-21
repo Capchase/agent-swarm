@@ -128,6 +128,17 @@ export const DB_RETENTION_TABLES = [
     newInstallDefault: 7,
     metricsKey: "sessionTokens",
   },
+  {
+    // Progressive context-usage history. No table references these rows, and
+    // the per-task aggregates live on agent_tasks, so a delete stays local.
+    // Opt-in on every install: no newInstallDefault. The time range resolves
+    // on idx_task_context_snapshots_createdAt (migration 467).
+    table: "task_context_snapshots",
+    policy: "age",
+    timeColumn: "createdAt",
+    envKey: "TASK_CONTEXT_SNAPSHOT_RETENTION_DAYS",
+    metricsKey: "taskContextSnapshots",
+  },
 ] as const satisfies ReadonlyArray<
   {
     table: string;

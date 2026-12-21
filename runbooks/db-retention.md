@@ -35,6 +35,7 @@ Database retention permanently deletes rows. Unsetting a retention key stops fut
 - `context_versions` deletion removes older profile history (SOUL, IDENTITY, TOOLS, CLAUDE.md, setup script, HEARTBEAT). The oldest surviving version's `previousVersionId` becomes `NULL`, and `context-diff` on it reports `predecessorPruned` instead of a diff. Rolling a field back past the kept window is no longer possible.
 - `script_runs` deletion removes finished script runs: their stored source, args, output and error, plus their `script_run_journal` rows. Old run links and `get-script-run` return 404, list totals shrink, and audit scripts that read `script_runs` directly see only the kept window.
 - `workflow_runs` deletion removes terminal run history, steps, approvals and wait states. Old run links return 404, history totals shrink, and expired runs cannot be retried. Tasks survive with their run/step links cleared. Human-free classification updates in bounded batches; usage reports can lag until the reclassification queue drains. Accepted trigger keys still replay their original run ID; they never execute again, even when that ID now returns 404.
+- `task_context_snapshots` deletion removes progressive context-usage history. Old context-usage graphs for a task lose their early points. The per-task totals on `agent_tasks` (`compactionCount`, `peakContextPercent` and the rest) stay, because the server stores them separately. This key has no new-install default.
 - `session_tokens` deletion removes dead credentials: tokens revoked or expired before the window. Auth already rejects them, and no read lists them. A request with a deleted token gets the same 401 as before. Revoking a deleted token through `DELETE /api/sessions/tokens/{tokenId}` returns 403 instead of 204.
 
 ## Scope and safety boundary
@@ -50,6 +51,7 @@ The server sweeps only this closed code-reviewed list:
 | `script_runs` | age, finished runs only | `SCRIPT_RUNS_RETENTION_DAYS` | Finished script runs and their journal |
 | `workflow_runs` | age, expired terminal trees | `WORKFLOW_RUNS_RETENTION_DAYS` | Terminal runs, steps, approvals, waits and their unreferenced definition snapshots |
 | `session_tokens` | days since revoked or expired | `SESSION_TOKENS_RETENTION_DAYS` | Revoked and expired session tokens |
+| `task_context_snapshots` | age | `TASK_CONTEXT_SNAPSHOT_RETENTION_DAYS` | Progressive context-usage snapshots |
 
 Table and column names never come from configuration. An operator can set a retention value only. An unset key disables that table's sweep.
 
