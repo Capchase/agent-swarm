@@ -1078,6 +1078,16 @@ export const CONFIGURATION_GROUPS: ConfigCatalogGroup[] = [
         docsUrl: `${DOCS}guides/deployment#database-retention`,
       },
       {
+        key: "TASK_CONTEXT_SNAPSHOT_RETENTION_DAYS",
+        label: "Task context snapshot retention",
+        description:
+          "Delete task_context_snapshots rows older than this many days. Off on every install until set. Deletion permanently removes progressive context-usage history; per-task totals on the task stay.",
+        kind: "number",
+        unit: "days",
+        placeholder: "30",
+        docsUrl: `${DOCS}guides/deployment#database-retention`,
+      },
+      {
         key: "CONTEXT_VERSIONS_KEEP_LATEST",
         label: "Context version retention",
         description:

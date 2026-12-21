@@ -67,6 +67,17 @@ export const DB_RETENTION_TABLES = [
     metricsKey: "events",
   },
   {
+    // Progressive context-usage history. No table references these rows, and
+    // the per-task aggregates live on agent_tasks, so a delete stays local.
+    // Opt-in on every install: no newInstallDefault. The time range resolves
+    // on idx_task_context_snapshots_createdAt (migration 467).
+    table: "task_context_snapshots",
+    policy: "age",
+    timeColumn: "createdAt",
+    envKey: "TASK_CONTEXT_SNAPSHOT_RETENTION_DAYS",
+    metricsKey: "taskContextSnapshots",
+  },
+  {
     // Every profile self-edit stores a full copy of the field, so a large,
     // frequently edited field grows this table without bound. Ranking runs on
     // the covering idx_cv_agent_field index, so neither the COUNT nor the
