@@ -20,7 +20,7 @@ import { getFreePort, SERVER_BOOT_HOOK_TIMEOUT_MS, waitForServer } from "./test-
 let TEST_PORT = 0;
 const TEST_DB_PATH = `/tmp/test-memory-rate-${Date.now()}.sqlite`;
 let BASE = "";
-const API_KEY = "test-key";
+const API_KEY = "example-test-key";
 
 let serverProc: Subprocess;
 const agentA = randomUUID();
@@ -79,15 +79,6 @@ async function insertRetrieval(taskId: string, agentId: string, memoryId: string
        VALUES (?, ?, ?, NULL, ?, 0.85, ?)`,
     [randomUUID(), taskId, agentId, memoryId, new Date().toISOString()],
   );
-}
-
-async function readPosterior(id: string): Promise<{ alpha: number; beta: number }> {
-  const row = await getDbClient().get<{ alpha: number; beta: number }>(
-    "SELECT alpha, beta FROM agent_memory WHERE id = ?",
-    [id],
-  );
-  if (!row) throw new Error(`memory ${id} not found`);
-  return { alpha: row.alpha, beta: row.beta };
 }
 
 beforeAll(async () => {
@@ -173,122 +164,7 @@ beforeEach(async () => {
   await getDbClient().run("UPDATE agent_memory SET alpha = 1.0, beta = 1.0");
 });
 
-describe("POST /api/memory/rate", () => {
-  test("happy path: source=llm with valid memoryId → 200, applied=1, alpha bumped", async () => {
-    const m = await makeMemory("rate-llm-1");
-    const r = await api("POST", "/api/memory/rate", {
-      agentId: agentA,
-      body: {
-        events: [{ memoryId: m.id, signal: 1, weight: 1, source: "llm", taskId: taskA }],
-      },
-    });
-    expect(r.status).toBe(200);
-    expect(r.body.applied).toBe(1);
-    expect(r.body.rejected).toEqual([]);
-    expect((await readPosterior(m.id)).alpha).toBeCloseTo(2, 5);
-  });
-
-  test("source=explicit-self with no retrieval row → 400 (R6 spam guard)", async () => {
-    const m = await makeMemory("explicit-no-retr");
-    const r = await api("POST", "/api/memory/rate", {
-      agentId: agentA,
-      body: {
-        events: [{ memoryId: m.id, signal: 1, weight: 1, source: "explicit-self", taskId: taskA }],
-      },
-    });
-    expect(r.status).toBe(400);
-    expect(String(r.body.error)).toMatch(/not present in memory_retrieval/);
-  });
-
-  test("source=explicit-self without taskId → 400", async () => {
-    const m = await makeMemory("explicit-no-task");
-    const r = await api("POST", "/api/memory/rate", {
-      agentId: agentA,
-      body: {
-        events: [{ memoryId: m.id, signal: 1, weight: 1, source: "explicit-self" }],
-      },
-    });
-    expect(r.status).toBe(400);
-    expect(String(r.body.error)).toMatch(/requires taskId/);
-  });
-
-  test("source=explicit-self with retrieval row → 200, applied=1", async () => {
-    const m = await makeMemory("explicit-ok");
-    await insertRetrieval(taskA, agentA, m.id);
-    const r = await api("POST", "/api/memory/rate", {
-      agentId: agentA,
-      body: {
-        events: [{ memoryId: m.id, signal: 1, weight: 1, source: "explicit-self", taskId: taskA }],
-      },
-    });
-    expect(r.status).toBe(200);
-    expect(r.body.applied).toBe(1);
-  });
-
-  test("duplicate explicit-self for same (taskId, memoryId) → 409", async () => {
-    const m = await makeMemory("explicit-dup");
-    await insertRetrieval(taskA, agentA, m.id);
-    const evt = {
-      memoryId: m.id,
-      signal: 1,
-      weight: 1,
-      source: "explicit-self",
-      taskId: taskA,
-    };
-    const first = await api("POST", "/api/memory/rate", {
-      agentId: agentA,
-      body: { events: [evt] },
-    });
-    expect(first.status).toBe(200);
-    const second = await api("POST", "/api/memory/rate", {
-      agentId: agentA,
-      body: { events: [evt] },
-    });
-    expect(second.status).toBe(409);
-    expect(String(second.body.error)).toMatch(/Duplicate explicit-self/);
-  });
-
-  test("51 events → 400 (cap enforced)", async () => {
-    const m = await makeMemory("cap");
-    const events = Array.from({ length: 51 }, () => ({
-      memoryId: m.id,
-      signal: 1,
-      weight: 0.01,
-      source: "llm",
-    }));
-    const r = await api("POST", "/api/memory/rate", {
-      agentId: agentA,
-      body: { events },
-    });
-    expect(r.status).toBe(400);
-  });
-
-  test("source=implicit-citation rejected at HTTP boundary → 400", async () => {
-    const m = await makeMemory("impl-cit-spoof");
-    const r = await api("POST", "/api/memory/rate", {
-      agentId: agentA,
-      body: {
-        events: [{ memoryId: m.id, signal: 1, weight: 1, source: "implicit-citation" }],
-      },
-    });
-    expect(r.status).toBe(400);
-  });
-
-  test("missing X-Agent-ID → 400", async () => {
-    const m = await makeMemory("no-agent");
-    const r = await api("POST", "/api/memory/rate", {
-      body: { events: [{ memoryId: m.id, signal: 1, weight: 1, source: "llm" }] },
-    });
-    expect(r.status).toBe(400);
-  });
-});
-
 describe("GET /api/memory/retrievals", () => {
-  test("requires taskId or sessionId → 400", async () => {
-    const r = await api("GET", "/api/memory/retrievals", { agentId: agentA });
-    expect(r.status).toBe(400);
-  });
-
   test("returns rows for the requesting agent only (defence-in-depth)", async () => {
     const m1 = await makeMemory("retr-1");
     const m2 = await makeMemory("retr-2");

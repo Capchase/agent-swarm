@@ -37,8 +37,6 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 // Real type usages (the Phase 1 imports become non-decorative as of this phase).
-import type { BetaManagedAgentsAgent as Agent } from "@anthropic-ai/sdk/resources/beta/agents";
-import type { BetaEnvironment as Environment } from "@anthropic-ai/sdk/resources/beta/environments";
 import type {
   BetaManagedAgentsAgentMCPToolResultEvent,
   BetaManagedAgentsAgentMCPToolUseEvent,
@@ -47,6 +45,7 @@ import type {
   BetaManagedAgentsAgentThreadContextCompactedEvent,
   BetaManagedAgentsAgentToolResultEvent,
   BetaManagedAgentsAgentToolUseEvent,
+  BetaManagedAgentsRedactedBlock,
   BetaManagedAgentsSessionErrorEvent,
   BetaManagedAgentsSessionStatusIdleEvent,
   BetaManagedAgentsSessionStatusTerminatedEvent,
@@ -56,8 +55,7 @@ import type {
   BetaManagedAgentsSession as Session,
   BetaManagedAgentsSessionEvent as SessionEvent,
 } from "@anthropic-ai/sdk/resources/beta/sessions";
-import type { SkillCreateResponse as Skill } from "@anthropic-ai/sdk/resources/beta/skills";
-
+import { contextBoundNoteThreshold, createContextBoundNote } from "../hooks/context-bound-note";
 import { checkToolLoop } from "../hooks/tool-loop-detection";
 import {
   CONTEXT_FORMULA,
@@ -65,6 +63,8 @@ import {
   computeContextUsedUnified,
   getContextWindowSize,
 } from "../utils/context-window";
+import { selectCredential } from "../utils/credentials";
+import { isGitHubEnterprise } from "../utils/github-host";
 import { scrubSecrets } from "../utils/secret-scrubber";
 import { computeClaudeManagedCostUsd } from "./claude-managed-models";
 import { getRuntimeFeePerHour } from "./claude-managed-pricing";
@@ -105,13 +105,6 @@ export function checkClaudeManagedCredentials(env: Record<string, string | undef
     hint: "Run `bun run src/cli.tsx claude-managed-setup` once to provision MANAGED_AGENT_ID and MANAGED_ENVIRONMENT_ID, then set ANTHROPIC_API_KEY and MCP_BASE_URL (must be HTTPS-public).",
   };
 }
-
-// Re-export the type aliases at module level so adjacent files / tests can use
-// the short names without re-discovering the long Beta-prefixed ones. Kept on
-// `void` lines so unused-import lints stay quiet for the type imports above.
-void (null as unknown as Agent);
-void (null as unknown as Environment);
-void (null as unknown as Skill);
 
 /**
  * Required env vars validated at construction time. Listing them in one place
@@ -171,10 +164,54 @@ export function composeManagedUserMessage(
  * field expects. Pass-through if already a URL.
  */
 export function normalizeRepoUrl(vcsRepo: string): string {
+  // Anthropic's managed GitHub resource only knows github.com.
+  if (isGitHubEnterprise()) {
+    throw new Error("claude-managed does not support GitHub Enterprise Server (GITHUB_URL is set)");
+  }
   if (vcsRepo.startsWith("http://") || vcsRepo.startsWith("https://")) {
+    // MANAGED_GITHUB_TOKEN rides with this URL, so it must name a github.com repo.
+    const url = new URL(vcsRepo);
+    const isGitHubRepo =
+      url.protocol === "https:" &&
+      url.hostname === "github.com" &&
+      !url.username &&
+      !url.password &&
+      !url.port &&
+      /^\/[^/]+\/[^/]+?(\.git)?\/?$/.test(url.pathname);
+    if (!isGitHubRepo) {
+      throw new Error(
+        "claude-managed supports only https://github.com/<owner>/<repo> repository URLs",
+      );
+    }
     return vcsRepo;
   }
   return `https://github.com/${vcsRepo}`;
+}
+
+/** Stands in for an `agent.message` block that Anthropic model policy withheld. */
+const REDACTED_BLOCK_PLACEHOLDER = "[content redacted by Anthropic model policy]";
+
+/**
+ * Render one `agent.message` content block as text. A `redacted` block carries
+ * no text, so it becomes a visible placeholder instead of vanishing: a message
+ * that was withheld in full must not read as an empty reply.
+ */
+function agentMessageBlockText(
+  block: BetaManagedAgentsTextBlock | BetaManagedAgentsRedactedBlock,
+): string {
+  switch (block.type) {
+    case "text":
+      return block.text;
+    case "redacted":
+      return REDACTED_BLOCK_PLACEHOLDER;
+    default: {
+      // Compile-time signal when the SDK adds a block type; at runtime an
+      // unknown block contributes no text (the raw event is still logged).
+      const _unknown: never = block;
+      void _unknown;
+      return "";
+    }
+  }
 }
 
 /**
@@ -251,6 +288,12 @@ class ClaudeManagedSession implements ProviderSession {
   private readonly taskId: string | null;
   private aborted = false;
   private settled = false;
+  /** Prompt size of the latest model request: input + cache read + cache write. */
+  private lastRequestContextTokens: number | undefined;
+  /** Fed the latest request's prompt size on each tool call; steers the one-time context-bound note. */
+  private readonly observeContextBound: (contextTokens: number | undefined) => Promise<void>;
+  /** Tool calls the stream started and has not returned a result for. */
+  private readonly openToolCalls = new Set<string>();
 
   constructor(
     client: ManagedAgentsClient,
@@ -268,6 +311,14 @@ class ClaudeManagedSession implements ProviderSession {
     this.logFileHandle = Bun.file(config.logFile).writer();
     this.completionPromise = new Promise<ProviderResult>((resolve) => {
       this.resolveCompletion = resolve;
+    });
+    this.observeContextBound = createContextBoundNote({
+      threshold: contextBoundNoteThreshold(config.env ?? process.env),
+      model: () => this.cost.model,
+      // A message with no tool call left to return, or after idle or abort,
+      // would start another turn.
+      canDeliver: () => !this.settled && !this.aborted && this.openToolCalls.size > 0,
+      inject: (note) => this.deliverSteering({ mode: "steer", text: note }),
     });
 
     // Phase 5: adapter-side swarm hooks. Lower-latency cancellation poll,
@@ -470,7 +521,7 @@ class ClaudeManagedSession implements ProviderSession {
     switch (event.type) {
       case "agent.message": {
         const msg = event as BetaManagedAgentsAgentMessageEvent;
-        const text = msg.content.map((block) => block.text).join("");
+        const text = msg.content.map(agentMessageBlockText).join("");
         if (text) {
           this.emit({ type: "message", role: "assistant", content: text });
           assistantText = text;
@@ -480,6 +531,11 @@ class ClaudeManagedSession implements ProviderSession {
       case "agent.tool_use": {
         const tu = event as BetaManagedAgentsAgentToolUseEvent;
         this.runToolLoopCheck(tu.name, tu.input);
+        // Only on tool calls: a message after the final reply would start another
+        // turn. The stream can send the call before its request ends, so this may
+        // read the previous request: at most one request late.
+        this.openToolCalls.add(tu.id);
+        void this.observeContextBound(this.lastRequestContextTokens);
         this.emit({
           type: "tool_start",
           toolCallId: tu.id,
@@ -492,6 +548,8 @@ class ClaudeManagedSession implements ProviderSession {
         const tu = event as BetaManagedAgentsAgentMCPToolUseEvent;
         const fqToolName = `${tu.mcp_server_name}:${tu.name}`;
         this.runToolLoopCheck(fqToolName, tu.input);
+        this.openToolCalls.add(tu.id);
+        void this.observeContextBound(this.lastRequestContextTokens);
         this.emit({
           type: "tool_start",
           toolCallId: tu.id,
@@ -502,6 +560,7 @@ class ClaudeManagedSession implements ProviderSession {
       }
       case "agent.tool_result": {
         const tr = event as BetaManagedAgentsAgentToolResultEvent;
+        this.openToolCalls.delete(tr.tool_use_id);
         this.emit({
           type: "tool_end",
           toolCallId: tr.tool_use_id,
@@ -510,16 +569,19 @@ class ClaudeManagedSession implements ProviderSession {
           // passing through an empty string here is fine.
           toolName: "",
           result: { content: tr.content ?? [], isError: tr.is_error ?? false },
+          isError: tr.is_error ?? false,
         });
         return { terminal: false, isError: false };
       }
       case "agent.mcp_tool_result": {
         const tr = event as BetaManagedAgentsAgentMCPToolResultEvent;
+        this.openToolCalls.delete(tr.mcp_tool_use_id);
         this.emit({
           type: "tool_end",
           toolCallId: tr.mcp_tool_use_id,
           toolName: "",
           result: { content: tr.content ?? [], isError: tr.is_error ?? false },
+          isError: tr.is_error ?? false,
         });
         return { terminal: false, isError: false };
       }
@@ -552,6 +614,8 @@ class ClaudeManagedSession implements ProviderSession {
       case "span.model_request_end": {
         const sp = event as BetaManagedAgentsSpanModelRequestEndEvent;
         const usage = sp.model_usage;
+        this.lastRequestContextTokens =
+          usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
         this.cost.inputTokens = (this.cost.inputTokens ?? 0) + usage.input_tokens;
         this.cost.outputTokens = (this.cost.outputTokens ?? 0) + usage.output_tokens;
         this.cost.cacheReadTokens =
@@ -648,7 +712,7 @@ class ClaudeManagedSession implements ProviderSession {
           events: [
             {
               type: "user.message",
-              content: this.userMessageContent as unknown as Record<string, unknown>[],
+              content: this.userMessageContent,
             },
           ],
         });
@@ -787,9 +851,10 @@ class ClaudeManagedSession implements ProviderSession {
 export class ClaudeManagedAdapter implements ProviderAdapter {
   readonly name = "claude-managed";
   // Anthropic's cloud sandbox calls back into our /mcp endpoint, but the worker
-  // process is a thin SSE relay — no /workspace, no PM2, no agent-fs, no skills FS.
+  // process is a thin SSE relay — no /workspace, no agent-fs, no skills FS.
   readonly traits: ProviderTraits = {
     hasMcp: true,
+    hasToolSearch: false,
     hasLocalEnvironment: false,
     steerModes: ["steer", "queue"],
   };
@@ -816,7 +881,11 @@ export class ClaudeManagedAdapter implements ProviderAdapter {
       );
     }
 
-    this.apiKey = process.env.ANTHROPIC_API_KEY as string;
+    this.apiKey = selectCredential(
+      process.env.ANTHROPIC_API_KEY as string,
+      undefined,
+      "ANTHROPIC_API_KEY",
+    ).selected;
     this.agentId = process.env.MANAGED_AGENT_ID as string;
     this.environmentId = process.env.MANAGED_ENVIRONMENT_ID as string;
 
@@ -827,11 +896,20 @@ export class ClaudeManagedAdapter implements ProviderAdapter {
       // our narrower `ManagedAgentsClient` interface (which exists for
       // testability) but TypeScript can't infer that without us spelling out
       // every method signature on both sides.
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions -- see the comment above.
       this.client = new Anthropic({ apiKey: this.apiKey }) as unknown as ManagedAgentsClient;
     }
   }
 
   async createSession(config: ProviderSessionConfig): Promise<ProviderSession> {
+    // Keep the runner's task selection instead of the container's pool.
+    const taskKey = config.env?.ANTHROPIC_API_KEY;
+    const client =
+      taskKey && this.client instanceof Anthropic
+        ? this.client.withOptions({
+            apiKey: selectCredential(taskKey, undefined, "ANTHROPIC_API_KEY").selected,
+          })
+        : this.client;
     // Native resume is deprecated. Follow-up continuity is delivered via the
     // context preamble (see src/commands/context-preamble.ts). Any stray
     // resumeSessionId is logged and ignored — we always create a fresh session.
@@ -895,16 +973,10 @@ export class ClaudeManagedAdapter implements ProviderAdapter {
     if (vaultIds.length > 0) {
       createParams.vault_ids = Array.from(new Set(vaultIds));
     }
-    const created = await Promise.resolve(this.client.beta.sessions.create(createParams));
+    const created = await Promise.resolve(client.beta.sessions.create(createParams));
     const sessionId = created.id;
 
-    return new ClaudeManagedSession(
-      this.client,
-      sessionId,
-      config,
-      userMessageContent,
-      seenEventIds,
-    );
+    return new ClaudeManagedSession(client, sessionId, config, userMessageContent, seenEventIds);
   }
 
   /**

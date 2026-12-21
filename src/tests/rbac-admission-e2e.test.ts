@@ -13,13 +13,12 @@ import { join } from "node:path";
 import {
   api,
   makeScratchDir,
-  readAuditRows,
   registerAgent,
   removeScratchDir,
   type SwarmServer,
   spawnSwarmServer,
   WORKER_A,
-  waitForAuditCount,
+  waitForAuditRows,
 } from "./rbac-e2e-helpers";
 
 setDefaultTimeout(120_000);
@@ -121,7 +120,9 @@ describe("RBAC admission over real HTTP", () => {
     server = await spawnSwarmServer({
       dbPath,
       logPath: join(dir, "server-on.log"),
-      env: { RBAC_ENABLED: "true" },
+      // Flush audit rows every 100ms instead of 2s so the audit wait below
+      // returns as soon as the rows land.
+      env: { RBAC_ENABLED: "true", RBAC_AUDIT_FLUSH_MS: "100" },
     });
     await registerAgent(server.base, WORKER_A, "rbac-admission-worker", false);
 
@@ -246,12 +247,26 @@ describe("RBAC admission over real HTTP", () => {
 
     rewriteUserToRequester(dbPath, userId);
 
-    const deniedTaskCreate = await api(server.base, "POST", "/api/tasks", {
+    // A requester creates its own task (`task.create.own`); a verb-less write
+    // stays operator-only.
+    const requesterTaskCreate = await api(server.base, "POST", "/api/tasks", {
       bearer: userToken,
-      body: { task: "rbac admission denied task" },
+      body: { task: "rbac admission requester task" },
     });
-    expect(deniedTaskCreate.status).toBe(403);
-    expect(deniedTaskCreate.body.error).toContain("admission: route has no permission verb");
+    expect(requesterTaskCreate.status).toBe(201);
+
+    const deniedDbQuery = await api(server.base, "POST", "/api/db-query", {
+      bearer: userToken,
+      body: { sql: "select 1" },
+    });
+    expect(deniedDbQuery.status).toBe(403);
+    expect(deniedDbQuery.body.error).toContain("admission: route has no permission verb");
+
+    // The ranking state carries the private claim: a requester cannot read it.
+    const deniedRanking = await api(server.base, "GET", "/api/ranking", { bearer: userToken });
+    expect(deniedRanking.status).toBe(403);
+    expect(deniedRanking.body.error).toContain("missing permission 'config.write.any'");
+    expect(deniedRanking.body.listing).toBeUndefined();
 
     const deniedAppMove = await api(server.base, "PATCH", `/api/assets/app/${appId}/key`, {
       bearer: userToken,
@@ -294,9 +309,7 @@ describe("RBAC admission over real HTTP", () => {
     expect(maskedSecretRead.status).toBe(200);
     expect(configValue(maskedSecretRead.body, CONFIG_SECRET_KEY)).toBe("********");
     expect(maskedSecretRead.body.message).toContain("secret values masked");
-    expect(maskedSecretRead.body.message).toContain(
-      "reading unmasked secrets requires the lead agent",
-    );
+    expect(maskedSecretRead.body.message).toContain("this token cannot read secrets in this scope");
 
     const secretlessMcpList = await api(server.base, "GET", `/api/agents/${WORKER_A}/mcp-servers`, {
       bearer: userToken,
@@ -358,8 +371,41 @@ describe("RBAC admission over real HTTP", () => {
     });
     expect(operatorCreate.status).toBe(201);
 
-    expect(await waitForAuditCount(dbPath, 2)).toBeGreaterThanOrEqual(2);
-    const userHttpRows = readAuditRows(dbPath).filter(
+    const userHttpRows = (
+      await waitForAuditRows(dbPath, (rows) => {
+        const userRows = rows.filter(
+          (row) =>
+            row.principalType === "user" &&
+            row.principalId === userId &&
+            row.source === "http" &&
+            row.resourceType === "http-route",
+        );
+        return (
+          [
+            "GET /api/agents/{id}/mcp-servers",
+            "GET /api/ranking",
+            "GET /api/scripts/{id}/apis/{endpointId}/secret",
+            "PATCH /api/assets/app/{id}/key",
+            "POST /api/db-query",
+            "POST /api/scripts/{id}/apis",
+          ].every((resourceId) =>
+            userRows.some((row) => row.resourceId === resourceId && row.decision === "deny"),
+          ) &&
+          userRows.some(
+            (row) =>
+              row.resourceId === "PUT /api/favorites" &&
+              row.verb === "favorite.write.own" &&
+              row.decision === "allow",
+          ) &&
+          userRows.some(
+            (row) =>
+              row.resourceId === "PATCH /api/assets/app/{id}/key" &&
+              row.verb === "app.manage" &&
+              row.decision === "allow",
+          )
+        );
+      })
+    ).filter(
       (row) =>
         row.principalType === "user" &&
         row.principalId === userId &&
@@ -369,11 +415,20 @@ describe("RBAC admission over real HTTP", () => {
     const denyRows = userHttpRows.filter((row) => row.decision === "deny");
     expect(denyRows.map((row) => row.resourceId).sort()).toEqual([
       "GET /api/agents/{id}/mcp-servers",
+      "GET /api/ranking",
       "GET /api/scripts/{id}/apis/{endpointId}/secret",
       "PATCH /api/assets/app/{id}/key",
+      "POST /api/db-query",
       "POST /api/scripts/{id}/apis",
-      "POST /api/tasks",
     ]);
+    expect(
+      userHttpRows.some(
+        (row) =>
+          row.resourceId === "POST /api/tasks" &&
+          row.verb === "task.create.own" &&
+          row.decision === "allow",
+      ),
+    ).toBe(true);
     expect(
       denyRows.some(
         (row) =>
@@ -451,4 +506,56 @@ describe("RBAC admission over real HTTP", () => {
       CONFIG_SECRET_VALUE,
     );
   });
+});
+
+test.each(["true", "false"])("worker extension ownership with RBAC_ENABLED=%s", async (enabled) => {
+  const scratch = await makeScratchDir();
+  const instance = await spawnSwarmServer({
+    dbPath: join(scratch, "extension-admission.sqlite"),
+    logPath: join(scratch, "extension-admission.log"),
+    env: { RBAC_ENABLED: enabled },
+  });
+  try {
+    await registerAgent(instance.base, WORKER_A, "extension-owner", false);
+    // The server subprocess serves the bundled catalog (templates/extensions), not test fixtures.
+    const installed = await api(instance.base, "POST", "/api/extensions/install", {
+      agentId: WORKER_A,
+      body: { template: "require-ticket-ref" },
+    });
+    expect(installed.status).toBe(200);
+    expect(installed.body.extension).toMatchObject({
+      createdByAgentId: WORKER_A,
+      enabled: false,
+      status: "disabled",
+    });
+    const path = `/api/extensions/${installed.body.extension.id}`;
+    for (const operation of ["enable", "disable", "activate-version"]) {
+      expect(
+        (
+          await api(instance.base, "POST", `${path}/${operation}`, {
+            agentId: WORKER_A,
+            body: { version: 1 },
+          })
+        ).status,
+      ).toBe(403);
+    }
+    const operator = await api(instance.base, "POST", "/api/extensions/install", {
+      body: { template: "notify-on-complete" },
+    });
+    expect(operator.status).toBe(200);
+    expect(operator.body.extension.createdByAgentId).toBeNull();
+    for (const method of ["PATCH", "DELETE"]) {
+      expect(
+        (
+          await api(instance.base, method, `/api/extensions/${operator.body.extension.id}`, {
+            agentId: WORKER_A,
+            ...(method === "PATCH" ? { body: { priority: 1 } } : {}),
+          })
+        ).status,
+      ).toBe(403);
+    }
+  } finally {
+    await instance.stop();
+    await removeScratchDir(scratch);
+  }
 });

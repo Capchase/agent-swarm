@@ -1,19 +1,24 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { getPage } from "../be/db";
 import { getApiKey } from "../utils/api-key";
-import { extractAndVerifyCookie, parseCookieHeader } from "../utils/page-session";
+import {
+  extractLegacyPageSession,
+  extractPageSession,
+  isCookieSafePageId,
+} from "../utils/page-session";
 import { route } from "./route-def";
 import { jsonError } from "./utils";
 
 /**
- * `/@swarm/api/*` proxy. Cookie-gated equivalent of the artifact-sdk proxy
- * (src/artifact-sdk/server.ts:42-69), but lives on the MAIN API server and
- * authenticates via the page-session cookie instead of basic-auth + a per-
- * artifact tunnel.
+ * `/@swarm/api/*` proxy. Lives on the MAIN API server and authenticates via
+ * the page-session cookie.
  *
  * Flow:
  *   1. Browser hits `/@swarm/api/<rest>` from inside an iframe of `/p/:id`.
- *   2. We parse the `page_session` cookie, verify HMAC + expiry.
+ *   2. The browser SDK names its page in `X-Swarm-Page-Id` (else we read the
+ *      same-host `/p/<id>` Referer). We read that page's `page_session_<id>`
+ *      cookie (or the legacy `page_session`), verify HMAC + expiry, and
+ *      require the signed payload to name the same page.
  *   3. Look up the page and recover the signed viewer identity.
  *   4. Re-issue the request to the same API server's `/api/<rest>` with
  *      the operator bearer plus the original signed session token. The bearer NEVER
@@ -66,6 +71,10 @@ route({
     401: { description: "No or invalid page-session cookie" },
   },
   auth: { apiKey: false },
+  rbac: {
+    ungated:
+      "the page-session cookie is the credential; the handler allowlists the target and re-issues it to /api/*",
+  },
 });
 route({
   method: "put",
@@ -83,6 +92,10 @@ route({
     401: { description: "No or invalid page-session cookie" },
   },
   auth: { apiKey: false },
+  rbac: {
+    ungated:
+      "the page-session cookie is the credential; the handler allowlists the target and re-issues it to /api/*",
+  },
 });
 route({
   method: "delete",
@@ -100,6 +113,10 @@ route({
     401: { description: "No or invalid page-session cookie" },
   },
   auth: { apiKey: false },
+  rbac: {
+    ungated:
+      "the page-session cookie is the credential; the handler allowlists the target and re-issues it to /api/*",
+  },
 });
 route({
   method: "patch",
@@ -117,9 +134,55 @@ route({
     401: { description: "No or invalid page-session cookie" },
   },
   auth: { apiKey: false },
+  rbac: {
+    ungated:
+      "the page-session cookie is the credential; the handler allowlists the target and re-issues it to /api/*",
+  },
 });
 
 const PROXY_PREFIX = "/@swarm/api/";
+
+/** Request header the browser SDK uses to say which page's session to use. */
+export const PAGE_ID_REQUEST_HEADER = "x-swarm-page-id";
+
+const PAGE_PATH_RE = /^\/p\/([^/.]+)/;
+
+/**
+ * Which page the caller claims to be: the `X-Swarm-Page-Id` header, else the
+ * `/p/<id>` path of a same-host Referer (pages that call `fetch` directly
+ * instead of the SDK). This only selects which cookie to read. It grants
+ * nothing: the cookie's signed payload must still name this page, and the
+ * forwarded `X-Page-Id` comes from that payload. `undefined` means the caller
+ * named no page (a client predating per-page cookies). `null` means it named
+ * one that cannot be a page id.
+ * Exported for tests.
+ */
+export function requestedPageId(req: IncomingMessage): string | null | undefined {
+  const raw = req.headers[PAGE_ID_REQUEST_HEADER];
+  const fromHeader = Array.isArray(raw) ? raw[0] : raw;
+  if (fromHeader !== undefined) return isCookieSafePageId(fromHeader) ? fromHeader : null;
+
+  const referer = req.headers.referer;
+  if (!referer) return undefined;
+  let refererUrl: URL;
+  try {
+    refererUrl = new URL(referer);
+  } catch {
+    return undefined;
+  }
+  // A cross-site Referer must not pick a cookie: a custom header would force a
+  // CORS preflight, a Referer does not.
+  if (refererUrl.host !== req.headers.host) return undefined;
+  const match = PAGE_PATH_RE.exec(refererUrl.pathname);
+  if (!match) return undefined;
+  let fromReferer: string;
+  try {
+    fromReferer = decodeURIComponent(match[1]!);
+  } catch {
+    return undefined;
+  }
+  return isCookieSafePageId(fromReferer) ? fromReferer : undefined;
+}
 
 /**
  * Reject a proxied suffix that smells like path traversal or an attempt to
@@ -147,6 +210,22 @@ function isSafeProxySuffix(suffix: string): boolean {
     if (seg.includes("/") || seg.includes("\\")) return false;
   }
   return true;
+}
+
+/**
+ * What a guest page session (a password-page cookie with no signed-in user) may
+ * reach. Everything else is refused before it is forwarded:
+ *   - `GET pages/<its own id>`: the page reads its own record.
+ *   - `kv`, `kv/*`: the page's key-value store. The KV handler pins every such
+ *     request to `task:page:<own id>` through the `X-Page-Id` header set below.
+ * Exported for tests.
+ */
+export function isGuestAllowedProxyPath(method: string, suffix: string, pageId: string): boolean {
+  const segments = suffix.split("/").map((seg) => decodeURIComponent(seg));
+  if (segments[0] === "kv") return true;
+  return (
+    method === "GET" && segments.length === 2 && segments[0] === "pages" && segments[1] === pageId
+  );
 }
 
 /**
@@ -180,17 +259,30 @@ export async function handlePageProxy(req: IncomingMessage, res: ServerResponse)
   }
 
   // ─── Cookie validation ────────────────────────────────────────────────────
-  const payload = await extractAndVerifyCookie(req);
-  if (!payload) {
+  const claimedPageId = requestedPageId(req);
+  const session =
+    claimedPageId === undefined
+      ? await extractLegacyPageSession(req)
+      : claimedPageId === null
+        ? null
+        : await extractPageSession(req, claimedPageId);
+  if (!session) {
     jsonError(res, "no page session", 401);
     return true;
   }
+  const { payload } = session;
 
   const page = await getPage(payload.pageId);
   if (!page) {
     // Cookie was issued before the page was deleted. Treat as a stale session
     // rather than 404 so the client knows to refresh / re-launch.
     jsonError(res, "page session no longer valid", 401);
+    return true;
+  }
+
+  // A password-page session carries no user, so only the allowlist above is reachable.
+  if (!payload.uid && !payload.op && !isGuestAllowedProxyPath(method, suffix, page.id)) {
+    jsonError(res, "forbidden", 403);
     return true;
   }
 
@@ -216,7 +308,7 @@ export async function handlePageProxy(req: IncomingMessage, res: ServerResponse)
   const headers: Record<string, string> = {
     Authorization: `Bearer ${apiKey}`,
     "X-Page-Id": page.id,
-    "X-Page-Session": parseCookieHeader(req.headers.cookie, "page_session") ?? "",
+    "X-Page-Session": session.token,
   };
   // The page owner is not the browser viewer. The receiving auth layer
   // verifies this original signed token before resolving any user identity.

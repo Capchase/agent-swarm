@@ -1,11 +1,13 @@
 ---
 title: 'Pattern: Per-Customer Working Directories'
 description: Give each top account a persistent folder in agent-fs where agents accumulate context across months. A 6-month-old note like "they care about EU data residency" is what makes the next report feel personal.
+agent:
+  when: "Someone wants agents to keep long-lived notes per customer or account"
 ---
 
 Give each top account a persistent folder in the shared filesystem ([agent-fs](https://github.com/desplega-ai/agent-fs)) where agents accumulate context across months — not just within a single session.
 
-<Mermaid chart={`flowchart LR
+<Mermaid title="Per-customer working directory: meeting transcripts, usage data and running notes all land in one agent-fs folder per account, which any agent in any session reads to produce a personalized report or briefing." chart={`flowchart LR
   M["Meeting transcript"] --> WD[("agent-fs:<br/>customers/&lt;account&gt;/")]
   U["Usage / behavior data"] --> WD
   N["Running notes +<br/>integration history"] --> WD
@@ -20,6 +22,8 @@ A durable directory per account (e.g. `customers/<account>/`) in [agent-fs](http
 ## Where we use it
 
 - **[Proactive customer support](/docs/playbooks/proactive-customer-support)** — each top account has a directory. A post-call [Granola](https://www.granola.ai/) transcript appends automatically; the next report-generation task reads months of accumulated context.
+- **[Customer Renewal Review](/docs/playbooks/use-cases/customer-renewal-review)**: the directory holds the notes, transcripts and open support questions a source-linked renewal brief is built from, and the brief lands back in it.
+- **[Customer commitment tracking](/docs/playbooks/use-cases/customer-commitment-tracking)**: the directory holds the approved agreement, the current amendments and the verified obligations register that a named person owns.
 
 ## Why it works
 
@@ -33,6 +37,7 @@ A durable directory per account (e.g. `customers/<account>/`) in [agent-fs](http
 - Append, don't overwrite — transcripts and notes are an audit trail.
 - Separate internal notes from customer-facing drafts so a redaction pass is easy.
 - Pair with the [HITL gate](/docs/playbooks/patterns/hitl-gates): the directory feeds the draft; a human approves the send.
+- For a prospect's security questionnaire, keep the questionnaire and the approved policies in the account folder, so each drafted answer cites its source: see the [security questionnaire guide](https://www.agent-swarm.dev/blog/omnia/ai-security-questionnaire-workflow).
 
 ## Used in
 

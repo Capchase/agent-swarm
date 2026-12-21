@@ -40,8 +40,9 @@ const ROUTING_PREFIXES_BY_PROVIDER: Record<PricingProvider, readonly string[]> =
   // openai, … — strip whichever proxy prefix the user picked.
   opencode: ["openrouter/", "github-copilot/"],
   // pi-mono can hit openrouter mirrors, the github-copilot proxy, or native
-  // anthropic/openai/google providers.
-  pi: ["openrouter/", "github-copilot/"],
+  // anthropic/openai/google providers. `openai-codex/<id>` is an OpenAI id
+  // served by the ChatGPT subscription pool, priced like codex on that pool.
+  pi: ["openrouter/", "github-copilot/", "openai-codex/"],
   // codex normally reports a bare id, but a user may set MODEL_OVERRIDE to a
   // prefixed form. Be forgiving on the lookup side.
   codex: ["openai/", "github-copilot/"],
@@ -55,7 +56,32 @@ const ROUTING_PREFIXES_BY_PROVIDER: Record<PricingProvider, readonly string[]> =
   // A generic ACP target reports whatever model id it likes and has no seeded
   // rate rows, so there is no canonical key to collapse onto — no-op.
   acp: [],
+  // dsh reports `openrouter/<vendor>/<id>` for OpenRouter routes and a bare
+  // DeepSeek id (`deepseek-v4-pro`) for the direct API. Stripping `openrouter/`
+  // lands the former on the openrouter rows; the latter is already canonical.
+  dsh: ["openrouter/"],
+  // amp reports the model Amp routed to: a bare Anthropic/OpenAI/Google id, or
+  // a Fireworks path (`accounts/fireworks/models/...`, kept whole). A plugin pin
+  // is `provider/model`, so strip the vendor. OpenAI also reports dated
+  // snapshots (`gpt-5-nano-2025-08-07`); see `AMP_DATED_SUFFIX`.
+  amp: ["anthropic/", "openai/", "google-vertex/", "google/"],
+  // cursor reports a bare Cursor model id, already the vendor's own id.
+  cursor: [],
+  // The Grok CLI reports a bare xAI id (`grok-4.6`) or `openrouter/<vendor>/<id>`
+  // for an OpenRouter model; stripping the prefix lands it on the openrouter rows.
+  grok: ["openrouter/", "xai/"],
+  // fx reports the swarm model string: `openrouter/<vendor>/<id>` (OpenRouter
+  // connection), `vercel/<vendor>/<id>` (AI Gateway) or a bare OpenAI id.
+  // Stripping the route prefix lands the first two on `<vendor>/<id>` rows.
+  fx: ["openrouter/", "vercel/"],
+  // Antigravity runs bare Gemini and hosted Claude ids (optionally prefixed).
+  antigravity: ["google/", "anthropic/"],
+  // Keys are already `<host>/<model>`; the host is part of the price.
+  "system-one": [],
 };
+
+/** `gpt-5-nano-2025-08-07` -> `gpt-5-nano`. Anthropic's 8-digit dates (`-20251001`) are real catalog ids and are left alone. */
+const AMP_DATED_SUFFIX = /-\d{4}-\d{2}-\d{2}$/;
 
 /**
  * Canonical model key for a `(provider, model)` pair. Idempotent — calling
@@ -80,5 +106,6 @@ export function normalizeModelKey(provider: PricingProvider, model: string): str
       break;
     }
   }
+  if (provider === "amp") key = key.replace(AMP_DATED_SUFFIX, "");
   return key;
 }

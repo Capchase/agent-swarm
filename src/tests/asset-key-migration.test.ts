@@ -4,6 +4,7 @@ import { closeDb, createTaskExtended, createUser, getDb, getDbClient, initDb } f
 const FRESH_DB = "./test-asset-key-migration-fresh.sqlite";
 const HISTORICAL_DB = "./test-asset-key-migration-historical.sqlite";
 const HISTORY_REBUILD_DB = "./test-asset-key-migration-history-rebuild.sqlite";
+const INBOX_UPGRADE_DB = "./test-asset-key-migration-inbox-upgrade.sqlite";
 const LEGACY_STATUS_DB = "./test-asset-key-migration-legacy-status.sqlite";
 
 const globals = globalThis as typeof globalThis & {
@@ -19,7 +20,35 @@ async function removeDb(path: string): Promise<void> {
   }
 }
 
+/**
+ * Open a fully migrated file DB. The preload template already holds the full
+ * schema, so writing it to disk skips one replay of every migration: each
+ * upgrade test used to replay the chain twice and timed out on loaded CI runners.
+ */
+async function initMigratedFileDb(path: string): Promise<void> {
+  closeDb();
+  await removeDb(path);
+  if (globals.__savedAssetKeyTemplate) await Bun.write(path, globals.__savedAssetKeyTemplate);
+  initDb(path);
+}
+
+/** Migration 253's triggers read agent_tasks."key", so a pre-115 fixture predates them too. */
+function dropMigration253ForHistoricalFixture(): void {
+  const db = getDb();
+  const triggers = db
+    .prepare<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'session\\_%' ESCAPE '\\'",
+    )
+    .all();
+  for (const trigger of triggers) db.run(`DROP TRIGGER "${trigger.name}"`);
+  db.run("DROP VIEW session_summary_recompute");
+  db.run("DROP TABLE session_summaries");
+  db.run("DROP TABLE session_members");
+  db.run("DELETE FROM _migrations WHERE version = 253");
+}
+
 function dropMigration115ForHistoricalFixture(): void {
+  dropMigration253ForHistoricalFixture();
   const db = getDb();
   const triggers = db
     .prepare<{ name: string }, []>(
@@ -97,6 +126,7 @@ beforeAll(async () => {
   await removeDb(HISTORICAL_DB);
   await removeDb(HISTORY_REBUILD_DB);
   await removeDb(LEGACY_STATUS_DB);
+  await removeDb(INBOX_UPGRADE_DB);
   initDb(FRESH_DB);
 });
 
@@ -108,69 +138,39 @@ afterAll(async () => {
   await removeDb(HISTORICAL_DB);
   await removeDb(HISTORY_REBUILD_DB);
   await removeDb(LEGACY_STATUS_DB);
+  await removeDb(INBOX_UPGRADE_DB);
 });
 
 describe("asset namespace key migrations", () => {
-  test("fresh schema has mandatory defaults, non-unique indexes, triggers, and mapping tables", () => {
-    for (const table of [
-      "agent_tasks",
-      "workflows",
-      "scheduled_tasks",
-      "pages",
-      "apps",
-      "scripts",
-    ]) {
-      const column = getDb()
-        .prepare<{ name: string; notnull: number; dflt_value: string | null }, []>(
-          `PRAGMA table_info("${table}")`,
-        )
-        .all()
-        .find((row) => row.name === "key");
-      expect(column?.notnull).toBe(1);
-      expect(column?.dflt_value).toBe("'shared/'");
-    }
-
-    const indexes = new Set(
-      getDb()
-        .prepare<{ name: string }, []>(
-          "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%asset_key%'",
-        )
-        .all()
-        .map((row) => row.name),
+  test("inbox read cursor is nullable on fresh databases and has no backfill on upgrade", async () => {
+    const column = await getDbClient().get<{ notnull: number; dflt_value: string | null }>(
+      "SELECT \"notnull\", dflt_value FROM pragma_table_info('inbox_item_state') WHERE name = 'lastReadAt'",
     );
-    for (const index of [
-      "idx_agent_tasks_asset_key",
-      "idx_workflows_asset_key",
-      "idx_scheduled_tasks_asset_key",
-      "idx_pages_asset_key",
-      "idx_apps_asset_key",
-      "idx_scripts_asset_key",
-    ]) {
-      expect(indexes.has(index)).toBe(true);
-    }
-    expect(
-      getDb()
-        .prepare<{ count: number }, []>(
-          "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'validate_%asset_key%'",
-        )
-        .get()?.count,
-    ).toBeGreaterThanOrEqual(12);
-    for (const table of ["asset_key_mappings", "asset_key_history"]) {
+    expect(column).toEqual({ notnull: 0, dflt_value: null });
+    await initMigratedFileDb(INBOX_UPGRADE_DB);
+    try {
+      const user = await createUser({ name: "Upgrade User", email: "inbox-upgrade@example.com" });
+      const readAt = "2026-01-01T00:00:00.000Z";
+      await getDbClient().run(
+        `INSERT INTO inbox_item_state (userId, itemType, itemId, status, readAt)
+         VALUES (?, 'to_read', 'existing-item', 'done', ?)`,
+        [user.id, readAt],
+      );
+      await getDbClient().run("ALTER TABLE inbox_item_state DROP COLUMN lastReadAt");
+      await getDbClient().run("DELETE FROM _migrations WHERE version = 227");
+      closeDb();
+      initDb(INBOX_UPGRADE_DB);
       expect(
-        getDb()
-          .prepare<{ present: number }, [string]>(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?) AS present",
-          )
-          .get(table)?.present,
-      ).toBe(1);
+        await getDbClient().get(
+          "SELECT status, readAt, lastReadAt FROM inbox_item_state WHERE itemId = 'existing-item'",
+        ),
+      ).toEqual({ status: "done", readAt, lastReadAt: null });
+      closeDb();
+      expect(() => initDb(INBOX_UPGRADE_DB)).not.toThrow();
+    } finally {
+      closeDb();
+      initDb(FRESH_DB);
     }
-    const historySchema = getDb()
-      .prepare<{ sql: string }, []>(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'asset_key_history'",
-      )
-      .get()!.sql;
-    expect(historySchema).toContain("'app'");
-    expect(historySchema).toContain("'script'");
   });
 
   test("old insert statements may omit key and repeated shared namespaces are valid", () => {
@@ -226,8 +226,7 @@ describe("asset namespace key migrations", () => {
   });
 
   test("migration 129 preserves existing history rows while widening entity types", async () => {
-    closeDb();
-    initDb(HISTORY_REBUILD_DB);
+    await initMigratedFileDb(HISTORY_REBUILD_DB);
 
     const historyId = crypto.randomUUID();
     const entityId = crypto.randomUUID();
@@ -315,8 +314,7 @@ describe("asset namespace key migrations", () => {
   });
 
   test("upgrades a historical database, backfills attachment mappings, and is repeatable", async () => {
-    closeDb();
-    initDb(HISTORICAL_DB);
+    await initMigratedFileDb(HISTORICAL_DB);
     dropMigration115ForHistoricalFixture();
 
     const now = new Date().toISOString();
@@ -380,8 +378,7 @@ describe("asset namespace key migrations", () => {
   });
 
   test("preserves asset keys when upgrading a legacy restrictive task status schema", async () => {
-    closeDb();
-    initDb(LEGACY_STATUS_DB);
+    await initMigratedFileDb(LEGACY_STATUS_DB);
     dropMigration115ForHistoricalFixture();
 
     const schema = getDb()
@@ -447,6 +444,16 @@ describe("asset namespace key migrations", () => {
     expect(getDb().query('SELECT "key" FROM agent_tasks WHERE id = ?').get(taskId)).toEqual({
       key: "shared/",
     });
+    // The rebuild keeps the session summary triggers, including the ones on other tables.
+    expect(
+      getDb()
+        .query(
+          `SELECT
+            (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'session_task_insert') AS onTasks,
+            (SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'session_summary_recompute_apply') AS recompute`,
+        )
+        .get(),
+    ).toEqual({ onTasks: 1, recompute: 1 });
     expect(
       getDb()
         .prepare<

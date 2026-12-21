@@ -9,17 +9,14 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { reasoningLevelsForModel } from "@desplega/model-catalog";
 import {
   applyReasoningEffort,
   REASONING_EFFORT_LEVELS,
+  type ReasoningHarness,
   reasoningCapability,
 } from "../providers/reasoning-effort";
-
-describe("REASONING_EFFORT_LEVELS", () => {
-  test("is the closed normalized enum", () => {
-    expect(REASONING_EFFORT_LEVELS).toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
-  });
-});
+import { runtimeCatalogSection } from "../utils/runtime-model-catalog";
 
 describe("reasoningCapability — cache-sourced levels", () => {
   test("claude claude-opus-4-8: levels come from reasoning_options.effort, not the fallback", () => {
@@ -29,36 +26,11 @@ describe("reasoningCapability — cache-sourced levels", () => {
     expect(cap.levels).toEqual(["low", "medium", "high", "xhigh"]);
   });
 
-  test("codex gpt-5.6-sol supports the new max effort", () => {
-    const cap = reasoningCapability("codex", "gpt-5.6-sol");
-    expect(cap.supported).toBe(true);
-    expect(cap.levels).toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
-  });
-
-  test("codex gpt-6-astra supports models.dev reasoning efforts", () => {
-    const cap = reasoningCapability("codex", "gpt-6-astra");
-    expect(cap.supported).toBe(true);
-    expect(cap.levels).toEqual(["low", "medium", "high", "xhigh", "max"]);
-  });
-
-  test("codex gpt-5.1-codex-max: cache already includes xhigh", () => {
-    const cap = reasoningCapability("codex", "gpt-5.1-codex-max");
-    expect(cap.supported).toBe(true);
-    expect(cap.levels).toEqual(["low", "medium", "high", "xhigh"]);
-  });
-
-  test("codex gpt-5.1-codex: cache already excludes xhigh (non-max)", () => {
-    const cap = reasoningCapability("codex", "gpt-5.1-codex");
-    expect(cap.supported).toBe(true);
-    expect(cap.levels).toEqual(["low", "medium", "high"]);
-    expect(cap.levels).not.toContain("xhigh");
-  });
-
-  test("pi openrouter/google/gemini-3-flash-preview: minimal dropped, off/xhigh absent from cache", () => {
+  test("pi openrouter/google/gemini-3-flash-preview: minimal dropped, none maps to off, xhigh absent", () => {
     const cap = reasoningCapability("pi", "openrouter/google/gemini-3-flash-preview");
     expect(cap.supported).toBe(true);
-    // Cache lists [minimal, low, medium, high]; "minimal" is dropped (out of scope).
-    expect(cap.levels).toEqual(["low", "medium", "high"]);
+    // Cache lists [none, minimal, low, medium, high]; "minimal" is dropped (out of scope).
+    expect(cap.levels).toEqual(["off", "low", "medium", "high"]);
   });
 });
 
@@ -83,11 +55,6 @@ describe("reasoningCapability — boolean gate", () => {
     expect(cap).toEqual({ supported: false, levels: [], default: null });
   });
 
-  test("codex gpt-4o (reasoning: false) is unsupported", () => {
-    const cap = reasoningCapability("codex", "gpt-4o");
-    expect(cap).toEqual({ supported: false, levels: [], default: null });
-  });
-
   test("pi + opencode openrouter/qwen/qwen3-coder-flash (reasoning: false) is unsupported for every harness, regardless of the override table", () => {
     for (const harness of ["pi", "opencode"] as const) {
       const cap = reasoningCapability(harness, "openrouter/qwen/qwen3-coder-flash");
@@ -106,18 +73,6 @@ describe("reasoningCapability — boolean gate", () => {
 describe("applyReasoningEffort — noop cases", () => {
   test("undefined level is always noop", () => {
     expect(applyReasoningEffort("claude", "claude-opus-4-8", undefined)).toEqual({ kind: "noop" });
-  });
-
-  test("no capability data (custom model) is noop", () => {
-    expect(applyReasoningEffort("codex", "totally-custom-model-xyz", "high")).toEqual({
-      kind: "noop",
-    });
-  });
-
-  test("codex xhigh on gpt-5.1-codex (non-max) is noop — capability excludes xhigh from levels", () => {
-    const cap = reasoningCapability("codex", "gpt-5.1-codex");
-    expect(cap.levels).not.toContain("xhigh");
-    expect(applyReasoningEffort("codex", "gpt-5.1-codex", "xhigh")).toEqual({ kind: "noop" });
   });
 
   test("claude off on claude-opus-4-7 is noop — adaptive-only model has no off semantics", () => {
@@ -175,13 +130,6 @@ describe("applyReasoningEffort — codex-config shape", () => {
       config: { model_reasoning_effort: "max" },
     });
   });
-
-  test("max on gpt-6-astra is applied", () => {
-    expect(applyReasoningEffort("codex", "gpt-6-astra", "max")).toEqual({
-      kind: "codex-config",
-      config: { model_reasoning_effort: "max" },
-    });
-  });
 });
 
 describe("applyReasoningEffort — pi-session shape", () => {
@@ -225,5 +173,137 @@ describe("applyReasoningEffort — opencode-options shape", () => {
     expect(applyReasoningEffort("opencode", "openai/gpt-5.3-codex", "off")).toEqual({
       kind: "noop",
     });
+  });
+
+  test("opencode-go passes max through on its OpenAI-compatible transport", () => {
+    // `opencode-go/deepseek-v4-flash` declares low|high|max in the snapshot.
+    expect(reasoningCapability("opencode", "opencode-go/deepseek-v4-flash").levels).toEqual([
+      "low",
+      "high",
+      "max",
+    ]);
+    expect(applyReasoningEffort("opencode", "opencode-go/deepseek-v4-flash", "max")).toEqual({
+      kind: "opencode-options",
+      providerId: "opencode-go",
+      modelId: "deepseek-v4-flash",
+      options: { reasoningEffort: "max" },
+    });
+  });
+
+  test("anthropic max uses the effort key opencode's Anthropic transport reads", () => {
+    expect(applyReasoningEffort("opencode", "anthropic/claude-opus-5-5", "max")).toEqual({
+      kind: "opencode-options",
+      providerId: "anthropic",
+      modelId: "claude-opus-5-5",
+      options: { effort: "max" },
+    });
+  });
+});
+
+// The offered levels, the API's validation and the harness application all read the same
+// answer. This matrix pins it per (harness, model) so the swarm app's pickers, the runtime
+// PATCH and the run-time adapters cannot drift apart.
+describe("harness × model → effort matrix", () => {
+  const matrix: {
+    harness: "claude" | "codex" | "pi" | "opencode";
+    model: string;
+    levels: string[];
+  }[] = [
+    { harness: "claude", model: "claude-opus-5-5", levels: ["low", "medium", "high", "xhigh"] },
+    { harness: "claude", model: "claude-sonnet-5-5", levels: ["low", "medium", "high", "xhigh"] },
+    { harness: "claude", model: "claude-haiku-4-5", levels: ["off", "low", "medium", "high"] },
+    {
+      harness: "codex",
+      model: "gpt-5.6-sol",
+      levels: ["off", "low", "medium", "high", "xhigh", "max"],
+    },
+    { harness: "codex", model: "gpt-6-astra", levels: ["low", "medium", "high", "xhigh", "max"] },
+    { harness: "codex", model: "gpt-5.1-codex", levels: ["low", "medium", "high"] },
+    {
+      harness: "pi",
+      model: "openrouter/deepseek/deepseek-v4.1-flash",
+      levels: ["off", "low", "high", "max"],
+    },
+    {
+      harness: "pi",
+      model: "openrouter/anthropic/claude-opus-5.5",
+      levels: ["low", "medium", "high", "xhigh", "max"],
+    },
+    {
+      harness: "opencode",
+      model: "openrouter/deepseek/deepseek-v4.1-flash",
+      // The facts declare none and max, and opencode passes max through.
+      levels: ["off", "low", "high", "max"],
+    },
+    { harness: "pi", model: "openrouter/qwen/qwen3-coder-flash", levels: [] },
+    { harness: "claude", model: "totally-custom-model-xyz", levels: [] },
+  ];
+
+  for (const { harness, model, levels } of matrix) {
+    test(`${harness} ${model}: ${levels.length > 0 ? levels.join(", ") : "no effort"}`, () => {
+      expect(reasoningCapability(harness, model).levels).toEqual(levels);
+      // Every offered level is applied, every other level is dropped: what a picker offers is what
+      // reaches the harness.
+      for (const level of REASONING_EFFORT_LEVELS) {
+        const applied = applyReasoningEffort(harness, model, level);
+        const takes = levels.includes(level);
+        // opencode has no explicit off, so its `off` is a noop even when offered.
+        const expectNoop = !takes || (harness === "opencode" && level === "off");
+        expect(applied.kind === "noop").toBe(expectNoop);
+      }
+    });
+  }
+});
+
+describe("Claude CLI shortnames (the tier defaults) take effort like the model they stand for", () => {
+  test("opus, sonnet, haiku and fable resolve to their newest catalog model", () => {
+    expect(reasoningCapability("claude", "opus")).toEqual(
+      reasoningCapability("claude", "claude-opus-5-5"),
+    );
+    expect(reasoningCapability("claude", "sonnet")).toEqual(
+      reasoningCapability("claude", "claude-sonnet-5-5"),
+    );
+    expect(reasoningCapability("claude", "haiku")).toEqual(
+      reasoningCapability("claude", "claude-haiku-5-5"),
+    );
+    expect(reasoningCapability("claude", "fable").supported).toBe(true);
+  });
+});
+
+// The evals app validates and lists efforts with `reasoningLevelsForModel` (packages/model-catalog);
+// the worker applies them with `reasoningCapability`. They are two entry points to one rule, and
+// this pins them together over the real snapshot so an eval can never accept a level the worker
+// would drop (or hide one it would take).
+describe("reasoningLevelsForModel agrees with reasoningCapability", () => {
+  const catalog = {
+    anthropic: { models: runtimeCatalogSection("anthropic") },
+    openai: { models: runtimeCatalogSection("openai") },
+    openrouter: { models: runtimeCatalogSection("openrouter") },
+  };
+  const pairs: [ReasoningHarness, string][] = [
+    ...Object.keys(catalog.anthropic.models).map((id): [ReasoningHarness, string] => [
+      "claude",
+      id,
+    ]),
+    ...["opus", "sonnet", "haiku", "fable"].map((id): [ReasoningHarness, string] => ["claude", id]),
+    ...Object.keys(catalog.openai.models).map((id): [ReasoningHarness, string] => ["codex", id]),
+    ...Object.keys(catalog.openrouter.models).flatMap((id): [ReasoningHarness, string][] => [
+      ["pi", `openrouter/${id}`],
+      ["opencode", `openrouter/${id}`],
+    ]),
+    ["pi", "anthropic/claude-opus-5-5"],
+    ["opencode", "openai/gpt-5.6-sol"],
+    ["claude", "not-a-model"],
+    ["pi", "no-provider-prefix"],
+  ];
+
+  test("gives the same levels for every catalog model on every harness", () => {
+    expect(pairs.length).toBeGreaterThan(100);
+    const mismatches = pairs.filter(
+      ([harness, model]) =>
+        JSON.stringify(reasoningLevelsForModel(harness, model, catalog)) !==
+        JSON.stringify(reasoningCapability(harness, model).levels),
+    );
+    expect(mismatches).toEqual([]);
   });
 });

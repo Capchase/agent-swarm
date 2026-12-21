@@ -6,7 +6,7 @@ import { resolveHttpRequestAuth } from "../http/auth";
 import { signPageSession } from "../utils/page-session";
 
 const TEST_DB_PATH = `/tmp/test-page-viewer-auth-${Date.now()}.sqlite`;
-const API_KEY = "test-page-viewer-auth-key";
+const API_KEY = "example-test-page-viewer-auth-key";
 let PAGE_ID = "";
 const PAGE_AGENT_ID = crypto.randomUUID();
 const ACTOR: IdentityActor = { kind: "operator", id: "test" };
@@ -17,7 +17,7 @@ function request(headers: Record<string, string>) {
 
 describe("page-session viewer auth", () => {
   beforeAll(async () => {
-    process.env.PAGE_SESSION_SECRET = "test-page-viewer-auth-secret";
+    process.env.PAGE_SESSION_SECRET = "example-test-page-viewer-auth-secret";
     initDb(TEST_DB_PATH);
     const page = await createPage({
       agentId: PAGE_AGENT_ID,
@@ -84,11 +84,32 @@ describe("page-session viewer auth", () => {
     expect(forged?.page).toBeUndefined();
   });
 
-  test("guest sessions retain separate page execution context", async () => {
+  test("guest sessions resolve to guest", async () => {
     const session = await signPageSession({
       pageId: PAGE_ID,
       exp: Math.floor(Date.now() / 1000) + 3600,
       name: "guest-test",
+    });
+    const auth = await resolveHttpRequestAuth(
+      request({
+        authorization: `Bearer ${API_KEY}`,
+        "x-page-session": session,
+        "x-page-id": PAGE_ID,
+      }),
+      API_KEY,
+    );
+    expect(auth).toMatchObject({
+      kind: "guest",
+      page: { id: PAGE_ID, executionAgentId: PAGE_AGENT_ID },
+    });
+  });
+
+  test("operator-launched sessions stay operator", async () => {
+    const session = await signPageSession({
+      pageId: PAGE_ID,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      name: "guest-test",
+      op: true,
     });
     const auth = await resolveHttpRequestAuth(
       request({

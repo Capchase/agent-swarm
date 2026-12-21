@@ -5,11 +5,40 @@
  * `can()` is pure: callers pass the rows they already fetched (agent, task,
  * resource metadata); the engine never touches the DB.
  */
+import type { AdmissionGrant } from "./admission";
 import type { PermissionVerb } from "./permissions";
 
 export type RbacPrincipal =
+  | RbacRulePrincipal
+  | ExtensionPrincipal
+  /** Password-page viewer with no user identity. `can()` denies every verb. */
+  | { kind: "guest" };
+
+/**
+ * An installed extension acting as itself: one installation and the version that runs.
+ * Only the server builds it (src/extensions/principal.ts), never from a header or a manifest
+ * name. `can()` decides it from `operations` alone and never falls back to agent, Lead or
+ * operator rules.
+ */
+export type ExtensionPrincipal = {
+  kind: "extension";
+  extensionId: string;
+  version: number;
+  /** The installation name, for display only. Never part of a decision. */
+  name: string;
+  /** Administrator runtime grants of this version and its content hash, sorted. */
+  operations: readonly string[];
+  /**
+   * The tool that this call runs, set by the MCP bridge for each call. `can()` lets the RBAC
+   * checks inside a granted tool pass (`EXTENSION_TOOL_VERBS`), never the checks of another tool.
+   */
+  tool?: string;
+};
+
+/** The principals a legacy rule evaluates. `can()` denies a guest before any rule runs. */
+export type RbacRulePrincipal =
   | { kind: "agent"; agentId: string; isLead: boolean }
-  | { kind: "user"; userId: string }
+  | { kind: "user"; userId: string; grant?: AdmissionGrant }
   /** Shared swarm key (operator bearer). */
   | { kind: "operator" };
 
@@ -18,6 +47,8 @@ export type RbacPrincipal =
  * resource ACLs (increment 6).
  */
 export type RbacResource =
+  /** One runtime operation (an MCP tool name) that an extension principal calls. */
+  | { kind: "extension-operation"; operation: string }
   | {
       kind: "task";
       taskId: string;
@@ -32,6 +63,10 @@ export type RbacResource =
   | { kind: "app"; appId: string }
   /** Skills, mcp-servers, memory entries, scripts. */
   | { kind: "owned"; ownerAgentId?: string | null; scope?: string }
+  /** An omitted extensionId denotes a new install; existing rows retain their creator. */
+  | { kind: "extension"; extensionId?: string; createdByAgentId?: string | null }
+  | { kind: "runtime_pool"; poolId?: string }
+  | { kind: "runtime_controller"; controllerId?: string }
   | { kind: "none" };
 
 export type RbacDecision =

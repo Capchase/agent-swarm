@@ -14,13 +14,13 @@ import { openSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { getFreePort } from "./test-net";
+import { getFreePort, PORT_IN_USE_LOG, PortInUseError, startOnFreePort } from "./test-net";
 
 // Re-exported for the suites that imported it from here before test-net.ts existed.
 export { getFreePort };
 
 export const REPO_ROOT = join(import.meta.dir, "../..");
-export const E2E_API_KEY = "rbac-e2e-key";
+export const E2E_API_KEY = "example-rbac-e2e-key";
 
 const SERVER_LOG_TAIL_BYTES = 8 * 1024;
 
@@ -50,6 +50,9 @@ export async function removeScratchDir(dir: string): Promise<void> {
  * Spawn `bun src/http.ts` against `dbPath` on a free port. Integrations are
  * disabled; both API-key env vars are pinned so a developer's shell env can't
  * leak in (AGENT_SWARM_API_KEY takes precedence in getApiKey()).
+ *
+ * With waitForListen, a child that exits because another process took its
+ * port during boot is started again on a new port (startOnFreePort).
  */
 export async function spawnSwarmServer(opts: {
   dbPath: string;
@@ -57,9 +60,38 @@ export async function spawnSwarmServer(opts: {
   env?: Record<string, string>;
   /** Poll /docs until the server accepts requests (default true). */
   waitForListen?: boolean;
+  /** Port source for each attempt (default getFreePort). Tests use it to force a taken port. */
+  getPort?: () => Promise<number>;
 }): Promise<SwarmServer> {
-  const port = await getFreePort();
   const logFd = openSync(opts.logPath, "a");
+  return startOnFreePort(
+    async (port) => {
+      const log = Bun.file(opts.logPath);
+      const logStart = (await log.exists()) ? log.size : 0;
+      const server = launchSwarmServer(opts, port, logFd);
+      if (opts.waitForListen === false) return server;
+      try {
+        await waitForListen(server, undefined, logStart);
+      } catch (error) {
+        if (server.proc.exitCode !== null) {
+          const attemptLog = await Bun.file(opts.logPath).slice(logStart).text();
+          if (PORT_IN_USE_LOG.test(attemptLog)) {
+            throw new PortInUseError((error as Error).message, { cause: error });
+          }
+        }
+        throw error;
+      }
+      return server;
+    },
+    { getPort: opts.getPort },
+  );
+}
+
+function launchSwarmServer(
+  opts: { dbPath: string; logPath: string; env?: Record<string, string> },
+  port: number,
+  logFd: number,
+): SwarmServer {
   const proc = Bun.spawn(["bun", "src/http.ts"], {
     cwd: REPO_ROOT,
     stdout: logFd,
@@ -78,6 +110,8 @@ export async function spawnSwarmServer(opts: {
       API_KEY: E2E_API_KEY,
       AGENT_SWARM_API_KEY: E2E_API_KEY,
       PORT: String(port),
+      // MCP proxy tools must call this scratch server, never an inherited live URL.
+      MCP_BASE_URL: `http://localhost:${port}`,
       SLACK_DISABLE: "true",
       GITHUB_DISABLE: "true",
       JIRA_DISABLE: "true",
@@ -91,12 +125,10 @@ export async function spawnSwarmServer(opts: {
       ...opts.env,
     },
   });
-  const base = `http://localhost:${port}`;
-
-  const server: SwarmServer = {
+  return {
     proc,
     port,
-    base,
+    base: `http://localhost:${port}`,
     dbPath: opts.dbPath,
     logPath: opts.logPath,
     async stop() {
@@ -105,14 +137,13 @@ export async function spawnSwarmServer(opts: {
       return proc.exitCode;
     },
   };
-
-  if (opts.waitForListen !== false) {
-    await waitForListen(server);
-  }
-  return server;
 }
 
-export async function waitForListen(server: SwarmServer, deadlineMs = 90_000): Promise<void> {
+export async function waitForListen(
+  server: SwarmServer,
+  deadlineMs = 90_000,
+  logStart = 0,
+): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < deadlineMs) {
     if (server.proc.exitCode !== null) {
@@ -121,8 +152,13 @@ export async function waitForListen(server: SwarmServer, deadlineMs = 90_000): P
       );
     }
     try {
-      const res = await fetch(`${server.base}/docs`, { signal: AbortSignal.timeout(500) });
-      if (res.ok) return;
+      // Another test can take the released port and answer /docs during boot.
+      // Wait for this child to bind before trusting an HTTP readiness response.
+      const log = await Bun.file(server.logPath).slice(logStart).text();
+      if (log.includes(`MCP HTTP server running on http://localhost:${server.port}/mcp`)) {
+        const res = await fetch(`${server.base}/docs`, { signal: AbortSignal.timeout(500) });
+        if (res.ok) return;
+      }
     } catch {
       // not up yet
     }
@@ -313,4 +349,22 @@ export async function waitForAuditCount(
     n = countAuditRows(dbPath);
   }
   return n;
+}
+
+/** Poll until audit rows satisfy `predicate` (writer flushes every 2s). */
+export async function waitForAuditRows(
+  dbPath: string,
+  predicate: (rows: AuditRow[]) => boolean,
+  deadlineMs = 8_000,
+): Promise<AuditRow[]> {
+  const start = Date.now();
+  let rows = readAuditRows(dbPath);
+  while (!predicate(rows)) {
+    if (Date.now() - start >= deadlineMs) {
+      throw new Error(`audit rows did not satisfy predicate within ${deadlineMs}ms`);
+    }
+    await Bun.sleep(250);
+    rows = readAuditRows(dbPath);
+  }
+  return rows;
 }

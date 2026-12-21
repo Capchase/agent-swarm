@@ -1,9 +1,16 @@
 import { getMcpServerById, getResolvedConfig } from "@/be/db";
+import { isHiddenFromConfigReads } from "@/be/swarm-config-guard";
 import { McpHttpClient, type McpTool, type McpToolCallEnvelope } from "@/mcp-client/http-client";
 import { ensureMcpToken } from "@/oauth/ensure-mcp-token";
 import { assertUrlSafe, publicEndpointSsrfOptions } from "@/oauth/mcp-wrapper";
 import type { McpServer } from "@/types";
-import { registerVolatileSecret } from "@/utils/secret-scrubber";
+import { createSsrfGuardedFetch } from "@/utils/egress-guard";
+import {
+  createValueScrubber,
+  registerVolatileSecret,
+  scrubSecrets,
+  type ValueScrubber,
+} from "@/utils/secret-scrubber";
 
 const MCP_PROXY_TIMEOUT_MS = 30_000;
 
@@ -22,9 +29,12 @@ function parseHeadersJson(value: string | null): Record<string, string> {
   }
 }
 
+type SecretEntry = { value: string; name: string };
+
 async function resolveHeaderConfigKeys(
   headerConfigKeys: string | null,
   context: { agentId?: string; repoId?: string },
+  secrets: SecretEntry[],
 ): Promise<Record<string, string>> {
   if (!headerConfigKeys) return {};
 
@@ -35,8 +45,12 @@ async function resolveHeaderConfigKeys(
     return {};
   }
 
-  const configs = await getResolvedConfig(context.agentId, context.repoId);
+  // API-only and internal rows stay on the API: they never resolve into a header.
+  const configs = (await getResolvedConfig(context.agentId, context.repoId)).filter(
+    (config) => !isHiddenFromConfigReads(config.key),
+  );
   const configMap = new Map(configs.map((config) => [config.key, config.value]));
+  const secretKeys = new Set(configs.filter((config) => config.isSecret).map((c) => c.key));
   const resolved: Record<string, string> = {};
 
   if (Array.isArray(parsed)) {
@@ -45,6 +59,7 @@ async function resolveHeaderConfigKeys(
       const value = configMap.get(item);
       if (value === undefined) continue;
       registerVolatileSecret(value, `mcp-header:${item}`);
+      if (secretKeys.has(item)) secrets.push({ value, name: `mcp-header:${item}` });
       resolved[item] = value;
     }
     return resolved;
@@ -56,6 +71,7 @@ async function resolveHeaderConfigKeys(
     const value = configMap.get(configKey);
     if (value === undefined) continue;
     registerVolatileSecret(value, `mcp-header:${configKey}`);
+    if (secretKeys.has(configKey)) secrets.push({ value, name: `mcp-header:${configKey}` });
     resolved[headerName] = value;
   }
   return resolved;
@@ -64,10 +80,11 @@ async function resolveHeaderConfigKeys(
 async function resolveMcpHeaders(
   server: McpServer,
   context: { agentId?: string; repoId?: string },
+  secrets: SecretEntry[],
 ): Promise<Record<string, string>> {
   const headers = {
     ...parseHeadersJson(server.headers),
-    ...(await resolveHeaderConfigKeys(server.headerConfigKeys, context)),
+    ...(await resolveHeaderConfigKeys(server.headerConfigKeys, context, secrets)),
   };
 
   if (server.authMethod !== "oauth") return headers;
@@ -81,6 +98,7 @@ async function resolveMcpHeaders(
   }
 
   registerVolatileSecret(token.accessToken, `mcp-oauth:${server.id}`);
+  secrets.push({ value: token.accessToken, name: `mcp-oauth:${server.id}` });
   const rawType = token.tokenType || "Bearer";
   const prefix = rawType.toLowerCase() === "bearer" ? "Bearer" : rawType;
   headers.Authorization = `${prefix} ${token.accessToken}`;
@@ -90,7 +108,7 @@ async function resolveMcpHeaders(
 async function createMcpServerClient(
   serverId: string,
   context: { agentId?: string; repoId?: string; timeoutMs?: number } = {},
-): Promise<McpHttpClient> {
+): Promise<{ client: McpHttpClient; scrubber: ValueScrubber }> {
   const server = await getMcpServerById(serverId);
   if (!server) throw new Error("MCP server not found");
   if (!server.isEnabled) throw new Error("MCP server is disabled");
@@ -102,29 +120,48 @@ async function createMcpServerClient(
   }
   if (!server.url) throw new Error("MCP server URL is required");
 
-  // Validate when resolving the persisted URL, and again in McpHttpClient
-  // immediately before every request to defend against a changed record or DNS
-  // rebinding between the initial validation and an MCP tool call.
+  // Validate when resolving the persisted URL. Every request then goes through
+  // the guarded fetch, which re-checks the URL, resolves the name and connects
+  // only to a checked address, and re-checks each redirect hop.
   assertUrlSafe(server.url, publicEndpointSsrfOptions());
 
   const client = new McpHttpClient(server.url, "", "", undefined, {
     clientInfo: { name: "agent-swarm-script-mcp-proxy", version: "1.0.0" },
     omitEmptyAuthHeaders: true,
     timeoutMs: context.timeoutMs ?? MCP_PROXY_TIMEOUT_MS,
-    validateUrl: (url) => assertUrlSafe(url, publicEndpointSsrfOptions()),
+    fetch: createSsrfGuardedFetch(publicEndpointSsrfOptions()),
   });
   client.useRawUrl = true;
-  client.customHeaders = await resolveMcpHeaders(server, context);
-  return client;
+  const secrets: SecretEntry[] = [];
+  client.customHeaders = await resolveMcpHeaders(server, context, secrets);
+  return { client, scrubber: createValueScrubber(secrets) };
+}
+
+/**
+ * The external server receives the resolved secret headers and may echo them.
+ * Redact those exact values (any length) from what it returns or throws. A result
+ * is otherwise returned as the tool produced it: a pattern scrub would damage
+ * legitimate data such as signed URLs or file contents. Errors also get the
+ * pattern scrub, because they are logged.
+ */
+async function withScrubbedResponse<T>(scrubber: ValueScrubber, run: () => Promise<T>): Promise<T> {
+  try {
+    return scrubber.object(await run());
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(scrubSecrets(scrubber.text(message)));
+  }
 }
 
 export async function listMcpServerTools(
   serverId: string,
   context: { agentId?: string; repoId?: string; timeoutMs?: number } = {},
 ): Promise<McpTool[]> {
-  const client = await createMcpServerClient(serverId, context);
-  await client.initialize();
-  return client.listTools();
+  const { client, scrubber } = await createMcpServerClient(serverId, context);
+  return withScrubbedResponse(scrubber, async () => {
+    await client.initialize();
+    return client.listTools();
+  });
 }
 
 export async function callMcpServerTool(
@@ -133,7 +170,9 @@ export async function callMcpServerTool(
   args: Record<string, unknown>,
   context: { agentId?: string; repoId?: string; timeoutMs?: number } = {},
 ): Promise<McpToolCallEnvelope> {
-  const client = await createMcpServerClient(serverId, context);
-  await client.initialize();
-  return client.callToolRaw(tool, args);
+  const { client, scrubber } = await createMcpServerClient(serverId, context);
+  return withScrubbedResponse(scrubber, async () => {
+    await client.initialize();
+    return client.callToolRaw(tool, args);
+  });
 }

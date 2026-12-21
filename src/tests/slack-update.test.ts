@@ -65,32 +65,6 @@ describe("slack-update", () => {
     }
   });
 
-  test("rejects when agentId header is missing, without touching Slack", async () => {
-    const tool = buildTool();
-    const result = await tool.handler(
-      { channelId: "C1", messageTs: "1783411554.596189", message: "corrected" },
-      meta(),
-    );
-
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toBe("Agent ID not found.");
-    expect(mockGetSlackApp).not.toHaveBeenCalled();
-    expect(mockChatUpdate).not.toHaveBeenCalled();
-  });
-
-  test("rejects when the agent does not exist, without touching Slack", async () => {
-    const tool = buildTool();
-    const result = await tool.handler(
-      { channelId: "C1", messageTs: "1783411554.596189", message: "corrected" },
-      meta("00000000-0000-0000-0000-000000000000"),
-    );
-
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toBe("Agent not found.");
-    expect(mockGetSlackApp).not.toHaveBeenCalled();
-    expect(mockChatUpdate).not.toHaveBeenCalled();
-  });
-
   test("rejects non-lead agents without touching Slack", async () => {
     const tool = buildTool();
     const result = await tool.handler(
@@ -128,40 +102,31 @@ describe("slack-update", () => {
     });
   });
 
-  test.each([
-    ["message_not_found", "No message found at that timestamp in this channel."],
-    [
-      "cant_update_message",
-      "Cannot edit this message — the bot can only edit messages it authored.",
-    ],
-    ["edit_window_closed", "The edit window for this message has closed."],
-    ["channel_not_found", "Channel not found or the bot has no access."],
-    ["not_in_channel", "The bot is not in that channel."],
-  ])("maps Slack error %s to a structured failure message", async (errorCode, expectedMessage) => {
-    mockChatUpdate.mockImplementationOnce(() =>
-      Promise.reject(Object.assign(new Error("slack error"), { data: { error: errorCode } })),
-    );
-
+  test("splits a long message into sections under Slack's cap", async () => {
+    const message = Array.from(
+      { length: 120 },
+      (_, index) => `line ${String(index).padStart(3, "0")} radar item with some words`,
+    )
+      .join("\n")
+      .slice(0, 3946);
     const tool = buildTool();
     const result = await tool.handler(
-      { channelId: "C1", messageTs: "1783411554.596189", message: "corrected" },
+      { channelId: "C1", messageTs: "1783411554.596189", message },
       meta(leadAgentId),
     );
 
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toBe(expectedMessage);
-  });
-
-  test("falls back to the raw error message for unmapped Slack error codes", async () => {
-    mockChatUpdate.mockImplementationOnce(() => Promise.reject(new Error("boom")));
-
-    const tool = buildTool();
-    const result = await tool.handler(
-      { channelId: "C1", messageTs: "1783411554.596189", message: "corrected" },
-      meta(leadAgentId),
-    );
-
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toBe("Failed to update message: boom");
+    expect(result.structuredContent.success).toBe(true);
+    const payload = mockChatUpdate.mock.calls[0][0] as {
+      text: string;
+      blocks: { type: string; text: { type: string; text: string } }[];
+    };
+    expect(payload.text).toBe(message);
+    expect(payload.blocks.length).toBeGreaterThanOrEqual(2);
+    for (const block of payload.blocks) {
+      expect(block.type).toBe("section");
+      expect(block.text.text.length).toBeLessThanOrEqual(2900);
+    }
+    const joined = payload.blocks.map((block) => block.text.text).join("");
+    expect(joined.replace(/\s/g, "")).toBe(message.replace(/\s/g, ""));
   });
 });

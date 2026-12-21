@@ -1,15 +1,77 @@
+import {
+  type CreateSessionCostInput,
+  insertSessionCost,
+  rowToSessionCost,
+} from "./db/session-costs";
+
+export {
+  type CreateSessionCostInput,
+  insertSessionCost,
+  SessionCostConflictError,
+} from "./db/session-costs";
+
 import type { Database } from "bun:sqlite";
+import type {
+  ApiKeyRef,
+  ApiKeyStatusRow,
+  AppVersionRow,
+  AssetKeyMappingRow,
+  BudgetRefusalNotificationRow as BudgetRefusalNotificationRowDb,
+  BudgetRow as BudgetRowDb,
+  ChannelActivityCursorRow,
+  ContextSnapshotRow,
+  InboxItemStateRow,
+  KvJsonFieldFilter,
+  KvKeyRange,
+  McpServerRow,
+  McpServerWithInstallRow,
+  MetricColumnUpdate,
+  MetricRow,
+  MetricVersionRow,
+  NewSessionLog,
+  PageColumnUpdate,
+  PageRow,
+  PageVersionRow,
+  PricingRowDb,
+  RoutingCandidateMatch,
+  ScheduledTaskColumnUpdate,
+  ScheduledTaskRow,
+  ScriptRunColumnUpdate,
+  ScriptRunJournalRow,
+  ScriptRunListRow,
+  ScriptRunRow,
+  SessionCostSummaryFilter,
+  SessionLogRow,
+  SkillFileRow,
+  SkillRow,
+  SkillWithInstallRow,
+  SwarmConfigRow,
+  SwarmRepoColumnUpdate,
+  SwarmRepoRow,
+  TaskTemplateRow,
+} from "@desplega/storage";
+import { type AttributionWindow, SKILL_SLIM_COLUMNS } from "@desplega/storage";
 import pkg from "../../package.json";
 import { defaultAssetKey, normalizeAssetKey } from "../assets/key";
+import { sessionSourceKey, sessionThreadGroupKey } from "../assets/source-key";
 import {
   generateDefaultClaudeMd,
   generateDefaultIdentityMd,
   matchesDefaultClaudeMd,
   matchesDefaultIdentityMd,
 } from "../prompts/defaults";
+import { userAccessTopic } from "../realtime/access-topics";
 import { realtimeBus } from "../realtime/bus";
+import { TaskRoutingAuthorizationError } from "../tasks/errors";
 import { slackChannelFromContextKey } from "../tasks/slack-routing";
 import { _resolveIntegrationType, emitIntegrationConnected, telemetry } from "../telemetry";
+import { recordHitlCreated, recordHitlSettled, recordWorkflowStep } from "../telemetry-activity";
+import { invalidateTelemetryUserRole, scheduleOrgDomainRecompute } from "../telemetry-identity";
+import {
+  emitTaskTelemetry,
+  type TaskTelemetryEvent,
+  type TaskTelemetryInput,
+} from "../telemetry-trigger";
 import type {
   ActiveSession,
   Agent,
@@ -18,6 +80,8 @@ import type {
   AgentLogEventType,
   AgentMcpServer,
   AgentSkill,
+  AgentSlackIcon,
+  AgentStatus,
   AgentTask,
   AgentTaskStatus,
   AgentTaskSummary,
@@ -79,8 +143,6 @@ import type {
   Service,
   ServiceStatus,
   SessionCost,
-  SessionCostModelBreakdown,
-  SessionCostSource,
   SessionLog,
   Skill,
   SkillFile,
@@ -119,12 +181,28 @@ import {
   CreateTaskOptionsSchema,
   isTerminalTaskStatus,
   type ModelTier,
+  OPEN_TASK_STATUSES,
   parseModelTier,
   SERVER_GENERATED_ATTACHMENT_CAPABILITY,
-  SessionCostModelBreakdownSchema,
+  type SteeringAttachment,
+  type UserAvatar,
 } from "../types";
+import {
+  CODEX_AUTH_FAILURE_BENCH_MS,
+  CODEX_AUTH_FAILURE_BENCH_THRESHOLD,
+  CODEX_AUTH_WATCH_NAMESPACE,
+  codexAuthBenchMarkerKey,
+} from "../utils/codex-auth-failure";
+import {
+  defaultExportToEnv,
+  effectiveExportToEnv,
+  envExportRestrictedError,
+  isEnvExportRestrictedKey,
+} from "../utils/config-env-export";
+import { MASKED_SECRET_VALUE } from "../utils/config-secrets";
 import { deriveProviderFromKeyType } from "../utils/credentials";
-import type { RateLimitWindowTelemetry } from "../utils/error-tracker";
+import type { RateLimitWindowTelemetry, SpendCap } from "../utils/error-tracker";
+import { getGitHubHostForSql } from "../utils/github-host";
 import { extractGitHubPullRequestUrls } from "../utils/github-pull-request";
 import { validateHeartbeatExpiry } from "../utils/heartbeat-expiry";
 import {
@@ -132,26 +210,92 @@ import {
   checkIdentityFieldBudget,
   IdentityFieldBudgetError,
 } from "../utils/identity-field-budget";
-import { getCurrentRequestUserId } from "../utils/request-auth-context";
-import { registerVolatileSecret, scrubSecrets } from "../utils/secret-scrubber";
-import { auditAssetKeys } from "./asset-key-audit";
-import { decryptSecret, encryptSecret, getEncryptionKey } from "./crypto";
-import { normalizeDate, normalizeDateRequired } from "./date-utils";
+import { keyPaceFromWindows, keyUsageFromWindows } from "../utils/key-usage";
+import { activeModelBlock, type ModelFamily } from "../utils/model-rate-limit-windows";
+import { isEffectiveOutputSchema } from "../utils/output-schema";
 import {
-  type AgentRow,
+  applyProviderQuotaReport,
+  assertProviderQuotaCapacity,
+  type ProviderAccountTelemetry,
+  parseProviderAccount,
+  type RateLimitReplacement,
+  scrubProviderQuotaReport,
+} from "../utils/provider-account-telemetry";
+import { extractReasoning } from "../utils/reasoning-events";
+import { getCurrentRequestUserId, getCurrentRunProvenance } from "../utils/request-auth-context";
+import { isRuntimePoolsEnabled } from "../utils/runtime-pools-flag";
+import {
+  registerSensitiveKeyName,
+  type ScrubbedText,
+  scrubSecrets,
+} from "../utils/secret-scrubber";
+import {
+  codexPlanFromClaim,
+  planAllowsModelFamily,
+  SUBSCRIPTION_KEY_TYPES,
+} from "../utils/subscription-plans";
+import { TEST_MODE_ENV_KEY } from "../utils/test-mode";
+import { auditAssetKeys, auditAssetKeysAsync } from "./asset-key-audit";
+import { decryptSecret, encryptSecret, getEncryptionKey } from "./crypto";
+import { normalizeDate, normalizeDateRequired, serializeNextRunAt } from "./date-utils";
+import {
   configureAgentDependencies,
+  ExtensionAgentAssignmentError,
   getActiveTaskCount,
   getAgentById,
+  getAgentHeader,
   getAllAgents,
   isAgentEligibleForTask,
+  isExtensionAgent,
+  ReservedAgentRoleError,
+  reservedRoleViolation,
   rowToAgent,
 } from "./db/agents";
+import {
+  type ApprovalRequestListFilters,
+  type ApprovalVote,
+  approvalListFilter,
+  scheduleApprovalCardUpdates,
+  scrubApprovalVotesJson,
+} from "./db/approvals";
 import {
   computeContentHash,
   createContextVersion,
   getLatestContextVersion,
 } from "./db/context-versions";
-import { getDb, getDbClient } from "./db/runtime";
+import { decodeKvRow, encodeKvValue, type KvRow } from "./db/kv";
+import { clearAgentModelProfileOnOverrideChange } from "./db/model-profiles";
+import { pageFilter } from "./db/page-search";
+import { parsePageThemeTokens } from "./db/page-theme-tokens";
+import {
+  newPromptTemplateRows,
+  type PromptTemplateUpsert,
+  resetPromptTemplateRows,
+  rowToPromptTemplate,
+} from "./db/prompt-templates";
+import { isPostgresEngine } from "./db/runtime";
+import { storeScriptRunSource } from "./db/script-run-sources";
+import { classifyClaudeUpdate } from "./db/session-log-reasoning";
+import {
+  assertAssetKeyMovesAllowed,
+  configureSessionMoveDependencies,
+  moveTaskChainKeyInTx,
+} from "./db/session-moves";
+import {
+  countSessionRoots,
+  listSessionPageRows,
+  type SessionFilters,
+  type SessionReadState,
+  type SessionRowFields,
+  sessionPageFields,
+} from "./db/session-tree";
+import { searchSkillRowsRanked } from "./db/skill-search";
+import { rowToSlackMessage } from "./db/slack-messages";
+import { taskAttachmentWrite } from "./db/tasks/attachment-write";
+import { validateTaskDependencies } from "./db/tasks/dependencies";
+import { getEligibilityScanCap } from "./db/tasks/eligibility-scan";
+import { classifyTaskHumanFree, reclassifyTaskHumanFree } from "./db/tasks/human-free";
+import { resolveNewTaskOriginChain } from "./db/tasks/origin-chain";
 import {
   type AgentTaskRow,
   configureTaskReadDependencies,
@@ -159,30 +303,99 @@ import {
   findExistingLinearTrackerContextWork,
   getTaskById,
   getTasksByAgentId,
+  isLinearTrackerContextKey,
   rowToAgentTask,
   rowToAgentTaskSummary,
 } from "./db/tasks/read";
+import {
+  getSteeringMessagesForTasks,
+  getTaskAttachmentsForTasks,
+  rowToSteeringMessage,
+  rowToTaskAttachment,
+} from "./db/tasks/steering-attachments";
+
+export { getSteeringMessagesForTasks, getTaskAttachmentsForTasks };
+
 import { configureTaskWriteDependencies, failTask } from "./db/tasks/write";
+import { parseUserAvatar } from "./db/users/avatar";
+import { tombstoneWorkflowIdempotencyKeys } from "./db/workflow-idempotency";
+import { deleteOrphanedRunDefinitions } from "./db/workflow-run-definitions";
+import {
+  emitChildRunFinished,
+  emitRunFinished,
+  getRunLineageBlock,
+  getStepExecutionBlock,
+  isTerminalWorkflowRunStatus,
+  rowToWorkflowRun,
+  rowToWorkflowRunStep,
+  scheduleIdFromTriggerData,
+  WorkflowStepNotExecutableError,
+  wakeParentsOfDeletedRuns,
+} from "./db/workflow-runs";
+import { clearEventSubscribersCache, rowToWorkflow, type WorkflowRow } from "./db/workflows/read";
+import { applyDefaultRole, assertNotLastAdmin, findEligibleDefaultRole } from "./rbac-roles";
+import { invalidateScriptConnectionCatalog } from "./script-connection-catalog";
+import { jsonbStorable, scrubJsonValue } from "./scrub-json";
+import { openSealedJson, sealedJsonForDisplay, sealJson } from "./sealed-json";
+import { configSecretName, registerStoredSecret } from "./secret-registry";
+import { autoShareSlackSession } from "./session-shares";
 import { promotePendingSteeringForTask } from "./steering";
-import { isReservedConfigKey, reservedKeyError } from "./swarm-config-guard";
+import { getStorage } from "./storage";
+import {
+  currentEngineHandle,
+  listPlaintextSecretConfigs,
+  storeEncryptedSecretConfigs,
+} from "./storage-root";
+import {
+  DefaultRoleConfigError,
+  invalidConfigKeyError,
+  isApiProcessControlEnvKey,
+  isInternalConfigKey,
+  isReservedConfigKey,
+  normalizeConfigKey,
+  RBAC_DEFAULT_ROLE_KEY,
+  reservedKeyError,
+  TEAMS_SDK_ENV_KEYS,
+  validateConfigEntry,
+} from "./swarm-config-guard";
 import { emitTaskStarted } from "./task-lifecycle-events";
+import { publishWorkerConfigNudge, publishWorkerNudge } from "./worker-nudges";
+import type { WorkflowPayloadView } from "./workflow-replay";
 
 export {
+  refreshActiveSessionOnActivity,
+  SESSION_ACTIVITY_REFRESH_MIN_INTERVAL_MS,
+} from "./db/active-sessions";
+export {
+  AgentDeletedError,
   buildRoutingAffinityFromAgent,
   createAgent,
   deleteAgent,
+  EXTENSION_AGENT_ROLE,
+  ExtensionAgentAssignmentError,
+  extensionAgentAssignmentError,
   getActiveTaskCount,
+  getActiveTaskCounts,
   getAgentById,
+  getAgentDailyTaskCounts,
   getAgentHarnessProviders,
+  getAgentHeader,
+  getAgentNamesByIds,
+  getAgentStatusCounts,
   getAllAgents,
   getLeadAgent,
   getRemainingCapacity,
   hasCapacity,
   incrementEmptyPollCount,
+  isAgentDeleted,
   isAgentEligibleForTask,
+  isExtensionAgent,
   isPoolAffinityEnforcementEnabled,
   listAgentsWithCredStatusByProvider,
   MAX_EMPTY_POLLS,
+  NOT_EXTENSION_AGENT_SQL,
+  ReservedAgentRoleError,
+  reservedRoleViolation,
   resetEmptyPollCount,
   setAgentHarnessProvider,
   shouldBlockPolling,
@@ -195,6 +408,15 @@ export {
   updateAgentStatus,
   updateAgentStatusFromCapacity,
 } from "./db/agents";
+export { recordKeySeatMismatch, recordKeyValidation } from "./db/api-keys";
+export {
+  type ApprovalRequestSummary,
+  type ApprovalVote,
+  getPendingApprovalsForTasks,
+  getPendingApprovalVoteState,
+  listApprovalRequestSummaries,
+  recordApprovalVotes,
+} from "./db/approvals";
 export {
   computeContentHash,
   createContextVersion,
@@ -202,60 +424,118 @@ export {
   getContextVersionHistory,
   getLatestContextVersion,
 } from "./db/context-versions";
+export {
+  getScriptRunExecutionArgs,
+  getScriptRunFollowUpGuard,
+  setScriptRunFollowUpGuard,
+} from "./db/script-runs";
+
+import type { ScriptRunFilter } from "./db/script-runs";
+
+export { setScheduledTaskCreator, setWorkflowCreator } from "./db/asset-creators";
+export {
+  AssetKeyMovesBlockedError,
+  assertAssetKeyMovesAllowed,
+  moveTaskChainKeyInTx,
+} from "./db/session-moves";
+export { setSkillUpdatedBy } from "./db/skill-audit";
+export {
+  getRunWorkflow,
+  PINNED_WORKFLOW_KEYS,
+  type PinnedWorkflowDefinition,
+  pinWorkflowDefinition,
+  toPinnedDefinition,
+} from "./db/workflow-run-definitions";
+export {
+  clearEventSubscribersCache,
+  getCachedWorkflowsByEventName,
+  getWorkflowsByEventName,
+} from "./db/workflows/read";
 
 configureAgentDependencies({
   createLogEntry: (entry) => createLogEntry(entry),
   installSystemDefaultSkillsForAgent: (agentId) => installSystemDefaultSkillsForAgent(agentId),
+  // Lazy: the importer imports this facade.
+  resolvePendingImportAssignments: async (agent) =>
+    (await import("./import/pending")).resolvePendingImportAssignments(agent),
 });
 
 export {
   __resetSqliteVecExtensionPathCacheForTests,
+  closeDatabase,
   closeDb,
   getDb,
   getDbClient,
   initDb,
+  isPostgresEngine,
   isSqliteVecAvailable,
+  isVectorSearchAvailable,
   resolveSqliteVecExtensionPath,
+  startPostgres,
 } from "./db/runtime";
-
+export { getTaskOriginChain } from "./db/tasks/origin-chain";
 export {
+  countAgentDispatchesInThread,
   type ExistingTrackerContextWork,
   type ExistingTrackerContextWorkReason,
-  findCompletedTaskInThread,
+  enqueueChatRelay,
+  findActiveTaskNamingPrHead,
+  findActiveTasksByVcs,
+  findCompletedTasksInThread,
   findExistingLinearTrackerContextWork,
   findRecentCancelledTaskInThread,
+  findRecentFailedTaskInThread,
   findTaskByGitHub,
   findTaskByVcs,
   getAgentCurrentTask,
+  getAgentWorkingOnContextKey,
   getAgentWorkingOnThread,
   getAllTasks,
   getChildTasks,
   getCompletedSlackTasks,
+  getFirstTaskInThread,
   getInProgressSlackTasks,
   getInProgressTasksByContextKey,
+  getLatestActiveTaskByContextKey,
   getLatestActiveTaskInThread,
+  getLatestLeadTaskByContextKey,
   getLatestLeadTaskInThread,
   getLatestScriptRunStepTaskByContextKey,
   getLatestTaskByContextKey,
+  getLatestTaskByContextKeyPrefix,
   getMostRecentTaskInThread,
+  getPendingChatRelayTasks,
   getPendingSlackRelayTasks,
   getRecentlyFinishedWorkerTasks,
   getSlackTasksMissingTree,
+  getSupersededTasksWithoutResume,
+  getSupersededTasksWithUnsettledDependents,
   getTaskById,
+  getTaskLineage,
   getTaskStats,
   getTasksByAgentId,
   getTasksByStatus,
   getTasksCount,
+  getTasksDispatchedFrom,
+  giveUpStaleChatRelays,
   hasNonTerminalRerouteDecisionChild,
   hasNonTerminalResumeChild,
+  isLinearTrackerContextKey,
+  markChatRelayAttempted,
+  markChatRelayDelivered,
+  markChatRelayGivenUp,
   markFinalizedSlackRelaysDelivered,
   markSlackRelayAttempted,
   markSlackRelayDelivered,
   markTasksNotified,
+  type PendingChatRelay,
+  recordChatRelayError,
   resetTasksNotified,
+  SUPERSEDED_RESUME_REPAIR_WINDOW_MS,
+  TASK_LINEAGE_LIMITS,
   type TaskFilters,
 } from "./db/tasks/read";
-
+export { createTrackerContextFollowUpTask } from "./db/tasks/tracker-follow-up";
 export {
   assignUnassignedTaskPending,
   backfillSupersedeTaskResumeTaskId,
@@ -267,15 +547,22 @@ export {
   getOrphanedInProgressTasksForAgent,
   getPausedTasksForAgent,
   getPendingTaskForAgent,
+  getRecentlyCancelledTaskIdsForAgent,
   getRecentlyCancelledTasksForAgent,
+  markWorkflowStepTaskSuperseded,
   overwriteTerminalTaskResultText,
   pauseTask,
+  recordTaskProviderIfUnset,
   resetOrphanedInProgressTasksForAgent,
   resumeTask,
+  setTaskTitleIfUnset,
+  settleSupersededTaskDependents,
+  skipTask,
   startTask,
   supersedeTask,
   updateTaskClaudeSessionId,
   updateTaskProgress,
+  updateTaskTags,
   updateTaskTitle,
 } from "./db/tasks/write";
 
@@ -290,41 +577,55 @@ configureTaskWriteDependencies({
   cascadeFailDependents: (...args) => cascadeFailDependents(...args),
 });
 
+configureSessionMoveDependencies({
+  auditAssetKeys: () =>
+    isPostgresEngine()
+      ? auditAssetKeysAsync()
+      : auditAssetKeys(currentEngineHandle() as Parameters<typeof auditAssetKeys>[0]),
+  insertAssetKeyHistory: (...args) => insertAssetKeyHistory(...args),
+});
+
 configureTaskReadDependencies({
-  checkDependencies: (taskId) => checkDependencies(taskId),
   assetKeyPrefixPattern: (input) => assetKeyPrefixPattern(input),
   previewText: (text, maxChars) => previewText(text, maxChars),
 });
 
-type TaskTelemetryProps = Parameters<typeof telemetry.taskEvent>[1];
 type TaskTelemetryContext = {
   provider?: ProviderName;
   harnessVariant?: string;
   harnessVersion?: string;
 };
 
-function assetKeyPrefixPattern(input: string): string {
-  const canonical = normalizeAssetKey(input);
-  return `${canonical.replace(/[\\%_]/g, "\\$&")}%`;
+/** LIKE pattern matching strings that start with `prefix` literally (use with `ESCAPE '\\'`). */
+export function literalPrefixPattern(prefix: string): string {
+  return `${prefix.replace(/[\\%_]/g, "\\$&")}%`;
 }
 
-function emitTaskLifecycleTelemetryAfterCommit(
-  event: string,
-  props: TaskTelemetryProps,
+function assetKeyPrefixPattern(input: string): string {
+  return literalPrefixPattern(normalizeAssetKey(input));
+}
+
+function emitTaskLifecycleTelemetryAfterCommit<S extends TaskTelemetryEvent>(
+  event: S,
+  props: TaskTelemetryInput<S>,
   verify?: (task: AgentTask | null) => boolean,
+  actorUserId?: string | null,
 ): void {
   // afterCommit (not queueMicrotask): under an async client transaction,
   // microtasks drain before COMMIT, so the verify read could observe
   // uncommitted state. afterCommit runs strictly post-COMMIT/ROLLBACK.
-  getDbClient().afterCommit(() => {
+  getStorage().afterCommit(() => {
+    // `trigger_surface` is resolved (one read up the parent chain) and
+    // `source` renamed to `task_source` inside emitTaskTelemetry, so every
+    // lifecycle event of a task reports the same root surface.
     if (!verify) {
-      telemetry.taskEvent(event, props);
+      void emitTaskTelemetry(event, props, actorUserId);
       return;
     }
-    getTaskById(props.taskId)
+    getTaskById((props as { taskId: string }).taskId)
       .then((task) => {
         if (!verify(task)) return;
-        telemetry.taskEvent(event, props);
+        return emitTaskTelemetry(event, props, actorUserId);
       })
       .catch((err) =>
         console.error(
@@ -371,41 +672,33 @@ const BUDGETED_IDENTITY_FIELDS: BudgetedIdentityField[] = [
 // ============================================================================
 
 export async function getSlackRenderV2ActivatedAt(): Promise<string | null> {
-  const row = await getDbClient().get<{ activated_at: string }>(
-    `SELECT activated_at FROM slack_render_v2_state WHERE id = 1`,
-  );
+  const row = await getStorage().repos.slack.getRenderV2State();
   return row?.activated_at ?? null;
 }
 
 export async function ensureSlackRenderV2Activation(): Promise<string> {
+  // The row is written once and never changes. Every render pass calls this, so read first (the
+  // repository caches the read) and insert only when it is missing: an insert drops that cache.
+  const existing = await getSlackRenderV2ActivatedAt();
+  if (existing) return existing;
   const activatedAt = new Date().toISOString();
-  await getDbClient().run(
-    `INSERT INTO slack_render_v2_state (id, activated_at)
-     VALUES (1, ?)
-     ON CONFLICT(id) DO NOTHING`,
-    [activatedAt],
-  );
+  await getStorage().repos.slack.ensureRenderV2Activation(activatedAt);
   const persisted = await getSlackRenderV2ActivatedAt();
   if (!persisted) throw new Error("Failed to persist Slack render v2 activation");
   return persisted;
 }
 
 export async function getSlackDelegationActivatedAt(): Promise<string | null> {
-  const row = await getDbClient().get<{ delegation_activated_at: string | null }>(
-    `SELECT delegation_activated_at FROM slack_render_v2_state WHERE id = 1`,
-  );
+  const row = await getStorage().repos.slack.getRenderV2State();
   return row?.delegation_activated_at ?? null;
 }
 
 export async function ensureSlackDelegationActivation(): Promise<string> {
+  // Same as ensureSlackRenderV2Activation: set once, so a present value needs no write.
+  const existing = await getSlackDelegationActivatedAt();
+  if (existing) return existing;
   const activatedAt = new Date().toISOString();
-  await getDbClient().run(
-    `INSERT INTO slack_render_v2_state (id, activated_at, delegation_activated_at)
-     VALUES (1, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       delegation_activated_at = COALESCE(slack_render_v2_state.delegation_activated_at, excluded.delegation_activated_at)`,
-    [activatedAt, activatedAt],
-  );
+  await getStorage().repos.slack.ensureDelegationActivation(activatedAt);
   const persisted = await getSlackDelegationActivatedAt();
   if (!persisted) throw new Error("Failed to persist Slack render v2 delegation activation");
   return persisted;
@@ -424,8 +717,21 @@ export interface SlackMessageRecord {
   taskId?: string;
   permalink?: string;
   finalizedAt?: string;
+  renderedFinishedAt?: string;
   streamChunksAppended: number;
   conclusionKind?: SlackConclusionKind;
+  /** Set once a deferral card has been rewritten into its resolved state. */
+  deferralResolvedAt?: string;
+  /** Set with `deferralResolvedAt` when the rewrite was given up on. */
+  deferralAbandonedAt?: string;
+  /** Failed delivery attempts for this outcome card, across restarts. */
+  deliveryAttempts: number;
+  /** Set once the renderer gave up on delivering this outcome card. */
+  deliveryAbandonedAt?: string;
+  /** Last Slack verdict for the card, "<code>: <messages>", 500 chars max. */
+  deliveryLastError?: string;
+  /** Tree rows only: set once the thread has no render work left. */
+  closedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -436,38 +742,9 @@ export function isPendingSlackMessage(record: SlackMessageRecord): boolean {
   return record.ts.startsWith(PENDING_SLACK_MESSAGE_TS_PREFIX);
 }
 
-type SlackMessageRow = {
-  id: string;
-  context_key: string;
-  channel_id: string;
-  thread_ts: string;
-  ts: string;
-  kind: SlackMessageKind;
-  task_id: string | null;
-  permalink: string | null;
-  finalized_at: string | null;
-  stream_chunks_appended: number;
-  conclusion_kind: SlackConclusionKind | null;
-  created_at: string;
-  updated_at: string;
-};
-
-function rowToSlackMessage(row: SlackMessageRow): SlackMessageRecord {
-  return {
-    id: row.id,
-    contextKey: row.context_key,
-    channelId: row.channel_id,
-    threadTs: row.thread_ts,
-    ts: row.ts,
-    kind: row.kind,
-    taskId: row.task_id ?? undefined,
-    permalink: row.permalink ?? undefined,
-    finalizedAt: row.finalized_at ?? undefined,
-    streamChunksAppended: row.stream_chunks_appended,
-    conclusionKind: row.conclusion_kind ?? undefined,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
+/** True when the renderer must not touch this card again: delivered, or given up on. */
+export function isSettledSlackMessage(record: SlackMessageRecord): boolean {
+  return !!record.finalizedAt || !!record.deliveryAbandonedAt;
 }
 
 export async function recordSlackMessage(input: {
@@ -479,49 +756,29 @@ export async function recordSlackMessage(input: {
   taskId?: string;
   permalink?: string;
   finalized?: boolean;
+  renderedFinishedAt?: string;
   streamChunksAppended?: number;
   conclusionKind?: SlackConclusionKind;
   actorId?: string;
 }): Promise<SlackMessageRecord> {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  const row = await getDbClient().get<SlackMessageRow>(
-    `INSERT INTO slack_messages (
-         id, context_key, channel_id, thread_ts, ts, kind, task_id, permalink,
-         finalized_at, stream_chunks_appended, conclusion_kind, created_at, updated_at, created_by, updated_by
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(channel_id, ts) DO UPDATE SET
-         context_key = excluded.context_key,
-         kind = excluded.kind,
-         task_id = COALESCE(excluded.task_id, slack_messages.task_id),
-         permalink = COALESCE(excluded.permalink, slack_messages.permalink),
-         finalized_at = COALESCE(excluded.finalized_at, slack_messages.finalized_at),
-         stream_chunks_appended = MAX(
-           excluded.stream_chunks_appended,
-           slack_messages.stream_chunks_appended
-         ),
-         conclusion_kind = COALESCE(excluded.conclusion_kind, slack_messages.conclusion_kind),
-         updated_at = excluded.updated_at,
-         updated_by = excluded.updated_by
-       RETURNING *`,
-    [
-      id,
-      input.contextKey,
-      input.channelId,
-      input.threadTs,
-      input.ts,
-      input.kind,
-      input.taskId ?? null,
-      input.permalink ?? null,
-      input.finalized ? now : null,
-      input.streamChunksAppended ?? 0,
-      input.conclusionKind ?? null,
-      now,
-      now,
-      input.actorId ?? null,
-      input.actorId ?? null,
-    ],
-  );
+  const row = await getStorage().repos.slack.recordSlackMessage({
+    id,
+    context_key: input.contextKey,
+    channel_id: input.channelId,
+    thread_ts: input.threadTs,
+    ts: input.ts,
+    kind: input.kind,
+    task_id: input.taskId ?? null,
+    permalink: input.permalink ?? null,
+    finalized_at: input.finalized ? now : null,
+    rendered_finished_at: input.renderedFinishedAt ?? null,
+    stream_chunks_appended: input.streamChunksAppended ?? 0,
+    conclusion_kind: input.conclusionKind ?? null,
+    now,
+    actor: input.actorId ?? null,
+  });
   if (!row) throw new Error("Failed to record Slack message");
   return rowToSlackMessage(row);
 }
@@ -541,27 +798,17 @@ export async function reserveSlackMessage(input: {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
   const pendingTs = `${PENDING_SLACK_MESSAGE_TS_PREFIX}${id}`;
-  const inserted = await getDbClient().get<SlackMessageRow>(
-    `INSERT INTO slack_messages (
-         id, context_key, channel_id, thread_ts, ts, kind, task_id,
-         stream_chunks_appended, created_at, updated_at, created_by, updated_by
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
-       ON CONFLICT DO NOTHING
-       RETURNING *`,
-    [
-      id,
-      input.contextKey,
-      input.channelId,
-      input.threadTs,
-      pendingTs,
-      input.kind,
-      input.taskId ?? null,
-      now,
-      now,
-      input.actorId ?? null,
-      input.actorId ?? null,
-    ],
-  );
+  const inserted = await getStorage().repos.slack.reserveSlackMessage({
+    id,
+    context_key: input.contextKey,
+    channel_id: input.channelId,
+    thread_ts: input.threadTs,
+    ts: pendingTs,
+    kind: input.kind,
+    task_id: input.taskId ?? null,
+    now,
+    actor: input.actorId ?? null,
+  });
   if (inserted) return { record: rowToSlackMessage(inserted), created: true };
 
   const existing =
@@ -578,14 +825,11 @@ export async function bindSlackMessageTimestamp(
   options: { streamChunksAppended?: number; renderedThrough?: string } = {},
 ): Promise<SlackMessageRecord | null> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<SlackMessageRow>(
-    `UPDATE slack_messages SET
-         ts = ?,
-         stream_chunks_appended = MAX(stream_chunks_appended, ?),
-         updated_at = COALESCE(?, ?)
-       WHERE id = ? AND ts LIKE 'pending:%'
-       RETURNING *`,
-    [ts, options.streamChunksAppended ?? 0, options.renderedThrough ?? null, now, id],
+  const row = await getStorage().repos.slack.bindSlackMessageTimestamp(
+    id,
+    ts,
+    options.streamChunksAppended ?? 0,
+    options.renderedThrough ?? now,
   );
   return row ? rowToSlackMessage(row) : null;
 }
@@ -595,6 +839,8 @@ export async function updateSlackMessageRecord(
   updates: {
     permalink?: string;
     finalized?: boolean;
+    refinalize?: boolean;
+    renderedFinishedAt?: string;
     streamChunksAppended?: number;
     conclusionKind?: SlackConclusionKind;
     actorId?: string;
@@ -602,28 +848,17 @@ export async function updateSlackMessageRecord(
   },
 ): Promise<SlackMessageRecord | null> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<SlackMessageRow>(
-    `UPDATE slack_messages SET
-         permalink = COALESCE(?, permalink),
-         finalized_at = CASE WHEN ? = 1 THEN COALESCE(finalized_at, ?) ELSE finalized_at END,
-         stream_chunks_appended = COALESCE(?, stream_chunks_appended),
-         conclusion_kind = COALESCE(?, conclusion_kind),
-         updated_at = CASE WHEN ? = 1 THEN ? ELSE updated_at END,
-         updated_by = COALESCE(?, updated_by)
-       WHERE id = ?
-       RETURNING *`,
-    [
-      updates.permalink ?? null,
-      updates.finalized ? 1 : 0,
-      now,
-      updates.streamChunksAppended ?? null,
-      updates.conclusionKind ?? null,
-      updates.touchUpdatedAt === false ? 0 : 1,
-      now,
-      updates.actorId ?? null,
-      id,
-    ],
-  );
+  const row = await getStorage().repos.slack.updateSlackMessageRecord(id, {
+    permalink: updates.permalink ?? null,
+    finalize: !!updates.finalized,
+    refinalize: !!updates.refinalize,
+    renderedFinishedAt: updates.renderedFinishedAt,
+    streamChunksAppended: updates.streamChunksAppended ?? null,
+    conclusionKind: updates.conclusionKind ?? null,
+    touch: updates.touchUpdatedAt !== false,
+    actor: updates.actorId ?? null,
+    now,
+  });
   return row ? rowToSlackMessage(row) : null;
 }
 
@@ -631,25 +866,16 @@ export async function markSlackTreeRendered(
   id: string,
   renderedThrough: string,
 ): Promise<SlackMessageRecord | null> {
-  const row = await getDbClient().get<SlackMessageRow>(
-    `UPDATE slack_messages SET updated_at = ?
-       WHERE id = ? AND kind = 'tree'
-       RETURNING *`,
-    [renderedThrough, id],
-  );
+  const row = await getStorage().repos.slack.markSlackTreeRendered(id, renderedThrough);
   return row ? rowToSlackMessage(row) : null;
 }
 
 export async function deleteSlackMessageRecord(id: string): Promise<boolean> {
-  const result = await getDbClient().run(`DELETE FROM slack_messages WHERE id = ?`, [id]);
-  return result.changes > 0;
+  return (await getStorage().repos.slack.deleteSlackMessage(id)) > 0;
 }
 
 export async function getSlackTreeMessage(contextKey: string): Promise<SlackMessageRecord | null> {
-  const row = await getDbClient().get<SlackMessageRow>(
-    `SELECT * FROM slack_messages WHERE context_key = ? AND kind = 'tree' LIMIT 1`,
-    [contextKey],
-  );
+  const row = await getStorage().repos.slack.findSlackTreeByContextKey(contextKey);
   return row ? rowToSlackMessage(row) : null;
 }
 
@@ -657,75 +883,99 @@ export async function getSlackTreeMessageByThread(
   channelId: string,
   threadTs: string,
 ): Promise<SlackMessageRecord | null> {
-  const row = await getDbClient().get<SlackMessageRow>(
-    `SELECT * FROM slack_messages
-       WHERE channel_id = ? AND thread_ts = ? AND kind = 'tree'
-       LIMIT 1`,
-    [channelId, threadTs],
-  );
+  const row = await getStorage().repos.slack.findSlackTreeByThread(channelId, threadTs);
   return row ? rowToSlackMessage(row) : null;
 }
 
 export async function getSlackOutcomeMessage(taskId: string): Promise<SlackMessageRecord | null> {
-  const row = await getDbClient().get<SlackMessageRow>(
-    `SELECT * FROM slack_messages WHERE task_id = ? AND kind = 'outcome' LIMIT 1`,
-    [taskId],
+  const row = await getStorage().repos.slack.findSlackOutcomeByTask(taskId);
+  return row ? rowToSlackMessage(row) : null;
+}
+
+/**
+ * Deferral outcome cards whose wake-up task has since reached a terminal
+ * state, and which have not been rewritten into that resolved state yet.
+ *
+ * The join is `agent_tasks.parentTaskId` — `defer-task` sets it on the
+ * schedule and `createStandaloneScheduleTask` passes it through, so the
+ * wake-up task points back at the task whose card announced the wait. Follow
+ * subsequent re-defers to the latest wake, keeping the original card open.
+ * `deferredAt` (not the `deferred` tag) identifies the deferring task,
+ * because the wake-up task inherits the tag.
+ *
+ * CROSS JOIN and `+wake.taskType` pin the join order to the small chain. Without
+ * them the planner drives the outer join from every terminal task (~1s at 150k tasks).
+ * The anchor drives from the partial index idx_agent_tasks_deferred (tasks
+ * that ever deferred), not from every outcome card: `deferral_resolved_at IS
+ * NULL` stays true forever on cards of tasks that never deferred.
+ * `+child.taskType` does the same for the NOT EXISTS: without it the planner
+ * walks every deferred-type task through idx_agent_tasks_list_filter per row.
+ */
+export async function getResolvableDeferralOutcomes(
+  limit = 50,
+): Promise<{ card: SlackMessageRecord; deferredTaskId: string; wakeTaskId: string }[]> {
+  const rows = await getStorage().repos.slack.listResolvableDeferralOutcomes(limit);
+  return rows.map((row) => ({
+    card: rowToSlackMessage(row),
+    deferredTaskId: row.task_id!,
+    wakeTaskId: row.wake_task_id,
+  }));
+}
+
+/**
+ * Mark a deferral card as resolved, so the resolution pass skips it after.
+ * `abandoned` records that the rewrite was given up on, which hands the
+ * answer back to the wake-up's own outcome card.
+ */
+export async function markSlackDeferralResolved(
+  id: string,
+  options: { abandoned?: boolean } = {},
+): Promise<void> {
+  const now = new Date().toISOString();
+  await getStorage().repos.slack.markSlackDeferralResolved(id, now, !!options.abandoned);
+}
+
+export async function noteSlackOutcomeDeliveryFailure(
+  taskId: string,
+  lastError: string,
+): Promise<SlackMessageRecord | null> {
+  const now = new Date().toISOString();
+  const row = await getStorage().repos.slack.noteSlackOutcomeDeliveryFailure(
+    taskId,
+    lastError.slice(0, 500),
+    now,
   );
   return row ? rowToSlackMessage(row) : null;
 }
 
-export async function getSlackTreeMessages(): Promise<SlackMessageRecord[]> {
-  const rows = await getDbClient().query<SlackMessageRow>(
-    `SELECT tree.*
-       FROM slack_messages tree
-       JOIN slack_render_v2_state state ON state.id = 1
-       WHERE tree.kind = 'tree'
-       AND (
-         (tree.ts LIKE 'pending:%' AND tree.created_at >= state.activated_at)
-         OR EXISTS (
-           SELECT 1 FROM agent_tasks task
-           WHERE task.slackChannelId = tree.channel_id
-           AND task.slackThreadTs = tree.thread_ts
-           AND task.source = 'slack'
-           AND task.createdAt >= state.activated_at
-           AND task.status IN ('completed', 'failed', 'cancelled')
-           AND NOT EXISTS (
-             SELECT 1 FROM slack_messages outcome
-             WHERE outcome.kind = 'outcome'
-             AND outcome.task_id = task.id
-             AND outcome.finalized_at IS NOT NULL
-           )
-         )
-         OR
-         EXISTS (
-           SELECT 1 FROM agent_tasks task
-           WHERE task.slackChannelId = tree.channel_id
-           AND task.slackThreadTs = tree.thread_ts
-           AND task.createdAt >= state.activated_at
-           AND task.status NOT IN ('completed', 'failed', 'cancelled', 'superseded')
-         )
-         OR EXISTS (
-           SELECT 1 FROM agent_tasks task
-           WHERE task.slackChannelId = tree.channel_id
-           AND task.slackThreadTs = tree.thread_ts
-           AND task.createdAt >= state.activated_at
-           AND task.lastUpdatedAt > tree.updated_at
-         )
-         OR EXISTS (
-           SELECT 1 FROM slack_messages outcome
-           JOIN agent_tasks task ON task.id = outcome.task_id
-           WHERE outcome.kind = 'outcome'
-           AND outcome.channel_id = tree.channel_id
-           AND outcome.thread_ts = tree.thread_ts
-           AND task.createdAt >= state.activated_at
-           AND (
-             outcome.finalized_at IS NULL
-             OR outcome.updated_at > tree.updated_at
-           )
-         )
-       )
-       ORDER BY tree.created_at ASC`,
+/**
+ * Give up on the card. Returns the row only on the NULL -> set transition, so
+ * exactly one caller (one process, one tick) sees a non-null result and may
+ * post the "Couldn't deliver" warning.
+ */
+export async function abandonSlackOutcomeDelivery(
+  taskId: string,
+  lastError: string,
+): Promise<SlackMessageRecord | null> {
+  const now = new Date().toISOString();
+  const row = await getStorage().repos.slack.abandonSlackOutcomeDelivery(
+    taskId,
+    lastError.slice(0, 500),
+    now,
   );
+  return row ? rowToSlackMessage(row) : null;
+}
+
+/**
+ * Trees with pending render work. Reads only open trees (closed_at IS NULL,
+ * idx_slack_messages_open_trees): a settled thread is closed after its render
+ * pass and reopened by migration 278's triggers on any task or outcome write
+ * in the thread. `thread` scopes the sweep to one thread (event-driven render).
+ */
+export async function getSlackTreeMessages(
+  options: { thread?: { channelId: string; threadTs: string } } = {},
+): Promise<SlackMessageRecord[]> {
+  const rows = await getStorage().repos.slack.listTreesNeedingRender(options.thread);
   return rows.map(rowToSlackMessage);
 }
 
@@ -733,10 +983,7 @@ export async function getSlackMessageByChannelTs(
   channelId: string,
   ts: string,
 ): Promise<SlackMessageRecord | null> {
-  const row = await getDbClient().get<SlackMessageRow>(
-    `SELECT * FROM slack_messages WHERE channel_id = ? AND ts = ? LIMIT 1`,
-    [channelId, ts],
-  );
+  const row = await getStorage().repos.slack.findSlackMessageByChannelTs(channelId, ts);
   return row ? rowToSlackMessage(row) : null;
 }
 
@@ -744,17 +991,31 @@ export async function getSlackTasksInThread(
   channelId: string,
   threadTs: string,
 ): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE slackChannelId = ? AND slackThreadTs = ?
-       ORDER BY createdAt ASC, rowid ASC`,
-    [channelId, threadTs],
-  );
-  return rows.map(rowToAgentTask);
+  const rows = await getStorage().repos.tasks.listTasksInSlackThread(channelId, threadTs);
+  return rows.map((row) => rowToAgentTask(row));
+}
+
+/**
+ * Slack threads with an open human request raised by one of their own tasks
+ * (`request-human-input`): the swarm cannot go on until a person answers.
+ * A request past its `expiresAt` is about to become a timeout follow-up, so
+ * it no longer counts as waiting.
+ */
+export async function listSlackThreadsAwaitingHuman(): Promise<
+  Array<{ channelId: string; threadTs: string }>
+> {
+  return getStorage().repos.workflows.listSlackThreadsAwaitingHuman();
+}
+
+export async function isSlackThreadAwaitingHuman(
+  channelId: string,
+  threadTs: string,
+): Promise<boolean> {
+  return await getStorage().repos.workflows.isSlackThreadAwaitingHuman(channelId, threadTs);
 }
 
 export async function markTaskSlackReplySent(taskId: string): Promise<void> {
-  await getDbClient().run(`UPDATE agent_tasks SET slackReplySent = 1 WHERE id = ?`, [taskId]);
+  await getStorage().repos.tasks.markTaskSlackReplySent(taskId);
 }
 
 export async function setSlackMessageTracking(
@@ -764,38 +1025,23 @@ export async function setSlackMessageTracking(
     slackTreeRootMessageTs?: string | null;
   },
 ): Promise<void> {
-  const sets: string[] = [];
-  const args: (string | null)[] = [];
-
-  if (Object.hasOwn(fields, "slackProgressMessageTs")) {
-    sets.push("slackProgressMessageTs = ?");
-    args.push(fields.slackProgressMessageTs ?? null);
-  }
-  if (Object.hasOwn(fields, "slackTreeRootMessageTs")) {
-    sets.push("slackTreeRootMessageTs = ?");
-    args.push(fields.slackTreeRootMessageTs ?? null);
-  }
-  if (sets.length === 0) return;
-
-  args.push(taskId);
-  await getDbClient().run(`UPDATE agent_tasks SET ${sets.join(", ")} WHERE id = ?`, args);
+  await getStorage().repos.tasks.setTaskSlackTracking(taskId, fields);
 }
 
 export async function updateTaskVcs(
   taskId: string,
   vcs: {
-    vcsProvider: "github" | "gitlab";
+    vcsProvider: "github" | "gitlab" | "azure-devops" | "bitbucket";
     vcsRepo: string;
     vcsNumber: number;
     vcsUrl: string;
   },
 ): Promise<AgentTask | null> {
-  const row = await getDbClient().transaction(async () => {
-    const updated = await getDbClient().get<AgentTaskRow>(
-      `UPDATE agent_tasks
-       SET vcsProvider = ?, vcsRepo = ?, vcsNumber = ?, vcsUrl = ?, lastUpdatedAt = ?
-       WHERE id = ? RETURNING *`,
-      [vcs.vcsProvider, vcs.vcsRepo, vcs.vcsNumber, vcs.vcsUrl, new Date().toISOString(), taskId],
+  const row = await getStorage().transaction(async () => {
+    const updated = await getStorage().repos.tasks.setTaskVcs(
+      taskId,
+      vcs,
+      new Date().toISOString(),
     );
     if (updated) {
       await reconcileTaskPullRequestAttachments(taskId, updated.agentId, [
@@ -818,76 +1064,6 @@ export async function updateTaskVcs(
 // idempotent re-calls don't fan out duplicate rows. The `kind` enum here
 // MUST stay in sync with the SQL CHECK constraint (migration 072) and the
 // `TaskAttachmentKindSchema` zod enum.
-
-type TaskAttachmentRow = {
-  id: string;
-  task_id: string;
-  agent_id: string | null;
-  name: string;
-  kind: string;
-  url: string | null;
-  path: string | null;
-  page_id: string | null;
-  provider_id: string | null;
-  provider_key: string | null;
-  capabilities: string | null;
-  agent_fs_org_id: string | null;
-  agent_fs_drive_id: string | null;
-  mime_type: string | null;
-  size_bytes: number | null;
-  sha256: string | null;
-  intent: string | null;
-  description: string | null;
-  is_primary: number;
-  created_at: string;
-  created_by: string | null;
-  updated_by: string | null;
-};
-
-function rowToTaskAttachment(row: TaskAttachmentRow): TaskAttachment {
-  return {
-    id: row.id,
-    taskId: row.task_id,
-    agentId: row.agent_id,
-    name: row.name,
-    kind: row.kind as TaskAttachment["kind"],
-    url: row.url ?? undefined,
-    path: row.path ?? undefined,
-    pageId: row.page_id ?? undefined,
-    providerId: row.provider_id ?? undefined,
-    providerKey: row.provider_key ?? undefined,
-    capabilities: parseAttachmentCapabilities(row.capabilities),
-    orgId: row.agent_fs_org_id ?? undefined,
-    driveId: row.agent_fs_drive_id ?? undefined,
-    mimeType: row.mime_type ?? undefined,
-    sizeBytes: row.size_bytes ?? undefined,
-    sha256: row.sha256 ?? undefined,
-    intent: row.intent ?? undefined,
-    description: row.description ?? undefined,
-    isPrimary: !!row.is_primary,
-    createdAt: row.created_at,
-    createdBy: row.created_by ?? undefined,
-    updatedBy: row.updated_by ?? undefined,
-  };
-}
-
-function parseAttachmentCapabilities(value: string | null): Record<string, unknown> | undefined {
-  if (!value) return undefined;
-  try {
-    const parsed = JSON.parse(value);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function stringifyAttachmentCapabilities(
-  value: Record<string, unknown> | undefined,
-): string | null {
-  return value ? JSON.stringify(value) : null;
-}
 
 export interface InsertTaskAttachmentInput {
   taskId: string;
@@ -925,7 +1101,7 @@ export interface InsertTaskAttachmentInput {
 export async function insertTaskAttachment(
   input: InsertTaskAttachmentInput,
 ): Promise<TaskAttachment> {
-  return await getDbClient().transaction(async () => {
+  return await getStorage().transaction(async () => {
     const attachment = await insertTaskAttachmentRow(input);
     if (attachment.kind === "agent-fs" && attachment.providerId && attachment.providerKey) {
       const task = await getTaskById(input.taskId);
@@ -970,12 +1146,9 @@ export async function recordTaskPullRequestAttachments(
   const pullRequests = extractGitHubPullRequestUrls(text);
   if (pullRequests.length === 0) return [];
 
-  const existingRows = await getDbClient().query<{ url: string }>(
-    "SELECT url FROM task_attachments WHERE task_id = ? AND kind = 'url' AND url IS NOT NULL",
-    [taskId],
-  );
+  const existingUrls = await getStorage().repos.tasks.listUrlAttachmentUrls(taskId);
   const existingPullRequests = new Set(
-    existingRows.flatMap((row) => extractGitHubPullRequestUrls(row.url)).map(pullRequestKey),
+    existingUrls.flatMap((url) => extractGitHubPullRequestUrls(url)).map(pullRequestKey),
   );
   const stored: TaskAttachment[] = [];
   for (const pullRequest of pullRequests) {
@@ -1009,14 +1182,10 @@ async function reconcileTaskPullRequestAttachments(
 ): Promise<TaskAttachment[]> {
   const desiredPullRequests = sourceTexts.flatMap(extractGitHubPullRequestUrls);
   const desiredKeys = new Set(desiredPullRequests.map(pullRequestKey));
-  const generatedRows = await getDbClient().query<{ id: string; name: string; url: string }>(
-    `SELECT id, name, url
-     FROM task_attachments
-     WHERE task_id = ?
-       AND kind = 'url'
-       AND url IS NOT NULL
-       AND json_extract(capabilities, '$.${SERVER_GENERATED_ATTACHMENT_CAPABILITY}') = ?`,
-    [taskId, GENERATED_PULL_REQUEST_SOURCE],
+  const generatedRows = await getStorage().repos.tasks.listGeneratedUrlAttachments(
+    taskId,
+    SERVER_GENERATED_ATTACHMENT_CAPABILITY,
+    GENERATED_PULL_REQUEST_SOURCE,
   );
 
   for (const row of generatedRows) {
@@ -1027,7 +1196,7 @@ async function reconcileTaskPullRequestAttachments(
       row.name !== expectedName ||
       !desiredKeys.has(pullRequestKey(pullRequest))
     ) {
-      await getDbClient().run("DELETE FROM task_attachments WHERE id = ?", [row.id]);
+      await getStorage().repos.tasks.deleteTaskAttachment(row.id);
     }
   }
 
@@ -1039,62 +1208,29 @@ async function reconcileTaskPullRequestAttachments(
 }
 
 async function insertTaskAttachmentRow(input: InsertTaskAttachmentInput): Promise<TaskAttachment> {
+  const tasks = getStorage().repos.tasks;
   if (input.sha256) {
-    const existing = await getDbClient().get<TaskAttachmentRow>(
-      "SELECT * FROM task_attachments WHERE task_id = ? AND sha256 = ? LIMIT 1",
-      [input.taskId, input.sha256],
-    );
+    const existing = await tasks.findTaskAttachmentBySha256(input.taskId, input.sha256);
     if (existing) return rowToTaskAttachment(existing);
   }
 
-  const tupleExisting = await getDbClient().get<TaskAttachmentRow>(
-    `SELECT * FROM task_attachments
-       WHERE task_id = ?
-         AND kind = ?
-         AND IFNULL(path, '')    = ?
-         AND IFNULL(url, '')     = ?
-         AND IFNULL(page_id, '') = ?
-         AND name = ?
-       ORDER BY created_at ASC
-       LIMIT 1`,
-    [input.taskId, input.kind, input.path ?? "", input.url ?? "", input.pageId ?? "", input.name],
-  );
+  const tupleExisting = await tasks.findTaskAttachmentByTuple({
+    taskId: input.taskId,
+    kind: input.kind,
+    path: input.path ?? "",
+    url: input.url ?? "",
+    pageId: input.pageId ?? "",
+    name: input.name,
+  });
   if (tupleExisting) return rowToTaskAttachment(tupleExisting);
 
-  const id = crypto.randomUUID();
-  const row = await getDbClient().get<TaskAttachmentRow>(
-    `INSERT INTO task_attachments
-         (id, task_id, agent_id, name, kind, url, path, page_id,
-          provider_id, provider_key, capabilities,
-          agent_fs_org_id, agent_fs_drive_id,
-          mime_type, size_bytes, sha256, intent, description, is_primary,
-          created_by, updated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-    [
-      id,
-      input.taskId,
-      input.agentId ?? null,
-      input.name,
-      input.kind,
-      input.url ?? null,
-      input.path ?? null,
-      input.pageId ?? null,
-      input.providerId ?? defaultProviderId(input.kind),
-      input.providerKey ?? defaultProviderKey(input),
-      stringifyAttachmentCapabilities(input.capabilities),
-      input.orgId ?? null,
-      input.driveId ?? null,
-      input.mimeType ?? null,
-      input.sizeBytes ?? null,
-      input.sha256 ?? null,
-      input.intent ?? null,
-      input.description ?? null,
-      input.isPrimary ? 1 : 0,
-      input.createdBy ?? null,
-      input.updatedBy ?? input.createdBy ?? null,
-    ],
-  );
+  const row = await tasks.insertTaskAttachment({
+    id: crypto.randomUUID(),
+    task_id: input.taskId,
+    ...taskAttachmentWrite(input),
+    created_by: input.createdBy ?? null,
+    updated_by: input.updatedBy ?? input.createdBy ?? null,
+  });
 
   if (!row) {
     throw new Error("Failed to insert task attachment");
@@ -1102,38 +1238,9 @@ async function insertTaskAttachmentRow(input: InsertTaskAttachmentInput): Promis
   return rowToTaskAttachment(row);
 }
 
-function defaultProviderId(kind: TaskAttachment["kind"]): string {
-  if (kind === "agent-fs" || kind === "shared-fs") return "agent-fs";
-  return kind;
-}
-
-function defaultProviderKey(
-  input: Pick<InsertTaskAttachmentInput, "kind" | "path" | "url" | "pageId">,
-): string | null {
-  if (input.kind === "agent-fs" || input.kind === "shared-fs") return input.path ?? null;
-  if (input.kind === "url") return input.url ?? null;
-  if (input.kind === "page") return input.pageId ?? null;
-  return null;
-}
-
 // ============================================================================
 // Cross-entity asset namespaces + logical provider mappings
 // ============================================================================
-
-type AssetKeyMappingRow = {
-  id: string;
-  provider_id: string;
-  provider_org_id: string;
-  provider_drive_id: string;
-  provider_key: string;
-  key: string;
-  source_entity_type: string | null;
-  source_entity_id: string | null;
-  created_at: string;
-  updated_at: string;
-  created_by: string | null;
-  updated_by: string | null;
-};
 
 function rowToAssetKeyMapping(row: AssetKeyMappingRow): AssetKeyMapping {
   return {
@@ -1172,19 +1279,14 @@ async function insertAssetKeyHistory(input: {
   newKey: string;
   changedBy?: string;
 }): Promise<void> {
-  await getDbClient().run(
-    `INSERT INTO asset_key_history
-       (id, entity_type, entity_id, previous_key, new_key, changed_by)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [
-      crypto.randomUUID(),
-      input.entityType,
-      input.entityId,
-      input.previousKey ?? null,
-      input.newKey,
-      input.changedBy ?? null,
-    ],
-  );
+  await getStorage().repos.assets.insertAssetKeyHistory({
+    id: crypto.randomUUID(),
+    entity_type: input.entityType,
+    entity_id: input.entityId,
+    previous_key: input.previousKey ?? null,
+    new_key: input.newKey,
+    changed_by: input.changedBy ?? null,
+  });
 }
 
 export async function getAssetKeyMappingByProvider(input: {
@@ -1193,12 +1295,12 @@ export async function getAssetKeyMappingByProvider(input: {
   providerDriveId?: string;
   providerKey: string;
 }): Promise<AssetKeyMapping | null> {
-  const row = await getDbClient().get<AssetKeyMappingRow>(
-    `SELECT * FROM asset_key_mappings
-       WHERE provider_id = ? AND provider_org_id = ?
-         AND provider_drive_id = ? AND provider_key = ?`,
-    [input.providerId, input.providerOrgId ?? "", input.providerDriveId ?? "", input.providerKey],
-  );
+  const row = await getStorage().repos.assets.findAssetKeyMappingByProvider({
+    providerId: input.providerId,
+    providerOrgId: input.providerOrgId ?? "",
+    providerDriveId: input.providerDriveId ?? "",
+    providerKey: input.providerKey,
+  });
   return row ? rowToAssetKeyMapping(row) : null;
 }
 
@@ -1213,24 +1315,18 @@ export async function upsertAssetKeyMapping(
   if (!input.providerKey.trim()) throw new Error("providerKey is required");
   const now = new Date().toISOString();
 
-  return await getDbClient().transaction(async (tx) => {
+  const storage = getStorage();
+  return await storage.transaction(async () => {
     const existing = await getAssetKeyMappingByProvider(input);
     if (existing) {
       const key = normalizeAssetKey(input.key ?? existing.key);
-      const row = await tx.get<AssetKeyMappingRow>(
-        `UPDATE asset_key_mappings
-           SET "key" = ?, source_entity_type = ?, source_entity_id = ?,
-               updated_at = ?, updated_by = ?
-           WHERE id = ? RETURNING *`,
-        [
-          key,
-          input.sourceEntityType ?? existing.sourceEntityType ?? null,
-          input.sourceEntityId ?? existing.sourceEntityId ?? null,
-          now,
-          input.updatedBy ?? input.createdBy ?? existing.updatedBy ?? null,
-          existing.id,
-        ],
-      );
+      const row = await storage.repos.assets.updateAssetKeyMapping(existing.id, {
+        key,
+        source_entity_type: input.sourceEntityType ?? existing.sourceEntityType ?? null,
+        source_entity_id: input.sourceEntityId ?? existing.sourceEntityId ?? null,
+        updated_at: now,
+        updated_by: input.updatedBy ?? input.createdBy ?? existing.updatedBy ?? null,
+      });
       if (!row) throw new Error("Failed to update asset key mapping");
       if (existing.key !== key) {
         await insertAssetKeyHistory({
@@ -1248,27 +1344,20 @@ export async function upsertAssetKeyMapping(
     const key = normalizeAssetKey(
       input.key ?? defaultAssetKey(`fs:${input.providerId.trim()}`, id),
     );
-    const row = await tx.get<AssetKeyMappingRow>(
-      `INSERT INTO asset_key_mappings (
-           id, provider_id, provider_org_id, provider_drive_id, provider_key,
-           "key", source_entity_type, source_entity_id,
-           created_at, updated_at, created_by, updated_by
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-      [
-        id,
-        input.providerId.trim(),
-        input.providerOrgId ?? "",
-        input.providerDriveId ?? "",
-        input.providerKey,
-        key,
-        input.sourceEntityType ?? "external",
-        input.sourceEntityId ?? null,
-        now,
-        now,
-        input.createdBy ?? null,
-        input.updatedBy ?? input.createdBy ?? null,
-      ],
-    );
+    const row = await storage.repos.assets.insertAssetKeyMapping({
+      id,
+      provider_id: input.providerId.trim(),
+      provider_org_id: input.providerOrgId ?? "",
+      provider_drive_id: input.providerDriveId ?? "",
+      provider_key: input.providerKey,
+      key,
+      source_entity_type: input.sourceEntityType ?? "external",
+      source_entity_id: input.sourceEntityId ?? null,
+      created_at: now,
+      updated_at: now,
+      created_by: input.createdBy ?? null,
+      updated_by: input.updatedBy ?? input.createdBy ?? null,
+    });
     if (!row) throw new Error("Failed to create asset key mapping");
     await insertAssetKeyHistory({
       entityType: "file",
@@ -1281,10 +1370,7 @@ export async function upsertAssetKeyMapping(
 }
 
 export async function getAssetKeyMapping(id: string): Promise<AssetKeyMapping | null> {
-  const row = await getDbClient().get<AssetKeyMappingRow>(
-    "SELECT * FROM asset_key_mappings WHERE id = ?",
-    [id],
-  );
+  const row = await getStorage().repos.assets.findAssetKeyMapping(id);
   return row ? rowToAssetKeyMapping(row) : null;
 }
 
@@ -1294,102 +1380,30 @@ export interface AssetSummaryFilters {
   limit?: number;
 }
 
-type AssetSummaryRow = {
-  entityType: AssetEntityType;
-  id: string;
-  key: string;
-  label: string;
-  updatedAt: string;
-  providerId: string | null;
-  providerOrgId: string | null;
-  providerDriveId: string | null;
-  providerKey: string | null;
-};
-
-function assetSummaryQueries(types: Set<AssetEntityType>): string[] {
-  const queries: string[] = [];
-  if (types.has("task")) {
-    queries.push(
-      `SELECT 'task' AS entityType, id, "key", 'Task ' || substr(id, 1, 8) AS label,
-              lastUpdatedAt AS updatedAt, NULL AS providerId, NULL AS providerOrgId,
-              NULL AS providerDriveId, NULL AS providerKey
-       FROM agent_tasks`,
-    );
-  }
-  if (types.has("workflow")) {
-    queries.push(
-      `SELECT 'workflow' AS entityType, id, "key", name AS label,
-              lastUpdatedAt AS updatedAt, NULL AS providerId, NULL AS providerOrgId,
-              NULL AS providerDriveId, NULL AS providerKey
-       FROM workflows`,
-    );
-  }
-  if (types.has("schedule")) {
-    queries.push(
-      `SELECT 'schedule' AS entityType, id, "key", name AS label,
-              lastUpdatedAt AS updatedAt, NULL AS providerId, NULL AS providerOrgId,
-              NULL AS providerDriveId, NULL AS providerKey
-       FROM scheduled_tasks`,
-    );
-  }
-  if (types.has("page")) {
-    queries.push(
-      `SELECT 'page' AS entityType, id, "key", title AS label,
-              updatedAt, NULL AS providerId, NULL AS providerOrgId,
-              NULL AS providerDriveId, NULL AS providerKey
-       FROM pages`,
-    );
-  }
-  if (types.has("app")) {
-    queries.push(
-      `SELECT 'app' AS entityType, id, "key", name AS label,
-              updated_at AS updatedAt, NULL AS providerId, NULL AS providerOrgId,
-              NULL AS providerDriveId, NULL AS providerKey
-       FROM apps`,
-    );
-  }
-  if (types.has("script")) {
-    queries.push(
-      `SELECT 'script' AS entityType, id, "key", name AS label,
-              updatedAt, NULL AS providerId, NULL AS providerOrgId,
-              NULL AS providerDriveId, NULL AS providerKey
-       FROM scripts`,
-    );
-  }
-  if (types.has("file")) {
-    queries.push(
-      `SELECT 'file' AS entityType, id, "key", provider_key AS label,
-              updated_at AS updatedAt, provider_id AS providerId,
-              NULLIF(provider_org_id, '') AS providerOrgId,
-              NULLIF(provider_drive_id, '') AS providerDriveId,
-              provider_key AS providerKey
-       FROM asset_key_mappings`,
-    );
-  }
-  return queries;
-}
-
 export async function listAssetSummaries(filters?: AssetSummaryFilters): Promise<AssetSummary[]> {
   const requestedTypes = new Set<AssetEntityType>(
     filters?.types?.length
       ? filters.types
       : ["task", "workflow", "schedule", "page", "app", "script", "file"],
   );
-  const queries = assetSummaryQueries(requestedTypes);
-  if (queries.length === 0) return [];
   const limit = Math.min(Math.max(filters?.limit ?? 500, 1), 1000);
-  const params: (string | number)[] = [];
-  let query = `SELECT * FROM (${queries.join(" UNION ALL ")})`;
-  if (filters?.keyPrefix) {
-    query += ` WHERE "key" LIKE ? ESCAPE '\\'`;
-    params.push(assetKeyPrefixPattern(filters.keyPrefix));
-  }
-  query += ' ORDER BY "key" ASC, updatedAt DESC LIMIT ?';
-  params.push(limit);
-  const rows = await getDbClient().query<AssetSummaryRow>(query, params);
+  const order: AssetEntityType[] = [
+    "task",
+    "workflow",
+    "schedule",
+    "page",
+    "app",
+    "script",
+    "file",
+  ];
+  const rows = await getStorage().repos.assets.listAssetSummaries(
+    order.filter((type) => requestedTypes.has(type)),
+    filters?.keyPrefix ? assetKeyPrefixPattern(filters.keyPrefix) : null,
+    limit,
+  );
 
   return rows.map((row) => ({
-    entityType: row.entityType,
+    entityType: row.entityType as AssetEntityType,
     id: row.id,
     key: row.key,
     label: row.label,
@@ -1407,54 +1421,11 @@ export async function listAssetSummaries(filters?: AssetSummaryFilters): Promise
 }
 
 async function currentAssetKey(entityType: AssetEntityType, id: string): Promise<string | null> {
-  switch (entityType) {
-    case "task": {
-      const row = await getDbClient().get<{ key: string }>(
-        'SELECT "key" AS key FROM agent_tasks WHERE id = ?',
-        [id],
-      );
-      return row?.key ?? null;
-    }
-    case "workflow": {
-      const row = await getDbClient().get<{ key: string }>(
-        'SELECT "key" AS key FROM workflows WHERE id = ?',
-        [id],
-      );
-      return row?.key ?? null;
-    }
-    case "schedule": {
-      const row = await getDbClient().get<{ key: string }>(
-        'SELECT "key" AS key FROM scheduled_tasks WHERE id = ?',
-        [id],
-      );
-      return row?.key ?? null;
-    }
-    case "page": {
-      const row = await getDbClient().get<{ key: string }>(
-        'SELECT "key" AS key FROM pages WHERE id = ?',
-        [id],
-      );
-      return row?.key ?? null;
-    }
-    case "app": {
-      const row = await getDbClient().get<{ key: string }>(
-        'SELECT "key" AS key FROM apps WHERE id = ?',
-        [id],
-      );
-      return row?.key ?? null;
-    }
-    case "script": {
-      const row = await getDbClient().get<{ key: string }>(
-        'SELECT "key" AS key FROM scripts WHERE id = ?',
-        [id],
-      );
-      return row?.key ?? null;
-    }
-    case "file": {
-      const mapping = await getAssetKeyMapping(id);
-      return mapping?.key ?? null;
-    }
+  if (entityType === "file") {
+    const mapping = await getAssetKeyMapping(id);
+    return mapping?.key ?? null;
   }
+  return await getStorage().repos.assets.findAssetKey(entityType, id);
 }
 
 export async function moveAssetKey(input: {
@@ -1462,22 +1433,16 @@ export async function moveAssetKey(input: {
   id: string;
   key: string;
   changedBy?: string;
-}): Promise<boolean> {
+  /** Agent making the move; recorded as `updatedByAgentId` on workflows, schedules and scripts. */
+  changedByAgentId?: string;
+  /** Task moves only: descendant task ids the caller already authorized to move with the task. */
+  descendantTaskIds?: readonly string[];
+}): Promise<false | { movedTaskIds?: string[] }> {
   const key = normalizeAssetKey(input.key);
-  // auditAssetKeys stays sync (shared with the boot audit); run it inside a
-  // client transaction so this request-path read cannot observe another
-  // request's uncommitted writes on the shared connection.
-  const audit = await getDbClient().transaction(async () => auditAssetKeys(getDb()), {
-    readOnly: true,
-  });
-  if (!audit.ok) {
-    throw new Error(
-      "Asset namespace moves are blocked until structural errors, unknown personal users, or provider mapping drift are repaired.",
-    );
-  }
+  await assertAssetKeyMovesAllowed();
   const previousKey = await currentAssetKey(input.entityType, input.id);
   if (!previousKey) return false;
-  if (previousKey === key) return true;
+  if (previousKey === key && input.entityType !== "task") return {};
   if (input.entityType === "file") {
     const mapping = await getAssetKeyMapping(input.id);
     if (mapping?.sourceEntityType === "task-attachment") {
@@ -1488,91 +1453,25 @@ export async function moveAssetKey(input: {
   }
   const now = new Date().toISOString();
 
-  await getDbClient().transaction(async (tx) => {
-    switch (input.entityType) {
-      case "task": {
-        const mappedFiles = await tx.query<{ id: string; key: string }>(
-          `SELECT DISTINCT m.id, m."key" AS key
-             FROM asset_key_mappings m
-             JOIN task_attachments a
-               ON m.provider_id = COALESCE(NULLIF(a.provider_id, ''), 'agent-fs')
-              AND m.provider_org_id = COALESCE(a.agent_fs_org_id, '')
-              AND m.provider_drive_id = COALESCE(a.agent_fs_drive_id, '')
-              AND m.provider_key = COALESCE(NULLIF(a.provider_key, ''), a.path)
-             WHERE a.task_id = ?`,
-          [input.id],
-        );
-        await tx.run(
-          'UPDATE agent_tasks SET "key" = ?, lastUpdatedAt = ?, updated_by = ? WHERE id = ?',
-          [key, now, input.changedBy ?? null, input.id],
-        );
-        await tx.run(
-          `UPDATE asset_key_mappings
-           SET "key" = ?, updated_at = ?, updated_by = ?
-           WHERE EXISTS (
-             SELECT 1 FROM task_attachments a
-             WHERE a.task_id = ?
-               AND asset_key_mappings.provider_id = COALESCE(NULLIF(a.provider_id, ''), 'agent-fs')
-               AND asset_key_mappings.provider_org_id = COALESCE(a.agent_fs_org_id, '')
-               AND asset_key_mappings.provider_drive_id = COALESCE(a.agent_fs_drive_id, '')
-               AND asset_key_mappings.provider_key = COALESCE(NULLIF(a.provider_key, ''), a.path)
-           )`,
-          [key, now, input.changedBy ?? null, input.id],
-        );
-        for (const mapping of mappedFiles) {
-          if (mapping.key === key) continue;
-          await insertAssetKeyHistory({
-            entityType: "file",
-            entityId: mapping.id,
-            previousKey: mapping.key,
-            newKey: key,
-            changedBy: input.changedBy,
-          });
-        }
-        break;
-      }
-      case "workflow":
-        await tx.run(
-          'UPDATE workflows SET "key" = ?, lastUpdatedAt = ?, updated_by = ? WHERE id = ?',
-          [key, now, input.changedBy ?? null, input.id],
-        );
-        break;
-      case "schedule":
-        await tx.run(
-          'UPDATE scheduled_tasks SET "key" = ?, lastUpdatedAt = ?, updated_by = ? WHERE id = ?',
-          [key, now, input.changedBy ?? null, input.id],
-        );
-        break;
-      case "page":
-        await tx.run('UPDATE pages SET "key" = ?, updatedAt = ?, updated_by = ? WHERE id = ?', [
-          key,
-          now,
-          input.changedBy ?? null,
-          input.id,
-        ]);
-        break;
-      case "app":
-        await tx.run('UPDATE apps SET "key" = ?, updated_at = ? WHERE id = ?', [
-          key,
-          now,
-          input.id,
-        ]);
-        break;
-      case "script":
-        await tx.run('UPDATE scripts SET "key" = ?, updatedAt = ?, updated_by = ? WHERE id = ?', [
-          key,
-          now,
-          input.changedBy ?? null,
-          input.id,
-        ]);
-        break;
-      case "file":
-        await tx.run(
-          'UPDATE asset_key_mappings SET "key" = ?, updated_at = ?, updated_by = ? WHERE id = ?',
-          [key, now, input.changedBy ?? null, input.id],
-        );
-        break;
+  const storage = getStorage();
+  return storage.transaction(async () => {
+    if (input.entityType === "task") {
+      const movedTaskIds = await moveTaskChainKeyInTx(
+        input.id,
+        input.descendantTaskIds ?? [],
+        key,
+        input.changedBy,
+      );
+      if (movedTaskIds === false) return false;
+      return { movedTaskIds };
     }
+    // Workflows, schedules and scripts also record the moving agent.
+    await storage.repos.assets.setAssetKey(input.entityType, input.id, {
+      key,
+      now,
+      changedBy: input.changedBy ?? null,
+      changedByAgentId: input.changedByAgentId ?? null,
+    });
     await insertAssetKeyHistory({
       entityType: input.entityType,
       entityId: input.id,
@@ -1580,116 +1479,31 @@ export async function moveAssetKey(input: {
       newKey: key,
       changedBy: input.changedBy,
     });
+    return {};
   });
-  return true;
 }
 
 export async function deleteTaskAttachment(id: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM task_attachments WHERE id = ?", [id]);
-  return result.changes > 0;
+  return (await getStorage().repos.tasks.deleteTaskAttachment(id)) > 0;
 }
 
 export async function replaceTaskAttachment(
   id: string,
   input: Omit<InsertTaskAttachmentInput, "taskId">,
 ): Promise<TaskAttachment | null> {
-  const row = await getDbClient().get<TaskAttachmentRow>(
-    `UPDATE task_attachments
-       SET agent_id = ?,
-           name = ?,
-           kind = ?,
-           url = ?,
-           path = ?,
-           page_id = ?,
-           provider_id = ?,
-           provider_key = ?,
-           capabilities = ?,
-           agent_fs_org_id = ?,
-           agent_fs_drive_id = ?,
-           mime_type = ?,
-           size_bytes = ?,
-           sha256 = ?,
-           intent = ?,
-           description = ?,
-           is_primary = ?,
-           updated_by = ?
-       WHERE id = ?
-       RETURNING *`,
-    [
-      input.agentId ?? null,
-      input.name,
-      input.kind,
-      input.url ?? null,
-      input.path ?? null,
-      input.pageId ?? null,
-      input.providerId ?? defaultProviderId(input.kind),
-      input.providerKey ?? defaultProviderKey(input),
-      stringifyAttachmentCapabilities(input.capabilities),
-      input.orgId ?? null,
-      input.driveId ?? null,
-      input.mimeType ?? null,
-      input.sizeBytes ?? null,
-      input.sha256 ?? null,
-      input.intent ?? null,
-      input.description ?? null,
-      input.isPrimary ? 1 : 0,
-      input.updatedBy ?? null,
-      id,
-    ],
-  );
+  const row = await getStorage().repos.tasks.replaceTaskAttachment(id, taskAttachmentWrite(input));
 
   return row ? rowToTaskAttachment(row) : null;
 }
 
 export async function getTaskAttachments(taskId: string): Promise<TaskAttachment[]> {
-  const rows = await getDbClient().query<TaskAttachmentRow>(
-    "SELECT * FROM task_attachments WHERE task_id = ? ORDER BY created_at ASC, rowid ASC",
-    [taskId],
-  );
+  const rows = await getStorage().repos.tasks.listTaskAttachments(taskId);
   return rows.map(rowToTaskAttachment);
 }
 
 // ============================================================================
 // Task Steering Messages
 // ============================================================================
-
-type TaskSteeringMessageRow = {
-  id: string;
-  task_id: string;
-  body: string;
-  mode: string;
-  status: string;
-  delivered_mode: string | null;
-  source: string;
-  created_by_kind: string;
-  created_by_user_id: string | null;
-  created_by_agent_id: string | null;
-  promoted_task_id: string | null;
-  created_at: string;
-  delivered_at: string | null;
-  handled_at: string | null;
-  handled_note: string | null;
-};
-
-function rowToSteeringMessage(row: TaskSteeringMessageRow): SteeringMessage {
-  return {
-    id: row.id,
-    taskId: row.task_id,
-    body: row.body,
-    mode: row.mode as SteerMode,
-    status: row.status as SteeringStatus,
-    deliveredMode: (row.delivered_mode as SteerMode | null) ?? undefined,
-    source: row.source as SteeringSource,
-    createdByKind: row.created_by_kind as SteeringMessage["createdByKind"],
-    createdByUserId: row.created_by_user_id ?? undefined,
-    createdByAgentId: row.created_by_agent_id ?? undefined,
-    promotedTaskId: row.promoted_task_id ?? undefined,
-    createdAt: row.created_at,
-    deliveredAt: row.delivered_at ?? undefined,
-    handledAt: row.handled_at ?? undefined,
-    handledNote: row.handled_note ?? undefined,
-  };
-}
 
 export interface CreateSteeringMessageArgs {
   taskId: string;
@@ -1699,30 +1513,30 @@ export interface CreateSteeringMessageArgs {
   createdByKind: SteeringMessage["createdByKind"];
   createdByUserId?: string;
   createdByAgentId?: string;
+  attachments?: SteeringAttachment[];
 }
 
 export async function createSteeringMessage(
   args: CreateSteeringMessageArgs,
 ): Promise<SteeringMessage> {
   const id = crypto.randomUUID();
-  const row = await getDbClient().get<TaskSteeringMessageRow>(
-    `INSERT INTO task_steering_messages
-         (id, task_id, body, mode, source, created_by_kind,
-          created_by_user_id, created_by_agent_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-    [
-      id,
-      args.taskId,
-      args.body,
-      args.mode,
-      args.source,
-      args.createdByKind,
-      args.createdByUserId ?? null,
-      args.createdByAgentId ?? null,
-    ],
-  );
+  const row = await getStorage().repos.tasks.insertSteeringMessage({
+    id,
+    task_id: args.taskId,
+    body: args.body,
+    mode: args.mode,
+    source: args.source,
+    created_by_kind: args.createdByKind,
+    created_by_user_id: args.createdByUserId ?? null,
+    created_by_agent_id: args.createdByAgentId ?? null,
+    attachments: args.attachments?.length ? JSON.stringify(args.attachments) : null,
+  });
   if (!row) throw new Error("Failed to create steering message");
+
+  getStorage().afterCommit(async () => {
+    const task = await getTaskById(args.taskId);
+    if (task?.agentId) publishWorkerNudge(task.agentId, { kind: "steer", taskId: args.taskId });
+  });
 
   try {
     await createLogEntry({
@@ -1734,39 +1548,24 @@ export async function createSteeringMessage(
         steeringMessageId: id,
         mode: args.mode,
         source: args.source,
+        ...(args.attachments?.length ? { attachmentCount: args.attachments.length } : {}),
       },
     });
   } catch {}
 
-  return rowToSteeringMessage(row);
+  return (await getSteeringMessageById(id))!;
 }
 
 export async function getSteeringMessagesForTask(
   taskId: string,
   opts?: { status?: SteeringStatus },
 ): Promise<SteeringMessage[]> {
-  const rows = opts?.status
-    ? await getDbClient().query<TaskSteeringMessageRow>(
-        `SELECT * FROM task_steering_messages
-           WHERE task_id = ? AND status = ?
-           ORDER BY created_at ASC, rowid ASC`,
-        [taskId, opts.status],
-      )
-    : await getDbClient().query<TaskSteeringMessageRow>(
-        `SELECT * FROM task_steering_messages
-           WHERE task_id = ?
-           ORDER BY created_at ASC, rowid ASC`,
-        [taskId],
-      );
+  const rows = await getStorage().repos.tasks.listSteeringMessages(taskId, opts?.status);
   return rows.map(rowToSteeringMessage);
 }
 
 export async function getSteeringMessageById(id: string): Promise<SteeringMessage | null> {
-  const row = await getDbClient().get<TaskSteeringMessageRow>(
-    `SELECT * FROM task_steering_messages
-       WHERE id = ?`,
-    [id],
-  );
+  const row = await getStorage().repos.tasks.findSteeringMessage(id);
   return row ? rowToSteeringMessage(row) : null;
 }
 
@@ -1774,30 +1573,27 @@ export async function getPendingSteeringForTask(taskId: string): Promise<Steerin
   return await getSteeringMessagesForTask(taskId, { status: "pending" });
 }
 
-export async function getPendingSteeringForAgent(agentId: string): Promise<SteeringMessage[]> {
-  const rows = await getDbClient().query<TaskSteeringMessageRow>(
-    `SELECT m.*
-       FROM task_steering_messages m
-       JOIN agent_tasks t ON t.id = m.task_id
-       WHERE t.agentId = ? AND m.status = 'pending'
-       ORDER BY m.created_at ASC, m.rowid ASC`,
-    [agentId],
-  );
+export async function getPendingSteeringForAgent(
+  agentId: string,
+  readableBy?: { userId: string | null },
+): Promise<SteeringMessage[]> {
+  const rows = await getStorage().repos.tasks.listPendingSteeringForAgent(agentId, readableBy);
   return rows.map(rowToSteeringMessage);
 }
 
+/**
+ * `expectedTaskId` fences a worker callback to the task whose session received
+ * the message: a row handed to a successor in the meantime is left untouched.
+ */
 export async function markSteeringDelivered(
   id: string,
   deliveredMode: SteerMode,
+  expectedTaskId?: string,
 ): Promise<SteeringMessage | null> {
-  const row = await getDbClient().get<TaskSteeringMessageRow>(
-    `UPDATE task_steering_messages
-       SET status = 'delivered',
-           delivered_mode = ?,
-           delivered_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE id = ? AND status = 'pending'
-       RETURNING *`,
-    [deliveredMode, id],
+  const row = await getStorage().repos.tasks.markSteeringDelivered(
+    id,
+    deliveredMode,
+    expectedTaskId ?? null,
   );
 
   if (row) {
@@ -1815,86 +1611,64 @@ export async function markSteeringDelivered(
     } catch {}
   }
 
-  return row ? rowToSteeringMessage(row) : null;
+  return row ? await getSteeringMessageById(id) : null;
 }
 
 export async function markSteeringHandled(
   id: string,
   note?: string,
 ): Promise<SteeringMessage | null> {
-  const row = await getDbClient().get<TaskSteeringMessageRow>(
-    `UPDATE task_steering_messages
-       SET status = 'handled',
-           handled_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-           handled_note = ?
-       WHERE id = ? AND status = 'delivered'
-       RETURNING *`,
-    [note ?? null, id],
-  );
-  return row ? rowToSteeringMessage(row) : null;
+  const row = await getStorage().repos.tasks.markSteeringHandled(id, note ?? null);
+  return row ? await getSteeringMessageById(id) : null;
 }
 
 export async function markSteeringPromoted(
   id: string,
   promotedTaskId: string,
 ): Promise<SteeringMessage | null> {
-  const row = await getDbClient().get<TaskSteeringMessageRow>(
-    `UPDATE task_steering_messages
-       SET status = 'promoted',
-           promoted_task_id = ?
-       WHERE id = ? AND status = 'pending'
-       RETURNING *`,
-    [promotedTaskId, id],
-  );
-  return row ? rowToSteeringMessage(row) : null;
+  const row = await getStorage().repos.tasks.markSteeringPromoted(id, promotedTaskId);
+  return row ? await getSteeringMessageById(id) : null;
 }
 
 export async function cancelPendingSteeringForTask(taskId: string): Promise<number> {
-  const result = await getDbClient().run(
-    `UPDATE task_steering_messages
-       SET status = 'cancelled'
-       WHERE task_id = ? AND status = 'pending'`,
-    [taskId],
-  );
-  return result.changes;
+  return await getStorage().repos.tasks.cancelPendingSteering(taskId);
 }
 
 export async function hasPendingSteering(taskId: string): Promise<boolean> {
-  const row = await getDbClient().get<{ present: number }>(
-    `SELECT 1 AS present
-         FROM task_steering_messages
-         WHERE task_id = ? AND status = 'pending'
-         LIMIT 1`,
-    [taskId],
-  );
-  return row !== null;
+  return await getStorage().repos.tasks.hasPendingSteering(taskId);
 }
 
 // ============================================================================
 // Combined Queries (Agent with Tasks)
 // ============================================================================
 
-export async function getAgentWithTasks(id: string): Promise<AgentWithTasks | null> {
-  return await getDbClient().transaction(
+export async function getAgentWithTasks(
+  id: string,
+  readableBy?: { userId: string | null },
+): Promise<AgentWithTasks | null> {
+  return await getStorage().transaction(
     async () => {
       const agent = await getAgentById(id);
       if (!agent) return null;
 
-      const tasks = await getTasksByAgentId(id);
+      const tasks = await getTasksByAgentId(id, readableBy);
       return { ...agent, tasks };
     },
     { readOnly: true },
   );
 }
 
-export async function getAllAgentsWithTasks(opts?: { slim?: boolean }): Promise<AgentWithTasks[]> {
-  return await getDbClient().transaction(
+export async function getAllAgentsWithTasks(opts?: {
+  slim?: boolean;
+  readableBy?: { userId: string | null };
+}): Promise<AgentWithTasks[]> {
+  return await getStorage().transaction(
     async () => {
       const agents = await getAllAgents({ slim: opts?.slim ?? false });
       return await Promise.all(
         agents.map(async (agent) => ({
           ...agent,
-          tasks: await getTasksByAgentId(agent.id),
+          tasks: await getTasksByAgentId(agent.id, opts?.readableBy),
         })),
       );
     },
@@ -1940,44 +1714,55 @@ export async function createLogEntry(entry: {
 }): Promise<AgentLog> {
   const id = crypto.randomUUID();
   const metaJson = entry.metadata ? JSON.stringify(entry.metadata) : null;
-  const row = await getDbClient().get<AgentLogRow>(
-    `INSERT INTO agent_log (id, eventType, agentId, taskId, oldValue, newValue, metadata, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) RETURNING *`,
-    [
+  // A nested transaction (a SAVEPOINT) inside a caller's transaction: most
+  // callers swallow a failed log write, and on Postgres a failed statement
+  // aborts the whole transaction unless it ran inside a savepoint.
+  const row = (await getStorage().transaction(() =>
+    getStorage().repos.agents.insertLog({
       id,
-      entry.eventType,
-      entry.agentId ?? null,
-      entry.taskId ?? null,
-      entry.oldValue ?? null,
-      entry.newValue ? scrubSecrets(entry.newValue) : null,
-      metaJson ? scrubSecrets(metaJson) : null,
-    ],
-  );
+      eventType: entry.eventType,
+      agentId: entry.agentId ?? null,
+      taskId: entry.taskId ?? null,
+      oldValue: entry.oldValue ? scrubSecrets(entry.oldValue) : null,
+      newValue: entry.newValue ? scrubSecrets(entry.newValue) : null,
+      metadata: metaJson ? scrubSecrets(metaJson) : null,
+    }),
+  )) as AgentLogRow | null;
   if (!row) throw new Error("Failed to create log entry");
   return rowToAgentLog(row);
 }
 
-export async function getLogsByAgentId(agentId: string): Promise<AgentLog[]> {
-  const rows = await getDbClient().query<AgentLogRow>(
-    "SELECT * FROM agent_log WHERE agentId = ? ORDER BY createdAt DESC",
-    [agentId],
-  );
+export async function getLogsByAgentId(
+  agentId: string,
+  readableBy?: { userId: string | null },
+): Promise<AgentLog[]> {
+  const rows = (await getStorage().repos.agents.listLogsByAgent(
+    agentId,
+    readableBy,
+  )) as AgentLogRow[];
   return rows.map(rowToAgentLog);
 }
 
 export async function getLogsByTaskId(taskId: string, limit = 200): Promise<AgentLog[]> {
-  const rows = await getDbClient().query<AgentLogRow>(
-    "SELECT * FROM agent_log WHERE taskId = ? ORDER BY createdAt DESC LIMIT ?",
-    [taskId, limit],
-  );
+  const rows = (await getStorage().repos.agents.listLogsByTask(taskId, limit)) as AgentLogRow[];
+  return rows.map(rowToAgentLog);
+}
+
+export async function getLogsByTaskIdAndEventType(
+  taskId: string,
+  eventType: AgentLogEventType,
+): Promise<AgentLog[]> {
+  const rows = (await getStorage().repos.agents.listLogsByTaskChronological(
+    taskId,
+    eventType,
+  )) as AgentLogRow[];
   return rows.map(rowToAgentLog);
 }
 
 export async function getLogsByTaskIdChronological(taskId: string): Promise<AgentLog[]> {
-  const rows = await getDbClient().query<AgentLogRow>(
-    "SELECT * FROM agent_log WHERE taskId = ? ORDER BY createdAt ASC",
-    [taskId],
-  );
+  const rows = (await getStorage().repos.agents.listLogsByTaskChronological(
+    taskId,
+  )) as AgentLogRow[];
   return rows.map(rowToAgentLog);
 }
 
@@ -1986,24 +1771,16 @@ export async function getLogsByTaskIdChronological(taskId: string): Promise<Agen
  * REST audit-log tests to assert mutation rows landed.
  */
 export async function getLogsByEventType(eventType: AgentLogEventType): Promise<AgentLog[]> {
-  const rows = await getDbClient().query<AgentLogRow>(
-    "SELECT * FROM agent_log WHERE eventType = ? ORDER BY createdAt DESC",
-    [eventType],
-  );
+  const rows = (await getStorage().repos.agents.listLogsByEventType(eventType)) as AgentLogRow[];
   return rows.map(rowToAgentLog);
 }
 
-export async function getAllLogs(limit?: number): Promise<AgentLog[]> {
-  if (limit) {
-    const rows = await getDbClient().query<AgentLogRow>(
-      "SELECT * FROM agent_log WHERE eventType != 'agent_status_change' ORDER BY createdAt DESC LIMIT ?",
-      [limit],
-    );
-    return rows.map(rowToAgentLog);
-  }
-  const rows = await getDbClient().query<AgentLogRow>(
-    "SELECT * FROM agent_log ORDER BY createdAt DESC",
-  );
+export async function getAllLogs(
+  limit?: number,
+  readableBy?: { userId: string | null },
+): Promise<AgentLog[]> {
+  // With a limit, agent status changes are left out.
+  const rows = (await getStorage().repos.agents.listAllLogs(limit, readableBy)) as AgentLogRow[];
   return rows.map(rowToAgentLog);
 }
 
@@ -2028,32 +1805,103 @@ export async function findRecentSimilarTasks(opts: {
   limit?: number;
 }): Promise<AgentTask[]> {
   const since = new Date(Date.now() - (opts.windowMinutes ?? 10) * 60 * 1000).toISOString();
-  const conditions: string[] = ["createdAt > ?"];
-  const params: (string | number)[] = [since];
+  // Excludes every terminal status (`TERMINAL_TASK_STATUSES` in src/types.ts).
+  const rows = await getStorage().repos.tasks.listRecentSimilarTasks({
+    since,
+    creatorAgentId: opts.creatorAgentId,
+    agentId: opts.agentId,
+    limit: opts.limit ?? 50,
+  });
+  return rows.map((row) => rowToAgentTask(row));
+}
 
-  // Exclude all terminal statuses — only active or recently created.
-  // Keep in lock-step with `TERMINAL_TASK_STATUSES` in src/types.ts.
-  conditions.push("status NOT IN ('completed', 'failed', 'cancelled', 'superseded')");
+type RoutingDecisionWorkerStatus = {
+  agentId: string;
+  status: AgentStatus;
+  activeTaskCount: number;
+  openTaskCount: number;
+};
 
-  if (opts.creatorAgentId) {
-    conditions.push("creatorAgentId = ?");
-    params.push(opts.creatorAgentId);
+type RoutingDecisionCandidate = {
+  taskId: string;
+  agentId: string;
+};
+
+type RoutingDecisionSnapshot = {
+  capturedAt: string;
+  workerStatuses: RoutingDecisionWorkerStatus[];
+  continuityCandidates: {
+    samePr: RoutingDecisionCandidate | null;
+    sameThread: RoutingDecisionCandidate | null;
+    sameRepo: RoutingDecisionCandidate | null;
+  };
+};
+
+async function findLatestRoutingCandidate(
+  match: RoutingCandidateMatch,
+): Promise<RoutingDecisionCandidate | null> {
+  return await getStorage().repos.tasks.findLatestRoutingCandidate(match);
+}
+
+async function captureRoutingDecisionSnapshot(
+  options: CreateTaskOptions,
+): Promise<RoutingDecisionSnapshot> {
+  const workerStatuses = (await getStorage().repos.tasks.listRoutingWorkerStatuses(
+    OPEN_TASK_STATUSES,
+  )) as RoutingDecisionWorkerStatus[];
+
+  const samePr =
+    options.vcsRepo && options.vcsNumber != null
+      ? await findLatestRoutingCandidate({
+          vcsRepo: options.vcsRepo,
+          vcsNumber: options.vcsNumber,
+        })
+      : null;
+
+  let sameThread: RoutingDecisionCandidate | null = null;
+  if (options.slackChannelId && options.slackThreadTs) {
+    sameThread = await findLatestRoutingCandidate({
+      slackChannelId: options.slackChannelId,
+      slackThreadTs: options.slackThreadTs,
+    });
+  } else if (options.agentmailThreadId) {
+    sameThread = await findLatestRoutingCandidate({
+      agentmailThreadId: options.agentmailThreadId,
+    });
   }
-  if (opts.agentId) {
-    conditions.push("agentId = ?");
-    params.push(opts.agentId);
-  }
 
-  const limit = opts.limit ?? 50;
-  const query = `SELECT * FROM agent_tasks WHERE ${conditions.join(" AND ")} ORDER BY createdAt DESC LIMIT ${limit}`;
+  const sameRepo = options.vcsRepo
+    ? await findLatestRoutingCandidate({ vcsRepo: options.vcsRepo })
+    : null;
 
-  const rows = await getDbClient().query<AgentTaskRow>(query, params);
-  return rows.map(rowToAgentTask);
+  return {
+    capturedAt: new Date().toISOString(),
+    workerStatuses,
+    continuityCandidates: { samePr, sameThread, sameRepo },
+  };
+}
+
+function logRoutingDecisionFailure(taskId: string, stage: "capture" | "write", error: unknown) {
+  console.warn(
+    `[routing-decision] Failed to ${stage} snapshot for task ${taskId}:`,
+    scrubSecrets(error instanceof Error ? error.message : String(error)),
+  );
 }
 
 export async function createTaskExtended(
   task: string,
   options?: CreateTaskOptions,
+  /**
+   * `readCommitted`: run the INSERT transaction at READ COMMITTED on Postgres
+   * when it is the outermost transaction (decision D7 opt-down). Only the
+   * unkeyed REST create sets it; see the comment at the transaction.
+   * `originChain`: the ontology origin chain (migration 456), server-set only;
+   * when absent the task inherits it from its run, run token or source task.
+   * `creatorExtensionId`: the principal-mode extension that creates the task,
+   * server-set only. The `task.created` event carries it, so that extension
+   * does not hear its own task (src/extensions/post-bridge.ts).
+   */
+  txMode?: { readCommitted?: boolean; originChain?: string[]; creatorExtensionId?: string },
 ): Promise<AgentTask> {
   if (typeof task !== "string" || task.trim().length === 0) {
     throw new Error("createTaskExtended: 'task' must be a non-empty string");
@@ -2071,7 +1919,15 @@ export async function createTaskExtended(
       "Disabling parent routing-affinity inheritance requires an explicit Lead-only control-plane affinity.",
     );
   }
+  // An explicit empty `outputSchema: {}` means "no output schema": it stores
+  // NULL and blocks the parent-schema inheritance below. Callers pass `{}` on
+  // purpose to keep a delegated child free of their own output contract.
+  if (options.outputSchema !== undefined && !isEffectiveOutputSchema(options.outputSchema)) {
+    options = { ...options, outputSchema: undefined, inheritParentOutputSchema: false };
+  }
   let requestedByUserIdInherited = false;
+  // The parent key is read again inside the INSERT transaction (see below).
+  let keyInherited = false;
   // True only when `options.routingAffinity` ends up populated purely via
   // the plain parent-fallback inherit below (child declared no affinity of
   // its own, the parent wasn't lead-only, AND the parent's affinity actually
@@ -2134,6 +1990,9 @@ export async function createTaskExtended(
       if (parent.slackUserId && !options.slackUserId && !explicitForeignChannel) {
         options.slackUserId = parent.slackUserId;
       }
+      if (parent.slackParticipants && !options.slackParticipants && !explicitForeignChannel) {
+        options.slackParticipants = parent.slackParticipants;
+      }
 
       // AgentMail context
       if (parent.agentmailInboxId && !options.agentmailInboxId) {
@@ -2155,35 +2014,47 @@ export async function createTaskExtended(
       }
 
       // VCS identity (GitHub / GitLab issue / PR / MR + webhook routing)
-      // Webhook handlers locate active work via `findTaskByVcs(repo, number)`,
+      // Webhook handlers locate active work via `findTaskByVcs(repo, number, provider)`,
       // so a resume / follow-up child MUST carry the full VCS identity or
       // subsequent review/update events get dropped.
-      if (parent.vcsProvider && !options.vcsProvider) {
-        options.vcsProvider = parent.vcsProvider;
-      }
-      if (parent.vcsRepo && !options.vcsRepo) {
-        options.vcsRepo = parent.vcsRepo;
-      }
-      if (parent.vcsNumber != null && options.vcsNumber == null) {
-        options.vcsNumber = parent.vcsNumber;
-      }
-      if (parent.vcsEventType && !options.vcsEventType) {
-        options.vcsEventType = parent.vcsEventType;
-      }
-      if (parent.vcsCommentId != null && options.vcsCommentId == null) {
-        options.vcsCommentId = parent.vcsCommentId;
-      }
-      if (parent.vcsAuthor && !options.vcsAuthor) {
-        options.vcsAuthor = parent.vcsAuthor;
-      }
-      if (parent.vcsUrl && !options.vcsUrl) {
-        options.vcsUrl = parent.vcsUrl;
-      }
-      if (parent.vcsInstallationId != null && options.vcsInstallationId == null) {
-        options.vcsInstallationId = parent.vcsInstallationId;
-      }
-      if (parent.vcsNodeId && !options.vcsNodeId) {
-        options.vcsNodeId = parent.vcsNodeId;
+      //
+      // Inherited as an atomic unit, like Slack context above: a child that
+      // names its own vcsRepo different from the parent's (e.g. `send-task
+      // vcsRepo=...`) inherits NONE of the parent's vcs* fields. Otherwise it
+      // would pair its repo with the parent's number/URL, so PR reconciliation
+      // attaches the parent's PR as the child's deliverable and
+      // `findTaskByVcs` matches an unrelated PR with the same number.
+      const inheritParentVcs =
+        !options.vcsRepo ||
+        (!!parent.vcsRepo && options.vcsRepo.toLowerCase() === parent.vcsRepo.toLowerCase());
+      if (inheritParentVcs) {
+        if (parent.vcsProvider && !options.vcsProvider) {
+          options.vcsProvider = parent.vcsProvider;
+        }
+        if (parent.vcsRepo && !options.vcsRepo) {
+          options.vcsRepo = parent.vcsRepo;
+        }
+        if (parent.vcsNumber != null && options.vcsNumber == null) {
+          options.vcsNumber = parent.vcsNumber;
+        }
+        if (parent.vcsEventType && !options.vcsEventType) {
+          options.vcsEventType = parent.vcsEventType;
+        }
+        if (parent.vcsCommentId != null && options.vcsCommentId == null) {
+          options.vcsCommentId = parent.vcsCommentId;
+        }
+        if (parent.vcsAuthor && !options.vcsAuthor) {
+          options.vcsAuthor = parent.vcsAuthor;
+        }
+        if (parent.vcsUrl && !options.vcsUrl) {
+          options.vcsUrl = parent.vcsUrl;
+        }
+        if (parent.vcsInstallationId != null && options.vcsInstallationId == null) {
+          options.vcsInstallationId = parent.vcsInstallationId;
+        }
+        if (parent.vcsNodeId && !options.vcsNodeId) {
+          options.vcsNodeId = parent.vcsNodeId;
+        }
       }
 
       // Execution context (per-task overrides)
@@ -2204,7 +2075,9 @@ export async function createTaskExtended(
       // `src/commands/runner.ts` — `opts.model || configModel`). A null `model`
       // here is the correct, intended state. Do NOT re-add inheritance here; if
       // a same-provider child genuinely needs a specific model, the creator must
-      // pass it explicitly.
+      // pass it explicitly. Resume and reboot-retry creators do: they pass the
+      // parent's task-level pin via `inheritedModelSelection`
+      // (`src/tasks/worker-follow-up.ts`).
       if (parent.dir && !options.dir) {
         options.dir = parent.dir;
       }
@@ -2216,7 +2089,7 @@ export async function createTaskExtended(
       // Lead reroute-decision) that must not be held to the original work's
       // output contract.
       if (
-        parent.outputSchema &&
+        isEffectiveOutputSchema(parent.outputSchema) &&
         !options.outputSchema &&
         options.inheritParentOutputSchema !== false
       ) {
@@ -2224,23 +2097,41 @@ export async function createTaskExtended(
       }
 
       // Attribution
-      if (parent.requestedByUserId && !options.requestedByUserId) {
+      if (
+        parent.requestedByUserId &&
+        !options.requestedByUserId &&
+        options.inheritParentRequester !== false
+      ) {
         options.requestedByUserId = parent.requestedByUserId;
         requestedByUserIdInherited = true;
       }
       if (parent.key && !options.key) {
         options.key = parent.key;
+        keyInherited = true;
       }
       if (parent.contextKey && !options.contextKey) {
         options.contextKey = parent.contextKey;
       }
-      if (parent.followUpConfig && !options.followUpConfig) {
+      // followUpConfig is opt-in: only a continuation of the same work carries
+      // the creator's onCompleted/onFailed forward. Lead follow-ups, new
+      // delegations and thread replies all pass parentTaskId too, and
+      // inheriting there spread one task's instructions down the thread.
+      if (
+        parent.followUpConfig &&
+        !options.followUpConfig &&
+        options.inheritParentFollowUpConfig === true
+      ) {
         options.followUpConfig = parent.followUpConfig;
+      }
+      if (parent.metadata && !options.metadata && options.inheritParentMetadata === true) {
+        options.metadata = parent.metadata;
       }
       if (parent.routingAffinityInvalid && options.inheritParentRoutingAffinity !== false) {
         // Never let a corrupt parent affinity create an apparently untagged
         // continuation. This is a fail-closed quarantine, including recovery.
-        throw new Error(`Cannot continue task ${parent.id}: routing affinity is invalid.`);
+        throw new TaskRoutingAuthorizationError(
+          `Cannot continue task ${parent.id}: routing affinity is invalid.`,
+        );
       }
       if (parent.routingAffinity && options.inheritParentRoutingAffinity !== false) {
         // Privilege cannot be shed by a continuation. A child can narrow or
@@ -2377,6 +2268,17 @@ export async function createTaskExtended(
   // (explicit `leadOnly`/`capabilities`, or a lead-only ratchet) still gates
   // as before.
   const targetAgentId = options.agentId ?? options.offeredTo;
+  // Extension identities (`ext:<name>`, role "extension") are API principals,
+  // never executors. This is the shared chokepoint for every creation path
+  // (send-task, POST /api/tasks, schedules, workflow agent-task nodes, script
+  // runs, apps, Slack fan-out, pre.task.create hook rewrites).
+  for (const id of new Set([options.agentId, options.offeredTo])) {
+    if (!id) continue;
+    const target = await getAgentById(id);
+    if (target && isExtensionAgent(target)) {
+      throw new ExtensionAgentAssignmentError(target);
+    }
+  }
   if (options.routingAffinity && targetAgentId && !routingAffinityIsInheritedProvenance) {
     const target = await getAgentById(targetAgentId);
     if (!target || !isAgentEligibleForTask(target, { routingAffinity: options.routingAffinity })) {
@@ -2388,10 +2290,13 @@ export async function createTaskExtended(
             leadOnly: options.routingAffinity.leadOnly === true,
             targetAgentId,
             decision: "reject_ineligible_assignment",
+            parentTaskId: options.parentTaskId,
+            source: options.source,
+            contextKey: options.contextKey,
           },
         });
       } catch {}
-      throw new Error(
+      throw new TaskRoutingAuthorizationError(
         options.routingAffinity.leadOnly
           ? `Lead-only task routing affinity does not authorize assignment or offer to agent "${targetAgentId}".`
           : `Task routing affinity does not authorize assignment or offer to agent "${targetAgentId}".`,
@@ -2400,7 +2305,18 @@ export async function createTaskExtended(
   }
 
   const auditUserId = getCurrentRequestUserId() ?? null;
-  const assetKey = normalizeAssetKey(options?.key ?? defaultAssetKey("task", id));
+  const assetKey = normalizeAssetKey(
+    options?.key ??
+      (options?.parentTaskId
+        ? null
+        : sessionSourceKey({
+            id,
+            slackChannelId: options?.slackChannelId,
+            slackThreadTs: options?.slackThreadTs,
+            contextKey: options?.contextKey,
+          })) ??
+      defaultAssetKey("task", id),
+  );
   // The Linear tracker dedup guard and the INSERT commit as one unit. Two
   // distinct webhook deliveries for the same issue are dispatched
   // fire-and-forget (src/linear/webhook.ts), nothing serializes them, and
@@ -2409,81 +2325,173 @@ export async function createTaskExtended(
   // issue. The FIFO lock serializes whole transactions, so the loser's re-read
   // observes the winner's committed row. Pre-checks at the call sites
   // (src/tools/send-task.ts, src/linear/sync.ts) stay a fast path only.
-  const claim = await getDbClient().transaction<
+  const tasks = getStorage().repos.tasks;
+  // Decision D7 opt-down, for the caller that asks (the unkeyed REST create):
+  // on Postgres this transaction runs at READ COMMITTED. Reason: under
+  // SERIALIZABLE, 58% of unkeyed creates retried in the seeded bench (ledger
+  // part 9), from predicate reads of agent_tasks and agents (routing snapshot,
+  // human-free class). What SERIALIZABLE guarded, and how each holds here:
+  // the Linear tracker dedup, workflow step check, and dependsOn creation have
+  // no single locked index covering concurrent cascade scans, so a create that
+  // needs any of them stays SERIALIZABLE (ensuring SSI catches a concurrent
+  // transactional cancel/fail whose snapshot predates the child insert); the
+  // parent key re-read locks the parent row first (`FOR UPDATE`), so an
+  // in-flight chain move commits before the read. Scenario: stress-task-create.
+  const readCommitted =
+    txMode?.readCommitted === true &&
+    !options?.workflowRunStepId &&
+    (!options?.dependsOn || options.dependsOn.length === 0) &&
+    (options?.bypassTrackerContextDedup || !isLinearTrackerContextKey(options?.contextKey));
+  const claim = await getStorage().transaction<
     { existing: ExistingTrackerContextWork } | { row: AgentTaskRow }
-  >(async () => {
-    const existingTrackerWork = options?.bypassTrackerContextDedup
-      ? null
-      : await findExistingLinearTrackerContextWork(options?.contextKey);
-    if (existingTrackerWork) return { existing: existingTrackerWork };
+  >(
+    async () => {
+      // A workflow step's task commits only while the step may still start
+      // work. Checked in the INSERT's transaction: a cascade cancel of the
+      // step's run tree either commits first and is seen here, or sees and
+      // cancels this task.
+      if (options?.workflowRunStepId) {
+        const blocked = await getStepExecutionBlock(options.workflowRunStepId);
+        if (blocked) throw new WorkflowStepNotExecutableError(options.workflowRunStepId, blocked);
+      }
+      const validatedDependsOn = await validateTaskDependencies(id, options?.dependsOn);
+      const existingTrackerWork = options?.bypassTrackerContextDedup
+        ? null
+        : await findExistingLinearTrackerContextWork(options?.contextKey);
+      if (existingTrackerWork) return { existing: existingTrackerWork };
 
-    const inserted = await getDbClient().get<AgentTaskRow>(
-      `INSERT INTO agent_tasks (
-        id, "key", agentId, creatorAgentId, task, status, source,
-        taskType, tags, priority, dependsOn, offeredTo, offeredAt,
-        slackChannelId, slackThreadTs, slackTriggerMessageTs, slackUserId,
-        vcsProvider, vcsRepo, vcsEventType, vcsNumber, vcsCommentId, vcsAuthor, vcsUrl,
-        vcsInstallationId, vcsNodeId,
-        agentmailInboxId, agentmailMessageId, agentmailThreadId,
-        mentionMessageId, mentionChannelId, dir, parentTaskId, model, modelTier, effort, scheduleId,
-        workflowRunId, workflowRunStepId, outputSchema, followUpConfig, requestedByUserId, requestedByUserIdInherited, contextKey, routingAffinity, swarmVersion, createdAt, lastUpdatedAt, created_by, updated_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-      [
+      // A chain move (a user move, the source key backfill) can commit between
+      // the parent read above and this write lock. Its chain query did not see
+      // this child, so take the parent's key as it is now.
+      if (readCommitted && keyInherited && options?.parentTaskId) {
+        await tasks.lockTask(options.parentTaskId);
+      }
+      const parentKey =
+        keyInherited && options?.parentTaskId
+          ? ((await tasks.findTaskKey(options.parentTaskId)) ?? undefined)
+          : undefined;
+      const insertKey = parentKey ? normalizeAssetKey(parentKey) : assetKey;
+
+      let routingDecisionSnapshot: RoutingDecisionSnapshot | null = null;
+      try {
+        routingDecisionSnapshot = await captureRoutingDecisionSnapshot(options);
+      } catch (error) {
+        logRoutingDecisionFailure(id, "capture", error);
+      }
+
+      const isHumanFree = await classifyTaskHumanFree({
+        taskType: options?.taskType,
+        tags: JSON.stringify(options?.tags ?? []),
+        source: options?.source ?? "mcp",
+        requestedByUserId: options?.requestedByUserId,
+        requestedByUserIdInherited,
+        parentTaskId: options?.parentTaskId,
+        workflowRunId: options?.workflowRunId,
+      });
+
+      const provenance = getCurrentRunProvenance();
+      const originChain = await resolveNewTaskOriginChain(
+        txMode?.originChain,
+        options,
+        provenance?.objectChain,
+      );
+      const inserted = await tasks.insertTask({
         id,
-        assetKey,
-        options?.agentId ?? null,
-        options?.creatorAgentId ?? null,
-        task,
+        originChain,
+        key: insertKey,
+        agentId: options?.agentId ?? null,
+        creatorAgentId: options?.creatorAgentId ?? null,
+        // Free text from every task source; scrub at the single INSERT.
+        task: scrubSecrets(task),
         status,
-        options?.source ?? "mcp",
-        options?.taskType ?? null,
-        JSON.stringify(options?.tags ?? []),
-        options?.priority ?? 50,
-        JSON.stringify(options?.dependsOn ?? []),
-        options?.offeredTo ?? null,
-        options?.offeredTo ? now : null,
-        options?.slackChannelId ?? null,
-        options?.slackThreadTs ?? null,
-        options?.slackTriggerMessageTs ?? null,
-        options?.slackUserId ?? null,
-        options?.vcsProvider ?? null,
-        options?.vcsRepo ?? null,
-        options?.vcsEventType ?? null,
-        options?.vcsNumber ?? null,
-        options?.vcsCommentId ?? null,
-        options?.vcsAuthor ?? null,
-        options?.vcsUrl ?? null,
-        options?.vcsInstallationId ?? null,
-        options?.vcsNodeId ?? null,
-        options?.agentmailInboxId ?? null,
-        options?.agentmailMessageId ?? null,
-        options?.agentmailThreadId ?? null,
-        options?.mentionMessageId ?? null,
-        options?.mentionChannelId ?? null,
-        options?.dir ?? null,
-        options?.parentTaskId ?? null,
-        options?.model ?? null,
-        options?.modelTier ?? null,
-        options?.effort ?? null,
-        options?.scheduleId ?? null,
-        options?.workflowRunId ?? null,
-        options?.workflowRunStepId ?? null,
-        options?.outputSchema ? JSON.stringify(options.outputSchema) : null,
-        options?.followUpConfig ? JSON.stringify(options.followUpConfig) : null,
-        options?.requestedByUserId ?? null,
-        requestedByUserIdInherited ? 1 : 0,
-        options?.contextKey ?? null,
-        options?.routingAffinity ? JSON.stringify(options.routingAffinity) : null,
-        pkg.version,
-        now,
-        now,
-        auditUserId,
-        auditUserId,
-      ],
-    );
-    if (!inserted) throw new Error("Failed to create task");
-    return { row: inserted };
-  });
+        source: options?.source ?? "mcp",
+        routing_reason: options?.routingReason ?? null,
+        routing_source: options?.routingSource ?? null,
+        routing_note: options?.routingNote ?? null,
+        taskType: options?.taskType ?? null,
+        tags: JSON.stringify(options?.tags ?? []),
+        priority: options?.priority ?? 50,
+        dependsOn: JSON.stringify(validatedDependsOn),
+        onDependencyFailed: options?.onDependencyFailed ?? "cascade",
+        offeredTo: options?.offeredTo ?? null,
+        offeredAt: options?.offeredTo ? now : null,
+        slackChannelId: options?.slackChannelId ?? null,
+        slackThreadTs: options?.slackThreadTs ?? null,
+        slackTriggerMessageTs: options?.slackTriggerMessageTs ?? null,
+        slackUserId: options?.slackUserId ?? null,
+        slackParticipants: options?.slackParticipants
+          ? JSON.stringify(options.slackParticipants)
+          : null,
+        vcsProvider: options?.vcsProvider ?? null,
+        vcsRepo: options?.vcsRepo ?? null,
+        vcsEventType: options?.vcsEventType ?? null,
+        vcsNumber: options?.vcsNumber ?? null,
+        vcsCommentId: options?.vcsCommentId ?? null,
+        vcsAuthor: options?.vcsAuthor ?? null,
+        vcsUrl: options?.vcsUrl ?? null,
+        vcsInstallationId: options?.vcsInstallationId ?? null,
+        vcsNodeId: options?.vcsNodeId ?? null,
+        agentmailInboxId: options?.agentmailInboxId ?? null,
+        agentmailMessageId: options?.agentmailMessageId ?? null,
+        agentmailThreadId: options?.agentmailThreadId ?? null,
+        mentionMessageId: options?.mentionMessageId ?? null,
+        mentionChannelId: options?.mentionChannelId ?? null,
+        dir: options?.dir ?? null,
+        parentTaskId: options?.parentTaskId ?? null,
+        dispatchedByTaskId: options?.dispatchedByTaskId ?? null,
+        model: options?.model ?? null,
+        modelTier: options?.modelTier ?? null,
+        effort: options?.effort ?? null,
+        profile: options?.profile?.trim() || null,
+        modelGroup: options?.modelGroup?.trim() || null,
+        fallbackHops: options?.fallbackHops?.length ? JSON.stringify(options.fallbackHops) : null,
+        scheduleId: options?.scheduleId ?? null,
+        workflowRunId: options?.workflowRunId ?? null,
+        workflowRunStepId: options?.workflowRunStepId ?? null,
+        outputSchema: options?.outputSchema ? JSON.stringify(options.outputSchema) : null,
+        followUpConfig: options?.followUpConfig ? JSON.stringify(options.followUpConfig) : null,
+        metadata: options?.metadata ? scrubJsonValue(jsonbStorable(options.metadata)) : null,
+        requestedByUserId: options?.requestedByUserId ?? null,
+        requestedByUserIdInherited,
+        contextKey: options?.contextKey ?? null,
+        routingAffinity: options?.routingAffinity ? JSON.stringify(options.routingAffinity) : null,
+        swarmVersion: pkg.version,
+        createdAt: now,
+        lastUpdatedAt: now,
+        created_by: auditUserId,
+        updated_by: auditUserId,
+        isHumanFree,
+        // A task a workflow node owns keeps only its workflowRunId: the engine
+        // can run that node inside the request of the script that triggered it.
+        sourceStepId: options?.workflowRunId ? null : (provenance?.sourceStepId ?? null),
+        sourceScriptRunId: options?.workflowRunId ? null : (provenance?.sourceScriptRunId ?? null),
+      });
+      if (!inserted) throw new Error("Failed to create task");
+
+      if (routingDecisionSnapshot) {
+        try {
+          // A nested transaction (a SAVEPOINT): this write may fail without
+          // failing the task, and on Postgres a failed statement aborts the
+          // whole transaction unless it ran inside a savepoint.
+          await getStorage().transaction(() =>
+            tasks.insertRoutingDecision({
+              task_id: id,
+              selected_agent_id: options.offeredTo ?? options.agentId ?? null,
+              captured_at: routingDecisionSnapshot.capturedAt,
+              worker_statuses: JSON.stringify(routingDecisionSnapshot.workerStatuses),
+              continuity_candidates: JSON.stringify(routingDecisionSnapshot.continuityCandidates),
+              created_by: auditUserId,
+              updated_by: auditUserId,
+            }),
+          );
+        } catch (error) {
+          logRoutingDecisionFailure(id, "write", error);
+        }
+      }
+      return { row: inserted };
+    },
+    readCommitted ? { isolation: "read committed" } : {},
+  );
 
   if ("existing" in claim) {
     console.log(
@@ -2509,6 +2517,13 @@ export async function createTaskExtended(
     });
   } catch {}
 
+  if (row.source === "slack" && options.slackParticipants) {
+    // Best effort: a failed share never fails the Slack task.
+    await autoShareSlackSession(row.id, options.slackParticipants).catch((err) =>
+      console.error("[db] Slack session auto-share failed:", err),
+    );
+  }
+
   emitTaskLifecycleTelemetryAfterCommit(
     "created",
     {
@@ -2520,9 +2535,11 @@ export async function createTaskExtended(
       priority: row.priority,
     },
     (task) => task !== null,
+    // The human who asked (a pseudonymous user_ref), null for system tasks.
+    row.requestedByUserId,
   );
 
-  getDbClient().afterCommit(() => {
+  getStorage().afterCommit(() => {
     import("../workflows/event-bus")
       .then(({ workflowEventBus }) => {
         workflowEventBus.emit("task.created", {
@@ -2533,6 +2550,7 @@ export async function createTaskExtended(
           agentId: row.agentId,
           workflowRunId: row.workflowRunId,
           workflowRunStepId: row.workflowRunStepId,
+          ...(txMode?.creatorExtensionId ? { creatorExtensionId: txMode.creatorExtensionId } : {}),
         });
       })
       .catch((err) =>
@@ -2551,7 +2569,7 @@ export async function claimTask(taskId: string, agentId: string): Promise<AgentT
   // claim race. It always applies to lead-only authorization.
   {
     const task = await getTaskById(taskId);
-    const agent = await getAgentById(agentId);
+    const agent = await getAgentHeader(agentId);
     if (task && (!agent || !isAgentEligibleForTask(agent, task))) {
       try {
         await createLogEntry({
@@ -2568,6 +2586,9 @@ export async function claimTask(taskId: string, agentId: string): Promise<AgentT
       } catch {}
       return null;
     }
+    if (task && task.dependsOn.length > 0 && !(await checkDependencies(taskId)).ready) {
+      return null;
+    }
   }
 
   // Atomic claim: single UPDATE with WHERE guard ensures exactly-once claiming.
@@ -2575,11 +2596,7 @@ export async function claimTask(taskId: string, agentId: string): Promise<AgentT
   // Status goes directly to 'in_progress' because the claiming session is
   // already working on the task (prevents duplicate task_assigned triggers).
   const now = new Date().toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `UPDATE agent_tasks SET agentId = ?, status = 'in_progress', lastUpdatedAt = ?
-       WHERE id = ? AND status = 'unassigned' RETURNING *`,
-    [agentId, now, taskId],
-  );
+  const row = await getStorage().repos.tasks.claimUnassignedTask(taskId, agentId, now);
 
   if (row) {
     try {
@@ -2594,24 +2611,30 @@ export async function claimTask(taskId: string, agentId: string): Promise<AgentT
   }
 
   const result = row ? rowToAgentTask(row) : null;
-  // Fire-and-forget: notify lifecycle subscribers (e.g. GitHub eyes reaction)
+  // Notify lifecycle subscribers only after the claim commits: a replayed
+  // or retried transaction runs this callback more than once.
   if (result) {
-    emitTaskStarted(result);
+    getStorage().afterCommit(() => emitTaskStarted(result));
   }
   return result;
 }
 
-export async function releaseTask(taskId: string): Promise<AgentTask | null> {
-  const task = await getTaskById(taskId);
+export async function releaseTask(
+  taskId: string,
+  wakeSnapshot?: AgentTask,
+): Promise<AgentTask | null> {
+  const task = wakeSnapshot ?? (await getTaskById(taskId));
   if (!task) return null;
   // Allow releasing both 'pending' (directly assigned) and 'in_progress' (pool-claimed) tasks
   if (task.status !== "pending" && task.status !== "in_progress") return null;
 
   const now = new Date().toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `UPDATE agent_tasks SET agentId = NULL, status = 'unassigned', lastUpdatedAt = ?
-       WHERE id = ? AND status IN ('pending', 'in_progress') RETURNING *`,
-    [now, taskId],
+  const row = await getStorage().repos.tasks.releaseTaskToPool(
+    taskId,
+    now,
+    wakeSnapshot
+      ? { agentId: wakeSnapshot.agentId ?? null, poolWakeAt: wakeSnapshot.poolWakeAt ?? null }
+      : undefined,
   );
 
   if (row) {
@@ -2624,6 +2647,15 @@ export async function releaseTask(taskId: string): Promise<AgentTask | null> {
         newValue: "unassigned",
       });
     } catch {}
+    // The sweep routes released wakes itself, preserving its exclusion of the old agent.
+    if (isRuntimePoolsEnabled() && !wakeSnapshot)
+      getStorage().afterCommit(() => {
+        void import("../workflows/event-bus")
+          .then(({ workflowEventBus }) => workflowEventBus.emit("task.unassigned", { taskId }))
+          .catch((error) =>
+            console.error("[db] Routing event failed:", scrubSecrets(String(error))),
+          );
+      });
   }
 
   return row ? rowToAgentTask(row) : null;
@@ -2633,6 +2665,9 @@ export async function acceptTask(taskId: string, agentId: string): Promise<Agent
   const task = await getTaskById(taskId);
   if (!task) return null;
   const agent = await getAgentById(agentId);
+  // Extension identities never take work, including offers left over from
+  // before creation-time rejection existed.
+  if (isExtensionAgent(agent)) return null;
   if (
     (task.routingAffinity?.leadOnly || task.routingAffinityInvalid) &&
     (!agent || !isAgentEligibleForTask(agent, task))
@@ -2656,11 +2691,7 @@ export async function acceptTask(taskId: string, agentId: string): Promise<Agent
     return null;
 
   const now = new Date().toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `UPDATE agent_tasks SET agentId = ?, status = 'pending', acceptedAt = ?, lastUpdatedAt = ?
-       WHERE id = ? AND status IN ('offered', 'reviewing') RETURNING *`,
-    [agentId, now, now, taskId],
-  );
+  const row = await getStorage().repos.tasks.acceptOfferedTask(taskId, agentId, now);
 
   if (row) {
     try {
@@ -2672,6 +2703,7 @@ export async function acceptTask(taskId: string, agentId: string): Promise<Agent
         newValue: "pending",
       });
     } catch {}
+    getStorage().afterCommit(() => publishWorkerNudge(agentId, { kind: "work", taskId }));
   }
 
   return row ? rowToAgentTask(row) : null;
@@ -2689,13 +2721,7 @@ export async function rejectTask(
     return null;
 
   const now = new Date().toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `UPDATE agent_tasks SET
-        status = 'unassigned', offeredTo = NULL, offeredAt = NULL,
-        rejectionReason = ?, lastUpdatedAt = ?
-       WHERE id = ? AND status IN ('offered', 'reviewing') RETURNING *`,
-    [reason ?? null, now, taskId],
-  );
+  const row = await getStorage().repos.tasks.rejectOfferedTask(taskId, reason ?? null, now);
 
   if (row) {
     try {
@@ -2708,6 +2734,14 @@ export async function rejectTask(
         metadata: reason ? { reason } : undefined,
       });
     } catch {}
+    if (isRuntimePoolsEnabled())
+      getStorage().afterCommit(() => {
+        void import("../workflows/event-bus")
+          .then(({ workflowEventBus }) => workflowEventBus.emit("task.unassigned", { taskId }))
+          .catch((error) =>
+            console.error("[db] Routing event failed:", scrubSecrets(String(error))),
+          );
+      });
   }
 
   return row ? rowToAgentTask(row) : null;
@@ -2723,11 +2757,7 @@ export async function moveTaskToBacklog(taskId: string): Promise<AgentTask | nul
   if (task.status !== "unassigned") return null;
 
   const now = new Date().toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `UPDATE agent_tasks SET status = 'backlog', lastUpdatedAt = ?
-       WHERE id = ? AND status = 'unassigned' RETURNING *`,
-    [now, taskId],
-  );
+  const row = await getStorage().repos.tasks.moveTaskStatus(taskId, "unassigned", "backlog", now);
 
   if (row) {
     try {
@@ -2752,11 +2782,7 @@ export async function moveTaskFromBacklog(taskId: string): Promise<AgentTask | n
   if (task.status !== "backlog") return null;
 
   const now = new Date().toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `UPDATE agent_tasks SET status = 'unassigned', lastUpdatedAt = ?
-       WHERE id = ? AND status = 'backlog' RETURNING *`,
-    [now, taskId],
-  );
+  const row = await getStorage().repos.tasks.moveTaskStatus(taskId, "backlog", "unassigned", now);
 
   if (row) {
     try {
@@ -2785,18 +2811,7 @@ export async function moveTaskFromBacklog(taskId: string): Promise<AgentTask | n
  */
 export async function promoteDraftTask(taskId: string): Promise<AgentTask | null> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `UPDATE agent_tasks
-       SET status = CASE
-           WHEN offeredTo IS NOT NULL THEN 'offered'
-           WHEN agentId IS NOT NULL THEN 'pending'
-           ELSE 'unassigned'
-         END,
-         lastUpdatedAt = ?
-       WHERE id = ? AND status = 'draft'
-       RETURNING *`,
-    [now, taskId],
-  );
+  const row = await getStorage().repos.tasks.promoteDraftTask(taskId, now);
 
   if (row) {
     try {
@@ -2819,10 +2834,7 @@ export async function promoteDraftTask(taskId: string): Promise<AgentTask | null
  * that outlasts the sweep window is still running. No-op once promoted.
  */
 export async function refreshDraftTaskLease(taskId: string): Promise<void> {
-  await getDbClient().run(
-    "UPDATE agent_tasks SET lastUpdatedAt = ? WHERE id = ? AND status = 'draft'",
-    [new Date().toISOString(), taskId],
-  );
+  await getStorage().repos.tasks.refreshDraftTaskLease(taskId, new Date().toISOString());
 }
 
 /**
@@ -2838,19 +2850,7 @@ export async function promoteAbandonedDraftTasks(timeoutMinutes: number = 5): Pr
   const cutoffTime = new Date(Date.now() - timeoutMinutes * 60 * 1000).toISOString();
   const now = new Date().toISOString();
 
-  const result = await getDbClient().run(
-    `UPDATE agent_tasks
-       SET status = CASE
-           WHEN offeredTo IS NOT NULL THEN 'offered'
-           WHEN agentId IS NOT NULL THEN 'pending'
-           ELSE 'unassigned'
-         END,
-         lastUpdatedAt = ?
-       WHERE status = 'draft' AND lastUpdatedAt < ?`,
-    [now, cutoffTime],
-  );
-
-  return result.changes;
+  return await getStorage().repos.tasks.promoteDraftsIdleSince(cutoffTime, now);
 }
 
 /**
@@ -2861,13 +2861,7 @@ export async function releaseStaleReviewingTasks(timeoutMinutes: number = 30): P
   const cutoffTime = new Date(Date.now() - timeoutMinutes * 60 * 1000).toISOString();
   const now = new Date().toISOString();
 
-  const result = await getDbClient().run(
-    `UPDATE agent_tasks SET status = 'offered', lastUpdatedAt = ?
-     WHERE status = 'reviewing' AND lastUpdatedAt < ?`,
-    [now, cutoffTime],
-  );
-
-  return result.changes;
+  return await getStorage().repos.tasks.releaseReviewingIdleSince(cutoffTime, now);
 }
 
 /**
@@ -2887,30 +2881,26 @@ export async function releaseStaleReviewingTasks(timeoutMinutes: number = 30): P
  * matters — `runtimeStaleThresholdMinutes()` / `RUNTIME_STALE_THRESHOLD_MIN`
  * for multi-runtime expiry, or immediate for an explicit close — so no
  * separate timeout knob is introduced here.
+ * When runtime pools are enabled, the supplied reachability predicate preserves
+ * offers to wakeable or provisioning agents without a DB import of runtime-pools.
  */
-export async function releaseStaleOfferedTasksForOfflineAgents(): Promise<number> {
+export async function releaseStaleOfferedTasksForOfflineAgents(
+  isReachable?: (agent: Agent) => Promise<boolean>,
+): Promise<number> {
   const now = new Date().toISOString();
+  const reachable: string[] = [];
+  if (isRuntimePoolsEnabled() && isReachable) {
+    for (const agent of await getAllAgents()) {
+      if (agent.status === "offline" && (await isReachable(agent))) reachable.push(agent.id);
+    }
+  }
 
-  const result = await getDbClient().run(
-    `UPDATE agent_tasks
-     SET status = 'unassigned', offeredTo = NULL, offeredAt = NULL, lastUpdatedAt = ?
-     WHERE status = 'offered'
-       AND offeredTo IS NOT NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM agents WHERE agents.id = agent_tasks.offeredTo AND agents.status != 'offline'
-       )`,
-    [now],
-  );
-
-  return result.changes;
+  return await getStorage().repos.tasks.releaseOffersOfOfflineAgents(now, reachable);
 }
 
 export async function getOfferedTasksForAgent(agentId: string): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    "SELECT * FROM agent_tasks WHERE offeredTo = ? AND status = 'offered' ORDER BY createdAt ASC, rowid ASC",
-    [agentId],
-  );
-  return rows.map(rowToAgentTask);
+  const rows = await getStorage().repos.tasks.listOfferedTasksForAgent(agentId);
+  return rows.map((row) => rowToAgentTask(row));
 }
 
 /**
@@ -2922,7 +2912,8 @@ export async function claimOfferedTask(taskId: string, agentId: string): Promise
   const task = await getTaskById(taskId);
   if (!task) return null;
   if (task.status !== "offered" || task.offeredTo !== agentId) return null;
-  const agent = await getAgentById(agentId);
+  const agent = await getAgentHeader(agentId);
+  if (isExtensionAgent(agent)) return null;
   if (
     (task.routingAffinity?.leadOnly || task.routingAffinityInvalid) &&
     (!agent || !isAgentEligibleForTask(agent, task))
@@ -2943,11 +2934,7 @@ export async function claimOfferedTask(taskId: string, agentId: string): Promise
   }
 
   const now = new Date().toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `UPDATE agent_tasks SET status = 'reviewing', lastUpdatedAt = ?
-       WHERE id = ? AND status = 'offered' RETURNING *`,
-    [now, taskId],
-  );
+  const row = await getStorage().repos.tasks.moveTaskStatus(taskId, "offered", "reviewing", now);
 
   if (row) {
     try {
@@ -2966,33 +2953,26 @@ export async function claimOfferedTask(taskId: string, agentId: string): Promise
 }
 
 export async function getUnassignedTasksCount(): Promise<number> {
-  const result = await getDbClient().get<{ count: number }>(
-    "SELECT COUNT(*) as count FROM agent_tasks WHERE status = 'unassigned'",
-  );
-  return result?.count ?? 0;
+  return await getStorage().repos.tasks.countUnassignedTasks();
 }
 
 /** Get unassigned task IDs, ordered by priority (highest first) then creation time */
 export async function getUnassignedTaskIds(limit = 10): Promise<string[]> {
-  const rows = await getDbClient().query<{ id: string }>(
-    "SELECT id FROM agent_tasks WHERE status = 'unassigned' ORDER BY priority DESC, createdAt ASC, rowid ASC LIMIT ?",
-    [limit],
-  );
-  return rows.map((r) => r.id);
+  return await getStorage().repos.tasks.listUnassignedTaskIds(limit);
 }
 
 /**
- * Batch size and hard cap for the paginated eligibility scans in
+ * Batch size for the paginated eligibility scans in
  * `getUnassignedTaskIdsForAgent` (and `autoAssignPoolTasks` in
  * src/heartbeat/heartbeat.ts, which mirrors this pattern). A fixed single
  * window used to mean N ineligible affinity-tagged tasks at the head of the
  * priority order could hide all eligible work behind them forever — see
  * PR #954 review. Scanning continues page-by-page until `limit` eligible
- * candidates are found or the pool is exhausted; the cap bounds worst-case
- * DB load when eligible work is buried deep or genuinely absent.
+ * candidates are found or the pool is exhausted; the scan cap
+ * (`getEligibilityScanCap`) bounds worst-case DB load when eligible work is
+ * buried deep or genuinely absent.
  */
 const ELIGIBILITY_SCAN_BATCH_SIZE = Number(process.env.ELIGIBILITY_SCAN_BATCH_SIZE) || 25;
-const ELIGIBILITY_SCAN_CAP = Number(process.env.ELIGIBILITY_SCAN_CAP) || 500;
 
 /**
  * Same ordering as `getUnassignedTaskIds`, filtered through
@@ -3003,26 +2983,58 @@ const ELIGIBILITY_SCAN_CAP = Number(process.env.ELIGIBILITY_SCAN_CAP) || 500;
  * JSON-parsing `routingAffinity` in SQL) until `limit` eligible tasks are
  * found or the pool is exhausted, capped at `ELIGIBILITY_SCAN_CAP` rows
  * scanned so a pool full of ineligible tasks can't turn every poll into an
- * unbounded scan.
+ * unbounded scan. `accept` adds a caller-side filter (e.g. harness model
+ * compatibility) that runs inside the scan, so rejected rows do not use up
+ * the `limit`.
  */
-export async function getUnassignedTaskIdsForAgent(agentId: string, limit = 10): Promise<string[]> {
-  const agent = await getAgentById(agentId);
+export async function getUnassignedTaskIdsForAgent(
+  agentId: string,
+  limit = 10,
+  accept?: (task: AgentTask) => boolean | Promise<boolean>,
+): Promise<string[]> {
+  const agent = await getAgentHeader(agentId);
   if (!agent) return [];
 
   const batchSize = Math.max(limit * 5, ELIGIBILITY_SCAN_BATCH_SIZE);
   const eligible: string[] = [];
+  const scanCap = getEligibilityScanCap();
   let offset = 0;
 
-  while (eligible.length < limit && offset < ELIGIBILITY_SCAN_CAP) {
-    const rows = await getDbClient().query<AgentTaskRow>(
-      "SELECT * FROM agent_tasks WHERE status = 'unassigned' ORDER BY priority DESC, createdAt ASC, rowid ASC LIMIT ? OFFSET ?",
-      [batchSize, offset],
-    );
+  const depStatusCache = new Map<string, string | null>();
+  const isBatchTaskReady = (dependsOn: string[]): boolean => {
+    for (const depId of dependsOn) {
+      const st = depStatusCache.get(depId);
+      if (st !== "completed" && st !== "skipped") return false;
+    }
+    return true;
+  };
+
+  while (eligible.length < limit && offset < scanCap) {
+    const rows = await getStorage().repos.tasks.listUnassignedTasks(batchSize, offset);
     if (rows.length === 0) break;
 
-    for (const row of rows) {
-      const task = rowToAgentTask(row);
-      if (isAgentEligibleForTask(agent, task)) {
+    const tasks = rows.map(rowToAgentTask);
+    const neededDepIds: string[] = [];
+    for (const task of tasks) {
+      if (task.dependsOn.length > 0 && isAgentEligibleForTask(agent, task)) {
+        for (const depId of task.dependsOn) {
+          if (!depStatusCache.has(depId)) neededDepIds.push(depId);
+        }
+      }
+    }
+    if (neededDepIds.length > 0) {
+      const fetched = await getStorage().repos.tasks.findTaskStatusesByIds(neededDepIds);
+      for (const depId of neededDepIds) {
+        depStatusCache.set(depId, fetched.get(depId) ?? null);
+      }
+    }
+
+    for (const task of tasks) {
+      if (
+        isAgentEligibleForTask(agent, task) &&
+        (task.dependsOn.length === 0 || isBatchTaskReady(task.dependsOn)) &&
+        (!accept || (await accept(task)))
+      ) {
         eligible.push(task.id);
         if (eligible.length >= limit) break;
       }
@@ -3048,10 +3060,14 @@ export async function checkDependencies(taskId: string): Promise<{
     return { ready: true, blockedBy: [] };
   }
 
+  const uniqueDeps = [...new Set(task.dependsOn)];
+  const statuses = await getStorage().repos.tasks.findTaskStatusesByIds(uniqueDeps);
   const blockedBy: string[] = [];
-  for (const depId of task.dependsOn) {
-    const depTask = await getTaskById(depId);
-    if (!depTask || depTask.status !== "completed") {
+  for (const depId of uniqueDeps) {
+    const status = statuses.get(depId);
+    // A skipped dependency settled without work to hand on; it does not
+    // block, the same as a completed one.
+    if (status !== "completed" && status !== "skipped") {
       blockedBy.push(depId);
     }
   }
@@ -3069,14 +3085,9 @@ export async function getDependentTasks(
   parentId: string,
   opts?: { includeTerminal?: boolean },
 ): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT t.*
-       FROM agent_tasks t, json_each(t.dependsOn) AS dep
-       WHERE dep.value = ?`,
-    [parentId],
-  );
+  const rows = await getStorage().repos.tasks.listDependentTasks(parentId);
 
-  const tasks = rows.map(rowToAgentTask);
+  const tasks = rows.map((row) => rowToAgentTask(row));
   if (opts?.includeTerminal) return tasks;
   return tasks.filter((t) => !isTerminalTaskStatus(t.status));
 }
@@ -3110,8 +3121,27 @@ export async function cascadeFailDependents(
   for (const dep of dependents) {
     if (seen.has(dep.id)) continue;
 
+    if (dep.onDependencyFailed === "hold") {
+      seen.add(dep.id);
+      try {
+        await createLogEntry({
+          eventType: "task_dependency_held",
+          taskId: dep.id,
+          agentId: dep.agentId ?? undefined,
+          oldValue: parentId,
+          newValue: parentStatus,
+          metadata: {
+            dependencyTaskId: parentId,
+            dependencyStatus: parentStatus,
+            policy: "hold",
+          },
+        });
+      } catch {}
+      continue;
+    }
+
     const reason = `Blocked dependency ${parentId.slice(0, 8)} was ${parentStatus}`;
-    const failed = await failTask(dep.id, reason);
+    const failed = await failTask(dep.id, reason, { statusKind: "cascade" });
     if (failed) {
       results.push({
         taskId: failed.id,
@@ -3141,7 +3171,7 @@ export {
 
 export async function updateAgentProfile(
   id: string,
-  updates: {
+  requested: {
     name?: string;
     description?: string;
     role?: string;
@@ -3154,6 +3184,7 @@ export async function updateAgentProfile(
     heartbeatMd?: string;
     /** `null` resets to the deterministic fallback; omit the key to leave untouched. */
     avatar?: AgentAvatar | null;
+    slackIcon?: AgentSlackIcon | null;
   },
   meta?: VersionMeta,
   guard?: {
@@ -3161,176 +3192,177 @@ export async function updateAgentProfile(
     expectedHashes?: ProfileExpectedHashes;
     /** Called once per field dropped because its expected hash was stale. */
     onConflict?: (conflict: ProfileSyncConflict) => void;
+    /** Only the extension identity lifecycle may grant the reserved extension role. */
+    allowExtensionRole?: boolean;
   },
 ): Promise<Agent | null> {
-  return await getDbClient().transaction(async (tx) => {
-    // Get current agent state for version comparison
-    const current = await tx.get<AgentRow>("SELECT * FROM agents WHERE id = ?", [id]);
-    if (!current) return null;
+  const storage = getStorage();
+  const agents = storage.repos.agents;
+  // Conflicts are reported after commit: a replayed attempt (decision D6) finds
+  // them again, and the caller must hear each dropped field once.
+  const outcome = await storage.transaction(async () => {
+    const conflicts: ProfileSyncConflict[] = [];
+    const agent = await (async (): Promise<Agent | null> => {
+      // A local copy: a replayed attempt (decision D6) must start from the request.
+      let updates = requested;
+      // Get current agent state for version comparison
+      const current = await agents.findAgentById(id);
+      if (!current) return null;
 
-    // Compare with the old metadata before replacing it. Persist refreshed defaults
-    // atomically so both running workers and restarted workers see matching blobs.
-    const previous = rowToAgent(current);
-    const next = {
-      name: updates.name ?? previous.name,
-      description: updates.description ?? previous.description,
-      role: updates.role ?? previous.role,
-      capabilities: updates.capabilities ?? previous.capabilities,
-    };
-    const metadataChanged =
-      next.name !== previous.name ||
-      next.description !== previous.description ||
-      next.role !== previous.role ||
-      JSON.stringify(next.capabilities) !== JSON.stringify(previous.capabilities);
-    if (metadataChanged) {
-      updates = { ...updates };
-      if (
-        updates.identityMd === undefined &&
-        previous.identityMd &&
-        matchesDefaultIdentityMd(previous.identityMd, previous)
-      ) {
-        updates.identityMd = generateDefaultIdentityMd(next);
-      }
-      if (
-        updates.claudeMd === undefined &&
-        previous.claudeMd &&
-        matchesDefaultClaudeMd(previous.claudeMd, previous)
-      ) {
-        updates.claudeMd = generateDefaultClaudeMd(next);
-      }
-    }
-
-    // Compare-and-set. A writer that edits a copy of a field (a session's
-    // materialized CLAUDE.md) sends the hash that copy was based on. If the DB
-    // moved since — a sibling session's sync, an `update-profile` — the copy is
-    // stale and writing it would revert the newer value, so the field is dropped
-    // (no version, no column write). An edit on top of the current value applies,
-    // including a deliberate revert to an earlier version. Without a token the
-    // write is unconditional, as before.
-    //
-    // Runs BEFORE the budget check: a stale copy of an older, longer value must be
-    // dropped, not rejected — a budget rejection throws and would also roll back
-    // the other fields of the same update.
-    const writable = { ...updates };
-    for (const field of VERSIONABLE_FIELDS) {
-      const expectedHash = guard?.expectedHashes?.[field];
-      if (expectedHash === undefined) continue;
-      if (writable[field] === undefined || writable[field] === null) continue;
-
-      const currentHash = computeContentHash(current[field] ?? "");
-      if (currentHash === expectedHash) continue;
-
-      console.warn(
-        `[profile-sync] agent ${id}: ${field} dropped — based on ${expectedHash.slice(0, 12)}, DB is at ${currentHash.slice(0, 12)}`,
-      );
-      delete writable[field];
-      guard?.onConflict?.({ field, expectedHash, currentHash });
-    }
-
-    if (writable.heartbeatMd !== undefined) {
-      validateHeartbeatExpiry(current.heartbeatMd ?? "", writable.heartbeatMd);
-    }
-
-    for (const field of BUDGETED_IDENTITY_FIELDS) {
-      const nextValue = writable[field];
-      if (nextValue === undefined) continue;
-
-      const result = checkIdentityFieldBudget({
-        field,
-        currentValue: current[field] ?? "",
-        nextValue,
+      const roleViolation = reservedRoleViolation(current.role, updates.role, {
+        allowExtensionRole: guard?.allowExtensionRole,
       });
-      if (!result.ok) {
-        throw new IdentityFieldBudgetError(
-          result,
-          computeContentHash(current[field] ?? ""),
-          computeContentHash(nextValue),
+      if (roleViolation) throw new ReservedAgentRoleError(roleViolation);
+
+      // Compare with the old metadata before replacing it. Persist refreshed defaults
+      // atomically so both running workers and restarted workers see matching blobs.
+      const previous = rowToAgent(current);
+      const next = {
+        name: updates.name ?? previous.name,
+        description: updates.description ?? previous.description,
+        role: updates.role ?? previous.role,
+        capabilities: updates.capabilities ?? previous.capabilities,
+      };
+      const metadataChanged =
+        next.name !== previous.name ||
+        next.description !== previous.description ||
+        next.role !== previous.role ||
+        JSON.stringify(next.capabilities) !== JSON.stringify(previous.capabilities);
+      if (metadataChanged) {
+        updates = { ...updates };
+        if (
+          updates.identityMd === undefined &&
+          previous.identityMd &&
+          matchesDefaultIdentityMd(previous.identityMd, previous)
+        ) {
+          updates.identityMd = generateDefaultIdentityMd(next);
+        }
+        if (
+          updates.claudeMd === undefined &&
+          previous.claudeMd &&
+          matchesDefaultClaudeMd(previous.claudeMd, previous)
+        ) {
+          updates.claudeMd = generateDefaultClaudeMd(next);
+        }
+      }
+
+      // Compare-and-set. A writer that edits a copy of a field (a session's
+      // materialized CLAUDE.md) sends the hash that copy was based on. If the DB
+      // moved since — a sibling session's sync, an `update-profile` — the copy is
+      // stale and writing it would revert the newer value, so the field is dropped
+      // (no version, no column write). An edit on top of the current value applies,
+      // including a deliberate revert to an earlier version. Without a token the
+      // write is unconditional, as before.
+      //
+      // Runs BEFORE the budget check: a stale copy of an older, longer value must be
+      // dropped, not rejected — a budget rejection throws and would also roll back
+      // the other fields of the same update.
+      const writable = { ...updates };
+      for (const field of VERSIONABLE_FIELDS) {
+        const expectedHash = guard?.expectedHashes?.[field];
+        if (expectedHash === undefined) continue;
+        if (writable[field] === undefined || writable[field] === null) continue;
+
+        const currentHash = computeContentHash(current[field] ?? "");
+        if (currentHash === expectedHash) continue;
+
+        console.warn(
+          `[profile-sync] agent ${id}: ${field} dropped — based on ${expectedHash.slice(0, 12)}, DB is at ${currentHash.slice(0, 12)}`,
         );
+        delete writable[field];
+        conflicts.push({ field, expectedHash, currentHash });
       }
-    }
 
-    if (updates.name !== undefined) {
-      const existingAgent = await tx.get<AgentRow>(
-        "SELECT * FROM agents WHERE name = ? AND id != ?",
-        [updates.name, id],
-      );
-      if (existingAgent) throw new Error("Agent name already exists");
-    }
+      if (writable.heartbeatMd !== undefined) {
+        validateHeartbeatExpiry(current.heartbeatMd ?? "", writable.heartbeatMd);
+      }
 
-    // Create context versions for changed fields (stale copies already dropped)
-    for (const field of VERSIONABLE_FIELDS) {
-      const newValue = writable[field];
-      if (newValue === undefined || newValue === null) continue;
+      for (const field of BUDGETED_IDENTITY_FIELDS) {
+        const nextValue = writable[field];
+        if (nextValue === undefined) continue;
 
-      const currentValue = current[field] ?? "";
-      const newHash = computeContentHash(newValue);
-      const currentHash = computeContentHash(currentValue);
+        const result = checkIdentityFieldBudget({
+          field,
+          currentValue: current[field] ?? "",
+          nextValue,
+        });
+        if (!result.ok) {
+          throw new IdentityFieldBudgetError(
+            result,
+            computeContentHash(current[field] ?? ""),
+            computeContentHash(nextValue),
+          );
+        }
+      }
 
-      if (newHash === currentHash) continue; // No actual change
+      if (updates.name !== undefined) {
+        const existingAgent = await agents.findAgentByNameExcept(updates.name, id);
+        if (existingAgent) throw new Error("Agent name already exists");
+      }
 
-      const latestVersion = await getLatestContextVersion(id, field);
-      const version = (latestVersion?.version ?? 0) + 1;
+      // Create context versions for changed fields (stale copies already dropped)
+      for (const field of VERSIONABLE_FIELDS) {
+        const newValue = writable[field];
+        if (newValue === undefined || newValue === null) continue;
 
-      await createContextVersion({
-        agentId: id,
-        field,
-        content: newValue,
-        version,
-        changeSource: meta?.changeSource ?? "api",
-        changedByAgentId: meta?.changedByAgentId ?? null,
-        changeReason: meta?.changeReason ?? null,
-        contentHash: newHash,
-        previousVersionId: latestVersion?.id ?? null,
-      });
-    }
+        const currentValue = current[field] ?? "";
+        const newHash = computeContentHash(newValue);
+        const currentHash = computeContentHash(currentValue);
 
-    // Proceed with existing UPDATE logic.
-    //
-    // `avatar` can't use the COALESCE(?, col) pattern the other fields use:
-    // COALESCE can never write NULL back (a bound NULL just falls through to
-    // the existing value), which would make "reset to default avatar"
-    // unimplementable. So it gets its own explicit-set CASE, gated by an
-    // `avatarProvided` flag distinguishing "key absent from updates" (leave
-    // untouched) from "key present with value null" (reset).
-    const avatarProvided = Object.hasOwn(updates, "avatar");
-    const avatarJson = updates.avatar ? JSON.stringify(updates.avatar) : null;
+        if (newHash === currentHash) continue; // No actual change
 
-    const now = new Date().toISOString();
-    const row = await tx.get<AgentRow>(
-      `UPDATE agents SET
-          name = COALESCE(?, name),
-          description = COALESCE(?, description),
-          role = COALESCE(?, role),
-          capabilities = COALESCE(?, capabilities),
-          claudeMd = COALESCE(?, claudeMd),
-          soulMd = COALESCE(?, soulMd),
-          identityMd = COALESCE(?, identityMd),
-          setupScript = COALESCE(?, setupScript),
-          toolsMd = COALESCE(?, toolsMd),
-          heartbeatMd = COALESCE(?, heartbeatMd),
-          avatar = CASE WHEN ? = 1 THEN ? ELSE avatar END,
-          lastUpdatedAt = ?
-         WHERE id = ? RETURNING *`,
-      [
-        updates.name ?? null,
-        updates.description ?? null,
-        updates.role ?? null,
-        updates.capabilities ? JSON.stringify(updates.capabilities) : null,
-        writable.claudeMd ?? null,
-        writable.soulMd ?? null,
-        writable.identityMd ?? null,
-        writable.setupScript ?? null,
-        writable.toolsMd ?? null,
-        writable.heartbeatMd ?? null,
-        avatarProvided ? 1 : 0,
-        avatarJson,
+        const latestVersion = await getLatestContextVersion(id, field);
+        const version = (latestVersion?.version ?? 0) + 1;
+
+        await createContextVersion({
+          agentId: id,
+          field,
+          content: newValue,
+          version,
+          changeSource: meta?.changeSource ?? "api",
+          changedByAgentId: meta?.changedByAgentId ?? null,
+          changeReason: meta?.changeReason ?? null,
+          contentHash: newHash,
+          previousVersionId: latestVersion?.id ?? null,
+        });
+      }
+
+      // Proceed with existing UPDATE logic.
+      //
+      // `avatar` can't use the COALESCE(?, col) pattern the other fields use:
+      // COALESCE can never write NULL back (a bound NULL just falls through to
+      // the existing value), which would make "reset to default avatar"
+      // unimplementable. So it gets its own explicit-set CASE, gated by an
+      // `avatarProvided` flag distinguishing "key absent from updates" (leave
+      // untouched) from "key present with value null" (reset).
+      const avatarProvided = Object.hasOwn(updates, "avatar");
+      const avatarJson = updates.avatar ? JSON.stringify(updates.avatar) : null;
+      const slackIconProvided = Object.hasOwn(updates, "slackIcon");
+      const slackIconJson = updates.slackIcon ? JSON.stringify(updates.slackIcon) : null;
+
+      const now = new Date().toISOString();
+      const row = await agents.updateAgentProfile(id, {
+        name: updates.name ?? null,
+        description: updates.description ?? null,
+        role: updates.role ?? null,
+        capabilities: updates.capabilities ? JSON.stringify(updates.capabilities) : null,
+        claudeMd: writable.claudeMd ?? null,
+        soulMd: writable.soulMd ?? null,
+        identityMd: writable.identityMd ?? null,
+        setupScript: writable.setupScript ?? null,
+        toolsMd: writable.toolsMd ?? null,
+        heartbeatMd: writable.heartbeatMd ?? null,
+        avatar: { set: avatarProvided, value: avatarJson },
+        slackIcon: { set: slackIconProvided, value: slackIconJson },
         now,
-        id,
-      ],
-    );
+      });
 
-    return row ? rowToAgent(row) : null;
+      return row ? rowToAgent(row) : null;
+    })();
+    return { agent, conflicts };
   });
+  for (const conflict of outcome.conflicts) guard?.onConflict?.(conflict);
+  return outcome.agent;
 }
 
 export async function updateAgentName(id: string, newName: string): Promise<Agent | null> {
@@ -3398,52 +3430,44 @@ export async function createChannel(
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<ChannelRow>(
-    `INSERT INTO channels (id, name, description, type, createdBy, participants, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      name,
-      options?.description ?? null,
-      options?.type ?? "public",
-      options?.createdBy ?? null,
-      JSON.stringify(options?.participants ?? []),
-      now,
-    ],
-  );
+  const row = (await getStorage().repos.messaging.insertChannel({
+    id,
+    name,
+    description: options?.description ?? null,
+    type: options?.type ?? "public",
+    createdBy: options?.createdBy ?? null,
+    participants: JSON.stringify(options?.participants ?? []),
+    createdAt: now,
+  })) as ChannelRow | null;
 
   if (!row) throw new Error("Failed to create channel");
   return rowToChannel(row);
 }
 
 export async function getMessageById(id: string): Promise<ChannelMessage | null> {
-  const row = await getDbClient().get<ChannelMessageRow>(
-    "SELECT * FROM channel_messages WHERE id = ?",
-    [id],
-  );
+  const row = await getStorage().repos.messaging.findChannelMessage(id);
   if (!row) return null;
   const agent = row.agentId ? await getAgentById(row.agentId) : null;
   return rowToChannelMessage(row, agent?.name);
 }
 
 export async function getChannelById(id: string): Promise<Channel | null> {
-  const row = await getDbClient().get<ChannelRow>("SELECT * FROM channels WHERE id = ?", [id]);
+  const row = (await getStorage().repos.messaging.findChannelById(id)) as ChannelRow | null;
   return row ? rowToChannel(row) : null;
 }
 
 export async function getChannelByName(name: string): Promise<Channel | null> {
-  const row = await getDbClient().get<ChannelRow>("SELECT * FROM channels WHERE name = ?", [name]);
+  const row = (await getStorage().repos.messaging.findChannelByName(name)) as ChannelRow | null;
   return row ? rowToChannel(row) : null;
 }
 
 export async function getAllChannels(): Promise<Channel[]> {
-  const rows = await getDbClient().query<ChannelRow>("SELECT * FROM channels ORDER BY name");
+  const rows = (await getStorage().repos.messaging.listChannels()) as ChannelRow[];
   return rows.map(rowToChannel);
 }
 
 export async function deleteChannel(id: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM channels WHERE id = ?", [id]);
-  return result.changes > 0;
+  return (await getStorage().repos.messaging.deleteChannel(id)) > 0;
 }
 
 export async function postMessage(
@@ -3460,21 +3484,21 @@ export async function postMessage(
 
   // Detect /task prefix - only create tasks when explicitly requested
   const isTaskMessage = content.trimStart().startsWith("/task ");
-  const messageContent = isTaskMessage ? content.replace(/^\s*\/task\s+/, "") : content;
-
-  const row = await getDbClient().get<ChannelMessageRow>(
-    `INSERT INTO channel_messages (id, channelId, agentId, content, replyToId, mentions, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      channelId,
-      agentId,
-      messageContent,
-      options?.replyToId ?? null,
-      JSON.stringify(options?.mentions ?? []),
-      now,
-    ],
+  // Scrubbed once here: the row, the task description built from it and the
+  // appended task-link UPDATE below all derive from this value.
+  const messageContent = scrubSecrets(
+    isTaskMessage ? content.replace(/^\s*\/task\s+/, "") : content,
   );
+
+  const row = await getStorage().repos.messaging.insertChannelMessage({
+    id,
+    channelId,
+    agentId,
+    content: messageContent,
+    replyToId: options?.replyToId ?? null,
+    mentions: JSON.stringify(options?.mentions ?? []),
+    createdAt: now,
+  });
 
   if (!row) throw new Error("Failed to post message");
 
@@ -3498,6 +3522,12 @@ export async function postMessage(
     }
   }
 
+  getStorage().afterCommit(() => {
+    for (const mentionedAgentId of new Set(targetMentions)) {
+      publishWorkerNudge(mentionedAgentId, { kind: "work" });
+    }
+  });
+
   // Only create tasks when /task prefix is used
   if (isTaskMessage && targetMentions.length > 0) {
     const sender = agentId ? await getAgentById(agentId) : null;
@@ -3520,6 +3550,8 @@ export async function postMessage(
 
       const task = await createTaskExtended(taskDescription, {
         agentId: mentionedAgentId, // Direct assignment
+        routingReason: "human_pinned",
+        routingSource: "engine_default",
         creatorAgentId: agentId ?? undefined,
         source: "mcp",
         taskType: "task",
@@ -3536,20 +3568,13 @@ export async function postMessage(
         .map((taskId) => `[#${taskId.slice(0, 8)}](task:${taskId})`)
         .join(" ");
       const updatedContent = `${messageContent}\n\n→ Created: ${taskLinks}`;
-      await getDbClient().run(`UPDATE channel_messages SET content = ? WHERE id = ?`, [
-        updatedContent,
-        id,
-      ]);
+      await getStorage().repos.messaging.setChannelMessageContent(id, updatedContent);
     }
   }
 
   // Get agent name for the response - re-fetch to get updated content
   const agent = agentId ? await getAgentById(agentId) : null;
-  const updatedRow = await getDbClient().get<ChannelMessageRow>(
-    `SELECT m.*, a.name as agentName FROM channel_messages m
-       LEFT JOIN agents a ON m.agentId = a.id WHERE m.id = ?`,
-    [id],
-  );
+  const updatedRow = await getStorage().repos.messaging.findChannelMessageWithAgent(id);
   return rowToChannelMessage(updatedRow ?? row, agent?.name);
 }
 
@@ -3561,48 +3586,33 @@ export async function getChannelMessages(
     before?: string;
   },
 ): Promise<ChannelMessage[]> {
-  let query =
-    "SELECT m.*, a.name as agentName FROM channel_messages m LEFT JOIN agents a ON m.agentId = a.id WHERE m.channelId = ?";
-  const params: (string | number)[] = [channelId];
-
-  if (options?.since) {
-    query += " AND m.createdAt > ?";
-    params.push(options.since);
-  }
-
-  if (options?.before) {
-    query += " AND m.createdAt < ?";
-    params.push(options.before);
-  }
-
-  query += " ORDER BY m.createdAt DESC";
-
-  if (options?.limit) {
-    query += " LIMIT ?";
-    params.push(options.limit);
-  }
-
-  type MessageWithAgentRow = ChannelMessageRow & { agentName: string | null };
-
-  const rows = await getDbClient().query<MessageWithAgentRow>(query, params);
+  const rows = await getStorage().repos.messaging.listChannelMessages(channelId, {
+    since: options?.since,
+    before: options?.before,
+    limit: options?.limit,
+  });
   return rows.map((row) => rowToChannelMessage(row, row.agentName ?? undefined)).reverse(); // Return in chronological order
 }
 
-export async function updateReadState(agentId: string, channelId: string): Promise<void> {
-  const now = new Date().toISOString();
-  await getDbClient().run(
-    `INSERT INTO channel_read_state (agentId, channelId, lastReadAt)
-     VALUES (?, ?, ?)
-     ON CONFLICT(agentId, channelId) DO UPDATE SET lastReadAt = ?`,
-    [agentId, channelId, now, now],
-  );
+export async function updateReadState(
+  agentId: string,
+  channelId: string,
+  through?: Pick<ChannelMessage, "id" | "createdAt">,
+): Promise<void> {
+  const messaging = getStorage().repos.messaging;
+  if (through) {
+    await messaging.advanceChannelLastRead(agentId, {
+      channelId,
+      id: through.id,
+      createdAt: through.createdAt,
+    });
+    return;
+  }
+  await messaging.setChannelLastRead(agentId, channelId, new Date().toISOString());
 }
 
 export async function getLastReadAt(agentId: string, channelId: string): Promise<string | null> {
-  const result = await getDbClient().get<{ lastReadAt: string }>(
-    "SELECT lastReadAt FROM channel_read_state WHERE agentId = ? AND channelId = ?",
-    [agentId, channelId],
-  );
+  const result = await getStorage().repos.messaging.findChannelReadState(agentId, channelId);
   return result?.lastReadAt ?? null;
 }
 
@@ -3612,21 +3622,7 @@ export async function getUnreadMessages(
 ): Promise<ChannelMessage[]> {
   const lastReadAt = await getLastReadAt(agentId, channelId);
 
-  let query = `SELECT m.*, a.name as agentName FROM channel_messages m
-               LEFT JOIN agents a ON m.agentId = a.id
-               WHERE m.channelId = ?`;
-  const params: string[] = [channelId];
-
-  if (lastReadAt) {
-    query += " AND m.createdAt > ?";
-    params.push(lastReadAt);
-  }
-
-  query += " ORDER BY m.createdAt ASC";
-
-  type MessageWithAgentRow = ChannelMessageRow & { agentName: string | null };
-
-  const rows = await getDbClient().query<MessageWithAgentRow>(query, params);
+  const rows = await getStorage().repos.messaging.listChannelMessagesSince(channelId, lastReadAt);
   return rows.map((row) => rowToChannelMessage(row, row.agentName ?? undefined));
 }
 
@@ -3634,29 +3630,14 @@ export async function getMentionsForAgent(
   agentId: string,
   options?: { unreadOnly?: boolean; channelId?: string },
 ): Promise<ChannelMessage[]> {
-  let query = `SELECT m.*, a.name as agentName FROM channel_messages m
-               LEFT JOIN agents a ON m.agentId = a.id
-               WHERE m.mentions LIKE ?`;
-  const params: string[] = [`%"${agentId}"%`];
-
-  if (options?.channelId) {
-    query += " AND m.channelId = ?";
-    params.push(options.channelId);
-
-    if (options?.unreadOnly) {
-      const lastReadAt = await getLastReadAt(agentId, options.channelId);
-      if (lastReadAt) {
-        query += " AND m.createdAt > ?";
-        params.push(lastReadAt);
-      }
-    }
-  }
-
-  query += " ORDER BY m.createdAt DESC LIMIT 50";
-
-  type MessageWithAgentRow = ChannelMessageRow & { agentName: string | null };
-
-  const rows = await getDbClient().query<MessageWithAgentRow>(query, params);
+  const since =
+    options?.channelId && options.unreadOnly
+      ? await getLastReadAt(agentId, options.channelId)
+      : null;
+  const rows = await getStorage().repos.messaging.listMentionMessages(agentId, {
+    channelId: options?.channelId,
+    since,
+  });
   return rows.map((row) => rowToChannelMessage(row, row.agentName ?? undefined));
 }
 
@@ -3681,80 +3662,46 @@ export interface InboxSummary {
 }
 
 export async function getInboxSummary(agentId: string): Promise<InboxSummary> {
-  const client = getDbClient();
-  const channels = await getAllChannels();
-  let unreadCount = 0;
-  let mentionsCount = 0;
+  const messaging = getStorage().repos.messaging;
+  // One grouped count over every channel the agent is not processing, in place
+  // of a read state and two counts per channel.
+  const { unreadCount, mentionsCount } = await messaging.countUnreadInbox(agentId);
 
-  for (const channel of channels) {
-    // Check if this channel is already being processed
-    const readState = await client.get<{ lastReadAt: string; processing_since: string | null }>(
-      "SELECT lastReadAt, processing_since FROM channel_read_state WHERE agentId = ? AND channelId = ?",
-      [agentId, channel.id],
-    );
-
-    const lastReadAt = readState?.lastReadAt ?? null;
-    const isProcessing =
-      readState?.processing_since !== null && readState?.processing_since !== undefined;
-
-    // Skip channels that are already being processed
-    if (isProcessing) continue;
-
-    const baseCondition = lastReadAt ? `AND m.createdAt > '${lastReadAt}'` : "";
-
-    // Count unread (excluding own messages)
-    const channelUnread = await client.get<{ count: number }>(
-      `SELECT COUNT(*) as count FROM channel_messages m
-         WHERE m.channelId = ? AND (m.agentId != '${agentId}' OR m.agentId IS NULL) ${baseCondition}`,
-      [channel.id],
-    );
-    unreadCount += channelUnread?.count ?? 0;
-
-    // Count mentions in unread
-    const channelMentions = await client.get<{ count: number }>(
-      `SELECT COUNT(*) as count FROM channel_messages m
-         WHERE m.channelId = ? AND m.mentions LIKE ? ${baseCondition}`,
-      [channel.id, `%"${agentId}"%`],
-    );
-    mentionsCount += channelMentions?.count ?? 0;
-  }
-
+  const tasks = getStorage().repos.tasks;
   // Count offered tasks for this agent
-  const offeredResult = await client.get<{ count: number }>(
-    "SELECT COUNT(*) as count FROM agent_tasks WHERE offeredTo = ? AND status = 'offered'",
-    [agentId],
-  );
+  const offeredCount = await tasks.countTasksWithStatus("offered", { offeredTo: agentId });
 
   // Count unassigned tasks in pool
-  const poolResult = await client.get<{ count: number }>(
-    "SELECT COUNT(*) as count FROM agent_tasks WHERE status = 'unassigned'",
-  );
+  const poolCount = await tasks.countUnassignedTasks();
 
   // Count my in-progress tasks
-  const inProgressResult = await client.get<{ count: number }>(
-    "SELECT COUNT(*) as count FROM agent_tasks WHERE agentId = ? AND status = 'in_progress'",
-    [agentId],
-  );
+  const inProgressCount = await tasks.countTasksWithStatus("in_progress", { agentId });
 
   // Get recent unread @mentions (up to 3)
   const recentMentions: MentionPreview[] = [];
   const mentionMessages = await getMentionsForAgent(agentId, { unreadOnly: false });
+  // Every read mark and channel name in one statement each, loaded on first
+  // use, not one statement per mention.
+  let lastReadAtByChannel: Map<string, string | null> | null = null;
+  let channelNames: Map<string, string> | null = null;
 
   // Filter to only unread mentions and limit to 3
   for (const msg of mentionMessages) {
     if (recentMentions.length >= 3) break;
 
     // Check if message is unread (by checking against read state per channel)
-    const lastReadAt = await getLastReadAt(agentId, msg.channelId);
+    lastReadAtByChannel ??= new Map(
+      (await messaging.listChannelReadStates(agentId)).map((s) => [s.channelId, s.lastReadAt]),
+    );
+    const lastReadAt = lastReadAtByChannel.get(msg.channelId) ?? null;
     if (lastReadAt && new Date(msg.createdAt) <= new Date(lastReadAt)) {
       continue; // Already read
     }
 
-    // Get channel name
-    const channel = await getChannelById(msg.channelId);
+    channelNames ??= new Map((await getAllChannels()).map((c) => [c.id, c.name]));
 
     recentMentions.push({
-      channelName: channel?.name ?? "unknown",
+      channelName: channelNames.get(msg.channelId) ?? "unknown",
       agentName: msg.agentName ?? "Unknown",
       content: msg.content.length > 100 ? `${msg.content.slice(0, 100)}...` : msg.content,
       createdAt: msg.createdAt,
@@ -3764,9 +3711,9 @@ export async function getInboxSummary(agentId: string): Promise<InboxSummary> {
   return {
     unreadCount,
     mentionsCount,
-    offeredTasksCount: offeredResult?.count ?? 0,
-    poolTasksCount: poolResult?.count ?? 0,
-    inProgressCount: inProgressResult?.count ?? 0,
+    offeredTasksCount: offeredCount,
+    poolTasksCount: poolCount,
+    inProgressCount,
     recentMentions,
   };
 }
@@ -3778,56 +3725,32 @@ export async function getInboxSummary(agentId: string): Promise<InboxSummary> {
  */
 export async function claimMentions(
   agentId: string,
-): Promise<{ channelId: string; lastReadAt: string | null }[]> {
+  opts?: { dryRun?: boolean },
+): Promise<{ channelId: string; lastReadAt: string | null; mentionsCount: number }[]> {
   const now = new Date().toISOString();
-  const client = getDbClient();
-  const channels = await getAllChannels();
-  const claimedChannels: { channelId: string; lastReadAt: string | null }[] = [];
+  const messaging = getStorage().repos.messaging;
+  const claimedChannels: { channelId: string; lastReadAt: string | null; mentionsCount: number }[] =
+    [];
 
-  for (const channel of channels) {
-    // Check if this channel is already being processed
-    const readState = await client.get<{
-      lastReadAt: string | null;
-      processing_since: string | null;
-    }>(
-      "SELECT lastReadAt, processing_since FROM channel_read_state WHERE agentId = ? AND channelId = ?",
-      [agentId, channel.id],
+  // Channels already being processed are left out by the read.
+  for (const unread of await messaging.listUnreadChannelMentions(agentId)) {
+    const { channelId, lastReadAt, count: mentionCount } = unread;
+    // dryRun: report what a claim would take, without the write (idle-poll probe).
+    if (opts?.dryRun) {
+      claimedChannels.push({ channelId, lastReadAt, mentionsCount: mentionCount });
+      continue;
+    }
+    // Atomically claim mentions for this channel
+    const changes = await messaging.claimChannelMentions(
+      agentId,
+      channelId,
+      lastReadAt || new Date(0).toISOString(),
+      now,
     );
 
-    const lastReadAt = readState?.lastReadAt ?? null;
-    const isProcessing =
-      readState?.processing_since !== null && readState?.processing_since !== undefined;
-
-    // Skip channels that are already being processed
-    if (isProcessing) continue;
-
-    const baseCondition = lastReadAt ? `AND m.createdAt > '${lastReadAt}'` : "";
-
-    // Check if there are unread mentions
-    const mentionCountRow = await client.get<{ count: number }>(
-      `SELECT COUNT(*) as count FROM channel_messages m
-         WHERE m.channelId = ? AND m.mentions LIKE ? ${baseCondition}`,
-      [channel.id, `%"${agentId}"%`],
-    );
-
-    if (mentionCountRow && mentionCountRow.count > 0) {
-      // Atomically claim mentions for this channel
-      const result = await client.run(
-        `INSERT INTO channel_read_state (agentId, channelId, lastReadAt, processing_since)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(agentId, channelId) DO UPDATE SET
-           processing_since = CASE
-             WHEN processing_since IS NULL THEN ?
-             ELSE processing_since
-           END
-         WHERE processing_since IS NULL`,
-        [agentId, channel.id, lastReadAt || new Date(0).toISOString(), now, now],
-      );
-
-      // Only add to claimed list if we actually claimed it (not already processing)
-      if (result.changes > 0) {
-        claimedChannels.push({ channelId: channel.id, lastReadAt });
-      }
+    // Only add to claimed list if we actually claimed it (not already processing)
+    if (changes > 0) {
+      claimedChannels.push({ channelId, lastReadAt, mentionsCount: mentionCount });
     }
   }
 
@@ -3844,12 +3767,7 @@ export async function releaseMentionProcessing(
 ): Promise<void> {
   if (channelIds.length === 0) return;
 
-  const placeholders = channelIds.map(() => "?").join(",");
-  await getDbClient().run(
-    `UPDATE channel_read_state SET processing_since = NULL
-     WHERE agentId = ? AND channelId IN (${placeholders})`,
-    [agentId, ...channelIds],
-  );
+  await getStorage().repos.messaging.releaseChannelProcessing(agentId, channelIds);
 }
 
 /**
@@ -3858,17 +3776,12 @@ export async function releaseMentionProcessing(
 export async function releaseStaleMentionProcessing(timeoutMinutes: number = 30): Promise<number> {
   const cutoffTime = new Date(Date.now() - timeoutMinutes * 60 * 1000).toISOString();
 
-  const result = await getDbClient().run(
-    `UPDATE channel_read_state SET processing_since = NULL
-     WHERE processing_since IS NOT NULL AND processing_since < ?`,
-    [cutoffTime],
-  );
-
-  return result.changes;
+  return await getStorage().repos.messaging.releaseChannelProcessingBefore(cutoffTime);
 }
 
 // ============================================================================
-// Service Operations (PM2/background services)
+// Service Operations (removed PM2 service registry; the table and these
+// accessors stay until a drop migration lands)
 // ============================================================================
 
 type ServiceRow = {
@@ -3935,27 +3848,22 @@ export async function createService(
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<ServiceRow>(
-    `INSERT INTO services (id, agentId, name, port, description, url, healthCheckPath, status, script, cwd, interpreter, args, env, metadata, createdAt, lastUpdatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      agentId,
-      name,
-      options.port ?? 3000,
-      options.description ?? null,
-      options.url ?? null,
-      options.healthCheckPath ?? "/health",
-      options.script,
-      options.cwd ?? null,
-      options.interpreter ?? null,
-      options.args ? JSON.stringify(options.args) : null,
-      options.env ? JSON.stringify(options.env) : null,
-      JSON.stringify(options.metadata ?? {}),
-      now,
-      now,
-    ],
-  );
+  const row = (await getStorage().repos.agents.insertService({
+    id,
+    agentId,
+    name,
+    port: options.port ?? 3000,
+    description: options.description ?? null,
+    url: options.url ?? null,
+    healthCheckPath: options.healthCheckPath ?? "/health",
+    script: options.script,
+    cwd: options.cwd ?? null,
+    interpreter: options.interpreter ?? null,
+    args: options.args ? JSON.stringify(options.args) : null,
+    env: options.env ? JSON.stringify(options.env) : null,
+    metadata: JSON.stringify(options.metadata ?? {}),
+    now,
+  })) as ServiceRow | null;
 
   if (!row) throw new Error("Failed to create service");
 
@@ -3972,7 +3880,7 @@ export async function createService(
 }
 
 export async function getServiceById(id: string): Promise<Service | null> {
-  const row = await getDbClient().get<ServiceRow>("SELECT * FROM services WHERE id = ?", [id]);
+  const row = (await getStorage().repos.agents.findServiceById(id)) as ServiceRow | null;
   return row ? rowToService(row) : null;
 }
 
@@ -3980,18 +3888,15 @@ export async function getServiceByAgentAndName(
   agentId: string,
   name: string,
 ): Promise<Service | null> {
-  const row = await getDbClient().get<ServiceRow>(
-    "SELECT * FROM services WHERE agentId = ? AND name = ?",
-    [agentId, name],
-  );
+  const row = (await getStorage().repos.agents.findServiceByAgentAndName(
+    agentId,
+    name,
+  )) as ServiceRow | null;
   return row ? rowToService(row) : null;
 }
 
 export async function getServicesByAgentId(agentId: string): Promise<Service[]> {
-  const rows = await getDbClient().query<ServiceRow>(
-    "SELECT * FROM services WHERE agentId = ? ORDER BY name",
-    [agentId],
-  );
+  const rows = (await getStorage().repos.agents.listServicesByAgent(agentId)) as ServiceRow[];
   return rows.map(rowToService);
 }
 
@@ -4002,34 +3907,11 @@ export interface ServiceFilters {
 }
 
 export async function getAllServices(filters?: ServiceFilters): Promise<Service[]> {
-  const conditions: string[] = [];
-  const params: string[] = [];
-
-  if (filters?.agentId) {
-    conditions.push("agentId = ?");
-    params.push(filters.agentId);
-  }
-
-  if (filters?.name) {
-    conditions.push("name LIKE ?");
-    params.push(`%${filters.name}%`);
-  }
-
-  if (filters?.status) {
-    conditions.push("status = ?");
-    params.push(filters.status);
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const query = `SELECT * FROM services ${whereClause} ORDER BY
-    CASE status
-      WHEN 'healthy' THEN 1
-      WHEN 'starting' THEN 2
-      WHEN 'unhealthy' THEN 3
-      WHEN 'stopped' THEN 4
-    END, name`;
-
-  const rows = await getDbClient().query<ServiceRow>(query, params);
+  const rows = (await getStorage().repos.agents.listServices({
+    agentId: filters?.agentId,
+    nameLike: filters?.name,
+    status: filters?.status,
+  })) as ServiceRow[];
   return rows.map(rowToService);
 }
 
@@ -4041,10 +3923,11 @@ export async function updateServiceStatus(
   if (!oldService) return null;
 
   const now = new Date().toISOString();
-  const row = await getDbClient().get<ServiceRow>(
-    `UPDATE services SET status = ?, lastUpdatedAt = ? WHERE id = ? RETURNING *`,
-    [status, now, id],
-  );
+  const row = (await getStorage().repos.agents.setServiceStatus(
+    id,
+    status,
+    now,
+  )) as ServiceRow | null;
 
   if (row && oldService.status !== status) {
     try {
@@ -4074,8 +3957,7 @@ export async function deleteService(id: string): Promise<boolean> {
     } catch {}
   }
 
-  const result = await getDbClient().run("DELETE FROM services WHERE id = ?", [id]);
-  return result.changes > 0;
+  return (await getStorage().repos.agents.deleteService(id)) > 0;
 }
 
 /** Upsert a service - update if exists (by agentId + name), create if not */
@@ -4089,27 +3971,22 @@ export async function upsertService(
   if (existing) {
     // Update existing service
     const now = new Date().toISOString();
-    const row = await getDbClient().get<ServiceRow>(
-      `UPDATE services SET
-          port = ?, description = ?, url = ?, healthCheckPath = ?,
-          script = ?, cwd = ?, interpreter = ?, args = ?, env = ?,
-          metadata = ?, lastUpdatedAt = ?
-        WHERE id = ? RETURNING *`,
-      [
-        options.port ?? existing.port,
-        options.description ?? existing.description ?? null,
-        options.url ?? existing.url ?? null,
-        options.healthCheckPath ?? existing.healthCheckPath ?? "/health",
-        options.script,
-        options.cwd ?? null,
-        options.interpreter ?? null,
-        options.args ? JSON.stringify(options.args) : null,
-        options.env ? JSON.stringify(options.env) : null,
-        JSON.stringify(options.metadata ?? existing.metadata ?? {}),
-        now,
-        existing.id,
-      ],
-    );
+    const row = (await getStorage().repos.agents.updateServiceDefinition(
+      existing.id,
+      {
+        port: options.port ?? existing.port,
+        description: options.description ?? existing.description ?? null,
+        url: options.url ?? existing.url ?? null,
+        healthCheckPath: options.healthCheckPath ?? existing.healthCheckPath ?? "/health",
+        script: options.script,
+        cwd: options.cwd ?? null,
+        interpreter: options.interpreter ?? null,
+        args: options.args ? JSON.stringify(options.args) : null,
+        env: options.env ? JSON.stringify(options.env) : null,
+        metadata: JSON.stringify(options.metadata ?? existing.metadata ?? {}),
+      },
+      now,
+    )) as ServiceRow | null;
 
     if (!row) throw new Error("Failed to update service");
     return rowToService(row);
@@ -4132,24 +4009,12 @@ export async function deleteServicesByAgentId(agentId: string): Promise<number> 
     } catch {}
   }
 
-  const result = await getDbClient().run("DELETE FROM services WHERE agentId = ?", [agentId]);
-  return result.changes;
+  return await getStorage().repos.agents.deleteServicesByAgent(agentId);
 }
 
 // ============================================================================
 // Session Log Operations (raw CLI output)
 // ============================================================================
-
-type SessionLogRow = {
-  id: string;
-  taskId: string | null;
-  sessionId: string;
-  iteration: number;
-  cli: string;
-  content: string;
-  lineNumber: number;
-  createdAt: string;
-};
 
 function rowToSessionLog(row: SessionLogRow): SessionLog {
   return {
@@ -4172,7 +4037,7 @@ export async function createSessionLogs(logs: {
   lines: string[];
 }): Promise<void> {
   // Bounded batches, one short transaction each (reference shape:
-  // src/be/boot-scrub-logs.ts): worker log batches have unbounded line
+  // src/be/boot-scrub-sweep.ts): worker log batches have unbounded line
   // counts, and a single transaction across thousands of scrub+INSERT
   // iterations would hold the global write lock — and the event loop — for
   // the whole sweep. The regex scrub runs outside the transaction so only
@@ -4181,7 +4046,7 @@ export async function createSessionLogs(logs: {
   for (let start = 0; start < logs.lines.length; start += BATCH_SIZE) {
     // Yield to the event loop between batches.
     if (start > 0) await new Promise<void>((r) => setTimeout(r, 5));
-    const batch: { content: string; lineNumber: number }[] = [];
+    const batch: Array<{ content: string; reasoning: ReturnType<typeof extractReasoning> }> = [];
     const end = Math.min(start + BATCH_SIZE, logs.lines.length);
     for (let i = start; i < end; i++) {
       const line = logs.lines[i];
@@ -4190,47 +4055,78 @@ export async function createSessionLogs(logs: {
       // content that is already scrubbed at the adapter emit site. We scrub
       // again here so any future write path that bypasses the adapter still
       // lands clean text in the persistent session_logs table.
-      batch.push({ content: scrubSecrets(line), lineNumber: i });
+      const content = scrubSecrets(line);
+      // Parsed here, next to the scrub, so the write lock covers inserts only.
+      batch.push({ content, reasoning: extractReasoning(logs.cli, content) });
     }
-    await getDbClient().transaction(async (tx) => {
-      for (const { content, lineNumber } of batch) {
-        await tx.run(
-          `INSERT INTO session_logs (id, taskId, sessionId, iteration, cli, content, lineNumber, createdAt)
-           VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
-          [
-            crypto.randomUUID(),
-            logs.taskId ?? null,
-            logs.sessionId,
-            logs.iteration,
-            logs.cli,
-            content,
-            lineNumber,
-          ],
-        );
+    await getStorage().transaction(async () => {
+      // The worker flushes one (sessionId, iteration) in many POSTs, so the
+      // lineNumber continues from the newest stored row instead of restarting
+      // at the POST's index. Rows written here are monotonic in insert order,
+      // so this equals MAX + 1 for them.
+      const last = await getStorage().repos.sessions.lastLogLineNumber(
+        logs.sessionId,
+        logs.iteration,
+      );
+      let lineNumber = last !== null ? last + 1 : 0;
+      // Consecutive Claude thinking lines of one message just before the current line.
+      let run = 0;
+      let runMessageId: string | undefined;
+      // Rows are buffered and written as multi-row INSERTs. The buffer is
+      // flushed before each classifyClaudeUpdate, which reads the rows stored
+      // so far, so it sees exactly what the one-insert-per-line loop showed it.
+      const pending: NewSessionLog[] = [];
+      const flush = async () => {
+        if (pending.length === 0) return;
+        await getStorage().repos.sessions.insertLogs(pending.splice(0));
+      };
+      for (const [index, { content, reasoning }] of batch.entries()) {
+        pending.push({
+          id: crypto.randomUUID(),
+          taskId: logs.taskId ?? null,
+          sessionId: logs.sessionId,
+          iteration: logs.iteration,
+          cli: logs.cli,
+          content,
+          lineNumber,
+          reasoningChars: reasoning.reasoning?.chars ?? null,
+          reasoningKind: reasoning.reasoning ? "reasoning" : null,
+        });
+        const toolMessageId = reasoning.toolUseMessageId;
+        if (toolMessageId) {
+          const before = runMessageId === toolMessageId ? run : 0;
+          // Only a run of 2+ can hold an update. A run that reaches the batch
+          // start may continue in an earlier POST, so the DB decides that case.
+          if (before >= 2 || before === index) {
+            await flush();
+            await classifyClaudeUpdate(logs.sessionId, toolMessageId, lineNumber);
+          }
+        }
+        const messageId = reasoning.reasoning?.messageId;
+        if (logs.cli === "claude" && messageId) {
+          run = runMessageId === messageId ? run + 1 : 1;
+          runMessageId = messageId;
+        } else {
+          run = 0;
+          runMessageId = undefined;
+        }
+        lineNumber++;
       }
+      await flush();
     });
   }
 }
 
+// Session log reads are in insert order (rowid on SQLite). Rows written before
+// lineNumber was assigned server-side restart at 0 on every worker flush, so
+// only the insert order orders them. The API never runs VACUUM
+// (runbooks/db-retention.md); a manual VACUUM may renumber rowids but copies
+// rows in rowid order.
 export async function getSessionLogsByTaskId(
   taskId: string,
   limit?: number,
 ): Promise<SessionLog[]> {
-  if (typeof limit === "number" && limit > 0) {
-    const rows = await getDbClient().query<SessionLogRow>(
-      `SELECT * FROM (
-         SELECT * FROM session_logs WHERE taskId = ?
-         ORDER BY iteration DESC, lineNumber DESC
-         LIMIT ?
-       ) ORDER BY iteration ASC, lineNumber ASC`,
-      [taskId, limit],
-    );
-    return rows.map(rowToSessionLog);
-  }
-  const rows = await getDbClient().query<SessionLogRow>(
-    "SELECT * FROM session_logs WHERE taskId = ? ORDER BY iteration ASC, lineNumber ASC",
-    [taskId],
-  );
+  const rows = await getStorage().repos.sessions.listLogsByTask(taskId, limit);
   return rows.map(rowToSessionLog);
 }
 
@@ -4238,10 +4134,7 @@ export async function getSessionLogsBySession(
   sessionId: string,
   iteration: number,
 ): Promise<SessionLog[]> {
-  const rows = await getDbClient().query<SessionLogRow>(
-    "SELECT * FROM session_logs WHERE sessionId = ? AND iteration = ? ORDER BY lineNumber ASC",
-    [sessionId, iteration],
-  );
+  const rows = await getStorage().repos.sessions.listLogsBySession(sessionId, iteration);
   return rows.map(rowToSessionLog);
 }
 
@@ -4249,172 +4142,12 @@ export async function getSessionLogsBySession(
 // Session Costs (aggregated cost data per session)
 // ============================================================================
 
-type SessionCostRow = {
-  id: string;
-  sessionId: string;
-  taskId: string | null;
-  agentId: string;
-  totalCostUsd: number;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  // Migration 063 additions:
-  reasoningOutputTokens: number;
-  thinkingTokens: number;
-  durationMs: number;
-  numTurns: number | null;
-  model: string;
-  isError: number;
-  costSource: string;
-  harnessCostUsd: number | null;
-  cacheWrite5mTokens: number | null;
-  cacheWrite1hTokens: number | null;
-  modelBreakdown: string | null;
-  createdAt: string;
-};
-
-function rowToSessionCost(row: SessionCostRow): SessionCost {
-  let modelBreakdown: SessionCostModelBreakdown[] | null = null;
-  if (row.modelBreakdown) {
-    try {
-      const parsed = SessionCostModelBreakdownSchema.array().safeParse(
-        JSON.parse(row.modelBreakdown),
-      );
-      if (parsed.success) modelBreakdown = parsed.data;
-    } catch {
-      // Corrupt JSON (manual edits, partial writes) must not fail the listing.
-    }
-  }
-
-  return {
-    id: row.id,
-    sessionId: row.sessionId,
-    taskId: row.taskId ?? undefined,
-    agentId: row.agentId,
-    totalCostUsd: row.totalCostUsd,
-    inputTokens: row.inputTokens,
-    outputTokens: row.outputTokens,
-    cacheReadTokens: row.cacheReadTokens,
-    cacheWriteTokens: row.cacheWriteTokens,
-    reasoningOutputTokens: row.reasoningOutputTokens ?? 0,
-    thinkingTokens: row.thinkingTokens ?? 0,
-    durationMs: row.durationMs,
-    numTurns: row.numTurns,
-    model: row.model,
-    isError: row.isError === 1,
-    costSource: (row.costSource as SessionCostSource) ?? "harness",
-    harnessCostUsd: row.harnessCostUsd,
-    cacheWrite5mTokens: row.cacheWrite5mTokens,
-    cacheWrite1hTokens: row.cacheWrite1hTokens,
-    modelBreakdown,
-    createdAt: row.createdAt,
-  };
-}
-
-export interface CreateSessionCostInput {
-  sessionId: string;
-  taskId?: string;
-  agentId: string;
-  totalCostUsd: number;
-  inputTokens?: number;
-  outputTokens?: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
-  // Migration 063 additions — adapters that have these numbers should pass
-  // them; defaulting to 0 preserves the old write shape for callers that don't.
-  reasoningOutputTokens?: number;
-  thinkingTokens?: number;
-  durationMs: number;
-  // Nullable: some adapters (claude when num_turns is absent) can't honestly
-  // report a turn count; we prefer null over a faked 1.
-  numTurns: number | null;
-  model: string;
-  isError?: boolean;
-  /**
-   * Phase 6 (migration 063 added 'unpriced'): where `totalCostUsd` came from.
-   *  - 'harness'        — value reported by the harness as-is (default).
-   *  - 'pricing-table'  — value recomputed by the API from `pricing` rows.
-   *  - 'unpriced'       — recompute attempted but no matching pricing rows;
-   *                       `totalCostUsd` is whatever the worker submitted.
-   */
-  costSource?: SessionCostSource;
-  harnessCostUsd?: number | null;
-  cacheWrite5mTokens?: number | null;
-  cacheWrite1hTokens?: number | null;
-  modelBreakdown?: SessionCostModelBreakdown[] | null;
-}
-
 export async function createSessionCost(input: CreateSessionCostInput): Promise<SessionCost> {
-  const id = crypto.randomUUID();
-  const costSource: SessionCostSource = input.costSource ?? "harness";
-  const reasoningOutputTokens = input.reasoningOutputTokens ?? 0;
-  const thinkingTokens = input.thinkingTokens ?? 0;
-  await getDbClient().run(
-    `INSERT INTO session_costs (
-         id, sessionId, taskId, agentId,
-         totalCostUsd, inputTokens, outputTokens,
-         cacheReadTokens, cacheWriteTokens,
-         reasoningOutputTokens, thinkingTokens,
-         durationMs, numTurns, model, isError,
-         costSource, harnessCostUsd, cacheWrite5mTokens, cacheWrite1hTokens,
-         modelBreakdown, createdAt
-       )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
-    [
-      id,
-      input.sessionId,
-      input.taskId ?? null,
-      input.agentId,
-      input.totalCostUsd,
-      input.inputTokens ?? 0,
-      input.outputTokens ?? 0,
-      input.cacheReadTokens ?? 0,
-      input.cacheWriteTokens ?? 0,
-      reasoningOutputTokens,
-      thinkingTokens,
-      input.durationMs,
-      input.numTurns,
-      input.model,
-      input.isError ? 1 : 0,
-      costSource,
-      input.harnessCostUsd ?? null,
-      input.cacheWrite5mTokens ?? null,
-      input.cacheWrite1hTokens ?? null,
-      input.modelBreakdown ? JSON.stringify(input.modelBreakdown) : null,
-    ],
-  );
-
-  return {
-    id,
-    sessionId: input.sessionId,
-    taskId: input.taskId,
-    agentId: input.agentId,
-    totalCostUsd: input.totalCostUsd,
-    inputTokens: input.inputTokens ?? 0,
-    outputTokens: input.outputTokens ?? 0,
-    cacheReadTokens: input.cacheReadTokens ?? 0,
-    cacheWriteTokens: input.cacheWriteTokens ?? 0,
-    reasoningOutputTokens,
-    thinkingTokens,
-    durationMs: input.durationMs,
-    numTurns: input.numTurns,
-    model: input.model,
-    isError: input.isError ?? false,
-    costSource,
-    harnessCostUsd: input.harnessCostUsd ?? null,
-    cacheWrite5mTokens: input.cacheWrite5mTokens ?? null,
-    cacheWrite1hTokens: input.cacheWrite1hTokens ?? null,
-    modelBreakdown: input.modelBreakdown ?? null,
-    createdAt: new Date().toISOString(),
-  };
+  return (await insertSessionCost(input)).cost;
 }
 
 export async function getSessionCostsByTaskId(taskId: string, limit = 500): Promise<SessionCost[]> {
-  const rows = await getDbClient().query<SessionCostRow>(
-    "SELECT * FROM session_costs WHERE taskId = ? ORDER BY createdAt DESC LIMIT ?",
-    [taskId, limit],
-  );
+  const rows = await getStorage().repos.sessions.listSessionCostsByTask(taskId, limit);
   return rows.map(rowToSessionCost);
 }
 
@@ -4422,18 +4155,12 @@ export async function getSessionCostsByAgentId(
   agentId: string,
   limit = 100,
 ): Promise<SessionCost[]> {
-  const rows = await getDbClient().query<SessionCostRow>(
-    "SELECT * FROM session_costs WHERE agentId = ? ORDER BY createdAt DESC LIMIT ?",
-    [agentId, limit],
-  );
+  const rows = await getStorage().repos.sessions.listSessionCostsByAgent(agentId, limit);
   return rows.map(rowToSessionCost);
 }
 
 export async function getAllSessionCosts(limit = 100): Promise<SessionCost[]> {
-  const rows = await getDbClient().query<SessionCostRow>(
-    "SELECT * FROM session_costs ORDER BY createdAt DESC LIMIT ?",
-    [limit],
-  );
+  const rows = await getStorage().repos.sessions.listSessionCosts({ limit });
   return rows.map(rowToSessionCost);
 }
 
@@ -4445,30 +4172,12 @@ export async function getSessionCostsFiltered(opts: {
   endDate?: string;
   limit?: number;
 }): Promise<SessionCost[]> {
-  const conditions: string[] = [];
-  const params: (string | number)[] = [];
-
-  if (opts.agentId) {
-    conditions.push("agentId = ?");
-    params.push(opts.agentId);
-  }
-  if (opts.startDate) {
-    conditions.push("createdAt >= ?");
-    params.push(opts.startDate);
-  }
-  if (opts.endDate) {
-    conditions.push("createdAt <= ?");
-    params.push(opts.endDate);
-  }
-
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const limit = opts.limit ?? 100;
-  params.push(limit);
-
-  const rows = await getDbClient().query<SessionCostRow>(
-    `SELECT * FROM session_costs ${where} ORDER BY createdAt DESC LIMIT ?`,
-    params,
-  );
+  const rows = await getStorage().repos.sessions.listSessionCosts({
+    agentId: opts.agentId,
+    startDate: opts.startDate,
+    endDate: opts.endDate,
+    limit: opts.limit ?? 100,
+  });
   return rows.map(rowToSessionCost);
 }
 
@@ -4507,6 +4216,11 @@ export interface SessionCostSummaryTotals {
   excludedCostUsd: number;
   /** Distinct tasks behind `excludedCostUsd` — surfaced so the UI can name the exclusion count, not just wave at a percentage. */
   excludedTaskCount: number;
+  /** API-priced cost of sessions whose task ran on a subscription credential (`SUBSCRIPTION_KEY_TYPES`). */
+  subscriptionCostUsd: number;
+  /** Cost without an immutable credential identity. Its billing type is unknown. */
+  credentialUnattributedCostUsd: number;
+  credentialUnattributedSessions: number;
 }
 
 export interface SessionCostDailyRow {
@@ -4515,6 +4229,37 @@ export interface SessionCostDailyRow {
   inputTokens: number;
   outputTokens: number;
   sessions: number;
+  /** Part of `costUsd` that ran on a subscription credential. */
+  subscriptionCostUsd: number;
+  /** Cost without an immutable credential identity. Its billing type is unknown. */
+  credentialUnattributedCostUsd: number;
+  credentialUnattributedSessions: number;
+}
+
+/**
+ * How a credential's plan is known, strongest first: picked on the dashboard,
+ * reported by a worker (Codex JWT), or estimated from rate-limit utilization.
+ */
+export type PlanSource = "manual" | "detected" | "estimated";
+
+/** Spend per credential, for the subscription vs API comparison. */
+export interface SessionCostByCredentialRow {
+  /** Null when the executing session reported no credential. */
+  keyType: string | null;
+  keySuffix: string | null;
+  /** Label set on the API Keys page. */
+  name: string | null;
+  /** Billed as a flat subscription (`SUBSCRIPTION_KEY_TYPES`) rather than per token. */
+  subscription: boolean;
+  /** Plan id from `SUBSCRIPTION_PLANS`, or null when unknown. */
+  plan: string | null;
+  planSource: PlanSource | null;
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  sessions: number;
+  firstSessionAt: string;
+  lastSessionAt: string;
 }
 
 export interface SessionCostByAgentRow {
@@ -4539,60 +4284,6 @@ export interface SessionCostByUserRow {
 /** `opts.userId` sentinel selecting spend with no human requester. */
 export const UNATTRIBUTED_USER_ID = "unattributed";
 
-// Structurally-human-free tasks and their descendants. An explicitly supplied
-// requester is a human handoff and stops propagation; a requester copied from
-// the parent does not.
-const HUMAN_FREE_TASKS_CTE = `human_free_tasks(id) AS (
-        SELECT task.id
-        FROM agent_tasks task
-        LEFT JOIN agent_tasks parent ON parent.id = task.parentTaskId
-        WHERE COALESCE(task.taskType, '') IN ('heartbeat', 'heartbeat-checklist', 'boot-triage')
-          OR COALESCE(task.tags, '[]') LIKE '%"heartbeat"%'
-          OR (COALESCE(task.source, '') = 'schedule' AND task.requestedByUserId IS NULL)
-          OR (
-            task.parentTaskId IS NULL
-            AND COALESCE(task.source, '') = 'workflow'
-            AND task.requestedByUserId IS NULL
-            AND EXISTS (
-              SELECT 1
-              FROM workflow_runs run
-              WHERE run.id = task.workflowRunId
-                AND run.triggerType = 'schedule'
-                AND run.created_by IS NULL
-            )
-          )
-          OR (
-            COALESCE(task.source, '') = 'system'
-            AND parent.id IS NOT NULL
-            AND parent.requestedByUserId IS NULL
-          )
-
-        UNION
-
-        SELECT child.id
-        FROM agent_tasks child
-        JOIN human_free_tasks parent ON child.parentTaskId = parent.id
-        WHERE child.requestedByUserId IS NULL
-          OR child.requestedByUserIdInherited = 1
-      )`;
-const HUMAN_FREE_SQL = "EXISTS (SELECT 1 FROM human_free_tasks WHERE id = t.id)";
-const ROOT_HUMAN_FREE_SQL = `(
-        COALESCE(t.taskType, '') IN ('heartbeat', 'heartbeat-checklist', 'boot-triage')
-        OR COALESCE(t.tags, '[]') LIKE '%"heartbeat"%'
-        OR (COALESCE(t.source, '') = 'schedule' AND t.requestedByUserId IS NULL)
-        OR (
-          COALESCE(t.source, '') = 'workflow'
-          AND t.requestedByUserId IS NULL
-          AND EXISTS (
-            SELECT 1
-            FROM workflow_runs run
-            WHERE run.id = t.workflowRunId
-              AND run.triggerType = 'schedule'
-              AND run.created_by IS NULL
-          )
-        )
-      )`;
-
 export async function getSessionCostSummary(opts: {
   startDate?: string;
   endDate?: string;
@@ -4605,80 +4296,24 @@ export async function getSessionCostSummary(opts: {
   daily: SessionCostDailyRow[];
   byAgent: SessionCostByAgentRow[];
   byUser: SessionCostByUserRow[];
+  byCredential: SessionCostByCredentialRow[];
 }> {
   // `session_costs` deliberately carries no `userId` column — a task can be
   // re-attributed after the fact, so the human requester is resolved by joining
-  // through the task (same shape as `getDailySpendForUser`). Every column is
-  // `sc.`-qualified because `createdAt`/`agentId` exist on both sides.
-  const from = "FROM session_costs sc LEFT JOIN agent_tasks t ON t.id = sc.taskId";
-
-  // Structurally-human-free: the swarm maintaining itself, with no human
-  // requester by construction — heartbeat/boot-triage tasks, scheduled runs
-  // without a human creator (including workflow roots launched by such a
-  // schedule), and `source='system'` follow-ups whose parent itself has no
-  // human requester. That classification propagates through descendants while
-  // they remain unattributed, so autonomous fan-out cannot leak back into the
-  // denominator. An explicitly attributed child is an independent handoff and
-  // stops propagation down that branch.
-  const conditions: string[] = [];
-  const params: string[] = [];
-
-  if (opts.startDate) {
-    conditions.push("sc.createdAt >= ?");
-    params.push(opts.startDate);
-  }
-  if (opts.endDate) {
-    conditions.push("sc.createdAt <= ?");
-    params.push(opts.endDate);
-  }
-  if (opts.agentId) {
-    conditions.push("sc.agentId = ?");
-    params.push(opts.agentId);
-  }
-  if (opts.userId === UNATTRIBUTED_USER_ID) {
-    conditions.push(`(t.requestedByUserId IS NULL OR ${HUMAN_FREE_SQL})`);
-  } else if (opts.userId) {
-    conditions.push(`(t.requestedByUserId = ? AND NOT ${HUMAN_FREE_SQL})`);
-    params.push(opts.userId);
-  }
-
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-
-  // Totals
-  type TotalsRow = {
-    totalCostUsd: number;
-    totalInputTokens: number;
-    totalOutputTokens: number;
-    totalCacheReadTokens: number;
-    totalCacheWriteTokens: number;
-    totalDurationMs: number;
-    totalSessions: number;
-    attributedCostUsd: number;
-    attributableCostUsd: number;
-    excludedCostUsd: number;
-    excludedTaskCount: number;
+  // through the task (same shape as `getDailySpendForUser`).
+  const filter: SessionCostSummaryFilter = {
+    startDate: opts.startDate,
+    endDate: opts.endDate,
+    agentId: opts.agentId,
+    user:
+      opts.userId === UNATTRIBUTED_USER_ID
+        ? { kind: "unattributed" }
+        : opts.userId
+          ? { kind: "user", userId: opts.userId }
+          : undefined,
+    subscriptionKeyTypes: SUBSCRIPTION_KEY_TYPES,
   };
-
-  const totalsRow = await getDbClient().get<TotalsRow>(
-    `WITH RECURSIVE ${HUMAN_FREE_TASKS_CTE}
-      SELECT
-        COALESCE(SUM(sc.totalCostUsd), 0) as totalCostUsd,
-        COALESCE(SUM(sc.inputTokens), 0) as totalInputTokens,
-        COALESCE(SUM(sc.outputTokens), 0) as totalOutputTokens,
-        COALESCE(SUM(sc.cacheReadTokens), 0) as totalCacheReadTokens,
-        COALESCE(SUM(sc.cacheWriteTokens), 0) as totalCacheWriteTokens,
-        COALESCE(SUM(sc.durationMs), 0) as totalDurationMs,
-        COUNT(*) as totalSessions,
-        COALESCE(SUM(CASE WHEN t.requestedByUserId IS NOT NULL AND NOT ${HUMAN_FREE_SQL}
-          THEN sc.totalCostUsd ELSE 0 END), 0) as attributedCostUsd,
-        COALESCE(SUM(CASE WHEN NOT ${HUMAN_FREE_SQL}
-          THEN sc.totalCostUsd ELSE 0 END), 0) as attributableCostUsd,
-        COALESCE(SUM(CASE WHEN ${HUMAN_FREE_SQL}
-          THEN sc.totalCostUsd ELSE 0 END), 0) as excludedCostUsd,
-        COUNT(DISTINCT CASE WHEN ${HUMAN_FREE_SQL} THEN t.id END) as excludedTaskCount
-      ${from} ${where}`,
-    params,
-  );
+  const totalsRow = await getStorage().repos.sessions.costSummaryTotals(filter);
 
   const totals: SessionCostSummaryTotals = totalsRow
     ? {
@@ -4699,80 +4334,89 @@ export async function getSessionCostSummary(opts: {
         attributableCostUsd: 0,
         excludedCostUsd: 0,
         excludedTaskCount: 0,
+        subscriptionCostUsd: 0,
+        credentialUnattributedCostUsd: 0,
+        credentialUnattributedSessions: 0,
       };
 
   // Daily breakdown
   const groupBy = opts.groupBy ?? "both";
   let daily: SessionCostDailyRow[] = [];
   if (groupBy === "day" || groupBy === "both") {
-    daily = await getDbClient().query<{
-      date: string;
-      costUsd: number;
-      inputTokens: number;
-      outputTokens: number;
-      sessions: number;
-    }>(
-      `WITH RECURSIVE ${HUMAN_FREE_TASKS_CTE}
-        SELECT
-          DATE(sc.createdAt) as date,
-          COALESCE(SUM(sc.totalCostUsd), 0) as costUsd,
-          COALESCE(SUM(sc.inputTokens), 0) as inputTokens,
-          COALESCE(SUM(sc.outputTokens), 0) as outputTokens,
-          COUNT(*) as sessions
-        ${from} ${where}
-        GROUP BY DATE(sc.createdAt)
-        ORDER BY date ASC`,
-      params,
-    );
+    daily = await getStorage().repos.sessions.costSummaryDaily(filter);
   }
 
   // Per-agent breakdown
   let byAgent: SessionCostByAgentRow[] = [];
   if (groupBy === "agent" || groupBy === "both") {
-    byAgent = await getDbClient().query<{
-      agentId: string;
-      costUsd: number;
-      inputTokens: number;
-      outputTokens: number;
-      sessions: number;
-      durationMs: number;
-    }>(
-      `WITH RECURSIVE ${HUMAN_FREE_TASKS_CTE}
-        SELECT
-          sc.agentId as agentId,
-          COALESCE(SUM(sc.totalCostUsd), 0) as costUsd,
-          COALESCE(SUM(sc.inputTokens), 0) as inputTokens,
-          COALESCE(SUM(sc.outputTokens), 0) as outputTokens,
-          COUNT(*) as sessions,
-          COALESCE(SUM(sc.durationMs), 0) as durationMs
-        ${from} ${where}
-        GROUP BY sc.agentId
-        ORDER BY costUsd DESC`,
-      params,
-    );
+    byAgent = await getStorage().repos.sessions.costSummaryByAgent(filter);
   }
 
   // Per-requester breakdown. Structurally-human-free work is assigned to the
   // autonomous bucket even if a stale requester id survives on the task.
   let byUser: SessionCostByUserRow[] = [];
   if (groupBy === "user" || groupBy === "both") {
-    byUser = await getDbClient().query<SessionCostByUserRow>(
-      `WITH RECURSIVE ${HUMAN_FREE_TASKS_CTE}
-        SELECT
-          CASE WHEN ${HUMAN_FREE_SQL} THEN NULL ELSE t.requestedByUserId END as userId,
-          COALESCE(SUM(sc.totalCostUsd), 0) as costUsd,
-          COALESCE(SUM(sc.inputTokens), 0) as inputTokens,
-          COALESCE(SUM(sc.outputTokens), 0) as outputTokens,
-          COUNT(DISTINCT sc.taskId) as tasks,
-          COALESCE(SUM(sc.durationMs), 0) as durationMs
-        ${from} ${where}
-        GROUP BY CASE WHEN ${HUMAN_FREE_SQL} THEN NULL ELSE t.requestedByUserId END
-        ORDER BY costUsd DESC`,
-      params,
-    );
+    byUser = await getStorage().repos.sessions.costSummaryByUser(filter);
   }
 
-  return { totals, daily, byAgent, byUser };
+  let byCredential: SessionCostByCredentialRow[] = [];
+  if (groupBy === "both") {
+    const rows = await getStorage().repos.sessions.costSummaryByCredential(filter);
+    const labels = await getCredentialLabels();
+    byCredential = rows.map((row) => {
+      const label =
+        row.keyType && row.keySuffix
+          ? labels.get(credentialKey(row.keyType, row.keySuffix))
+          : undefined;
+      return {
+        ...row,
+        name: label?.name ?? null,
+        subscription: row.keyType !== null && SUBSCRIPTION_KEY_TYPES.includes(row.keyType),
+        plan: label?.plan ?? null,
+        planSource: label?.planSource ?? null,
+      };
+    });
+  }
+
+  return { totals, daily, byAgent, byUser, byCredential };
+}
+
+function credentialKey(keyType: string, keySuffix: string): string {
+  return `${keyType}:${keySuffix}`;
+}
+
+/**
+ * Name and plan per credential (keyType + keySuffix), merged over its scope
+ * rows. A manual plan wins over a detected one.
+ */
+async function getCredentialLabels(): Promise<
+  Map<string, { name: string | null; plan: string | null; planSource: PlanSource | null }>
+> {
+  const rows = (await getStorage().repos.config.listKeyLabels()) as {
+    keyType: string;
+    keySuffix: string;
+    name: string | null;
+    plan: string | null;
+    planSource: PlanSource | null;
+  }[];
+  const labels = new Map<
+    string,
+    { name: string | null; plan: string | null; planSource: PlanSource | null }
+  >();
+  for (const row of rows) {
+    const key = credentialKey(row.keyType, row.keySuffix);
+    const seen = labels.get(key);
+    if (!seen) {
+      labels.set(key, {
+        name: row.name,
+        plan: row.planSource === "estimated" ? null : row.plan,
+        planSource: row.planSource,
+      });
+    } else if (!seen.name && row.name) {
+      seen.name = row.name;
+    }
+  }
+  return labels;
 }
 
 // --- Per-person attribution (four-metric view) ---
@@ -4805,7 +4449,7 @@ export interface AttributionByPersonRow {
  * a composite score. Scope is root tasks (`problemsInitiated`/`problemsShipped`)
  * or the person's entire task tree (`*Reached`); `requestedByUserId IS NULL`
  * (autonomous work) and structurally-human-free rows with a stale/inherited
- * requester (see `HUMAN_FREE_SQL` in `getSessionCostSummary`) are excluded —
+ * requester (`agent_tasks.isHumanFree`, see `src/be/db/tasks/human-free.ts`) are excluded —
  * neither belongs to a person.
  *
  * "Problems shipped" detection walks each root's full task tree, preferring a
@@ -4820,12 +4464,8 @@ export async function getAttributionByPerson(opts: {
   startDate?: string;
   endDate?: string;
 }): Promise<AttributionByPersonRow[]> {
-  const conditions: string[] = ["t.requestedByUserId IS NOT NULL"];
-  const params: string[] = [];
-  if (opts.startDate) {
-    conditions.push("t.createdAt >= ?");
-    params.push(opts.startDate);
-  }
+  const window: AttributionWindow = {};
+  if (opts.startDate) window.startDate = opts.startDate;
   if (opts.endDate) {
     // A date-only value represents the whole UTC day. Preserve inclusive
     // timestamp semantics for callers that provide an exact instant.
@@ -4838,141 +4478,15 @@ export async function getAttributionByPerson(opts: {
       dateOnlyEnd.toISOString().slice(0, 10) === opts.endDate
     ) {
       dateOnlyEnd.setUTCDate(dateOnlyEnd.getUTCDate() + 1);
-      conditions.push("t.createdAt < ?");
-      params.push(dateOnlyEnd.toISOString());
+      window.endBefore = dateOnlyEnd.toISOString();
     } else {
-      conditions.push("t.createdAt <= ?");
-      params.push(opts.endDate);
+      window.endAtOrBefore = opts.endDate;
     }
   }
-  const where = `WHERE ${conditions.join(" AND ")}`;
+  const githubHost = getGitHubHostForSql();
 
-  type RootRow = { userId: string; initiated: number; shipped: number };
-  const rootRows = await getDbClient().query<RootRow>(
-    `WITH RECURSIVE selected_roots(id, requestedByUserId, status, output) AS (
-        SELECT t.id, t.requestedByUserId, t.status, t.output
-        FROM agent_tasks t
-        ${where} AND t.parentTaskId IS NULL AND NOT ${ROOT_HUMAN_FREE_SQL}
-      ),
-      task_tree(rootId, taskId, output) AS (
-        SELECT id, id, output
-        FROM selected_roots
-
-        UNION ALL
-
-        SELECT tree.rootId, child.id, child.output
-        FROM agent_tasks child
-        JOIN task_tree tree ON child.parentTaskId = tree.taskId
-      ),
-      -- Every root with shippable evidence anywhere in its tree, computed ONCE for
-      -- the whole window. The old form asked the same question with 3 CORRELATED
-      -- EXISTS subqueries, which SQLite re-entered once per root: 2 of them scanned
-      -- task_attachments whole and the third scanned the whole tree with two
-      -- leading-wildcard LIKEs. That is the O(R x T) shape that took 60 s.
-      --
-      -- Two rules keep this fast and correct, and both are load-bearing:
-      --   1. UNION, never UNION ALL. It makes rootId unique, so the LEFT JOIN below
-      --      cannot duplicate a root and COUNT(*) stays exact.
-      --   2. LEFT JOIN, never a correlated EXISTS against this CTE. The EXISTS form
-      --      returns the same answer but SQLite re-enters the CTE per root:
-      --      measured 4,189 ms for a 2-day window against 460 ms for 30 days.
-      shipped_roots(rootId) AS (
-        SELECT tree.rootId
-        FROM task_tree tree
-        JOIN task_attachments ta ON ta.task_id = tree.taskId
-        WHERE ta.kind = 'page'
-           OR (
-             ta.kind = 'url'
-             AND (
-               ta.url LIKE '%github.com/%/pull/%'
-               OR ta.url LIKE '%/-/merge_requests/%'
-             )
-           )
-
-        UNION
-
-        SELECT tree.rootId
-        FROM task_tree tree
-        WHERE tree.output LIKE '%github.com/%/pull/%'
-           OR tree.output LIKE '%/-/merge_requests/%'
-      )
-      SELECT
-        t.requestedByUserId as userId,
-        COUNT(*) as initiated,
-        SUM(CASE WHEN t.status = 'completed' AND s.rootId IS NOT NULL THEN 1 ELSE 0 END) as shipped
-      FROM selected_roots t
-      LEFT JOIN shipped_roots s ON s.rootId = t.id
-      GROUP BY t.requestedByUserId`,
-    params,
-  );
-
-  type ReachRow = {
-    userId: string;
-    agentsReached: number;
-    reposReached: number;
-    surfacesReached: number;
-  };
-  const reachRows = await getDbClient().query<ReachRow>(
-    `WITH RECURSIVE report_tasks AS (
-        SELECT t.*
-        FROM agent_tasks t
-        ${where}
-      ),
-      task_ancestry(
-        taskId, id, parentTaskId, requestedByUserId, requestedByUserIdInherited,
-        taskType, tags, source, workflowRunId
-      ) AS (
-        SELECT
-          id, id, parentTaskId, requestedByUserId, requestedByUserIdInherited,
-          taskType, tags, source, workflowRunId
-        FROM report_tasks
-
-        UNION ALL
-
-        SELECT
-          child.taskId, parent.id, parent.parentTaskId, parent.requestedByUserId,
-          parent.requestedByUserIdInherited, parent.taskType, parent.tags,
-          parent.source, parent.workflowRunId
-        FROM agent_tasks parent
-        JOIN task_ancestry child ON parent.id = child.parentTaskId
-        WHERE child.requestedByUserId IS NULL
-          OR child.requestedByUserIdInherited = 1
-      ),
-      human_free_report_tasks(id) AS (
-        SELECT DISTINCT ancestor.taskId
-        FROM task_ancestry ancestor
-        LEFT JOIN agent_tasks parent ON parent.id = ancestor.parentTaskId
-        WHERE COALESCE(ancestor.taskType, '') IN ('heartbeat', 'heartbeat-checklist', 'boot-triage')
-          OR COALESCE(ancestor.tags, '[]') LIKE '%"heartbeat"%'
-          OR (COALESCE(ancestor.source, '') = 'schedule' AND ancestor.requestedByUserId IS NULL)
-          OR (
-            ancestor.parentTaskId IS NULL
-            AND COALESCE(ancestor.source, '') = 'workflow'
-            AND ancestor.requestedByUserId IS NULL
-            AND EXISTS (
-              SELECT 1
-              FROM workflow_runs run
-              WHERE run.id = ancestor.workflowRunId
-                AND run.triggerType = 'schedule'
-                AND run.created_by IS NULL
-            )
-          )
-          OR (
-            COALESCE(ancestor.source, '') = 'system'
-            AND parent.id IS NOT NULL
-            AND parent.requestedByUserId IS NULL
-          )
-      )
-      SELECT
-        t.requestedByUserId as userId,
-        COUNT(DISTINCT t.agentId) as agentsReached,
-        COUNT(DISTINCT t.vcsRepo) as reposReached,
-        COUNT(DISTINCT t.source) as surfacesReached
-      FROM report_tasks t
-      WHERE NOT EXISTS (SELECT 1 FROM human_free_report_tasks WHERE id = t.id)
-      GROUP BY t.requestedByUserId`,
-    params,
-  );
+  const rootRows = await getStorage().repos.tasks.listAttributionRoots(window, githubHost);
+  const reachRows = await getStorage().repos.tasks.listAttributionReach(window);
 
   const byUser = new Map<string, AttributionByPersonRow>();
   for (const r of rootRows) {
@@ -5035,15 +4549,7 @@ export async function getDashboardCostSummary(): Promise<DashboardCostSummary> {
   const startOfMonthUtc = new Date(
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1),
   ).toISOString();
-  type CostRow = { costToday: number; costMtd: number };
-  const row = await getDbClient().get<CostRow>(
-    `SELECT
-        COALESCE(SUM(CASE WHEN createdAt >= ? THEN totalCostUsd ELSE 0 END), 0) as costToday,
-        COALESCE(SUM(totalCostUsd), 0) as costMtd
-      FROM session_costs
-      WHERE createdAt >= ?`,
-    [startOfDayUtc, startOfMonthUtc],
-  );
+  const row = await getStorage().repos.sessions.dashboardCost(startOfDayUtc, startOfMonthUtc);
 
   return row ?? { costToday: 0, costMtd: 0 };
 }
@@ -5102,40 +4608,35 @@ export async function createInboxMessage(
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<InboxMessageRow>(
-    `INSERT INTO inbox_messages (id, agentId, content, source, status, slackChannelId, slackThreadTs, slackUserId, matchedText, createdAt, lastUpdatedAt)
-       VALUES (?, ?, ?, ?, 'unread', ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      agentId,
-      content,
-      options?.source ?? "slack",
-      options?.slackChannelId ?? null,
-      options?.slackThreadTs ?? null,
-      options?.slackUserId ?? null,
-      options?.matchedText ?? null,
-      now,
-      now,
-    ],
-  );
+  const row = (await getStorage().repos.messaging.insertInboxMessage({
+    id,
+    agentId,
+    content: scrubSecrets(content),
+    source: options?.source ?? "slack",
+    status: "unread",
+    slackChannelId: options?.slackChannelId ?? null,
+    slackThreadTs: options?.slackThreadTs ?? null,
+    slackUserId: options?.slackUserId ?? null,
+    matchedText: options?.matchedText == null ? null : scrubSecrets(options.matchedText),
+    delegatedToTaskId: null,
+    responseText: null,
+    createdAt: now,
+    lastUpdatedAt: now,
+  })) as InboxMessageRow | null;
 
   if (!row) throw new Error("Failed to create inbox message");
   return rowToInboxMessage(row);
 }
 
 export async function getInboxMessageById(id: string): Promise<InboxMessage | null> {
-  const row = await getDbClient().get<InboxMessageRow>(
-    "SELECT * FROM inbox_messages WHERE id = ?",
-    [id],
-  );
+  const row = (await getStorage().repos.messaging.findInboxMessage(id)) as InboxMessageRow | null;
   return row ? rowToInboxMessage(row) : null;
 }
 
 export async function getUnreadInboxMessages(agentId: string): Promise<InboxMessage[]> {
-  const rows = await getDbClient().query<InboxMessageRow>(
-    "SELECT * FROM inbox_messages WHERE agentId = ? AND status = 'unread' ORDER BY createdAt ASC",
-    [agentId],
-  );
+  const rows = (await getStorage().repos.messaging.listUnreadInboxMessages(
+    agentId,
+  )) as InboxMessageRow[];
   return rows.map(rowToInboxMessage);
 }
 
@@ -5149,13 +4650,10 @@ export async function claimInboxMessages(
   limit: number = 5,
 ): Promise<InboxMessage[]> {
   const now = new Date().toISOString();
-  const client = getDbClient();
+  const messaging = getStorage().repos.messaging;
 
   // Get IDs of unread messages to claim
-  const unreadRows = await client.query<{ id: string }>(
-    "SELECT id FROM inbox_messages WHERE agentId = ? AND status = 'unread' ORDER BY createdAt ASC LIMIT ?",
-    [agentId, limit],
-  );
+  const unreadRows = await messaging.listUnreadInboxMessages(agentId, limit);
   const unreadIds = unreadRows.map((row) => row.id);
 
   if (unreadIds.length === 0) {
@@ -5163,22 +4661,17 @@ export async function claimInboxMessages(
   }
 
   // Atomically update status to 'processing' for these specific IDs
-  const placeholders = unreadIds.map(() => "?").join(",");
-  const rows = await client.query<InboxMessageRow>(
-    `UPDATE inbox_messages SET status = 'processing', lastUpdatedAt = ?
-       WHERE id IN (${placeholders}) AND status = 'unread' RETURNING *`,
-    [now, ...unreadIds],
-  );
+  const rows = (await messaging.markInboxMessagesProcessing(unreadIds, now)) as InboxMessageRow[];
 
   return rows.map(rowToInboxMessage);
 }
 
 export async function markInboxMessageRead(id: string): Promise<InboxMessage | null> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<InboxMessageRow>(
-    "UPDATE inbox_messages SET status = 'read', lastUpdatedAt = ? WHERE id = ? RETURNING *",
-    [now, id],
-  );
+  const row = (await getStorage().repos.messaging.markInboxMessageRead(
+    id,
+    now,
+  )) as InboxMessageRow | null;
   return row ? rowToInboxMessage(row) : null;
 }
 
@@ -5187,10 +4680,11 @@ export async function markInboxMessageResponded(
   responseText: string,
 ): Promise<InboxMessage | null> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<InboxMessageRow>(
-    "UPDATE inbox_messages SET status = 'responded', responseText = ?, lastUpdatedAt = ? WHERE id = ? AND status IN ('unread', 'processing') RETURNING *",
-    [responseText, now, id],
-  );
+  const row = (await getStorage().repos.messaging.markInboxMessageResponded(
+    id,
+    scrubSecrets(responseText),
+    now,
+  )) as InboxMessageRow | null;
   return row ? rowToInboxMessage(row) : null;
 }
 
@@ -5199,10 +4693,11 @@ export async function markInboxMessageDelegated(
   taskId: string,
 ): Promise<InboxMessage | null> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<InboxMessageRow>(
-    "UPDATE inbox_messages SET status = 'delegated', delegatedToTaskId = ?, lastUpdatedAt = ? WHERE id = ? AND status IN ('unread', 'processing') RETURNING *",
-    [taskId, now, id],
-  );
+  const row = (await getStorage().repos.messaging.markInboxMessageDelegated(
+    id,
+    taskId,
+    now,
+  )) as InboxMessageRow | null;
   return row ? rowToInboxMessage(row) : null;
 }
 
@@ -5215,13 +4710,7 @@ export async function releaseStaleProcessingInbox(timeoutMinutes: number = 30): 
   const cutoffTime = new Date(Date.now() - timeoutMinutes * 60 * 1000).toISOString();
   const now = new Date().toISOString();
 
-  const result = await getDbClient().run(
-    `UPDATE inbox_messages SET status = 'unread', lastUpdatedAt = ?
-     WHERE status = 'processing' AND lastUpdatedAt < ?`,
-    [now, cutoffTime],
-  );
-
-  return result.changes;
+  return await getStorage().repos.messaging.releaseInboxProcessingBefore(cutoffTime, now);
 }
 
 // ============================================================================
@@ -5262,57 +4751,23 @@ export interface ConcurrentContext {
  * Returns processing inbox messages, recent task delegations by leads,
  * and currently active (in-progress) tasks across the swarm.
  */
-export async function getConcurrentContext(): Promise<ConcurrentContext> {
-  const client = getDbClient();
-
+export async function getConcurrentContext(readableBy?: {
+  userId: string | null;
+}): Promise<ConcurrentContext> {
   // 1. Inbox messages currently being processed (status = 'processing')
-  const processingInboxMessages = await client.query<{
-    id: string;
-    content: string;
-    source: string;
-    slackChannelId: string | null;
-    slackThreadTs: string | null;
-    createdAt: string;
-  }>(
-    "SELECT id, content, source, slackChannelId, slackThreadTs, createdAt FROM inbox_messages WHERE status = 'processing' ORDER BY createdAt DESC",
-  );
+  const processingInboxMessages = await getStorage().repos.messaging.listProcessingInboxMessages();
 
   // 2. Tasks created in the last 5 minutes by lead agents
   const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-  const recentTaskDelegations = await client.query<{
-    id: string;
-    task: string;
-    agentId: string | null;
-    agentName: string | null;
-    creatorAgentId: string | null;
-    status: string;
-    createdAt: string;
-  }>(
-    `SELECT t.id, t.task, t.agentId, a.name as agentName, t.creatorAgentId, t.status, t.createdAt
-       FROM agent_tasks t
-       LEFT JOIN agents a ON t.agentId = a.id
-       WHERE t.createdAt > ?
-         AND t.creatorAgentId IN (SELECT id FROM agents WHERE isLead = 1)
-       ORDER BY t.createdAt DESC`,
-    [fiveMinutesAgo],
-  );
+  const recentTaskDelegations = (await getStorage().repos.tasks.listRecentLeadDelegations(
+    fiveMinutesAgo,
+    readableBy,
+  )) as ConcurrentContext["recentTaskDelegations"];
 
   // 3. Currently in-progress tasks across the swarm
-  const activeSwarmTasks = await client.query<{
-    id: string;
-    task: string;
-    agentId: string | null;
-    agentName: string | null;
-    status: string;
-    createdAt: string;
-    progress: string | null;
-  }>(
-    `SELECT t.id, t.task, t.agentId, a.name as agentName, t.status, t.createdAt, t.progress
-       FROM agent_tasks t
-       LEFT JOIN agents a ON t.agentId = a.id
-       WHERE t.status = 'in_progress'
-       ORDER BY t.createdAt DESC`,
-  );
+  const activeSwarmTasks = (await getStorage().repos.tasks.listActiveSwarmTasks(
+    readableBy,
+  )) as ConcurrentContext["activeSwarmTasks"];
 
   return {
     processingInboxMessages,
@@ -5324,43 +4779,6 @@ export async function getConcurrentContext(): Promise<ConcurrentContext> {
 // ============================================================================
 // Scheduled Task Queries
 // ============================================================================
-
-type ScheduledTaskRow = {
-  id: string;
-  key: string;
-  name: string;
-  description: string | null;
-  cronExpression: string | null;
-  intervalMs: number | null;
-  taskTemplate: string | null;
-  taskType: string | null;
-  tags: string | null;
-  priority: number;
-  targetAgentId: string | null;
-  enabled: number;
-  lastRunAt: string | null;
-  nextRunAt: string | null;
-  createdByAgentId: string | null;
-  parentTaskId: string | null;
-  timezone: string;
-  consecutiveErrors: number | null;
-  lastErrorAt: string | null;
-  lastErrorMessage: string | null;
-  model: string | null;
-  modelTier: string | null;
-  scheduleType: string;
-  targetType: string;
-  workflowId: string | null;
-  scriptName: string | null;
-  scriptArgs: string | null;
-  params: string;
-  requiredParams: string;
-  requires: string;
-  createdAt: string;
-  lastUpdatedAt: string;
-  created_by: string | null;
-  updated_by: string | null;
-};
 
 // ── List-endpoint slimming helpers ──────────────────────────────────────────
 // List endpoints ship slim rows by default; heavy text fields are replaced
@@ -5391,13 +4809,18 @@ function rowToScheduledTask(row: ScheduledTaskRow): ScheduledTask {
     lastRunAt: normalizeDate(row.lastRunAt) ?? undefined,
     nextRunAt: normalizeDate(row.nextRunAt) ?? undefined,
     createdByAgentId: row.createdByAgentId ?? undefined,
+    updatedByAgentId: row.updatedByAgentId ?? undefined,
     parentTaskId: row.parentTaskId ?? undefined,
+    requestedDelayMs: row.requestedDelayMs ?? undefined,
+    requestedRunAt: normalizeDate(row.requestedRunAt) ?? undefined,
     timezone: row.timezone,
     consecutiveErrors: row.consecutiveErrors ?? 0,
     lastErrorAt: normalizeDate(row.lastErrorAt) ?? undefined,
     lastErrorMessage: row.lastErrorMessage ?? undefined,
     model: row.model ?? undefined,
     modelTier: parseModelTier(row.modelTier) ?? undefined,
+    profile: row.profile ?? undefined,
+    modelGroup: row.modelGroup ?? undefined,
     scheduleType: row.scheduleType as "recurring" | "one_time",
     targetType: row.targetType as "agent-task" | "workflow" | "script",
     workflowId: row.workflowId ?? undefined,
@@ -5425,6 +4848,8 @@ export interface ScheduledTaskFilters {
   lastRunStatus?: "failed" | "succeeded";
   key?: string;
   keyPrefix?: string;
+  /** At most this many rows, in list order. */
+  limit?: number;
 }
 
 /**
@@ -5449,81 +4874,30 @@ export async function getScheduledTasks(
   filters?: ScheduledTaskFilters,
   opts?: { slim?: boolean },
 ): Promise<ScheduledTask[] | ScheduledTaskSummary[]> {
-  let query = "SELECT * FROM scheduled_tasks WHERE 1=1";
-  const params: (string | number)[] = [];
-
-  if (filters?.enabled !== undefined) {
-    query += " AND enabled = ?";
-    params.push(filters.enabled ? 1 : 0);
-  }
-
-  if (filters?.name) {
-    query += " AND name LIKE ?";
-    params.push(`%${filters.name}%`);
-  }
-
-  if (filters?.scheduleType) {
-    query += " AND scheduleType = ?";
-    params.push(filters.scheduleType);
-  }
-
-  if (filters?.targetType) {
-    query += " AND targetType = ?";
-    params.push(filters.targetType);
-  }
-
-  if (filters?.workflowId) {
-    query += " AND workflowId = ?";
-    params.push(filters.workflowId);
-  }
-
-  if (filters?.scriptName) {
-    query += " AND scriptName = ?";
-    params.push(filters.scriptName);
-  }
-
-  if (filters?.key) {
-    query += ' AND "key" = ?';
-    params.push(normalizeAssetKey(filters.key));
-  } else if (filters?.keyPrefix) {
-    query += ` AND "key" LIKE ? ESCAPE '\\'`;
-    params.push(assetKeyPrefixPattern(filters.keyPrefix));
-  }
-
-  if (filters?.consecutiveErrorsMin !== undefined) {
-    query += " AND consecutiveErrors >= ?";
-    params.push(filters.consecutiveErrorsMin);
-  }
-
-  if (filters?.lastRunStatus === "failed") {
-    query += " AND consecutiveErrors > 0";
-  } else if (filters?.lastRunStatus === "succeeded") {
-    query += " AND lastRunAt IS NOT NULL AND consecutiveErrors = 0";
-  }
-
-  if (filters?.hideCompleted !== false) {
-    query += " AND NOT (scheduleType = 'one_time' AND enabled = 0)";
-  }
-
-  query += " ORDER BY lastRunAt IS NULL ASC, lastRunAt DESC, lastUpdatedAt DESC";
-
-  const rows = await getDbClient().query<ScheduledTaskRow>(query, params);
+  const rows = await getStorage().repos.schedules.listScheduledTasks({
+    enabled: filters?.enabled,
+    name: filters?.name,
+    scheduleType: filters?.scheduleType,
+    targetType: filters?.targetType,
+    workflowId: filters?.workflowId,
+    scriptName: filters?.scriptName,
+    key: filters?.key ? normalizeAssetKey(filters.key) : undefined,
+    keyPattern: filters?.keyPrefix ? assetKeyPrefixPattern(filters.keyPrefix) : undefined,
+    consecutiveErrorsMin: filters?.consecutiveErrorsMin,
+    lastRunStatus: filters?.lastRunStatus,
+    hideCompleted: filters?.hideCompleted !== false,
+    limit: filters?.limit,
+  });
   return opts?.slim ? rows.map(rowToScheduledTaskSummary) : rows.map(rowToScheduledTask);
 }
 
 export async function getScheduledTaskById(id: string): Promise<ScheduledTask | null> {
-  const row = await getDbClient().get<ScheduledTaskRow>(
-    "SELECT * FROM scheduled_tasks WHERE id = ?",
-    [id],
-  );
+  const row = await getStorage().repos.schedules.findScheduledTaskById(id);
   return row ? rowToScheduledTask(row) : null;
 }
 
 export async function getScheduledTaskByName(name: string): Promise<ScheduledTask | null> {
-  const row = await getDbClient().get<ScheduledTaskRow>(
-    "SELECT * FROM scheduled_tasks WHERE name = ?",
-    [name],
-  );
+  const row = await getStorage().repos.schedules.findScheduledTaskByName(name);
   return row ? rowToScheduledTask(row) : null;
 }
 
@@ -5543,9 +4917,18 @@ export interface CreateScheduledTaskData {
   createdByAgentId?: string;
   /** Only `defer-task` sets this — the task the schedule's run continues. */
   parentTaskId?: string;
+  /**
+   * Only `defer-task` sets these — the delay the caller actually asked for,
+   * kept because the scheduler clears `nextRunAt` once a one_time schedule
+   * fires. Write-once provenance; nothing reads them to decide when to run.
+   */
+  requestedDelayMs?: number;
+  requestedRunAt?: string;
   timezone?: string;
   model?: string;
   modelTier?: ModelTier;
+  profile?: string;
+  modelGroup?: string;
   scheduleType?: "recurring" | "one_time";
   targetType?: "agent-task" | "workflow" | "script";
   workflowId?: string;
@@ -5561,48 +4944,43 @@ export async function createScheduledTask(data: CreateScheduledTaskData): Promis
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<ScheduledTaskRow>(
-    `INSERT INTO scheduled_tasks (
-        id, "key", name, description, cronExpression, intervalMs, taskTemplate,
-        taskType, tags, priority, targetAgentId, enabled, nextRunAt,
-        createdByAgentId, parentTaskId, timezone, model, modelTier, scheduleType,
-        targetType, workflowId, scriptName, scriptArgs, params, requiredParams, requires,
-        createdAt, lastUpdatedAt,
-        created_by, updated_by
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      normalizeAssetKey(data.key ?? defaultAssetKey("schedule", id)),
-      data.name,
-      data.description ?? null,
-      data.cronExpression ?? null,
-      data.intervalMs ?? null,
-      data.taskTemplate ?? null,
-      data.taskType ?? null,
-      JSON.stringify(data.tags ?? []),
-      data.priority ?? 50,
-      data.targetAgentId ?? null,
-      data.enabled !== false ? 1 : 0,
-      data.nextRunAt ?? null,
-      data.createdByAgentId ?? null,
-      data.parentTaskId ?? null,
-      data.timezone ?? "UTC",
-      data.model ?? null,
-      data.modelTier ?? null,
-      data.scheduleType ?? "recurring",
-      data.targetType ?? "agent-task",
-      data.workflowId ?? null,
-      data.scriptName ?? null,
-      data.scriptArgs !== undefined ? JSON.stringify(data.scriptArgs) : "{}",
-      JSON.stringify(data.params ?? {}),
-      JSON.stringify(data.requiredParams ?? []),
-      JSON.stringify(data.requires ?? []),
-      now,
-      now,
-      data.createdBy ?? null,
-      data.createdBy ?? null,
-    ],
-  );
+  const row = await getStorage().repos.schedules.insertScheduledTask({
+    id,
+    key: normalizeAssetKey(data.key ?? defaultAssetKey("schedule", id)),
+    name: data.name,
+    description: data.description == null ? null : scrubSecrets(data.description),
+    cronExpression: data.cronExpression ?? null,
+    intervalMs: data.intervalMs ?? null,
+    taskTemplate: data.taskTemplate == null ? null : scrubSecrets(data.taskTemplate),
+    taskType: data.taskType ?? null,
+    tags: JSON.stringify(data.tags ?? []),
+    priority: data.priority ?? 50,
+    targetAgentId: data.targetAgentId ?? null,
+    enabled: data.enabled !== false,
+    nextRunAt: serializeNextRunAt(data.nextRunAt),
+    createdByAgentId: data.createdByAgentId ?? null,
+    parentTaskId: data.parentTaskId ?? null,
+    requestedDelayMs: data.requestedDelayMs ?? null,
+    requestedRunAt: data.requestedRunAt ?? null,
+    timezone: data.timezone ?? "UTC",
+    model: data.model ?? null,
+    modelTier: data.modelTier ?? null,
+    profile: data.profile ?? null,
+    modelGroup: data.modelGroup ?? null,
+    scheduleType: data.scheduleType ?? "recurring",
+    targetType: data.targetType ?? "agent-task",
+    workflowId: data.workflowId ?? null,
+    scriptName: data.scriptName ?? null,
+    scriptArgs: data.scriptArgs !== undefined ? JSON.stringify(data.scriptArgs) : "{}",
+    params: JSON.stringify(data.params ?? {}),
+    requiredParams: JSON.stringify(data.requiredParams ?? []),
+    requires: JSON.stringify(data.requires ?? []),
+    createdAt: now,
+    lastUpdatedAt: now,
+    created_by: data.createdBy ?? null,
+    updated_by: data.createdBy ?? null,
+    updatedByAgentId: data.createdByAgentId ?? null,
+  });
 
   if (!row) throw new Error("Failed to create scheduled task");
   return rowToScheduledTask(row);
@@ -5614,8 +4992,8 @@ export interface UpdateScheduledTaskData {
   description?: string;
   cronExpression?: string | null;
   intervalMs?: number | null;
-  taskTemplate?: string;
-  taskType?: string;
+  taskTemplate?: string | null;
+  taskType?: string | null;
   tags?: string[];
   priority?: number;
   targetAgentId?: string | null;
@@ -5628,6 +5006,8 @@ export interface UpdateScheduledTaskData {
   lastErrorMessage?: string | null;
   model?: string | null;
   modelTier?: ModelTier | null;
+  profile?: string | null;
+  modelGroup?: string | null;
   scheduleType?: "recurring" | "one_time";
   targetType?: "agent-task" | "workflow" | "script";
   workflowId?: string | null;
@@ -5637,150 +5017,98 @@ export interface UpdateScheduledTaskData {
   requiredParams?: string[];
   requires?: AutomationIntegrationId[];
   lastUpdatedAt?: string;
-  updatedBy?: string;
+  /**
+   * Audit pair for a user-intent write: pass both (null = unknown) so they
+   * describe the same write. Omitted (scheduler and system writes) leaves them untouched.
+   */
+  updatedBy?: string | null;
+  updatedByAgentId?: string | null;
 }
 
 export async function updateScheduledTask(
   id: string,
   data: UpdateScheduledTaskData,
 ): Promise<ScheduledTask | null> {
-  const updates: string[] = [];
-  const params: (string | number | null)[] = [];
+  const opt = <T, R>(value: T | undefined, map: (v: T) => R): R | undefined =>
+    value === undefined ? undefined : map(value);
+  const scrub = (value: string | null) => (value == null ? null : scrubSecrets(value));
+  const update: ScheduledTaskColumnUpdate = {
+    key: opt(data.key, normalizeAssetKey),
+    name: data.name,
+    description: opt(data.description, scrub),
+    cronExpression: data.cronExpression,
+    intervalMs: data.intervalMs,
+    taskTemplate: opt(data.taskTemplate, scrub),
+    taskType: data.taskType,
+    tags: opt(data.tags, (tags) => JSON.stringify(tags)),
+    priority: data.priority,
+    targetAgentId: data.targetAgentId,
+    enabled: data.enabled,
+    lastRunAt: data.lastRunAt,
+    nextRunAt: opt(data.nextRunAt, serializeNextRunAt),
+    timezone: data.timezone,
+    consecutiveErrors: data.consecutiveErrors,
+    lastErrorAt: data.lastErrorAt,
+    lastErrorMessage: opt(data.lastErrorMessage, scrub),
+    model: data.model,
+    modelTier: data.modelTier,
+    profile: data.profile,
+    modelGroup: data.modelGroup,
+    scheduleType: data.scheduleType,
+    targetType: data.targetType,
+    workflowId: data.workflowId,
+    scriptName: data.scriptName,
+    scriptArgs: opt(data.scriptArgs, (args) => (args === null ? null : JSON.stringify(args))),
+    params: opt(data.params, (p) => JSON.stringify(p)),
+    requiredParams: opt(data.requiredParams, (p) => JSON.stringify(p)),
+    requires: opt(data.requires, (r) => JSON.stringify(r)),
+    updated_by: data.updatedBy,
+    updatedByAgentId: data.updatedByAgentId,
+  };
 
-  if (data.key !== undefined) {
-    updates.push('"key" = ?');
-    params.push(normalizeAssetKey(data.key));
-  }
-
-  if (data.name !== undefined) {
-    updates.push("name = ?");
-    params.push(data.name);
-  }
-  if (data.description !== undefined) {
-    updates.push("description = ?");
-    params.push(data.description);
-  }
-  if (data.cronExpression !== undefined) {
-    updates.push("cronExpression = ?");
-    params.push(data.cronExpression);
-  }
-  if (data.intervalMs !== undefined) {
-    updates.push("intervalMs = ?");
-    params.push(data.intervalMs);
-  }
-  if (data.taskTemplate !== undefined) {
-    updates.push("taskTemplate = ?");
-    params.push(data.taskTemplate);
-  }
-  if (data.taskType !== undefined) {
-    updates.push("taskType = ?");
-    params.push(data.taskType);
-  }
-  if (data.tags !== undefined) {
-    updates.push("tags = ?");
-    params.push(JSON.stringify(data.tags));
-  }
-  if (data.priority !== undefined) {
-    updates.push("priority = ?");
-    params.push(data.priority);
-  }
-  if (data.targetAgentId !== undefined) {
-    updates.push("targetAgentId = ?");
-    params.push(data.targetAgentId);
-  }
-  if (data.enabled !== undefined) {
-    updates.push("enabled = ?");
-    params.push(data.enabled ? 1 : 0);
-  }
-  if (data.lastRunAt !== undefined) {
-    updates.push("lastRunAt = ?");
-    params.push(data.lastRunAt);
-  }
-  if (data.nextRunAt !== undefined) {
-    updates.push("nextRunAt = ?");
-    params.push(data.nextRunAt);
-  }
-  if (data.timezone !== undefined) {
-    updates.push("timezone = ?");
-    params.push(data.timezone);
-  }
-  if (data.consecutiveErrors !== undefined) {
-    updates.push("consecutiveErrors = ?");
-    params.push(data.consecutiveErrors);
-  }
-  if (data.lastErrorAt !== undefined) {
-    updates.push("lastErrorAt = ?");
-    params.push(data.lastErrorAt);
-  }
-  if (data.lastErrorMessage !== undefined) {
-    updates.push("lastErrorMessage = ?");
-    params.push(data.lastErrorMessage);
-  }
-  if (data.model !== undefined) {
-    updates.push("model = ?");
-    params.push(data.model);
-  }
-  if (data.modelTier !== undefined) {
-    updates.push("modelTier = ?");
-    params.push(data.modelTier);
-  }
-  if (data.scheduleType !== undefined) {
-    updates.push("scheduleType = ?");
-    params.push(data.scheduleType);
-  }
-  if (data.targetType !== undefined) {
-    updates.push("targetType = ?");
-    params.push(data.targetType);
-  }
-  if (data.workflowId !== undefined) {
-    updates.push("workflowId = ?");
-    params.push(data.workflowId);
-  }
-  if (data.scriptName !== undefined) {
-    updates.push("scriptName = ?");
-    params.push(data.scriptName);
-  }
-  if (data.scriptArgs !== undefined) {
-    updates.push("scriptArgs = ?");
-    params.push(data.scriptArgs === null ? null : JSON.stringify(data.scriptArgs));
-  }
-  if (data.params !== undefined) {
-    updates.push("params = ?");
-    params.push(JSON.stringify(data.params));
-  }
-  if (data.requiredParams !== undefined) {
-    updates.push("requiredParams = ?");
-    params.push(JSON.stringify(data.requiredParams));
-  }
-  if (data.requires !== undefined) {
-    updates.push("requires = ?");
-    params.push(JSON.stringify(data.requires));
-  }
-  if (data.updatedBy !== undefined) {
-    updates.push("updated_by = ?");
-    params.push(data.updatedBy);
-  }
-
-  if (updates.length === 0) {
+  if (Object.values(update).every((value) => value === undefined)) {
     return getScheduledTaskById(id);
   }
 
-  updates.push("lastUpdatedAt = ?");
-  params.push(data.lastUpdatedAt ?? new Date().toISOString());
-
-  params.push(id);
-
-  const row = await getDbClient().get<ScheduledTaskRow>(
-    `UPDATE scheduled_tasks SET ${updates.join(", ")} WHERE id = ? RETURNING *`,
-    params,
+  const row = await getStorage().repos.schedules.updateScheduledTask(
+    id,
+    update,
+    data.lastUpdatedAt ?? new Date().toISOString(),
   );
 
   return row ? rowToScheduledTask(row) : null;
 }
 
 export async function deleteScheduledTask(id: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM scheduled_tasks WHERE id = ?", [id]);
-  return result.changes > 0;
+  const storage = getStorage();
+  return await storage.transaction(async () => {
+    // An unfired deferral is the only continuation of a suppressed completion.
+    // Read under the delete's write lock so a concurrent wake cannot be missed.
+    const deferredParentId = await storage.repos.schedules.findUnfiredDeferralParent(id);
+    // Favorites carry no FK to the entity; drop every user's star with it.
+    await storage.repos.users.deleteFavoritesOfItem("schedule", id);
+    const deleted = await storage.repos.schedules.deleteScheduledTask(id);
+    if (deleted > 0 && deferredParentId) {
+      storage.afterCommit(async () => {
+        try {
+          const parent = await getTaskById(deferredParentId);
+          if (!parent?.deferredAt) return;
+          const { createWorkerTaskFollowUp } = await import("../tasks/worker-follow-up");
+          await createWorkerTaskFollowUp({
+            task: parent,
+            status: "failed",
+            failureReason: "Deferred continuation schedule deleted before its wake-up",
+          });
+        } catch (error) {
+          console.error(
+            "[deleteScheduledTask] deferred deletion follow-up failed:",
+            scrubSecrets(error instanceof Error ? error.message : String(error)),
+          );
+        }
+      });
+    }
+    return deleted > 0;
+  });
 }
 
 /**
@@ -5789,41 +5117,13 @@ export async function deleteScheduledTask(id: string): Promise<boolean> {
  */
 export async function getDueScheduledTasks(): Promise<ScheduledTask[]> {
   const now = new Date().toISOString();
-  const rows = await getDbClient().query<ScheduledTaskRow>(
-    `SELECT * FROM scheduled_tasks
-       WHERE enabled = 1 AND nextRunAt IS NOT NULL AND nextRunAt <= ?
-       ORDER BY nextRunAt ASC`,
-    [now],
-  );
+  const rows = await getStorage().repos.schedules.listDueScheduledTasks(now);
   return rows.map(rowToScheduledTask);
 }
 
 // ============================================================================
 // Swarm Config Operations (Centralized Environment/Config Management)
 // ============================================================================
-
-type SwarmConfigRow = {
-  id: string;
-  scope: string;
-  scopeId: string | null;
-  key: string;
-  value: string;
-  isSecret: number; // SQLite boolean
-  envPath: string | null;
-  description: string | null;
-  createdAt: string;
-  lastUpdatedAt: string;
-  encrypted: number; // SQLite boolean: 0 = plaintext, 1 = AES-256-GCM ciphertext
-};
-
-type SwarmConfigLookupRow = {
-  id: string;
-  scope: string;
-  scopeId: string | null;
-  key: string;
-  isSecret: number;
-  encrypted: number;
-};
 
 const RESERVED_CONFIG_PLACEHOLDER = "[reserved key stored in swarm_config; delete this row]";
 
@@ -5842,6 +5142,7 @@ function rowToSwarmConfig(row: SwarmConfigRow): SwarmConfig {
       createdAt: row.createdAt,
       lastUpdatedAt: row.lastUpdatedAt,
       encrypted: isEncrypted,
+      exportToEnv: effectiveExportToEnv(row.key, row.exportToEnv !== 0),
     };
   }
 
@@ -5868,6 +5169,7 @@ function rowToSwarmConfig(row: SwarmConfigRow): SwarmConfig {
     createdAt: row.createdAt,
     lastUpdatedAt: row.lastUpdatedAt,
     encrypted: isEncrypted,
+    exportToEnv: effectiveExportToEnv(row.key, row.exportToEnv !== 0),
   };
 }
 
@@ -5885,11 +5187,7 @@ export function autoEncryptLegacyPlaintextSecrets(
   dbPath: string,
   options: { createBackup?: boolean } = {},
 ): void {
-  const rows = database
-    .prepare<{ id: string; key: string; value: string }, []>(
-      "SELECT id, key, value FROM swarm_config WHERE isSecret = 1 AND encrypted = 0",
-    )
-    .all();
+  const rows = listPlaintextSecretConfigs(database);
   if (rows.length === 0) return;
 
   const key = getEncryptionKey();
@@ -5897,7 +5195,13 @@ export function autoEncryptLegacyPlaintextSecrets(
   // Create plaintext backup if key was auto-generated (not user-provided)
   if (options.createBackup) {
     const { writeFileSync } = require("node:fs");
-    const backupPath = `${dbPath}.backup.secrets-${new Date().toISOString().split("T")[0]}.env`;
+    // The backup sits beside the encryption key, in the data directory (D2).
+    const { basename, join } = require("node:path");
+    const { swarmDataDir } = require("../utils/data-dir");
+    const backupPath = join(
+      swarmDataDir(dbPath),
+      `${basename(dbPath)}.backup.secrets-${new Date().toISOString().split("T")[0]}.env`,
+    );
     const backupLines = [
       "# PLAINTEXT SECRET BACKUP - CREATED DURING AUTO-ENCRYPTION MIGRATION",
       "# This file was created because you did not provide SECRETS_ENCRYPTION_KEY",
@@ -5923,15 +5227,10 @@ export function autoEncryptLegacyPlaintextSecrets(
 
   console.log(`[secrets] Encrypting ${rows.length} legacy plaintext secret(s)...`);
 
-  const txn = database.transaction((items: { id: string; value: string }[]) => {
-    const stmt = database.prepare<unknown, [string, string]>(
-      "UPDATE swarm_config SET value = ?, encrypted = 1 WHERE id = ?",
-    );
-    for (const r of items) {
-      stmt.run(encryptSecret(r.value, key), r.id);
-    }
-  });
-  txn(rows);
+  storeEncryptedSecretConfigs(
+    database,
+    rows.map((r) => ({ id: r.id, value: encryptSecret(r.value, key) })),
+  );
   console.log(`[secrets] Auto-migrated ${rows.length} secret(s) to encrypted storage.`);
 }
 
@@ -5939,47 +5238,7 @@ export function autoEncryptLegacyPlaintextSecrets(
  * Mask secret values in config entries for API responses.
  */
 export function maskSecrets(configs: SwarmConfig[]): SwarmConfig[] {
-  return configs.map((c) => (c.isSecret ? { ...c, value: "********" } : c));
-}
-
-/**
- * Write config values to .env files on disk when `envPath` is set.
- * Groups configs by envPath, reads existing file, updates/adds matching keys, writes back.
- */
-function writeEnvFile(configs: SwarmConfig[]): void {
-  const { readFileSync, writeFileSync } = require("node:fs");
-
-  const byPath = new Map<string, SwarmConfig[]>();
-  for (const config of configs) {
-    if (!config.envPath) continue;
-    const existing = byPath.get(config.envPath) ?? [];
-    existing.push(config);
-    byPath.set(config.envPath, existing);
-  }
-
-  for (const [envPath, entries] of byPath) {
-    let lines: string[] = [];
-    try {
-      const content = readFileSync(envPath, "utf-8") as string;
-      lines = content.split("\n");
-    } catch {
-      // File doesn't exist yet, start empty
-    }
-
-    for (const entry of entries) {
-      const prefix = `${entry.key}=`;
-      const lineIndex = lines.findIndex((l) => l.startsWith(prefix));
-      const newLine = `${entry.key}=${entry.value}`;
-      if (lineIndex >= 0) {
-        lines[lineIndex] = newLine;
-      } else {
-        lines.push(newLine);
-      }
-    }
-
-    const output = `${lines.filter((l) => l !== "").join("\n")}\n`;
-    writeFileSync(envPath, output, "utf-8");
-  }
+  return configs.map((c) => (c.isSecret ? { ...c, value: MASKED_SECRET_VALUE } : c));
 }
 
 /**
@@ -5990,51 +5249,43 @@ export async function getSwarmConfigs(filters?: {
   scopeId?: string;
   key?: string;
 }): Promise<SwarmConfig[]> {
-  const conditions: string[] = [];
-  const params: string[] = [];
-
-  if (filters?.scope) {
-    conditions.push("scope = ?");
-    params.push(filters.scope);
-  }
-  if (filters?.scopeId) {
-    conditions.push("scopeId = ?");
-    params.push(filters.scopeId);
-  }
-  if (filters?.key) {
-    conditions.push("key = ?");
-    params.push(filters.key);
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const query = `SELECT * FROM swarm_config ${whereClause} ORDER BY key ASC`;
-
-  const rows = await getDbClient().query<SwarmConfigRow>(query, params);
+  const rows = await getStorage().repos.config.listConfigs(filters ?? {});
   return rows.map(rowToSwarmConfig);
 }
 
 /**
  * Global configs that are allowed to flow into process.env.
  * Reserved env-only keys are filtered in SQL before decryption so a corrupted
- * legacy reserved row cannot block startup or reload.
+ * legacy reserved row cannot block startup or reload. Process-control keys
+ * (`isApiProcessControlEnvKey`) and keys that cannot be env names stay out too.
  */
 export async function getInjectableGlobalConfigs(): Promise<SwarmConfig[]> {
-  const rows = await getDbClient().query<SwarmConfigRow>(
-    `SELECT * FROM swarm_config
-       WHERE scope = 'global'
-         AND UPPER(key) NOT IN ('API_KEY', 'SECRETS_ENCRYPTION_KEY', 'CORS_ALLOW_ANY_ORIGIN')
-       ORDER BY key ASC`,
-  );
-  return rows.map(rowToSwarmConfig);
+  const rows = await getStorage().repos.config.listGlobalConfigsExcept([
+    "API_KEY",
+    "AGENT_SWARM_API_KEY",
+    TEST_MODE_ENV_KEY,
+    "SECRETS_ENCRYPTION_KEY",
+    "CORS_ALLOW_ANY_ORIGIN",
+    "EXTENSION_ALLOW_LEAD_ACTIVATION",
+    "CHAT_SDK_API_URL_OVERRIDES",
+    ...TEAMS_SDK_ENV_KEYS,
+  ]);
+  return rows
+    .filter(
+      (row) =>
+        !isInternalConfigKey(row.key) &&
+        !isApiProcessControlEnvKey(row.key) &&
+        !invalidConfigKeyError(row.key) &&
+        !/^(?:codex|antigravity)_oauth(?:_\d+)?$/.test(row.key),
+    )
+    .map(rowToSwarmConfig);
 }
 
 /**
  * Get a single config entry by ID.
  */
 export async function getSwarmConfigById(id: string): Promise<SwarmConfig | null> {
-  const row = await getDbClient().get<SwarmConfigRow>("SELECT * FROM swarm_config WHERE id = ?", [
-    id,
-  ]);
+  const row = await getStorage().repos.config.findConfigById(id);
   return row ? rowToSwarmConfig(row) : null;
 }
 
@@ -6050,10 +5301,7 @@ export async function getSwarmConfigLookupById(id: string): Promise<{
   isSecret: boolean;
   encrypted: boolean;
 } | null> {
-  const row = await getDbClient().get<SwarmConfigLookupRow>(
-    "SELECT id, scope, scopeId, key, isSecret, encrypted FROM swarm_config WHERE id = ?",
-    [id],
-  );
+  const row = await getStorage().repos.config.findConfigById(id);
   if (!row) return null;
   return {
     id: row.id,
@@ -6076,21 +5324,34 @@ export async function upsertSwarmConfig(data: {
   isSecret?: boolean;
   envPath?: string | null;
   description?: string | null;
+  /** Omitted: an update keeps the stored flag; an insert uses `defaultExportToEnv`. */
+  exportToEnv?: boolean;
 }): Promise<SwarmConfig> {
-  if (isReservedConfigKey(data.key)) {
-    throw reservedKeyError(data.key);
+  const key = normalizeConfigKey(data.key);
+  const keyError = invalidConfigKeyError(key);
+  if (keyError) throw new Error(keyError);
+  if (isReservedConfigKey(key)) {
+    throw reservedKeyError(key);
+  }
+  if (data.exportToEnv === true && isEnvExportRestrictedKey(key)) {
+    throw new Error(envExportRestrictedError(key));
+  }
+  const restricted = isEnvExportRestrictedKey(key);
+  if (key === RBAC_DEFAULT_ROLE_KEY) {
+    const error = validateConfigEntry({ ...data, key });
+    if (error) throw new DefaultRoleConfigError(error);
   }
 
   const now = new Date().toISOString();
   const scopeId = data.scope === "global" ? null : (data.scopeId ?? null);
-  const isSecret = data.isSecret ? 1 : 0;
+  const isSecret = data.isSecret === true;
   const envPath = data.envPath ?? null;
   const description = data.description ?? null;
 
   // Encrypt secret values at rest. Non-secret values are stored verbatim so
   // they remain queryable and diffable. rowToSwarmConfig reverses this on read.
   const storedValue = data.isSecret ? encryptSecret(data.value, getEncryptionKey()) : data.value;
-  const encryptedFlag: number = data.isSecret ? 1 : 0;
+  const encryptedFlag = data.isSecret === true;
 
   // Manual check for existing entry because SQLite's UNIQUE constraint
   // treats NULL != NULL, so ON CONFLICT never fires when scopeId is NULL (global scope).
@@ -6100,64 +5361,59 @@ export async function upsertSwarmConfig(data: {
   // UNIQUE constraint cannot arbitrate a NULL scopeId), leaving a duplicate
   // pair where env injection reads the last row and every later save updates
   // the first one, i.e. a permanent silent no-op.
-  const row = await getDbClient().transaction(async () => {
-    const existing =
-      scopeId === null
-        ? await getDbClient().get<{ id: string }>(
-            "SELECT id FROM swarm_config WHERE scope = ? AND scopeId IS NULL AND key = ?",
-            [data.scope, data.key],
-          )
-        : await getDbClient().get<{ id: string }>(
-            "SELECT id FROM swarm_config WHERE scope = ? AND scopeId = ? AND key = ?",
-            [data.scope, scopeId, data.key],
-          );
-
-    if (existing) {
-      return await getDbClient().get<SwarmConfigRow>(
-        `UPDATE swarm_config SET value = ?, isSecret = ?, envPath = ?, description = ?, encrypted = ?, lastUpdatedAt = ?
-         WHERE id = ? RETURNING *`,
-        [storedValue, isSecret, envPath, description, encryptedFlag, now, existing.id],
+  const storage = getStorage();
+  const configs = storage.repos.config;
+  const row = await storage.transaction(async () => {
+    if (key === RBAC_DEFAULT_ROLE_KEY && !(await findEligibleDefaultRole(data.value))) {
+      throw new DefaultRoleConfigError(
+        "RBAC_DEFAULT_ROLE must name an existing main role without operator-granted permissions",
       );
     }
+    const existing = await configs.findConfigByScopeKey(data.scope, scopeId, key);
 
-    const id = crypto.randomUUID();
-    return await getDbClient().get<SwarmConfigRow>(
-      `INSERT INTO swarm_config (id, scope, scopeId, key, value, isSecret, envPath, description, createdAt, lastUpdatedAt, encrypted)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-      [
-        id,
-        data.scope,
-        scopeId,
-        data.key,
-        storedValue,
-        isSecret,
-        envPath,
-        description,
-        now,
-        now,
-        encryptedFlag,
-      ],
-    );
+    // COALESCE keeps the stored flag when the caller did not send one.
+    const written = existing
+      ? await configs.updateConfigValue(existing.id, {
+          value: storedValue,
+          isSecret,
+          envPath,
+          description,
+          encrypted: encryptedFlag,
+          now,
+          forceNoExport: restricted,
+          exportToEnv: data.exportToEnv === undefined ? null : data.exportToEnv,
+        })
+      : await configs.insertConfig({
+          id: crypto.randomUUID(),
+          scope: data.scope,
+          scopeId,
+          key,
+          value: storedValue,
+          isSecret,
+          envPath,
+          description,
+          encrypted: encryptedFlag,
+          exportToEnv: restricted ? false : (data.exportToEnv ?? defaultExportToEnv(key)),
+          now,
+        });
+    if (data.scope === "agent" && scopeId) {
+      await clearAgentModelProfileOnOverrideChange(scopeId, key, existing, written);
+    }
+    return written;
   });
 
   if (!row) throw new Error("Failed to upsert swarm config");
 
   // rowToSwarmConfig transparently decrypts `storedValue` back to plaintext so
-  // the returned object (and downstream writeEnvFile) sees the original value.
+  // the returned object sees the original value.
   const config = rowToSwarmConfig(row);
 
-  // Write to envPath if set
-  if (config.envPath) {
-    try {
-      writeEnvFile([config]);
-    } catch (e) {
-      console.error(`Failed to write env file ${config.envPath}:`, e);
-    }
+  if (config.isSecret) {
+    registerStoredSecret(config.value, configSecretName(config.key));
+    registerSensitiveKeyName(config.key);
   }
 
-  if (config.isSecret) {
-    registerVolatileSecret(config.value, `config:${config.key}`);
-  }
+  storage.afterCommit(() => publishWorkerConfigNudge(config.scope, config.scopeId));
 
   return config;
 }
@@ -6183,8 +5439,12 @@ export async function emitBuiltInIntegrationConnectedOnce(
  * predate hardening must remain removable through remediation paths.
  */
 export async function deleteSwarmConfig(id: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM swarm_config WHERE id = ?", [id]);
-  return result.changes > 0;
+  const row = await getStorage().repos.config.deleteConfig(id);
+  if (row?.scope === "agent" && row.scopeId) {
+    await clearAgentModelProfileOnOverrideChange(row.scopeId, row.key, row, null);
+  }
+  if (row) getStorage().afterCommit(() => publishWorkerConfigNudge(row.scope, row.scopeId));
+  return row !== null;
 }
 
 /**
@@ -6202,16 +5462,11 @@ export async function deleteSwarmConfigByKey(
   key: string,
 ): Promise<boolean> {
   const resolvedScopeId = scope === "global" ? null : scopeId;
-  const existing =
-    resolvedScopeId === null
-      ? await getDbClient().get<{ id: string }>(
-          "SELECT id FROM swarm_config WHERE scope = ? AND scopeId IS NULL AND key = ?",
-          [scope, key],
-        )
-      : await getDbClient().get<{ id: string }>(
-          "SELECT id FROM swarm_config WHERE scope = ? AND scopeId = ? AND key = ?",
-          [scope, resolvedScopeId, key],
-        );
+  const existing = await getStorage().repos.config.findConfigByScopeKey(
+    scope,
+    resolvedScopeId,
+    key,
+  );
   if (!existing) return false;
   return await deleteSwarmConfig(existing.id);
 }
@@ -6221,7 +5476,11 @@ export async function deleteSwarmConfigByKey(
  * Scope resolution: repo > agent > global (most-specific wins).
  * Returns one entry per unique key with the most-specific scope winning.
  */
-export async function getResolvedConfig(agentId?: string, repoId?: string): Promise<SwarmConfig[]> {
+export async function getResolvedConfig(
+  agentId?: string,
+  repoId?: string,
+  options: { includeRepoSecrets?: boolean } = {},
+): Promise<SwarmConfig[]> {
   // Start with global configs
   const configMap = new Map<string, SwarmConfig>();
 
@@ -6242,29 +5501,20 @@ export async function getResolvedConfig(agentId?: string, repoId?: string): Prom
   if (repoId) {
     const repoConfigs = await getSwarmConfigs({ scope: "repo", scopeId: repoId });
     for (const config of repoConfigs) {
+      if (config.isSecret && options.includeRepoSecrets === false) continue;
       configMap.set(config.key, config);
     }
   }
 
-  return Array.from(configMap.values()).sort((a, b) => a.key.localeCompare(b.key));
+  // The worker entrypoint exports resolved config before the runner starts.
+  return Array.from(configMap.values())
+    .filter((config) => config.key.toUpperCase() !== TEST_MODE_ENV_KEY)
+    .sort((a, b) => a.key.localeCompare(b.key));
 }
 
 // ============================================================================
 // Swarm Repos Functions (Centralized Repository Management)
 // ============================================================================
-
-type SwarmRepoRow = {
-  id: string;
-  url: string;
-  name: string;
-  clonePath: string;
-  defaultBranch: string;
-  autoClone: number; // SQLite boolean
-  hooks: string | null;
-  guidelines: string | null;
-  createdAt: string;
-  lastUpdatedAt: string;
-};
 
 function rowToSwarmRepo(row: SwarmRepoRow): SwarmRepo {
   return {
@@ -6285,41 +5535,22 @@ export async function getSwarmRepos(filters?: {
   autoClone?: boolean;
   name?: string;
 }): Promise<SwarmRepo[]> {
-  const conditions: string[] = [];
-  const params: (string | number)[] = [];
-
-  if (filters?.autoClone !== undefined) {
-    conditions.push("autoClone = ?");
-    params.push(filters.autoClone ? 1 : 0);
-  }
-  if (filters?.name) {
-    conditions.push("name = ?");
-    params.push(filters.name);
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const query = `SELECT * FROM swarm_repos ${whereClause} ORDER BY name ASC`;
-
-  const rows = await getDbClient().query<SwarmRepoRow>(query, params);
+  const rows = await getStorage().repos.config.listRepos(filters ?? {});
   return rows.map(rowToSwarmRepo);
 }
 
 export async function getSwarmRepoById(id: string): Promise<SwarmRepo | null> {
-  const row = await getDbClient().get<SwarmRepoRow>("SELECT * FROM swarm_repos WHERE id = ?", [id]);
+  const row = await getStorage().repos.config.findRepoById(id);
   return row ? rowToSwarmRepo(row) : null;
 }
 
 export async function getSwarmRepoByName(name: string): Promise<SwarmRepo | null> {
-  const row = await getDbClient().get<SwarmRepoRow>("SELECT * FROM swarm_repos WHERE name = ?", [
-    name,
-  ]);
+  const row = await getStorage().repos.config.findRepoByName(name);
   return row ? rowToSwarmRepo(row) : null;
 }
 
 export async function getSwarmRepoByUrl(url: string): Promise<SwarmRepo | null> {
-  const row = await getDbClient().get<SwarmRepoRow>("SELECT * FROM swarm_repos WHERE url = ?", [
-    url,
-  ]);
+  const row = await getStorage().repos.config.findRepoByUrl(url);
   return row ? rowToSwarmRepo(row) : null;
 }
 
@@ -6338,22 +5569,17 @@ export async function createSwarmRepo(data: {
   const hooksJson = JSON.stringify(data.hooks ?? { enabled: true });
   const guidelinesJson = data.guidelines ? JSON.stringify(data.guidelines) : null;
 
-  const row = await getDbClient().get<SwarmRepoRow>(
-    `INSERT INTO swarm_repos (id, url, name, clonePath, defaultBranch, autoClone, hooks, guidelines, createdAt, lastUpdatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      data.url,
-      data.name,
-      clonePath,
-      data.defaultBranch ?? "main",
-      data.autoClone !== false ? 1 : 0,
-      hooksJson,
-      guidelinesJson,
-      now,
-      now,
-    ],
-  );
+  const row = await getStorage().repos.config.insertRepo({
+    id,
+    url: data.url,
+    name: data.name,
+    clonePath,
+    defaultBranch: data.defaultBranch ?? "main",
+    autoClone: data.autoClone !== false,
+    hooks: hooksJson,
+    guidelines: guidelinesJson,
+    now,
+  });
 
   if (!row) throw new Error("Failed to create repo");
   return rowToSwarmRepo(row);
@@ -6371,46 +5597,28 @@ export async function updateSwarmRepo(
     guidelines: RepoGuidelines | null;
   }>,
 ): Promise<SwarmRepo | null> {
-  const setClauses: string[] = [];
-  const params: (string | number | null)[] = [];
-
-  const stringFields = ["url", "name", "clonePath", "defaultBranch"] as const;
-  for (const field of stringFields) {
-    if (updates[field] !== undefined) {
-      setClauses.push(`${field} = ?`);
-      params.push(updates[field]);
-    }
-  }
-  if (updates.autoClone !== undefined) {
-    setClauses.push("autoClone = ?");
-    params.push(updates.autoClone ? 1 : 0);
-  }
+  const columns: SwarmRepoColumnUpdate = {};
+  if (updates.url !== undefined) columns.url = updates.url;
+  if (updates.name !== undefined) columns.name = updates.name;
+  if (updates.clonePath !== undefined) columns.clonePath = updates.clonePath;
+  if (updates.defaultBranch !== undefined) columns.defaultBranch = updates.defaultBranch;
+  if (updates.autoClone !== undefined) columns.autoClone = updates.autoClone;
   if (updates.hooks !== undefined) {
-    setClauses.push("hooks = ?");
-    params.push(updates.hooks ? JSON.stringify(updates.hooks) : null);
+    columns.hooks = updates.hooks ? JSON.stringify(updates.hooks) : null;
   }
   if (updates.guidelines !== undefined) {
-    setClauses.push("guidelines = ?");
-    params.push(updates.guidelines ? JSON.stringify(updates.guidelines) : null);
+    columns.guidelines = updates.guidelines ? JSON.stringify(updates.guidelines) : null;
   }
 
-  if (setClauses.length === 0) return await getSwarmRepoById(id);
+  if (Object.keys(columns).length === 0) return await getSwarmRepoById(id);
 
-  setClauses.push("lastUpdatedAt = ?");
-  params.push(new Date().toISOString());
-  params.push(id);
-
-  const row = await getDbClient().get<SwarmRepoRow>(
-    `UPDATE swarm_repos SET ${setClauses.join(", ")} WHERE id = ? RETURNING *`,
-    params,
-  );
+  const row = await getStorage().repos.config.updateRepo(id, columns, new Date().toISOString());
 
   return row ? rowToSwarmRepo(row) : null;
 }
 
 export async function deleteSwarmRepo(id: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM swarm_repos WHERE id = ?", [id]);
-  return result.changes > 0;
+  return (await getStorage().repos.config.deleteRepo(id)) > 0;
 }
 
 // ============================================================================
@@ -6428,54 +5636,43 @@ export interface AgentMailInboxMapping {
 export async function getAgentMailInboxMapping(
   inboxId: string,
 ): Promise<AgentMailInboxMapping | null> {
-  return (
-    (await getDbClient().get<AgentMailInboxMapping>(
-      "SELECT * FROM agentmail_inbox_mappings WHERE inboxId = ?",
-      [inboxId],
-    )) ?? null
-  );
+  return await getStorage().repos.messaging.findAgentMailInboxMapping(inboxId);
 }
 
 export async function getAgentMailInboxMappingsByAgent(
   agentId: string,
 ): Promise<AgentMailInboxMapping[]> {
-  return await getDbClient().query<AgentMailInboxMapping>(
-    "SELECT * FROM agentmail_inbox_mappings WHERE agentId = ? ORDER BY createdAt DESC",
-    [agentId],
-  );
+  return await getStorage().repos.messaging.listAgentMailInboxMappings(agentId);
 }
 
 export async function getAllAgentMailInboxMappings(): Promise<AgentMailInboxMapping[]> {
-  return await getDbClient().query<AgentMailInboxMapping>(
-    "SELECT * FROM agentmail_inbox_mappings ORDER BY createdAt DESC",
-  );
+  return await getStorage().repos.messaging.listAgentMailInboxMappings();
 }
 
+/**
+ * Map an inbox to an agent. Re-registering an inbox the same agent already owns
+ * refreshes its email. Returns null, and changes nothing, when the inbox is
+ * already mapped to a different agent.
+ */
 export async function createAgentMailInboxMapping(
   inboxId: string,
   agentId: string,
   inboxEmail?: string,
-): Promise<AgentMailInboxMapping> {
+): Promise<AgentMailInboxMapping | null> {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<AgentMailInboxMapping>(
-    `INSERT INTO agentmail_inbox_mappings (id, inboxId, agentId, inboxEmail, createdAt)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(inboxId) DO UPDATE SET agentId = excluded.agentId, inboxEmail = excluded.inboxEmail
-       RETURNING *`,
-    [id, inboxId, agentId, inboxEmail ?? null, now],
-  );
-
-  if (!row) throw new Error("Failed to create AgentMail inbox mapping");
-  return row;
+  return await getStorage().repos.messaging.upsertAgentMailInboxMapping({
+    id,
+    inboxId,
+    agentId,
+    inboxEmail: inboxEmail ?? null,
+    createdAt: now,
+  });
 }
 
 export async function deleteAgentMailInboxMapping(inboxId: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM agentmail_inbox_mappings WHERE inboxId = ?", [
-    inboxId,
-  ]);
-  return result.changes > 0;
+  return (await getStorage().repos.messaging.deleteAgentMailInboxMapping(inboxId)) > 0;
 }
 
 /**
@@ -6485,13 +5682,7 @@ export async function deleteAgentMailInboxMapping(inboxId: string): Promise<bool
 export async function findTaskByAgentMailThread(
   agentmailThreadId: string,
 ): Promise<AgentTask | null> {
-  const row = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE agentmailThreadId = ?
-       ORDER BY createdAt DESC
-       LIMIT 1`,
-    [agentmailThreadId],
-  );
+  const row = await getStorage().repos.tasks.findLatestTaskByAgentMailThread(agentmailThreadId);
   return row ? rowToAgentTask(row) : null;
 }
 
@@ -6511,84 +5702,79 @@ export async function insertActiveSession(session: {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<ActiveSession>(
-    `INSERT INTO active_sessions (id, agentId, taskId, triggerType, inboxMessageId, taskDescription, runnerSessionId, runtimeInstanceId, startedAt, lastHeartbeatAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-    [
-      id,
-      session.agentId,
-      session.taskId ?? null,
-      session.triggerType,
-      session.inboxMessageId ?? null,
-      session.taskDescription ?? null,
-      session.runnerSessionId ?? null,
-      session.runtimeInstanceId ?? null,
-      now,
-      now,
-    ],
-  );
+  const row = (await getStorage().repos.agents.insertActiveSession({
+    id,
+    agentId: session.agentId,
+    taskId: session.taskId ?? null,
+    triggerType: session.triggerType,
+    inboxMessageId: session.inboxMessageId ?? null,
+    taskDescription: session.taskDescription ?? null,
+    runnerSessionId: session.runnerSessionId ?? null,
+    runtimeInstanceId: session.runtimeInstanceId ?? null,
+    now,
+  })) as ActiveSession | null;
 
   if (!row) throw new Error("Failed to insert active session");
   return row;
 }
 
-export async function deleteActiveSession(taskId: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM active_sessions WHERE taskId = ?", [taskId]);
-  return result.changes > 0;
-}
-
-export async function deleteActiveSessionById(id: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM active_sessions WHERE id = ?", [id]);
-  return result.changes > 0;
-}
-
-export async function getActiveSessions(agentId?: string): Promise<ActiveSession[]> {
-  if (agentId) {
-    return await getDbClient().query<ActiveSession>(
-      "SELECT * FROM active_sessions WHERE agentId = ? ORDER BY startedAt DESC",
-      [agentId],
-    );
-  }
-  return await getDbClient().query<ActiveSession>(
-    "SELECT * FROM active_sessions ORDER BY startedAt DESC",
+/** With `agentId`, deletes only that agent's rows. With `runnerSessionId`, deletes only that attempt's row. */
+export async function deleteActiveSession(
+  taskId: string,
+  agentId?: string,
+  runnerSessionId?: string,
+): Promise<boolean> {
+  return (
+    (await getStorage().repos.agents.deleteActiveSessionByTask(taskId, agentId, runnerSessionId)) >
+    0
   );
 }
 
-export async function heartbeatActiveSession(taskId: string): Promise<boolean> {
+/** With `agentId`, deletes only that agent's row. */
+export async function deleteActiveSessionById(id: string, agentId?: string): Promise<boolean> {
+  return (await getStorage().repos.agents.deleteActiveSessionById(id, agentId)) > 0;
+}
+
+export async function getActiveSessions(
+  agentId?: string,
+  readableBy?: { userId: string | null },
+): Promise<ActiveSession[]> {
+  return (await getStorage().repos.agents.listActiveSessions(
+    agentId,
+    readableBy,
+  )) as ActiveSession[];
+}
+
+/** With `agentId`, touches only that agent's rows. */
+export async function heartbeatActiveSession(taskId: string, agentId?: string): Promise<boolean> {
   const now = new Date().toISOString();
-  const result = await getDbClient().run(
-    "UPDATE active_sessions SET lastHeartbeatAt = ? WHERE taskId = ?",
-    [now, taskId],
+  return (
+    (await getStorage().repos.agents.heartbeatActiveSession(taskId, now, undefined, agentId)) > 0
   );
-  return result.changes > 0;
 }
 
 export async function cleanupStaleSessions(maxAgeMinutes = 30): Promise<number> {
   const cutoff = new Date(Date.now() - maxAgeMinutes * 60 * 1000).toISOString();
-  const result = await getDbClient().run("DELETE FROM active_sessions WHERE lastHeartbeatAt < ?", [
-    cutoff,
-  ]);
-  return result.changes;
+  return await getStorage().repos.agents.deleteActiveSessionsBefore(cutoff);
 }
 
 export async function cleanupAgentSessions(agentId: string): Promise<number> {
-  const result = await getDbClient().run("DELETE FROM active_sessions WHERE agentId = ?", [
-    agentId,
-  ]);
-  return result.changes;
+  return await getStorage().repos.agents.deleteActiveSessionsByAgent(agentId);
 }
 
-/** Update providerSessionId on an active session identified by taskId */
+/** Update providerSessionId on an active session identified by taskId; with `agentId`, only that agent's rows. */
 export async function updateActiveSessionProviderSessionId(
   taskId: string,
   providerSessionId: string,
+  agentId?: string,
 ): Promise<boolean> {
-  const result = await getDbClient().run(
-    "UPDATE active_sessions SET providerSessionId = ? WHERE taskId = ?",
-    [providerSessionId, taskId],
+  return (
+    (await getStorage().repos.agents.setActiveSessionProviderSessionId(
+      taskId,
+      providerSessionId,
+      agentId,
+    )) > 0
   );
-  return result.changes > 0;
 }
 
 /**
@@ -6596,12 +5782,7 @@ export async function updateActiveSessionProviderSessionId(
  * Used by the heartbeat to cross-reference stalled tasks with worker sessions.
  */
 export async function getActiveSessionForTask(taskId: string): Promise<ActiveSession | null> {
-  return (
-    (await getDbClient().get<ActiveSession>(
-      "SELECT * FROM active_sessions WHERE taskId = ? LIMIT 1",
-      [taskId],
-    )) ?? null
-  );
+  return (await getStorage().repos.agents.findActiveSessionByTask(taskId)) as ActiveSession | null;
 }
 
 /**
@@ -6614,11 +5795,7 @@ export async function reassociateSessionLogs(
   runnerSessionId: string,
   realTaskId: string,
 ): Promise<number> {
-  const result = await getDbClient().run(
-    "UPDATE session_logs SET taskId = ? WHERE sessionId = ? AND taskId != ?",
-    [realTaskId, runnerSessionId, realTaskId],
-  );
-  return result.changes;
+  return getStorage().repos.sessions.reassignLogsToTask(runnerSessionId, realTaskId);
 }
 
 // ============================================================================
@@ -6633,13 +5810,8 @@ export async function getStalledInProgressTasks(
   thresholdMinutes: number = 30,
 ): Promise<AgentTask[]> {
   const cutoff = new Date(Date.now() - thresholdMinutes * 60 * 1000).toISOString();
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE status = 'in_progress' AND lastUpdatedAt < ?
-       ORDER BY lastUpdatedAt ASC`,
-    [cutoff],
-  );
-  return rows.map(rowToAgentTask);
+  const rows = await getStorage().repos.tasks.listStalledInProgressTasks(cutoff);
+  return rows.map((row) => rowToAgentTask(row));
 }
 
 /**
@@ -6676,18 +5848,8 @@ export async function getStalledInProgressTasks(
  */
 export async function getStalePinnedResumes(graceMin: number): Promise<AgentTask[]> {
   const cutoff = new Date(Date.now() - graceMin * 60 * 1000).toISOString();
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE status = 'pending'
-         AND (
-           (taskType = 'resume' AND (tags LIKE '%"crash-recovery-pin"%' OR tags LIKE '%"graceful-shutdown-pin"%'))
-           OR tags LIKE '%"reboot-retry-pin"%'
-         )
-         AND createdAt < ?
-       ORDER BY createdAt ASC`,
-    [cutoff],
-  );
-  return rows.map(rowToAgentTask);
+  const rows = await getStorage().repos.tasks.listStalePinnedResumes(cutoff);
+  return rows.map((row) => rowToAgentTask(row));
 }
 
 /**
@@ -6709,11 +5871,13 @@ export async function failPendingResumeIfUnclaimed(
 ): Promise<AgentTask | null> {
   const now = new Date().toISOString();
   const scrubbedReason = scrubSecrets(failureReason);
-  const row = await getDbClient().get<AgentTaskRow>(
-    `UPDATE agent_tasks SET status = ?, failureReason = ?, finishedAt = ?, lastUpdatedAt = ?
-       WHERE id = ? AND status = 'pending' RETURNING *`,
-    [status, scrubbedReason, now, now, taskId],
-  );
+  const row = await getStorage().repos.tasks.failPendingTask(taskId, {
+    status,
+    // The resume budget ran out (failed) or the reaper escalated the pin (cancelled).
+    statusKind: status === "failed" ? "error" : "system",
+    failureReason: scrubbedReason,
+    now,
+  });
 
   if (row) {
     try {
@@ -6736,10 +5900,7 @@ export async function failPendingResumeIfUnclaimed(
  * Used by the heartbeat for auto-assignment of pool tasks.
  */
 export async function getIdleWorkersWithCapacity(): Promise<Agent[]> {
-  const rows = await getDbClient().query<AgentRow>(
-    `SELECT * FROM agents
-       WHERE status = 'idle' AND isLead = 0`,
-  );
+  const rows = await getStorage().repos.agents.listIdleWorkers();
   const agents = rows.map((row) => rowToAgent(row));
 
   const withCapacity = await Promise.all(
@@ -6763,14 +5924,8 @@ export async function getUnassignedPoolTasks(
   limit: number = 10,
   offset: number = 0,
 ): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE status = 'unassigned'
-       ORDER BY priority DESC, createdAt ASC, rowid ASC
-       LIMIT ? OFFSET ?`,
-    [limit, offset],
-  );
-  return rows.map(rowToAgentTask);
+  const rows = await getStorage().repos.tasks.listUnassignedTasks(limit, offset);
+  return rows.map((row) => rowToAgentTask(row));
 }
 
 /**
@@ -6780,101 +5935,35 @@ export async function getUnassignedPoolTasks(
  * `isAgentEligibleForTask` before escalating; this only narrows by tag age.
  */
 export async function getStaleUnassignedAffinityTasks(cutoffIso: string): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE status = 'unassigned' AND routingAffinity IS NOT NULL AND createdAt < ?
-       ORDER BY createdAt ASC`,
-    [cutoffIso],
-  );
-  return rows.map(rowToAgentTask);
+  const rows = await getStorage().repos.tasks.listStaleUnassignedAffinityTasks(cutoffIso);
+  return rows.map((row) => rowToAgentTask(row));
 }
 
 export async function getRecentFailedTasks(hours: number = 6): Promise<AgentTask[]> {
   const since = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE status = 'failed'
-         AND finishedAt > ?
-       ORDER BY finishedAt DESC
-       LIMIT 20`,
-    [since],
-  );
-  return rows.map(rowToAgentTask);
+  const rows = await getStorage().repos.tasks.listRecentFailedTasks(since, 20);
+  return rows.map((row) => rowToAgentTask(row));
 }
 
 export async function getRecentCompletedCount(hours: number = 24): Promise<number> {
   const since = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
-  const row = await getDbClient().get<{ count: number }>(
-    `SELECT COUNT(*) as count FROM agent_tasks
-       WHERE status = 'completed' AND finishedAt > ?`,
-    [since],
-  );
-  return row?.count ?? 0;
+  return await getStorage().repos.tasks.countTasksFinishedSince("completed", since);
 }
 
 export async function getRecentFailedCount(hours: number = 24): Promise<number> {
   const since = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
-  const row = await getDbClient().get<{ count: number }>(
-    `SELECT COUNT(*) as count FROM agent_tasks
-       WHERE status = 'failed' AND finishedAt > ?`,
-    [since],
-  );
-  return row?.count ?? 0;
+  return await getStorage().repos.tasks.countTasksFinishedSince("failed", since);
 }
 
 // ============================================================================
 // Workflow CRUD
 // ============================================================================
 
-type WorkflowRow = {
-  id: string;
-  key: string;
-  name: string;
-  description: string | null;
-  enabled: number;
-  definition: string;
-  triggers: string;
-  cooldown: string | null;
-  input: string | null;
-  triggerSchema: string | null;
-  params: string;
-  requiredParams: string;
-  requires: string;
-  dir: string | null;
-  vcs_repo: string | null;
-  createdByAgentId: string | null;
-  createdAt: string;
-  lastUpdatedAt: string;
-  created_by: string | null;
-  updated_by: string | null;
-};
-
-function rowToWorkflow(row: WorkflowRow): Workflow {
-  return {
-    id: row.id,
-    key: row.key,
-    name: row.name,
-    description: row.description ?? undefined,
-    enabled: row.enabled === 1,
-    definition: JSON.parse(row.definition) as WorkflowDefinition,
-    triggers: JSON.parse(row.triggers) as TriggerConfig[],
-    cooldown: row.cooldown ? (JSON.parse(row.cooldown) as CooldownConfig) : undefined,
-    input: row.input ? (JSON.parse(row.input) as Record<string, InputValue>) : undefined,
-    triggerSchema: row.triggerSchema
-      ? (JSON.parse(row.triggerSchema) as Record<string, unknown>)
-      : undefined,
-    params: JSON.parse(row.params) as Record<string, unknown>,
-    requiredParams: JSON.parse(row.requiredParams) as string[],
-    requires: JSON.parse(row.requires) as AutomationIntegrationId[],
-    dir: row.dir ?? undefined,
-    vcsRepo: row.vcs_repo ?? undefined,
-    createdByAgentId: row.createdByAgentId ?? undefined,
-    createdAt: normalizeDateRequired(row.createdAt),
-    lastUpdatedAt: normalizeDateRequired(row.lastUpdatedAt),
-    createdBy: row.created_by ?? undefined,
-    updatedBy: row.updated_by ?? undefined,
-  };
-}
+type WorkflowsRepo = ReturnType<typeof getStorage>["repos"]["workflows"];
+type WorkflowColumnUpdate = Parameters<WorkflowsRepo["updateWorkflowColumns"]>[1];
+type WorkflowRunColumnUpdate = Parameters<WorkflowsRepo["updateRunColumns"]>[1];
+type WorkflowRunStepColumnUpdate = Parameters<WorkflowsRepo["updateStepColumns"]>[1];
+type WorkflowVersionRow = NonNullable<Awaited<ReturnType<WorkflowsRepo["getVersion"]>>>;
 
 export async function createWorkflow(
   data: {
@@ -6893,45 +5982,52 @@ export async function createWorkflow(
     vcsRepo?: string;
     createdByAgentId?: string;
     createdBy?: string;
+    /** Defaults to true. Extensions create their workflows disabled. */
+    enabled?: boolean;
   },
   source?: "api" | "mcp",
 ): Promise<Workflow> {
   const id = crypto.randomUUID();
-  const row = await getDbClient().get<WorkflowRow>(
-    `INSERT INTO workflows (id, "key", name, description, definition, triggers, cooldown, input, triggerSchema, params, requiredParams, requires, dir, vcs_repo, createdByAgentId, created_by, updated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      normalizeAssetKey(data.key ?? defaultAssetKey("workflow", id)),
-      data.name,
-      data.description ?? null,
-      JSON.stringify(data.definition),
-      JSON.stringify(data.triggers ?? []),
-      data.cooldown ? JSON.stringify(data.cooldown) : null,
-      data.input ? JSON.stringify(data.input) : null,
-      data.triggerSchema ? JSON.stringify(data.triggerSchema) : null,
-      JSON.stringify(data.params ?? {}),
-      JSON.stringify(data.requiredParams ?? []),
-      JSON.stringify(data.requires ?? []),
-      data.dir ?? null,
-      data.vcsRepo ?? null,
-      data.createdByAgentId ?? null,
-      data.createdBy ?? null,
-      data.createdBy ?? null,
-    ],
-  );
+  getStorage().afterCommit(clearEventSubscribersCache);
+  const row = await getStorage().repos.workflows.insertWorkflow({
+    id,
+    key: normalizeAssetKey(data.key ?? defaultAssetKey("workflow", id)),
+    name: data.name,
+    description: data.description ?? null,
+    definition: JSON.stringify(data.definition),
+    triggers: JSON.stringify(data.triggers ?? []),
+    cooldown: data.cooldown ? JSON.stringify(data.cooldown) : null,
+    input: data.input ? JSON.stringify(data.input) : null,
+    triggerSchema: data.triggerSchema ? JSON.stringify(data.triggerSchema) : null,
+    params: JSON.stringify(data.params ?? {}),
+    requiredParams: JSON.stringify(data.requiredParams ?? []),
+    requires: JSON.stringify(data.requires ?? []),
+    dir: data.dir ?? null,
+    vcsRepo: data.vcsRepo ?? null,
+    createdByAgentId: data.createdByAgentId ?? null,
+    createdBy: data.createdBy ?? null,
+    enabled: data.enabled !== false,
+  });
   if (!row) throw new Error("Failed to create workflow");
   const workflow = rowToWorkflow(row);
-  telemetry.workflow("created", {
-    workflowId: workflow.id,
-    nodeCount: workflow.definition.nodes.length,
-    ...(source ? { source } : {}),
-  });
+  // afterCommit: a caller's transaction that rolls back must not report the workflow.
+  const requestUserId = getCurrentRequestUserId();
+  getStorage().afterCommit(() =>
+    telemetry.workflow(
+      "created",
+      {
+        workflowId: workflow.id,
+        nodeCount: workflow.definition.nodes.length,
+        ...(source ? { via: source } : {}),
+      },
+      { userId: requestUserId ?? null },
+    ),
+  );
   return workflow;
 }
 
 export async function getWorkflow(id: string): Promise<Workflow | null> {
-  const row = await getDbClient().get<WorkflowRow>("SELECT * FROM workflows WHERE id = ?", [id]);
+  const row = await getStorage().repos.workflows.findWorkflowById(id);
   return row ? rowToWorkflow(row) : null;
 }
 
@@ -6958,8 +6054,11 @@ function rowToWorkflowSummary(row: WorkflowRow): WorkflowSummary {
     dir: row.dir ?? undefined,
     vcsRepo: row.vcs_repo ?? undefined,
     createdByAgentId: row.createdByAgentId ?? undefined,
+    updatedByAgentId: row.updatedByAgentId ?? undefined,
     createdAt: normalizeDateRequired(row.createdAt),
     lastUpdatedAt: normalizeDateRequired(row.lastUpdatedAt),
+    createdBy: row.created_by ?? undefined,
+    updatedBy: row.updated_by ?? undefined,
     nodeCount,
   };
 }
@@ -6970,6 +6069,12 @@ export interface WorkflowFilters {
   consecutiveErrorsMin?: number;
   key?: string;
   keyPrefix?: string;
+  /** Matches the name, description or key anywhere, case-insensitive. */
+  q?: string;
+  /** Matches workflows with an implicit schedule trigger bound to this schedule ID. */
+  scheduleId?: string;
+  /** At most this many rows, newest first. */
+  limit?: number;
 }
 
 export function listWorkflows(filters?: WorkflowFilters): Promise<Workflow[]>;
@@ -6981,42 +6086,17 @@ export async function listWorkflows(
   filters?: WorkflowFilters,
   opts?: { slim?: boolean },
 ): Promise<Workflow[] | WorkflowSummary[]> {
-  let query = "SELECT * FROM workflows WHERE 1=1";
-  const params: (string | number)[] = [];
-  if (filters?.enabled !== undefined) {
-    query += " AND enabled = ?";
-    params.push(filters.enabled ? 1 : 0);
-  }
-  if (filters?.key) {
-    query += ' AND "key" = ?';
-    params.push(normalizeAssetKey(filters.key));
-  } else if (filters?.keyPrefix) {
-    query += ` AND "key" LIKE ? ESCAPE '\\'`;
-    params.push(assetKeyPrefixPattern(filters.keyPrefix));
-  }
-  if (filters?.lastRunStatus !== undefined) {
-    query +=
-      " AND (SELECT status FROM workflow_runs WHERE workflowId = workflows.id ORDER BY startedAt DESC LIMIT 1) = ?";
-    params.push(filters.lastRunStatus);
-  }
-  if (filters?.consecutiveErrorsMin !== undefined) {
-    query += ` AND (
-      SELECT COUNT(*)
-      FROM workflow_runs wr
-      WHERE wr.workflowId = workflows.id
-        AND wr.status = 'failed'
-        AND NOT EXISTS (
-          SELECT 1
-          FROM workflow_runs newer_non_failed
-          WHERE newer_non_failed.workflowId = wr.workflowId
-            AND newer_non_failed.status != 'failed'
-            AND newer_non_failed.startedAt > wr.startedAt
-        )
-    ) >= ?`;
-    params.push(filters.consecutiveErrorsMin);
-  }
-  query += " ORDER BY lastUpdatedAt DESC";
-  const rows = await getDbClient().query<WorkflowRow>(query, params);
+  const rows = await getStorage().repos.workflows.listWorkflows({
+    enabled: filters?.enabled,
+    key: filters?.key ? normalizeAssetKey(filters.key) : undefined,
+    keyPattern:
+      !filters?.key && filters?.keyPrefix ? assetKeyPrefixPattern(filters.keyPrefix) : undefined,
+    lastRunStatus: filters?.lastRunStatus,
+    consecutiveErrorsMin: filters?.consecutiveErrorsMin,
+    textPattern: filters?.q ? `%${literalPrefixPattern(filters.q)}` : undefined,
+    scheduleId: filters?.scheduleId,
+    limit: filters?.limit,
+  });
   return opts?.slim ? rows.map(rowToWorkflowSummary) : rows.map(rowToWorkflow);
 }
 
@@ -7037,105 +6117,85 @@ export async function updateWorkflow(
     requires?: AutomationIntegrationId[];
     dir?: string | null;
     vcsRepo?: string | null;
-    updatedBy?: string;
+    /**
+     * Audit pair for a user-intent write: pass both (null = unknown) so they
+     * describe the same write. Omitted (system writes) leaves them untouched.
+     */
+    updatedBy?: string | null;
+    updatedByAgentId?: string | null;
   },
 ): Promise<Workflow | null> {
-  const updates: string[] = [];
-  const params: (string | number | null)[] = [];
-  if (data.key !== undefined) {
-    updates.push('"key" = ?');
-    params.push(normalizeAssetKey(data.key));
-  }
-  if (data.name !== undefined) {
-    updates.push("name = ?");
-    params.push(data.name);
-  }
-  if (data.description !== undefined) {
-    updates.push("description = ?");
-    params.push(data.description);
-  }
-  if (data.enabled !== undefined) {
-    updates.push("enabled = ?");
-    params.push(data.enabled ? 1 : 0);
-  }
-  if (data.definition !== undefined) {
-    updates.push("definition = ?");
-    params.push(JSON.stringify(data.definition));
-  }
-  if (data.triggers !== undefined) {
-    updates.push("triggers = ?");
-    params.push(JSON.stringify(data.triggers));
-  }
+  const update: WorkflowColumnUpdate = {};
+  if (data.key !== undefined) update.key = normalizeAssetKey(data.key);
+  if (data.name !== undefined) update.name = data.name;
+  if (data.description !== undefined) update.description = data.description;
+  if (data.enabled !== undefined) update.enabled = data.enabled;
+  if (data.definition !== undefined) update.definition = JSON.stringify(data.definition);
+  if (data.triggers !== undefined) update.triggers = JSON.stringify(data.triggers);
   if (data.cooldown !== undefined) {
-    updates.push("cooldown = ?");
-    params.push(data.cooldown ? JSON.stringify(data.cooldown) : null);
+    update.cooldown = data.cooldown ? JSON.stringify(data.cooldown) : null;
   }
-  if (data.input !== undefined) {
-    updates.push("input = ?");
-    params.push(data.input ? JSON.stringify(data.input) : null);
-  }
+  if (data.input !== undefined) update.input = data.input ? JSON.stringify(data.input) : null;
   if (data.triggerSchema !== undefined) {
-    updates.push("triggerSchema = ?");
-    params.push(data.triggerSchema ? JSON.stringify(data.triggerSchema) : null);
+    update.triggerSchema = data.triggerSchema ? JSON.stringify(data.triggerSchema) : null;
   }
-  if (data.params !== undefined) {
-    updates.push("params = ?");
-    params.push(JSON.stringify(data.params));
-  }
+  if (data.params !== undefined) update.params = JSON.stringify(data.params);
   if (data.requiredParams !== undefined) {
-    updates.push("requiredParams = ?");
-    params.push(JSON.stringify(data.requiredParams));
+    update.requiredParams = JSON.stringify(data.requiredParams);
   }
-  if (data.requires !== undefined) {
-    updates.push("requires = ?");
-    params.push(JSON.stringify(data.requires));
-  }
-  if (data.dir !== undefined) {
-    updates.push("dir = ?");
-    params.push(data.dir ?? null);
-  }
-  if (data.vcsRepo !== undefined) {
-    updates.push("vcs_repo = ?");
-    params.push(data.vcsRepo ?? null);
-  }
-  if (data.updatedBy !== undefined) {
-    updates.push("updated_by = ?");
-    params.push(data.updatedBy);
-  }
-  if (updates.length === 0) return await getWorkflow(id);
-  updates.push("lastUpdatedAt = ?");
-  params.push(new Date().toISOString());
-  params.push(id);
-  const row = await getDbClient().get<WorkflowRow>(
-    `UPDATE workflows SET ${updates.join(", ")} WHERE id = ? RETURNING *`,
-    params,
+  if (data.requires !== undefined) update.requires = JSON.stringify(data.requires);
+  if (data.dir !== undefined) update.dir = data.dir ?? null;
+  if (data.vcsRepo !== undefined) update.vcsRepo = data.vcsRepo ?? null;
+  if (data.updatedBy !== undefined) update.updatedBy = data.updatedBy;
+  if (data.updatedByAgentId !== undefined) update.updatedByAgentId = data.updatedByAgentId;
+  if (Object.keys(update).length === 0) return await getWorkflow(id);
+  getStorage().afterCommit(clearEventSubscribersCache);
+  const row = await getStorage().repos.workflows.updateWorkflowColumns(
+    id,
+    update,
+    new Date().toISOString(),
   );
   return row ? rowToWorkflow(row) : null;
 }
 
 export async function deleteWorkflow(id: string, source?: "api" | "mcp"): Promise<boolean> {
-  const client = getDbClient();
+  // One transaction: the stored human-free flags must never lag the deleted runs
+  // (a scheduled workflow root is human-free only while its run row exists).
+  return await getStorage().transaction(() => deleteWorkflowRows(id, source));
+}
+
+async function deleteWorkflowRows(id: string, source?: "api" | "mcp"): Promise<boolean> {
+  const tasks = getStorage().repos.tasks;
+  const linkedTaskIds = await tasks.listTaskIdsOfWorkflow(id);
   // Cascade delete in FK-safe order:
   // 1. Unlink agent_tasks (they reference steps and runs)
-  await client.run(
-    `UPDATE agent_tasks SET workflowRunId = NULL, workflowRunStepId = NULL WHERE workflowRunId IN (SELECT id FROM workflow_runs WHERE workflowId = ?)`,
-    [id],
-  );
-  // 2. Delete steps (they reference runs)
-  await client.run(
-    `DELETE FROM workflow_run_steps WHERE runId IN (SELECT id FROM workflow_runs WHERE workflowId = ?)`,
-    [id],
-  );
+  await tasks.unlinkTasksFromWorkflow(id);
+  // 2. Fail the parent steps of child runs about to go, then delete steps
+  await wakeParentsOfDeletedRuns(id);
+  const workflows = getStorage().repos.workflows;
+  await workflows.deleteStepsOfWorkflow(id);
   // 3. Delete runs (they reference workflow)
-  await client.run("DELETE FROM workflow_runs WHERE workflowId = ?", [id]);
-  // 4. Delete workflow
-  const result = await client.run("DELETE FROM workflows WHERE id = ?", [id]);
-  const deleted = result.changes > 0;
+  const definitionHashes = await workflows.listRunDefinitionHashesOfWorkflow(id);
+  await workflows.deleteRunsOfWorkflow(id);
+  await deleteOrphanedRunDefinitions(definitionHashes);
+  await reclassifyTaskHumanFree(linkedTaskIds);
+  // 4. Delete every user's favorite of it (no FK to the workflow)
+  await getStorage().repos.users.deleteFavoritesOfItem("workflow", id);
+  // 5. Keep Idempotency-Keys that created or triggered it taken, without the stored response
+  await tombstoneWorkflowIdempotencyKeys(id);
+  // 6. Delete workflow
+  const deleted = (await workflows.deleteWorkflow(id)) > 0;
+  getStorage().afterCommit(clearEventSubscribersCache);
   if (deleted) {
-    telemetry.workflow("deleted", {
-      workflowId: id,
-      ...(source ? { source } : {}),
-    });
+    // afterCommit: a caller's transaction that rolls back must not report the delete.
+    const requestUserId = getCurrentRequestUserId();
+    getStorage().afterCommit(() =>
+      telemetry.workflow(
+        "deleted",
+        { workflowId: id, ...(source ? { via: source } : {}) },
+        { userId: requestUserId ?? null },
+      ),
+    );
   }
   return deleted;
 }
@@ -7145,13 +6205,7 @@ export async function deleteWorkflow(id: string, source?: "api" | "mcp"): Promis
  * Uses SQLite JSON functions to query into the triggers JSON array.
  */
 export async function getWorkflowsByScheduleId(scheduleId: string): Promise<Workflow[]> {
-  const rows = await getDbClient().query<WorkflowRow>(
-    `SELECT w.* FROM workflows w, json_each(w.triggers) AS t
-       WHERE w.enabled = 1
-         AND json_extract(t.value, '$.type') = 'schedule'
-         AND json_extract(t.value, '$.scheduleId') = ?`,
-    [scheduleId],
-  );
+  const rows = await getStorage().repos.workflows.listEnabledByScheduleId(scheduleId);
   return rows.map(rowToWorkflow);
 }
 
@@ -7159,67 +6213,69 @@ export async function getWorkflowsByScheduleId(scheduleId: string): Promise<Work
 // Workflow Run CRUD
 // ============================================================================
 
-type WorkflowRunRow = {
-  id: string;
-  workflowId: string;
-  status: string;
-  triggerType: string;
-  triggerData: string | null;
-  context: string | null;
-  error: string | null;
-  created_by: string | null;
-  startedAt: string;
-  lastUpdatedAt: string;
-  finishedAt: string | null;
-};
-
-function rowToWorkflowRun(row: WorkflowRunRow): WorkflowRun {
-  return {
-    id: row.id,
-    workflowId: row.workflowId,
-    status: row.status as WorkflowRunStatus,
-    triggerData: row.triggerData ? JSON.parse(row.triggerData) : undefined,
-    context: row.context ? (JSON.parse(row.context) as Record<string, unknown>) : undefined,
-    error: row.error ?? undefined,
-    createdBy: row.created_by ?? undefined,
-    startedAt: normalizeDateRequired(row.startedAt),
-    lastUpdatedAt: normalizeDateRequired(row.lastUpdatedAt),
-    finishedAt: normalizeDate(row.finishedAt) ?? undefined,
-  };
-}
-
 export async function createWorkflowRun(data: {
   id: string;
   workflowId: string;
   triggerType?: "schedule" | "manual" | "event" | "api";
   triggerData?: unknown;
   createdBy?: string;
+  parentStepId?: string;
+  /** The parent step's `retryCount` when it started this run (migration 240). */
+  parentStepAttempt?: number;
+  /** Server-stamped agent that started the run (migration 247). Never from trigger data. */
+  triggeredByAgentId?: string;
+  /** The `workflow_run_definitions` row the run is pinned to (migration 283). */
+  definitionHash?: string;
+  /** JSON `WorkflowRunPrincipal` decided from the pinned definition (migration 367). */
+  principal?: string;
+  /** The schedule that triggered this run (migration 424). */
+  scheduleId?: string;
+  /** Row and task event runs: the ontology origin chain (migration 456). Server-set only. */
+  originChain?: string[];
 }): Promise<WorkflowRun> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<WorkflowRunRow>(
-    `INSERT INTO workflow_runs (id, workflowId, triggerType, startedAt, triggerData, created_by) VALUES (?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      data.id,
-      data.workflowId,
-      data.triggerType ?? "manual",
-      now,
-      data.triggerData ? JSON.stringify(data.triggerData) : null,
-      data.createdBy ?? null,
-    ],
-  );
+  const scheduleId =
+    data.scheduleId ??
+    (data.triggerType === "schedule" ? scheduleIdFromTriggerData(data.triggerData) : null);
+  const row = await getStorage().repos.workflows.insertRun({
+    id: data.id,
+    workflowId: data.workflowId,
+    triggerType: data.triggerType ?? "manual",
+    startedAt: now,
+    triggerData: data.triggerData ? scrubJsonValue(data.triggerData) : null,
+    createdBy: data.createdBy ?? null,
+    parentStepId: data.parentStepId ?? null,
+    parentStepAttempt: data.parentStepAttempt ?? 0,
+    triggeredByAgentId: data.triggeredByAgentId ?? null,
+    definitionHash: data.definitionHash ?? null,
+    // The script step whose run token started this run (trigger-workflow is
+    // a manual or api trigger). A sub-workflow child is linked by
+    // parentStepId instead, and an event or schedule run is never the
+    // script's, even when it starts inside that script's request.
+    sourceStepId:
+      data.parentStepId ||
+      (data.triggerType !== "api" && (data.triggerType ?? "manual") !== "manual")
+        ? null
+        : (getCurrentRunProvenance()?.sourceStepId ?? null),
+    principal: data.principal ?? null,
+    scheduleId,
+    originChain: data.originChain?.length ? JSON.stringify(data.originChain) : null,
+  });
   if (!row) throw new Error("Failed to create workflow run");
   return rowToWorkflowRun(row);
 }
 
-export async function getWorkflowRun(id: string): Promise<WorkflowRun | null> {
-  const row = await getDbClient().get<WorkflowRunRow>("SELECT * FROM workflow_runs WHERE id = ?", [
-    id,
-  ]);
-  return row ? rowToWorkflowRun(row) : null;
+export async function getWorkflowRun(
+  id: string,
+  view: WorkflowPayloadView = "replay",
+): Promise<WorkflowRun | null> {
+  const row = await getStorage().repos.workflows.findRunById(id);
+  return row ? rowToWorkflowRun(row, view) : null;
 }
 
 function emitWorkflowTerminalTelemetry(run: WorkflowRun): void {
   if (run.status !== "completed" && run.status !== "failed") return;
+  const status = run.status;
 
   // afterCommit (not queueMicrotask): under an async client transaction,
   // microtasks drain before COMMIT, so the verify read below could observe
@@ -7227,11 +6283,11 @@ function emitWorkflowTerminalTelemetry(run: WorkflowRun): void {
   // async hook is passed directly (no detached void-IIFE) so a rejected read
   // (e.g. DB closed mid-shutdown) is contained by the scheduler instead of
   // crashing the process as an unhandled rejection.
-  getDbClient().afterCommit(async () => {
+  getStorage().afterCommit(async () => {
     const latest = await getWorkflowRun(run.id);
-    if (!latest || latest.status !== run.status) return;
+    if (!latest || latest.status !== status) return;
     const steps = await getWorkflowRunStepsByRunId(run.id);
-    telemetry.workflow(run.status, {
+    telemetry.workflow(status, {
       workflowId: run.workflowId,
       durationMs: run.startedAt ? Date.now() - new Date(run.startedAt).getTime() : undefined,
       stepsCompleted: steps.filter((step) => step.status === "completed").length,
@@ -7249,50 +6305,59 @@ export async function updateWorkflowRun(
     finishedAt?: string;
   },
 ): Promise<WorkflowRun | null> {
-  const updates: string[] = [];
-  const params: (string | null)[] = [];
-  if (data.status !== undefined) {
-    updates.push("status = ?");
-    params.push(data.status);
-  }
+  const workflows = getStorage().repos.workflows;
+  const columns: WorkflowRunColumnUpdate = {};
+  if (data.status !== undefined) columns.status = data.status;
   if (data.context !== undefined) {
-    updates.push("context = ?");
-    params.push(JSON.stringify(data.context));
+    // Resume/retry/recovery rebuild the live ctx (resolved `secret.*` inputs
+    // included, which are never re-resolved) from the sealed exact copy; the
+    // scrubbed column serves display and SQL filters. Postgres stores it as
+    // jsonb, which refuses a NUL or a lone surrogate in a node's output.
+    columns.context = scrubJsonValue(jsonbStorable(data.context));
+    columns.context_replay = sealJson(data.context);
   }
   if (data.error !== undefined) {
-    updates.push("error = ?");
-    params.push(data.error);
+    columns.error = data.error === null ? null : scrubSecrets(data.error);
   }
-  if (data.finishedAt !== undefined) {
-    updates.push("finishedAt = ?");
-    params.push(data.finishedAt);
-  }
-  if (updates.length === 0) {
-    const row = await getDbClient().get<WorkflowRunRow>(
-      "SELECT * FROM workflow_runs WHERE id = ?",
-      [id],
-    );
+  if (data.finishedAt !== undefined) columns.finishedAt = data.finishedAt;
+  if (Object.keys(columns).length === 0) {
+    const row = await workflows.findRunById(id);
     return row ? rowToWorkflowRun(row) : null;
   }
-  updates.push("lastUpdatedAt = ?");
-  params.push(new Date().toISOString());
-  params.push(id);
-  const row = await getDbClient().get<WorkflowRunRow>(
-    `UPDATE workflow_runs SET ${updates.join(", ")} WHERE id = ? RETURNING *`,
-    params,
-  );
+  const now = new Date().toISOString();
+  const update = () => workflows.updateRunColumns(id, columns, now);
+  const endsRun = data.status !== undefined && isTerminalWorkflowRunStatus(data.status);
+  // A run that ends reads the status it replaces in the same transaction, so
+  // only a change out of a live status announces the end: a later terminal
+  // write, same status or not, does not announce it again.
+  const [previousStatus, row] = endsRun
+    ? await getStorage().transaction(async () => {
+        const previous = (await workflows.getRunStatus(id)) as WorkflowRunStatus | null;
+        return [previous ?? undefined, await update()] as const;
+      })
+    : [undefined, await update()];
   if (!row) return null;
   const run = rowToWorkflowRun(row);
   if (data.status === "completed" || data.status === "failed") {
     emitWorkflowTerminalTelemetry(run);
+  }
+  if (row.parentStepId) emitChildRunFinished(id, row.parentStepId, run.status);
+  if (endsRun && previousStatus && !isTerminalWorkflowRunStatus(previousStatus)) {
+    emitRunFinished(id, run.workflowId, run.status);
   }
   return run;
 }
 
 export type WorkflowRunListOptions = {
   status?: WorkflowRunStatus;
+  scheduleId?: string;
   limit?: number;
   offset?: number;
+  /**
+   * Read the run `context`. Off by default: it is the one large column, and
+   * `getWorkflowRun` serves it for a single run.
+   */
+  includeContext?: boolean;
 };
 
 export type WorkflowRunPage = {
@@ -7310,55 +6375,38 @@ export async function listWorkflowRuns(
   workflowId: string,
   options: WorkflowRunListOptions = {},
 ): Promise<WorkflowRun[]> {
-  const conditions = ["workflowId = ?"];
-  const params: Array<string | number> = [workflowId];
-  if (options.status) {
-    conditions.push("status = ?");
-    params.push(options.status);
-  }
-
-  let pagination = "";
-  if (options.limit !== undefined) {
-    pagination = " LIMIT ? OFFSET ?";
-    params.push(options.limit, options.offset ?? 0);
-  } else if (options.offset !== undefined) {
-    pagination = " LIMIT -1 OFFSET ?";
-    params.push(options.offset);
-  }
-
-  const rows = await getDbClient().query<WorkflowRunRow>(
-    `SELECT * FROM workflow_runs
-       WHERE ${conditions.join(" AND ")}
-       ORDER BY startedAt DESC, id DESC${pagination}`,
-    params,
-  );
-  return rows.map(rowToWorkflowRun);
+  const rows = await getStorage().repos.workflows.listRuns(workflowId, {
+    status: options.status,
+    scheduleId: options.scheduleId,
+    limit: options.limit,
+    offset: options.offset,
+    includeContext: options.includeContext === true,
+  });
+  // List rows are display-only (runs API, list-workflow-runs tool).
+  return rows.map((row) => rowToWorkflowRun(row, "display"));
 }
 
 export async function countWorkflowRuns(
   workflowId: string,
-  options: Pick<WorkflowRunListOptions, "status"> = {},
+  options: Pick<WorkflowRunListOptions, "status" | "scheduleId"> = {},
 ): Promise<number> {
-  const conditions = ["workflowId = ?"];
-  const params: string[] = [workflowId];
-  if (options.status) {
-    conditions.push("status = ?");
-    params.push(options.status);
-  }
-  const row = await getDbClient().get<{ count: number }>(
-    `SELECT COUNT(*) AS count FROM workflow_runs WHERE ${conditions.join(" AND ")}`,
-    params,
+  return getStorage().repos.workflows.countRuns(
+    workflowId,
+    options.status || undefined,
+    options.scheduleId || undefined,
   );
-  return row?.count ?? 0;
 }
 
 export async function listWorkflowRunsPage(
   workflowId: string,
   options: Required<Pick<WorkflowRunListOptions, "limit" | "offset">> &
-    Pick<WorkflowRunListOptions, "status">,
+    Pick<WorkflowRunListOptions, "status" | "scheduleId" | "includeContext">,
 ): Promise<WorkflowRunPage> {
   const runs = await listWorkflowRuns(workflowId, options);
-  const total = await countWorkflowRuns(workflowId, { status: options.status });
+  const total = await countWorkflowRuns(workflowId, {
+    status: options.status,
+    scheduleId: options.scheduleId,
+  });
   const nextOffset = options.offset + runs.length;
   const hasMore = nextOffset < total;
   return {
@@ -7377,46 +6425,6 @@ export async function listWorkflowRunsPage(
 // Workflow Run Step CRUD
 // ============================================================================
 
-type WorkflowRunStepRow = {
-  id: string;
-  runId: string;
-  nodeId: string;
-  nodeType: string;
-  status: string;
-  input: string | null;
-  output: string | null;
-  error: string | null;
-  startedAt: string;
-  finishedAt: string | null;
-  retryCount: number;
-  maxRetries: number;
-  nextRetryAt: string | null;
-  idempotencyKey: string | null;
-  diagnostics: string | null;
-  nextPort: string | null;
-};
-
-function rowToWorkflowRunStep(row: WorkflowRunStepRow): WorkflowRunStep {
-  return {
-    id: row.id,
-    runId: row.runId,
-    nodeId: row.nodeId,
-    nodeType: row.nodeType,
-    status: row.status as WorkflowRunStepStatus,
-    input: row.input ? JSON.parse(row.input) : undefined,
-    output: row.output ? JSON.parse(row.output) : undefined,
-    error: row.error ?? undefined,
-    startedAt: normalizeDateRequired(row.startedAt),
-    finishedAt: normalizeDate(row.finishedAt) ?? undefined,
-    retryCount: row.retryCount,
-    maxRetries: row.maxRetries,
-    nextRetryAt: normalizeDate(row.nextRetryAt) ?? undefined,
-    idempotencyKey: row.idempotencyKey ?? undefined,
-    diagnostics: row.diagnostics ?? undefined,
-    nextPort: row.nextPort ?? undefined,
-  };
-}
-
 export async function createWorkflowRunStep(data: {
   id: string;
   runId: string;
@@ -7426,28 +6434,22 @@ export async function createWorkflowRunStep(data: {
   idempotencyKey?: string;
 }): Promise<WorkflowRunStep> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<WorkflowRunStepRow>(
-    `INSERT INTO workflow_run_steps (id, runId, nodeId, nodeType, status, startedAt, input, idempotencyKey)
-       VALUES (?, ?, ?, ?, 'running', ?, ?, ?) RETURNING *`,
-    [
-      data.id,
-      data.runId,
-      data.nodeId,
-      data.nodeType,
-      now,
-      data.input ? JSON.stringify(data.input) : null,
-      data.idempotencyKey ?? null,
-    ],
-  );
+  const row = await getStorage().repos.workflows.insertRunningStep({
+    id: data.id,
+    runId: data.runId,
+    nodeId: data.nodeId,
+    nodeType: data.nodeType,
+    startedAt: now,
+    input: data.input ? scrubJsonValue(data.input) : null,
+    idempotencyKey: data.idempotencyKey ?? null,
+  });
   if (!row) throw new Error("Failed to create workflow run step");
+  getStorage().afterCommit(() => recordWorkflowStep(data.nodeType));
   return rowToWorkflowRunStep(row);
 }
 
 export async function getWorkflowRunStep(id: string): Promise<WorkflowRunStep | null> {
-  const row = await getDbClient().get<WorkflowRunStepRow>(
-    "SELECT * FROM workflow_run_steps WHERE id = ?",
-    [id],
-  );
+  const row = await getStorage().repos.workflows.findStepById(id);
   return row ? rowToWorkflowRunStep(row) : null;
 }
 
@@ -7466,69 +6468,38 @@ export async function updateWorkflowRunStep(
     nextPort?: string;
   },
 ): Promise<WorkflowRunStep | null> {
-  const updates: string[] = [];
-  const params: (string | number | null)[] = [];
-  if (data.status !== undefined) {
-    updates.push("status = ?");
-    params.push(data.status);
-  }
+  const workflows = getStorage().repos.workflows;
+  const columns: WorkflowRunStepColumnUpdate = {};
+  if (data.status !== undefined) columns.status = data.status;
   if (data.output !== undefined) {
-    updates.push("output = ?");
-    params.push(JSON.stringify(data.output));
+    // Scrubbed for display; dedup, convergence and recovery replay the sealed
+    // exact copy into downstream nodes.
+    columns.output = scrubJsonValue(data.output);
+    columns.output_replay = sealJson(data.output);
   }
   if (data.error !== undefined) {
-    updates.push("error = ?");
-    params.push(data.error);
+    columns.error = data.error === null ? null : scrubSecrets(data.error);
   }
-  if (data.finishedAt !== undefined) {
-    updates.push("finishedAt = ?");
-    params.push(data.finishedAt);
-  }
-  if (data.retryCount !== undefined) {
-    updates.push("retryCount = ?");
-    params.push(data.retryCount);
-  }
-  if (data.maxRetries !== undefined) {
-    updates.push("maxRetries = ?");
-    params.push(data.maxRetries);
-  }
-  if (data.nextRetryAt !== undefined) {
-    updates.push("nextRetryAt = ?");
-    params.push(data.nextRetryAt);
-  }
-  if (data.idempotencyKey !== undefined) {
-    updates.push("idempotencyKey = ?");
-    params.push(data.idempotencyKey);
-  }
-  if (data.diagnostics !== undefined) {
-    updates.push("diagnostics = ?");
-    params.push(data.diagnostics);
-  }
-  if (data.nextPort !== undefined) {
-    updates.push("nextPort = ?");
-    params.push(data.nextPort);
-  }
-  if (updates.length === 0) {
-    const row = await getDbClient().get<WorkflowRunStepRow>(
-      "SELECT * FROM workflow_run_steps WHERE id = ?",
-      [id],
-    );
-    return row ? rowToWorkflowRunStep(row) : null;
-  }
-  params.push(id);
-  const row = await getDbClient().get<WorkflowRunStepRow>(
-    `UPDATE workflow_run_steps SET ${updates.join(", ")} WHERE id = ? RETURNING *`,
-    params,
-  );
+  if (data.finishedAt !== undefined) columns.finishedAt = data.finishedAt;
+  if (data.retryCount !== undefined) columns.retryCount = data.retryCount;
+  if (data.maxRetries !== undefined) columns.maxRetries = data.maxRetries;
+  if (data.nextRetryAt !== undefined) columns.nextRetryAt = data.nextRetryAt;
+  if (data.idempotencyKey !== undefined) columns.idempotencyKey = data.idempotencyKey;
+  if (data.diagnostics !== undefined) columns.diagnostics = scrubSecrets(data.diagnostics);
+  if (data.nextPort !== undefined) columns.nextPort = data.nextPort;
+  const row =
+    Object.keys(columns).length === 0
+      ? await workflows.findStepById(id)
+      : await workflows.updateStepColumns(id, columns);
   return row ? rowToWorkflowRunStep(row) : null;
 }
 
-export async function getWorkflowRunStepsByRunId(runId: string): Promise<WorkflowRunStep[]> {
-  const rows = await getDbClient().query<WorkflowRunStepRow>(
-    "SELECT * FROM workflow_run_steps WHERE runId = ? ORDER BY startedAt ASC",
-    [runId],
-  );
-  return rows.map(rowToWorkflowRunStep);
+export async function getWorkflowRunStepsByRunId(
+  runId: string,
+  view: WorkflowPayloadView = "replay",
+): Promise<WorkflowRunStep[]> {
+  const rows = await getStorage().repos.workflows.listSteps(runId);
+  return rows.map((row) => rowToWorkflowRunStep(row, view));
 }
 
 // --- Stuck Workflow Run Recovery ---
@@ -7544,117 +6515,81 @@ export interface StuckWorkflowRun {
 }
 
 export async function getStuckWorkflowRuns(): Promise<StuckWorkflowRun[]> {
-  return getDbClient().query<StuckWorkflowRun>(
-    `SELECT
-        wr.id as runId,
-        wrs.id as stepId,
-        wrs.nodeId,
-        at.id as taskId,
-        at.status as taskStatus,
-        at.output as taskOutput,
-        wr.workflowId
-      FROM workflow_runs wr
-      JOIN workflow_run_steps wrs ON wrs.runId = wr.id AND wrs.status = 'waiting'
-      JOIN agent_tasks at ON at.workflowRunStepId = wrs.id
-      WHERE wr.status = 'waiting'
-        AND at.status IN ('completed', 'failed', 'cancelled')
-      ORDER BY at.createdAt ASC, at.rowid ASC`,
-  );
+  return getStorage().repos.workflows.listStuckRuns();
 }
 
 // --- New Workflow Query Functions ---
 
 export async function getLastSuccessfulRun(workflowId: string): Promise<WorkflowRun | null> {
-  const row = await getDbClient().get<WorkflowRunRow>(
-    `SELECT * FROM workflow_runs
-       WHERE workflowId = ? AND status = 'completed'
-       ORDER BY finishedAt DESC LIMIT 1`,
-    [workflowId],
-  );
+  const row = await getStorage().repos.workflows.lastSuccessfulRun(workflowId);
   return row ? rowToWorkflowRun(row) : null;
 }
 
 export async function getLastRunStart(workflowId: string): Promise<WorkflowRun | null> {
-  const row = await getDbClient().get<WorkflowRunRow>(
-    `SELECT * FROM workflow_runs
-       WHERE workflowId = ? AND status NOT IN ('skipped')
-       ORDER BY startedAt DESC LIMIT 1`,
-    [workflowId],
-  );
+  const row = await getStorage().repos.workflows.lastRunStart(workflowId);
   return row ? rowToWorkflowRun(row) : null;
 }
 
 export async function getRetryableSteps(): Promise<WorkflowRunStep[]> {
   const now = new Date().toISOString();
-  const rows = await getDbClient().query<WorkflowRunStepRow>(
-    `SELECT * FROM workflow_run_steps
-       WHERE status = 'failed'
-         AND nextRetryAt IS NOT NULL
-         AND nextRetryAt <= ?
-       ORDER BY nextRetryAt ASC`,
-    [now],
-  );
-  return rows.map(rowToWorkflowRunStep);
+  const rows = await getStorage().repos.workflows.listDueRetrySteps(now);
+  return rows.map((row) => rowToWorkflowRunStep(row));
 }
 
 export async function getCompletedStepNodeIds(runId: string): Promise<string[]> {
-  const rows = await getDbClient().query<{ nodeId: string }>(
-    `SELECT nodeId FROM workflow_run_steps
-       WHERE runId = ? AND status = 'completed'`,
-    [runId],
-  );
-  return rows.map((r) => r.nodeId);
+  return getStorage().repos.workflows.listCompletedStepNodeIds(runId);
 }
 
 export async function getTaskByWorkflowRunStepId(stepId: string): Promise<AgentTask | null> {
-  const row = await getDbClient().get<AgentTaskRow>(
-    "SELECT * FROM agent_tasks WHERE workflowRunStepId = ? LIMIT 1",
-    [stepId],
-  );
+  const row = await getStorage().repos.tasks.findTaskByWorkflowRunStepId(stepId);
   return row ? rowToAgentTask(row) : null;
 }
 
 export async function detachTaskFromWorkflowRunStep(taskId: string): Promise<void> {
-  await getDbClient().run("UPDATE agent_tasks SET workflowRunStepId = NULL WHERE id = ?", [taskId]);
+  await getStorage().repos.tasks.detachTaskFromWorkflowRunStep(taskId);
 }
 
 export async function getStepByIdempotencyKey(key: string): Promise<WorkflowRunStep | null> {
-  const row = await getDbClient().get<WorkflowRunStepRow>(
-    "SELECT * FROM workflow_run_steps WHERE idempotencyKey = ?",
-    [key],
-  );
+  const row = await getStorage().repos.workflows.findStepByIdempotencyKey(key);
   return row ? rowToWorkflowRunStep(row) : null;
 }
 
 export async function getStepCountForNode(runId: string, nodeId: string): Promise<number> {
-  const row = await getDbClient().get<{ cnt: number }>(
-    "SELECT COUNT(*) as cnt FROM workflow_run_steps WHERE runId = ? AND nodeId = ?",
-    [runId, nodeId],
-  );
-  return row?.cnt ?? 0;
+  return getStorage().repos.workflows.countStepsForNode(runId, nodeId);
 }
 
 export async function getLatestStepForNode(
   runId: string,
   nodeId: string,
 ): Promise<WorkflowRunStep | null> {
-  const row = await getDbClient().get<WorkflowRunStepRow>(
-    "SELECT * FROM workflow_run_steps WHERE runId = ? AND nodeId = ? ORDER BY startedAt DESC LIMIT 1",
-    [runId, nodeId],
-  );
+  const row = await getStorage().repos.workflows.latestStepForNode(runId, nodeId);
   return row ? rowToWorkflowRunStep(row) : null;
 }
 
-// --- Workflow Version History ---
+/**
+ * The node's latest step when it already covers the current predecessor
+ * completions. Even a failed validation has already run the executor.
+ * A manual retry resets the row to pending, and a new loop iteration
+ * has a newer predecessor completion. Compare insertion order because
+ * startedAt can tie within a millisecond.
+ */
+export async function getCurrentStepForNode(
+  runId: string,
+  nodeId: string,
+  predecessorIds: string[],
+): Promise<WorkflowRunStep | null> {
+  const workflows = getStorage().repos.workflows;
+  const row = await workflows.lastInsertedStepForNode(runId, nodeId);
+  // A queued retry still owns this step until the poller claims it.
+  if (row?.status === "failed" && row.nextRetryAt != null) return rowToWorkflowRunStep(row);
+  if (!row || !["running", "waiting", "completed", "failed"].includes(row.status)) return null;
+  if (predecessorIds.length > 0) {
+    if (await workflows.hasCompletedStepInsertedAfter(runId, predecessorIds, row.id)) return null;
+  }
+  return rowToWorkflowRunStep(row);
+}
 
-type WorkflowVersionRow = {
-  id: string;
-  workflowId: string;
-  version: number;
-  snapshot: string;
-  changedByAgentId: string | null;
-  createdAt: string;
-};
+// --- Workflow Version History ---
 
 function rowToWorkflowVersion(row: WorkflowVersionRow): WorkflowVersion {
   return {
@@ -7674,26 +6609,19 @@ export async function createWorkflowVersion(data: {
   changedByAgentId?: string;
 }): Promise<WorkflowVersion> {
   const id = crypto.randomUUID();
-  const row = await getDbClient().get<WorkflowVersionRow>(
-    `INSERT INTO workflow_versions (id, workflowId, version, snapshot, changedByAgentId)
-       VALUES (?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      data.workflowId,
-      data.version,
-      JSON.stringify(data.snapshot),
-      data.changedByAgentId ?? null,
-    ],
-  );
+  const row = await getStorage().repos.workflows.insertVersion({
+    id,
+    workflowId: data.workflowId,
+    version: data.version,
+    snapshot: JSON.stringify(data.snapshot),
+    changedByAgentId: data.changedByAgentId ?? null,
+  });
   if (!row) throw new Error("Failed to create workflow version");
   return rowToWorkflowVersion(row);
 }
 
 export async function getWorkflowVersions(workflowId: string): Promise<WorkflowVersion[]> {
-  const rows = await getDbClient().query<WorkflowVersionRow>(
-    "SELECT * FROM workflow_versions WHERE workflowId = ? ORDER BY version DESC",
-    [workflowId],
-  );
+  const rows = await getStorage().repos.workflows.listVersions(workflowId);
   return rows.map(rowToWorkflowVersion);
 }
 
@@ -7701,10 +6629,7 @@ export async function getWorkflowVersion(
   workflowId: string,
   version: number,
 ): Promise<WorkflowVersion | null> {
-  const row = await getDbClient().get<WorkflowVersionRow>(
-    "SELECT * FROM workflow_versions WHERE workflowId = ? AND version = ?",
-    [workflowId, version],
-  );
+  const row = await getStorage().repos.workflows.getVersion(workflowId, version);
   return row ? rowToWorkflowVersion(row) : null;
 }
 
@@ -7716,15 +6641,6 @@ export type AppVersion = {
   version: number;
   snapshot: unknown;
   changedByAgentId?: string;
-  createdAt: string;
-};
-
-type AppVersionRow = {
-  id: string;
-  appId: string;
-  version: number;
-  snapshot: string;
-  changedByAgentId: string | null;
   createdAt: string;
 };
 
@@ -7746,35 +6662,25 @@ export async function createAppVersion(data: {
   changedByAgentId?: string;
 }): Promise<AppVersion> {
   const id = crypto.randomUUID();
-  const row = await getDbClient().get<AppVersionRow>(
-    `INSERT INTO app_versions (id, appId, version, snapshot, changedByAgentId, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      data.appId,
-      data.version,
-      JSON.stringify(data.snapshot),
-      data.changedByAgentId ?? null,
-      new Date().toISOString(),
-    ],
-  );
+  const row = await getStorage().repos.pages.insertAppVersion({
+    id,
+    appId: data.appId,
+    version: data.version,
+    snapshot: JSON.stringify(data.snapshot),
+    changedByAgentId: data.changedByAgentId ?? null,
+    createdAt: new Date().toISOString(),
+  });
   if (!row) throw new Error("Failed to create app version");
   return rowToAppVersion(row);
 }
 
 export async function getAppVersions(appId: string): Promise<AppVersion[]> {
-  const rows = await getDbClient().query<AppVersionRow>(
-    "SELECT * FROM app_versions WHERE appId = ? ORDER BY version DESC",
-    [appId],
-  );
+  const rows = await getStorage().repos.pages.listAppVersions(appId);
   return rows.map(rowToAppVersion);
 }
 
 export async function getAppVersion(appId: string, version: number): Promise<AppVersion | null> {
-  const row = await getDbClient().get<AppVersionRow>(
-    "SELECT * FROM app_versions WHERE appId = ? AND version = ?",
-    [appId, version],
-  );
+  const row = await getStorage().repos.pages.findAppVersion(appId, version);
   return row ? rowToAppVersion(row) : null;
 }
 
@@ -7786,23 +6692,6 @@ export async function getAppVersion(appId: string, version: number): Promise<App
 // holds pre-update snapshots. snapshotPage() (src/pages/version.ts) MUST be
 // called BEFORE updatePage() so the snapshot freezes pre-update content.
 // ============================================================================
-
-type PageRow = {
-  id: string;
-  key: string;
-  agentId: string;
-  slug: string;
-  title: string;
-  description: string | null;
-  contentType: string;
-  authMode: string;
-  passwordHash: string | null;
-  body: string;
-  needsCredentials: string | null;
-  createdAt: string;
-  updatedAt: string;
-  view_count: number;
-};
 
 function rowToPage(row: PageRow): Page {
   return {
@@ -7819,6 +6708,9 @@ function rowToPage(row: PageRow): Page {
     needsCredentials: row.needsCredentials
       ? (JSON.parse(row.needsCredentials) as string[])
       : undefined,
+    theme: row.theme ?? null,
+    themeTokens: parsePageThemeTokens(row.theme_tokens),
+    designVersion: typeof row.design_version === "number" ? row.design_version : 1,
     viewCount: typeof row.view_count === "number" ? row.view_count : 0,
     createdAt: normalizeDateRequired(row.createdAt),
     updatedAt: normalizeDateRequired(row.updatedAt),
@@ -7836,49 +6728,46 @@ export async function createPage(data: {
   passwordHash?: string;
   body: string;
   needsCredentials?: string[];
+  theme?: string | null;
+  themeTokens?: Page["themeTokens"];
+  /** Defaults to 2 (the swarm design system). Rows inserted outside this function default to 1. */
+  designVersion?: number;
 }): Promise<Page> {
   // Match the historical SQL default ID shape while making the value
   // available before insert so the default namespace can include it.
   const id = crypto.randomUUID().replace(/-/g, "");
-  const row = await getDbClient().get<PageRow>(
-    `INSERT INTO pages (id, "key", agentId, slug, title, description, contentType, authMode, passwordHash, body, needsCredentials)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      normalizeAssetKey(data.key ?? defaultAssetKey("page", id)),
-      data.agentId,
-      data.slug,
-      data.title,
-      data.description ?? null,
-      data.contentType,
-      data.authMode ?? "authed",
-      data.passwordHash ?? null,
-      data.body,
-      data.needsCredentials ? JSON.stringify(data.needsCredentials) : null,
-    ],
-  );
+  const row = await getStorage().repos.pages.insertPage({
+    id,
+    key: normalizeAssetKey(data.key ?? defaultAssetKey("page", id)),
+    agentId: data.agentId,
+    slug: data.slug,
+    title: data.title,
+    description: data.description ?? null,
+    contentType: data.contentType,
+    authMode: data.authMode ?? "authed",
+    passwordHash: data.passwordHash ?? null,
+    body: data.body,
+    needsCredentials: data.needsCredentials ? JSON.stringify(data.needsCredentials) : null,
+    theme: data.theme ?? null,
+    theme_tokens: data.themeTokens ? JSON.stringify(data.themeTokens) : null,
+    design_version: data.designVersion ?? 2,
+  });
   if (!row) throw new Error("Failed to create page");
   return rowToPage(row);
 }
 
 export async function getPage(id: string): Promise<Page | null> {
-  const row = await getDbClient().get<PageRow>("SELECT * FROM pages WHERE id = ?", [id]);
+  const row = await getStorage().repos.pages.findPage(id);
   return row ? rowToPage(row) : null;
 }
 
 export async function getPageBySlug(agentId: string, slug: string): Promise<Page | null> {
-  const row = await getDbClient().get<PageRow>(
-    "SELECT * FROM pages WHERE agentId = ? AND slug = ?",
-    [agentId, slug],
-  );
+  const row = await getStorage().repos.pages.findPageBySlug(agentId, slug);
   return row ? rowToPage(row) : null;
 }
 
 export async function getLatestPageBySlug(slug: string): Promise<Page | null> {
-  const row = await getDbClient().get<PageRow>(
-    "SELECT * FROM pages WHERE slug = ? ORDER BY updatedAt DESC LIMIT 1",
-    [slug],
-  );
+  const row = await getStorage().repos.pages.findLatestPageBySlug(slug);
   return row ? rowToPage(row) : null;
 }
 
@@ -7910,6 +6799,8 @@ export interface PageListOptions {
   slim?: boolean;
   key?: string;
   keyPrefix?: string;
+  /** Matches the title, slug or description anywhere, case-insensitive. */
+  q?: string;
 }
 
 export function listPagesByAgent(agentId: string, limit?: number, offset?: number): Promise<Page[]>;
@@ -7931,18 +6822,7 @@ export async function listPagesByAgent(
   offset = 0,
   opts?: PageListOptions,
 ): Promise<Page[] | PageSummary[]> {
-  let query = "SELECT * FROM pages WHERE agentId = ?";
-  const params: (string | number)[] = [agentId];
-  if (opts?.key) {
-    query += ' AND "key" = ?';
-    params.push(normalizeAssetKey(opts.key));
-  } else if (opts?.keyPrefix) {
-    query += ` AND "key" LIKE ? ESCAPE '\\'`;
-    params.push(assetKeyPrefixPattern(opts.keyPrefix));
-  }
-  query += " ORDER BY updatedAt DESC LIMIT ? OFFSET ?";
-  params.push(limit, offset);
-  const rows = await getDbClient().query<PageRow>(query, params);
+  const rows = await getStorage().repos.pages.listPages(pageFilter(opts, agentId), limit, offset);
   return opts?.slim ? rows.map(rowToPageSummary) : rows.map(rowToPage);
 }
 
@@ -7962,18 +6842,7 @@ export async function listAllPages(
   offset = 0,
   opts?: PageListOptions,
 ): Promise<Page[] | PageSummary[]> {
-  let query = "SELECT * FROM pages WHERE 1=1";
-  const params: (string | number)[] = [];
-  if (opts?.key) {
-    query += ' AND "key" = ?';
-    params.push(normalizeAssetKey(opts.key));
-  } else if (opts?.keyPrefix) {
-    query += ` AND "key" LIKE ? ESCAPE '\\'`;
-    params.push(assetKeyPrefixPattern(opts.keyPrefix));
-  }
-  query += " ORDER BY updatedAt DESC LIMIT ? OFFSET ?";
-  params.push(limit, offset);
-  const rows = await getDbClient().query<PageRow>(query, params);
+  const rows = await getStorage().repos.pages.listPages(pageFilter(opts), limit, offset);
   return opts?.slim ? rows.map(rowToPageSummary) : rows.map(rowToPage);
 }
 
@@ -7982,37 +6851,17 @@ export async function listAllPages(
  * pager so the UI shows the real count, not just the current page's length.
  */
 export async function countAllPages(
-  filters?: Pick<PageListOptions, "key" | "keyPrefix">,
+  filters?: Pick<PageListOptions, "key" | "keyPrefix" | "q">,
 ): Promise<number> {
-  let query = "SELECT COUNT(*) AS count FROM pages WHERE 1=1";
-  const params: string[] = [];
-  if (filters?.key) {
-    query += ' AND "key" = ?';
-    params.push(normalizeAssetKey(filters.key));
-  } else if (filters?.keyPrefix) {
-    query += ` AND "key" LIKE ? ESCAPE '\\'`;
-    params.push(assetKeyPrefixPattern(filters.keyPrefix));
-  }
-  const row = await getDbClient().get<{ count: number }>(query, params);
-  return row?.count ?? 0;
+  return await getStorage().repos.pages.countPages(pageFilter(filters));
 }
 
 /** Page count scoped to a single agent — companion to `listPagesByAgent`. */
 export async function countPagesByAgent(
   agentId: string,
-  filters?: Pick<PageListOptions, "key" | "keyPrefix">,
+  filters?: Pick<PageListOptions, "key" | "keyPrefix" | "q">,
 ): Promise<number> {
-  let query = "SELECT COUNT(*) AS count FROM pages WHERE agentId = ?";
-  const params: string[] = [agentId];
-  if (filters?.key) {
-    query += ' AND "key" = ?';
-    params.push(normalizeAssetKey(filters.key));
-  } else if (filters?.keyPrefix) {
-    query += ` AND "key" LIKE ? ESCAPE '\\'`;
-    params.push(assetKeyPrefixPattern(filters.keyPrefix));
-  }
-  const row = await getDbClient().get<{ count: number }>(query, params);
-  return row?.count ?? 0;
+  return await getStorage().repos.pages.countPages(pageFilter(filters, agentId));
 }
 
 /**
@@ -8035,71 +6884,53 @@ export async function updatePage(
     body?: string;
     needsCredentials?: string[] | null;
     slug?: string;
+    /** undefined keeps the stored value, null clears it. */
+    theme?: string | null;
+    /** undefined keeps the stored value, null clears it. */
+    themeTokens?: Page["themeTokens"];
+    designVersion?: number;
   },
 ): Promise<Page | null> {
-  const updates: string[] = [];
-  const params: (string | number | null)[] = [];
-  if (data.key !== undefined) {
-    updates.push('"key" = ?');
-    params.push(normalizeAssetKey(data.key));
-  }
-  if (data.title !== undefined) {
-    updates.push("title = ?");
-    params.push(data.title);
-  }
-  if (data.description !== undefined) {
-    updates.push("description = ?");
-    params.push(data.description ?? null);
-  }
-  if (data.contentType !== undefined) {
-    updates.push("contentType = ?");
-    params.push(data.contentType);
-  }
-  if (data.authMode !== undefined) {
-    updates.push("authMode = ?");
-    params.push(data.authMode);
-  }
-  if (data.passwordHash !== undefined) {
-    updates.push("passwordHash = ?");
-    params.push(data.passwordHash ?? null);
-  }
-  if (data.body !== undefined) {
-    updates.push("body = ?");
-    params.push(data.body);
-  }
-  if (data.needsCredentials !== undefined) {
-    updates.push("needsCredentials = ?");
-    params.push(data.needsCredentials ? JSON.stringify(data.needsCredentials) : null);
-  }
-  if (data.slug !== undefined) {
-    updates.push("slug = ?");
-    params.push(data.slug);
-  }
-  if (updates.length === 0) return getPage(id);
-  updates.push("updatedAt = ?");
-  params.push(new Date().toISOString());
-  params.push(id);
-  const row = await getDbClient().get<PageRow>(
-    `UPDATE pages SET ${updates.join(", ")} WHERE id = ? RETURNING *`,
-    params,
-  );
+  const update: PageColumnUpdate = {
+    key: data.key === undefined ? undefined : normalizeAssetKey(data.key),
+    title: data.title,
+    description: data.description === undefined ? undefined : (data.description ?? null),
+    contentType: data.contentType,
+    authMode: data.authMode,
+    passwordHash: data.passwordHash === undefined ? undefined : (data.passwordHash ?? null),
+    body: data.body,
+    needsCredentials:
+      data.needsCredentials === undefined
+        ? undefined
+        : data.needsCredentials
+          ? JSON.stringify(data.needsCredentials)
+          : null,
+    slug: data.slug,
+    theme: data.theme,
+    theme_tokens:
+      data.themeTokens === undefined
+        ? undefined
+        : data.themeTokens
+          ? JSON.stringify(data.themeTokens)
+          : null,
+    design_version: data.designVersion,
+  };
+  if (Object.values(update).every((value) => value === undefined)) return getPage(id);
+  const row = await getStorage().repos.pages.updatePage(id, update, new Date().toISOString());
   return row ? rowToPage(row) : null;
 }
 
 export async function deletePage(id: string): Promise<boolean> {
-  const result = await getDbClient().transaction(async (tx) => {
-    await tx.run("DELETE FROM user_favorites WHERE itemType = 'page' AND itemId = ?", [id]);
-    await tx.run("DELETE FROM kv_entries WHERE namespace = ?", [`task:page:${id}`]);
-    // ON DELETE CASCADE on page_versions.pageId handles history cleanup.
-    const deleted = await tx.run("DELETE FROM pages WHERE id = ?", [id]);
-    if (deleted.changes > 0) {
-      getDbClient().afterCommit(() =>
-        realtimeBus.publish("room:namespace-deleted", `task:page:${id}`),
-      );
+  const storage = getStorage();
+  const changes = await storage.transaction(async () => {
+    // Drops every user's favorite and the page's `task:page:<id>` kv namespace with it.
+    const deleted = await storage.repos.pages.deletePageCascade(id);
+    if (deleted > 0) {
+      storage.afterCommit(() => realtimeBus.publish("room:namespace-deleted", `task:page:${id}`));
     }
     return deleted;
   });
-  return result.changes > 0;
+  return changes > 0;
 }
 
 /**
@@ -8111,21 +6942,8 @@ export async function deletePage(id: string): Promise<boolean> {
  * caller so an unexpected DB error never breaks page serving.
  */
 export async function incrementPageViewCount(id: string): Promise<boolean> {
-  const result = await getDbClient().run(
-    "UPDATE pages SET view_count = view_count + 1 WHERE id = ?",
-    [id],
-  );
-  return result.changes > 0;
+  return (await getStorage().repos.pages.incrementPageViewCount(id)) > 0;
 }
-
-type PageVersionRow = {
-  id: string;
-  pageId: string;
-  version: number;
-  snapshot: string;
-  changedByAgentId: string | null;
-  createdAt: string;
-};
 
 function rowToPageVersion(row: PageVersionRow): PageVersion {
   return {
@@ -8144,28 +6962,23 @@ export async function createPageVersion(data: {
   snapshot: PageSnapshot;
   changedByAgentId?: string;
 }): Promise<PageVersion> {
-  const row = await getDbClient().get<PageVersionRow>(
-    `INSERT INTO page_versions (pageId, version, snapshot, changedByAgentId)
-       VALUES (?, ?, ?, ?) RETURNING *`,
-    [data.pageId, data.version, JSON.stringify(data.snapshot), data.changedByAgentId ?? null],
-  );
+  const row = await getStorage().repos.pages.insertPageVersion({
+    pageId: data.pageId,
+    version: data.version,
+    snapshot: JSON.stringify(data.snapshot),
+    changedByAgentId: data.changedByAgentId ?? null,
+  });
   if (!row) throw new Error("Failed to create page version");
   return rowToPageVersion(row);
 }
 
 export async function getPageVersions(pageId: string): Promise<PageVersion[]> {
-  const rows = await getDbClient().query<PageVersionRow>(
-    "SELECT * FROM page_versions WHERE pageId = ? ORDER BY version DESC",
-    [pageId],
-  );
+  const rows = await getStorage().repos.pages.listPageVersions(pageId);
   return rows.map(rowToPageVersion);
 }
 
 export async function getPageVersion(pageId: string, version: number): Promise<PageVersion | null> {
-  const row = await getDbClient().get<PageVersionRow>(
-    "SELECT * FROM page_versions WHERE pageId = ? AND version = ?",
-    [pageId, version],
-  );
+  const row = await getStorage().repos.pages.findPageVersion(pageId, version);
   return row ? rowToPageVersion(row) : null;
 }
 
@@ -8176,25 +6989,18 @@ export async function getPageVersion(pageId: string, version: number): Promise<P
 // JSON definition, and `metric_versions` holds pre-update snapshots.
 // ============================================================================
 
-type MetricRow = {
-  id: string;
-  agentId: string;
-  slug: string;
-  title: string;
-  description: string | null;
-  definition: string;
-  createdAt: string;
-  updatedAt: string;
-};
-
 function rowToMetric(row: MetricRow): Metric {
+  const definition: unknown = JSON.parse(row.definition);
   return {
     id: row.id,
     agentId: row.agentId,
     slug: row.slug,
     title: row.title,
     description: row.description ?? undefined,
-    definition: JSON.parse(row.definition) as MetricDefinition,
+    // Older Postgres updates could store the definition as a JSON string.
+    definition: (typeof definition === "string"
+      ? JSON.parse(definition)
+      : definition) as MetricDefinition,
     createdAt: normalizeDateRequired(row.createdAt),
     updatedAt: normalizeDateRequired(row.updatedAt),
   };
@@ -8219,31 +7025,24 @@ export async function createMetric(data: {
   description?: string;
   definition: MetricDefinition;
 }): Promise<Metric> {
-  const row = await getDbClient().get<MetricRow>(
-    `INSERT INTO metrics (agentId, slug, title, description, definition)
-       VALUES (?, ?, ?, ?, ?) RETURNING *`,
-    [
-      data.agentId,
-      data.slug,
-      data.title,
-      data.description ?? null,
-      JSON.stringify(data.definition),
-    ],
-  );
+  const row = await getStorage().repos.pages.insertMetric({
+    agentId: data.agentId,
+    slug: data.slug,
+    title: data.title,
+    description: data.description ?? null,
+    definition: JSON.stringify(data.definition),
+  });
   if (!row) throw new Error("Failed to create metric");
   return rowToMetric(row);
 }
 
 export async function getMetric(id: string): Promise<Metric | null> {
-  const row = await getDbClient().get<MetricRow>("SELECT * FROM metrics WHERE id = ?", [id]);
+  const row = await getStorage().repos.pages.findMetric(id);
   return row ? rowToMetric(row) : null;
 }
 
 export async function getMetricBySlug(agentId: string, slug: string): Promise<Metric | null> {
-  const row = await getDbClient().get<MetricRow>(
-    "SELECT * FROM metrics WHERE agentId = ? AND slug = ?",
-    [agentId, slug],
-  );
+  const row = await getStorage().repos.pages.findMetricBySlug(agentId, slug);
   return row ? rowToMetric(row) : null;
 }
 
@@ -8264,10 +7063,7 @@ export async function listMetricsByAgent(
   offset = 0,
   opts?: { slim?: boolean },
 ): Promise<Metric[] | MetricSummary[]> {
-  const rows = await getDbClient().query<MetricRow>(
-    "SELECT * FROM metrics WHERE agentId = ? ORDER BY updatedAt DESC LIMIT ? OFFSET ?",
-    [agentId, limit, offset],
-  );
+  const rows = await getStorage().repos.pages.listMetrics(agentId, limit, offset);
   return opts?.slim ? rows.map(rowToMetricSummary) : rows.map(rowToMetric);
 }
 
@@ -8282,24 +7078,16 @@ export async function listAllMetrics(
   offset = 0,
   opts?: { slim?: boolean },
 ): Promise<Metric[] | MetricSummary[]> {
-  const rows = await getDbClient().query<MetricRow>(
-    "SELECT * FROM metrics ORDER BY updatedAt DESC LIMIT ? OFFSET ?",
-    [limit, offset],
-  );
+  const rows = await getStorage().repos.pages.listMetrics(null, limit, offset);
   return opts?.slim ? rows.map(rowToMetricSummary) : rows.map(rowToMetric);
 }
 
 export async function countAllMetrics(): Promise<number> {
-  const row = await getDbClient().get<{ count: number }>("SELECT COUNT(*) AS count FROM metrics");
-  return row?.count ?? 0;
+  return await getStorage().repos.pages.countMetrics(null);
 }
 
 export async function countMetricsByAgent(agentId: string): Promise<number> {
-  const row = await getDbClient().get<{ count: number }>(
-    "SELECT COUNT(*) AS count FROM metrics WHERE agentId = ?",
-    [agentId],
-  );
-  return row?.count ?? 0;
+  return await getStorage().repos.pages.countMetrics(agentId);
 }
 
 export async function updateMetric(
@@ -8311,48 +7099,20 @@ export async function updateMetric(
     slug?: string;
   },
 ): Promise<Metric | null> {
-  const updates: string[] = [];
-  const params: (string | null)[] = [];
-  if (data.title !== undefined) {
-    updates.push("title = ?");
-    params.push(data.title);
-  }
-  if (data.description !== undefined) {
-    updates.push("description = ?");
-    params.push(data.description ?? null);
-  }
-  if (data.definition !== undefined) {
-    updates.push("definition = ?");
-    params.push(JSON.stringify(data.definition));
-  }
-  if (data.slug !== undefined) {
-    updates.push("slug = ?");
-    params.push(data.slug);
-  }
-  if (updates.length === 0) return getMetric(id);
-  updates.push("updatedAt = ?");
-  params.push(new Date().toISOString());
-  params.push(id);
-  const row = await getDbClient().get<MetricRow>(
-    `UPDATE metrics SET ${updates.join(", ")} WHERE id = ? RETURNING *`,
-    params,
-  );
+  const update: MetricColumnUpdate = {
+    title: data.title,
+    description: data.description === undefined ? undefined : (data.description ?? null),
+    definition: data.definition === undefined ? undefined : JSON.stringify(data.definition),
+    slug: data.slug,
+  };
+  if (Object.values(update).every((value) => value === undefined)) return getMetric(id);
+  const row = await getStorage().repos.pages.updateMetric(id, update, new Date().toISOString());
   return row ? rowToMetric(row) : null;
 }
 
 export async function deleteMetric(id: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM metrics WHERE id = ?", [id]);
-  return result.changes > 0;
+  return (await getStorage().repos.pages.deleteMetric(id)) > 0;
 }
-
-type MetricVersionRow = {
-  id: string;
-  metricId: string;
-  version: number;
-  snapshot: string;
-  changedByAgentId: string | null;
-  createdAt: string;
-};
 
 function rowToMetricVersion(row: MetricVersionRow): MetricVersion {
   return {
@@ -8371,20 +7131,18 @@ export async function createMetricVersion(data: {
   snapshot: MetricSnapshot;
   changedByAgentId?: string;
 }): Promise<MetricVersion> {
-  const row = await getDbClient().get<MetricVersionRow>(
-    `INSERT INTO metric_versions (metricId, version, snapshot, changedByAgentId)
-       VALUES (?, ?, ?, ?) RETURNING *`,
-    [data.metricId, data.version, JSON.stringify(data.snapshot), data.changedByAgentId ?? null],
-  );
+  const row = await getStorage().repos.pages.insertMetricVersion({
+    metricId: data.metricId,
+    version: data.version,
+    snapshot: JSON.stringify(data.snapshot),
+    changedByAgentId: data.changedByAgentId ?? null,
+  });
   if (!row) throw new Error("Failed to create metric version");
   return rowToMetricVersion(row);
 }
 
 export async function getMetricVersions(metricId: string): Promise<MetricVersion[]> {
-  const rows = await getDbClient().query<MetricVersionRow>(
-    "SELECT * FROM metric_versions WHERE metricId = ? ORDER BY version DESC",
-    [metricId],
-  );
+  const rows = await getStorage().repos.pages.listMetricVersions(metricId);
   return rows.map(rowToMetricVersion);
 }
 
@@ -8392,30 +7150,13 @@ export async function getMetricVersion(
   metricId: string,
   version: number,
 ): Promise<MetricVersion | null> {
-  const row = await getDbClient().get<MetricVersionRow>(
-    "SELECT * FROM metric_versions WHERE metricId = ? AND version = ?",
-    [metricId, version],
-  );
+  const row = await getStorage().repos.pages.findMetricVersion(metricId, version);
   return row ? rowToMetricVersion(row) : null;
 }
 
 // ============================================================================
 // Prompt Template Operations
 // ============================================================================
-
-type PromptTemplateRow = {
-  id: string;
-  eventType: string;
-  scope: string;
-  scopeId: string | null;
-  state: string;
-  body: string;
-  isDefault: number; // SQLite boolean
-  version: number;
-  createdBy: string | null;
-  createdAt: string;
-  updatedAt: string;
-};
 
 type PromptTemplateHistoryRow = {
   id: string;
@@ -8427,22 +7168,6 @@ type PromptTemplateHistoryRow = {
   changedAt: string;
   changeReason: string | null;
 };
-
-function rowToPromptTemplate(row: PromptTemplateRow): PromptTemplate {
-  return {
-    id: row.id,
-    eventType: row.eventType,
-    scope: row.scope as "global" | "agent" | "repo",
-    scopeId: row.scopeId ?? null,
-    state: row.state as "enabled" | "default_prompt_fallback" | "skip_event",
-    body: row.body,
-    isDefault: row.isDefault === 1,
-    version: row.version,
-    createdBy: row.createdBy ?? null,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-  };
-}
 
 function rowToPromptTemplateHistory(row: PromptTemplateHistoryRow): PromptTemplateHistory {
   return {
@@ -8459,182 +7184,79 @@ function rowToPromptTemplateHistory(row: PromptTemplateHistoryRow): PromptTempla
 
 /**
  * List prompt templates with optional filters.
- *
- * DEFERRED (boot-path rule): called synchronously from `seedDefaultTemplates`
- * (src/be/seed-prompt-templates.ts), itself invoked synchronously from
- * `initDb`'s body — stays on the raw sync handle.
  */
-export function getPromptTemplates(filters?: {
+export async function getPromptTemplates(filters?: {
   eventType?: string;
   scope?: string;
   scopeId?: string;
   isDefault?: boolean;
-}): PromptTemplate[] {
-  const conditions: string[] = [];
-  const params: (string | number)[] = [];
-
-  if (filters?.eventType) {
-    conditions.push("eventType = ?");
-    params.push(filters.eventType);
-  }
-  if (filters?.scope) {
-    conditions.push("scope = ?");
-    params.push(filters.scope);
-  }
-  if (filters?.scopeId) {
-    conditions.push("scopeId = ?");
-    params.push(filters.scopeId);
-  }
-  if (filters?.isDefault !== undefined) {
-    conditions.push("isDefault = ?");
-    params.push(filters.isDefault ? 1 : 0);
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const query = `SELECT * FROM prompt_templates ${whereClause} ORDER BY eventType ASC`;
-
-  return getDb()
-    .prepare<PromptTemplateRow, (string | number)[]>(query)
-    .all(...params)
-    .map(rowToPromptTemplate);
+}): Promise<PromptTemplate[]> {
+  const rows = await getStorage().repos.promptTemplates.listPromptTemplates(filters ?? {});
+  return rows.map(rowToPromptTemplate);
 }
 
 /**
  * Get a single prompt template by ID.
  */
 export async function getPromptTemplateById(id: string): Promise<PromptTemplate | null> {
-  const row = await getDbClient().get<PromptTemplateRow>(
-    "SELECT * FROM prompt_templates WHERE id = ?",
-    [id],
-  );
+  const row = await getStorage().repos.promptTemplates.findPromptTemplate(id);
   return row ? rowToPromptTemplate(row) : null;
 }
 
 /**
  * Upsert a prompt template. Inserts or updates by (eventType, scope, scopeId) unique constraint.
  * Creates a history entry on both insert and update.
- *
- * DEFERRED (boot-path rule): called synchronously from `seedDefaultTemplates`
- * (src/be/seed-prompt-templates.ts), itself invoked synchronously from
- * `initDb`'s body — stays on the raw sync handle.
  */
-export function upsertPromptTemplate(data: {
-  eventType: string;
-  scope: "global" | "agent" | "repo";
-  scopeId?: string | null;
-  state?: "enabled" | "default_prompt_fallback" | "skip_event";
-  body: string;
-  createdBy?: string | null;
-  changedBy?: string | null;
-  changeReason?: string | null;
-  isDefault?: boolean;
-}): PromptTemplate {
+export async function upsertPromptTemplate(data: PromptTemplateUpsert): Promise<PromptTemplate> {
   const now = new Date().toISOString();
   const scopeId = data.scope === "global" ? null : (data.scopeId ?? null);
   const state = data.state ?? "enabled";
-  const createdBy = data.createdBy ?? data.changedBy ?? null;
   const changedBy = data.changedBy ?? data.createdBy ?? null;
   const changeReason = data.changeReason ?? null;
 
-  // Manual check for existing entry because SQLite's UNIQUE constraint
-  // treats NULL != NULL, so ON CONFLICT never fires when scopeId is NULL (global scope).
-  const existing =
-    scopeId === null
-      ? getDb()
-          .prepare<PromptTemplateRow, [string, string]>(
-            "SELECT * FROM prompt_templates WHERE eventType = ? AND scope = ? AND scopeId IS NULL",
-          )
-          .get(data.eventType, data.scope)
-      : getDb()
-          .prepare<PromptTemplateRow, [string, string, string]>(
-            "SELECT * FROM prompt_templates WHERE eventType = ? AND scope = ? AND scopeId = ?",
-          )
-          .get(data.eventType, data.scope, scopeId);
+  // One transaction around the existence check and both writes: the
+  // synchronous version ran them without yielding the event loop.
+  const storage = getStorage();
+  const templates = storage.repos.promptTemplates;
+  const row = await storage.transaction(async () => {
+    // Manual check for existing entry because SQLite's UNIQUE constraint
+    // treats NULL != NULL, so ON CONFLICT never fires when scopeId is NULL (global scope).
+    const existing = await templates.findPromptTemplateAtScope(data.eventType, data.scope, scopeId);
 
-  let row: PromptTemplateRow | null;
+    if (existing) {
+      // If upserting at global scope and existing record has isDefault=true, flip it to false
+      const newIsDefault =
+        data.scope === "global" && existing.isDefault === 1 ? false : existing.isDefault === 1;
+      const newVersion = existing.version + 1;
 
-  if (existing) {
-    // If upserting at global scope and existing record has isDefault=true, flip it to false
-    const newIsDefault =
-      data.scope === "global" && existing.isDefault === 1 ? 0 : existing.isDefault;
-    const newVersion = existing.version + 1;
+      const updated = await templates.updatePromptTemplateRecord(existing.id, {
+        body: data.body,
+        state,
+        isDefault: newIsDefault,
+        version: newVersion,
+        updatedAt: now,
+      });
 
-    row = getDb()
-      .prepare<PromptTemplateRow, [string, string, number, number, string, string]>(
-        `UPDATE prompt_templates SET body = ?, state = ?, isDefault = ?, version = ?, updatedAt = ?
-         WHERE id = ? RETURNING *`,
-      )
-      .get(data.body, state, newIsDefault, newVersion, now, existing.id);
-
-    // Create history entry for the update
-    getDb()
-      .prepare(
-        `INSERT INTO prompt_template_history (id, templateId, version, body, state, changedBy, changedAt, changeReason)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        existing.id,
-        newVersion,
-        data.body,
+      // Create history entry for the update
+      await templates.insertPromptTemplateHistory({
+        id: crypto.randomUUID(),
+        templateId: existing.id,
+        version: newVersion,
+        body: data.body,
         state,
         changedBy,
-        now,
+        changedAt: now,
         changeReason,
-      );
-  } else {
-    const id = crypto.randomUUID();
-    row = getDb()
-      .prepare<
-        PromptTemplateRow,
-        [
-          string,
-          string,
-          string,
-          string | null,
-          string,
-          string,
-          number,
-          number,
-          string | null,
-          string,
-          string,
-        ]
-      >(
-        `INSERT INTO prompt_templates (id, eventType, scope, scopeId, state, body, isDefault, version, createdBy, createdAt, updatedAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-      )
-      .get(
-        id,
-        data.eventType,
-        data.scope,
-        scopeId,
-        state,
-        data.body,
-        data.isDefault ? 1 : 0,
-        1,
-        createdBy,
-        now,
-        now,
-      );
+      });
+      return updated;
+    }
 
+    const created = newPromptTemplateRows(data, scopeId, now);
+    const inserted = await templates.insertPromptTemplate(created.row);
     // Create history entry for the insert
-    getDb()
-      .prepare(
-        `INSERT INTO prompt_template_history (id, templateId, version, body, state, changedBy, changedAt, changeReason)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        crypto.randomUUID(),
-        id,
-        1,
-        data.body,
-        state,
-        changedBy,
-        now,
-        changeReason ?? "Initial creation",
-      );
-  }
+    await templates.insertPromptTemplateHistory(created.history);
+    return inserted;
+  });
 
   if (!row) throw new Error("Failed to upsert prompt template");
   return rowToPromptTemplate(row);
@@ -8645,10 +7267,7 @@ export function upsertPromptTemplate(data: {
  * Does NOT delete history rows (intentional for audit trail).
  */
 export async function deletePromptTemplate(id: string): Promise<boolean> {
-  const existing = await getDbClient().get<PromptTemplateRow>(
-    "SELECT * FROM prompt_templates WHERE id = ?",
-    [id],
-  );
+  const existing = await getStorage().repos.promptTemplates.findPromptTemplate(id);
 
   if (!existing) return false;
   if (existing.isDefault === 1) {
@@ -8657,53 +7276,33 @@ export async function deletePromptTemplate(id: string): Promise<boolean> {
     );
   }
 
-  const result = await getDbClient().run("DELETE FROM prompt_templates WHERE id = ?", [id]);
-  return result.changes > 0;
+  return (await getStorage().repos.promptTemplates.deletePromptTemplate(id)) > 0;
 }
 
 /**
  * Reset a prompt template to its default state.
  * Sets body to defaultBody, isDefault=true, state='enabled', bumps version.
- *
- * DEFERRED (boot-path rule): called synchronously from `seedDefaultTemplates`
- * (src/be/seed-prompt-templates.ts), itself invoked synchronously from
- * `initDb`'s body — stays on the raw sync handle.
  */
-export function resetPromptTemplateToDefault(id: string, defaultBody: string): PromptTemplate {
+export async function resetPromptTemplateToDefault(
+  id: string,
+  defaultBody: string,
+): Promise<PromptTemplate> {
   const now = new Date().toISOString();
-  const existing = getDb()
-    .prepare<PromptTemplateRow, [string]>("SELECT * FROM prompt_templates WHERE id = ?")
-    .get(id);
+  // One transaction: the synchronous version read and wrote without yielding.
+  const storage = getStorage();
+  const templates = storage.repos.promptTemplates;
+  const row = await storage.transaction(async () => {
+    const existing = await templates.findPromptTemplate(id);
+    if (!existing) throw new Error(`Prompt template ${id} not found`);
 
-  if (!existing) throw new Error(`Prompt template ${id} not found`);
+    const reset = resetPromptTemplateRows(id, existing.version, defaultBody, now);
+    const updated = await templates.updatePromptTemplateRecord(id, reset.update);
+    if (!updated) throw new Error("Failed to reset prompt template to default");
 
-  const newVersion = existing.version + 1;
-
-  const row = getDb()
-    .prepare<PromptTemplateRow, [string, number, string, string]>(
-      `UPDATE prompt_templates SET body = ?, state = 'enabled', isDefault = 1, version = ?, updatedAt = ?
-       WHERE id = ? RETURNING *`,
-    )
-    .get(defaultBody, newVersion, now, id);
-
-  if (!row) throw new Error("Failed to reset prompt template to default");
-
-  // Create history entry
-  getDb()
-    .prepare(
-      `INSERT INTO prompt_template_history (id, templateId, version, body, state, changedBy, changedAt, changeReason)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      crypto.randomUUID(),
-      id,
-      newVersion,
-      defaultBody,
-      "enabled",
-      null,
-      now,
-      "Reset to default",
-    );
+    // Create history entry
+    await templates.insertPromptTemplateHistory(reset.history);
+    return updated;
+  });
 
   return rowToPromptTemplate(row);
 }
@@ -8714,10 +7313,7 @@ export function resetPromptTemplateToDefault(id: string, defaultBody: string): P
 export async function getPromptTemplateHistory(
   templateId: string,
 ): Promise<PromptTemplateHistory[]> {
-  const rows = await getDbClient().query<PromptTemplateHistoryRow>(
-    "SELECT * FROM prompt_template_history WHERE templateId = ? ORDER BY version DESC",
-    [templateId],
-  );
+  const rows = await getStorage().repos.promptTemplates.listPromptTemplateHistory(templateId);
   return rows.map(rowToPromptTemplateHistory);
 }
 
@@ -8735,49 +7331,18 @@ export async function getPromptTemplateHistory(
  *   - 'enabled': return the template
  *   - 'skip_event': return { skip: true }
  *   - 'default_prompt_fallback': continue to next scope level
- *
- * DEFERRED (boot-path rule): injected as `src/prompts/resolver.ts`'s
- * `dbResolverFn` via `configureDbResolver` (called from `initDb`'s body) and
- * invoked synchronously, on every render, by that module's still-sync
- * `resolveTemplate()` / `resolveTemplateViaDb()` / `expandTemplateRefs()` —
- * a public API used pervasively across GitHub/GitLab/Linear/Jira/Slack/
- * agentmail handlers, heartbeat, and workflows. Converting this function
- * would force `resolveTemplate()` itself async, cascading into dozens of
- * unrelated call sites outside this batch's blast radius. Stays on the raw
- * sync handle; `resolveTemplateAsync()` already exists as the async path for
- * callers that need one.
  */
-export function resolvePromptTemplate(
+export async function resolvePromptTemplate(
   eventType: string,
   agentId?: string,
   repoId?: string,
-): { template: PromptTemplate } | { skip: true } | null {
-  // Helper to look up a template at a specific scope
-  const lookupAtScope = (
-    et: string,
-    scope: "global" | "agent" | "repo",
-    scopeId: string | null,
-  ): PromptTemplateRow | undefined => {
-    if (scopeId === null) {
-      return (
-        getDb()
-          .prepare<PromptTemplateRow, [string, string]>(
-            "SELECT * FROM prompt_templates WHERE eventType = ? AND scope = ? AND scopeId IS NULL",
-          )
-          .get(et, scope) ?? undefined
-      );
-    }
-    return (
-      getDb()
-        .prepare<PromptTemplateRow, [string, string, string]>(
-          "SELECT * FROM prompt_templates WHERE eventType = ? AND scope = ? AND scopeId = ?",
-        )
-        .get(et, scope, scopeId) ?? undefined
-    );
-  };
+): Promise<{ template: PromptTemplate } | { skip: true } | null> {
+  const templates = getStorage().repos.promptTemplates;
 
   // Try resolution at the scope chain for a given eventType string
-  const tryResolve = (et: string): { template: PromptTemplate } | { skip: true } | "continue" => {
+  const tryResolve = async (
+    et: string,
+  ): Promise<{ template: PromptTemplate } | { skip: true } | "continue"> => {
     // Build scope chain: agent → repo → global
     const scopeChain: Array<{ scope: "global" | "agent" | "repo"; scopeId: string | null }> = [];
     if (agentId) scopeChain.push({ scope: "agent", scopeId: agentId });
@@ -8785,7 +7350,7 @@ export function resolvePromptTemplate(
     scopeChain.push({ scope: "global", scopeId: null });
 
     for (const { scope, scopeId } of scopeChain) {
-      const row = lookupAtScope(et, scope, scopeId);
+      const row = await templates.findPromptTemplateAtScope(et, scope, scopeId);
       if (!row) continue;
 
       if (row.state === "enabled") {
@@ -8801,7 +7366,7 @@ export function resolvePromptTemplate(
   };
 
   // Pass 1: exact match
-  const exactResult = tryResolve(eventType);
+  const exactResult = await tryResolve(eventType);
   if (exactResult !== "continue") return exactResult;
 
   // Pass 2: wildcard matching
@@ -8813,7 +7378,7 @@ export function resolvePromptTemplate(
   }
 
   for (const wildcard of wildcards) {
-    const wildcardResult = tryResolve(wildcard);
+    const wildcardResult = await tryResolve(wildcard);
     if (wildcardResult !== "continue") return wildcardResult;
   }
 
@@ -8836,45 +7401,38 @@ export async function checkoutPromptTemplate(
   // prompt_template_history rows at one version (no UNIQUE on
   // (templateId, version)) so a later checkout restores whichever body the
   // index scan reaches first.
-  const row = await getDbClient().transaction(async () => {
-    const existing = await getDbClient().get<PromptTemplateRow>(
-      "SELECT * FROM prompt_templates WHERE id = ?",
-      [id],
-    );
+  const storage = getStorage();
+  const templates = storage.repos.promptTemplates;
+  const row = await storage.transaction(async () => {
+    const existing = await templates.findPromptTemplate(id);
     if (!existing) throw new Error(`Prompt template ${id} not found`);
 
-    const historyEntry = await getDbClient().get<PromptTemplateHistoryRow>(
-      "SELECT * FROM prompt_template_history WHERE templateId = ? AND version = ?",
-      [id, targetVersion],
-    );
+    const historyEntry = await templates.findPromptTemplateHistoryVersion(id, targetVersion);
     if (!historyEntry)
       throw new Error(`No history entry at version ${targetVersion} for template ${id}`);
 
     const newVersion = existing.version + 1;
 
-    const updated = await getDbClient().get<PromptTemplateRow>(
-      `UPDATE prompt_templates SET body = ?, state = ?, version = ?, updatedAt = ?
-       WHERE id = ? RETURNING *`,
-      [historyEntry.body, historyEntry.state, newVersion, now, id],
-    );
+    const updated = await templates.setPromptTemplateContent(id, {
+      body: historyEntry.body,
+      state: historyEntry.state,
+      version: newVersion,
+      updatedAt: now,
+    });
 
     if (!updated) throw new Error("Failed to checkout prompt template");
 
     // Create history entry for the checkout
-    await getDbClient().run(
-      `INSERT INTO prompt_template_history (id, templateId, version, body, state, changedBy, changedAt, changeReason)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        crypto.randomUUID(),
-        id,
-        newVersion,
-        historyEntry.body,
-        historyEntry.state,
-        null,
-        now,
-        `Checked out from version ${targetVersion}`,
-      ],
-    );
+    await templates.insertPromptTemplateHistory({
+      id: crypto.randomUUID(),
+      templateId: id,
+      version: newVersion,
+      body: historyEntry.body,
+      state: historyEntry.state,
+      changedBy: null,
+      changedAt: now,
+      changeReason: `Checked out from version ${targetVersion}`,
+    });
 
     return updated;
   });
@@ -8883,12 +7441,6 @@ export async function checkoutPromptTemplate(
 }
 
 // ─── Channel Activity Cursors ─────────────────────────────────────────────────
-
-type ChannelActivityCursorRow = {
-  channelId: string;
-  lastSeenTs: string;
-  updatedAt: string;
-};
 
 export interface ChannelActivityCursor {
   channelId: string;
@@ -8905,19 +7457,14 @@ function rowToChannelActivityCursor(row: ChannelActivityCursorRow): ChannelActiv
 }
 
 export async function getAllChannelActivityCursors(): Promise<ChannelActivityCursor[]> {
-  const rows = await getDbClient().query<ChannelActivityCursorRow>(
-    "SELECT * FROM channel_activity_cursors",
-  );
+  const rows = await getStorage().repos.messaging.listChannelActivityCursors();
   return rows.map(rowToChannelActivityCursor);
 }
 
 export async function getChannelActivityCursor(
   channelId: string,
 ): Promise<ChannelActivityCursor | null> {
-  const row = await getDbClient().get<ChannelActivityCursorRow>(
-    "SELECT * FROM channel_activity_cursors WHERE channelId = ?",
-    [channelId],
-  );
+  const row = await getStorage().repos.messaging.findChannelActivityCursor(channelId);
   return row ? rowToChannelActivityCursor(row) : null;
 }
 
@@ -8925,12 +7472,7 @@ export async function upsertChannelActivityCursor(
   channelId: string,
   lastSeenTs: string,
 ): Promise<void> {
-  await getDbClient().run(
-    `INSERT INTO channel_activity_cursors (channelId, lastSeenTs, updatedAt)
-       VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-       ON CONFLICT(channelId) DO UPDATE SET lastSeenTs = excluded.lastSeenTs, updatedAt = excluded.updatedAt`,
-    [channelId, lastSeenTs],
-  );
+  await getStorage().repos.messaging.upsertChannelActivityCursor(channelId, lastSeenTs);
 }
 
 // ============================================================================
@@ -8947,6 +7489,7 @@ export interface ApprovalRequest {
   approvers: unknown;
   status: "pending" | "approved" | "rejected" | "timeout" | "cancelled";
   responses: unknown | null;
+  approvals: ApprovalVote[] | null;
   resolvedBy: string | null;
   resolvedAt: string | null;
   resolutionReason: string | null;
@@ -8958,27 +7501,7 @@ export interface ApprovalRequest {
   updatedAt: string;
 }
 
-interface ApprovalRequestRow {
-  id: string;
-  title: string;
-  questions: string;
-  workflowRunId: string | null;
-  workflowRunStepId: string | null;
-  sourceTaskId: string | null;
-  approvers: string;
-  status: string;
-  responses: string | null;
-  resolvedBy: string | null;
-  resolvedAt: string | null;
-  resolutionReason: string | null;
-  cancellationNotificationClaims: string | null;
-  timeoutSeconds: number | null;
-  expiresAt: string | null;
-  notificationChannels: string | null;
-  created_by: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
+type ApprovalRequestRow = NonNullable<Awaited<ReturnType<WorkflowsRepo["findApprovalById"]>>>;
 
 function rowToApprovalRequest(row: ApprovalRequestRow): ApprovalRequest {
   return {
@@ -8990,7 +7513,9 @@ function rowToApprovalRequest(row: ApprovalRequestRow): ApprovalRequest {
     sourceTaskId: row.sourceTaskId,
     approvers: JSON.parse(row.approvers),
     status: row.status as ApprovalRequest["status"],
-    responses: row.responses ? JSON.parse(row.responses) : null,
+    // Sealed at rest: workflow recovery and HITL resume read the exact answer.
+    responses: row.responses ? openSealedJson(row.responses) : null,
+    approvals: row.approvals ? JSON.parse(row.approvals) : null,
     resolvedBy: row.resolvedBy,
     resolvedAt: normalizeDate(row.resolvedAt),
     resolutionReason: row.resolutionReason,
@@ -9021,57 +7546,63 @@ export async function createApprovalRequest(data: {
     ? new Date(Date.now() + data.timeoutSeconds * 1000).toISOString()
     : null;
 
-  const row = await getDbClient().transaction(async () => {
+  const row = await getStorage().transaction(async () => {
     let status: ApprovalRequest["status"] = "pending";
     let resolutionReason: string | null = null;
-    if (data.requireActionableWorkflow && data.workflowRunId && data.workflowRunStepId) {
-      const run = await getWorkflowRun(data.workflowRunId);
-      const step = await getWorkflowRunStep(data.workflowRunStepId);
+    // A request linked to an existing run, with or without a step, is born
+    // cancelled unless the run is live and its tree is not cancelled: a
+    // pending request in a cancelled tree would be open work no cancel may
+    // leave behind. A missing run is refused only on the workflow (HITL) path.
+    const actionable = data.requireActionableWorkflow && data.workflowRunStepId;
+    const run = data.workflowRunId ? await getWorkflowRun(data.workflowRunId, "display") : null;
+    if (data.workflowRunId && (run || actionable)) {
+      const step = actionable ? await getWorkflowRunStep(data.workflowRunStepId!) : undefined;
       if (!run || (run.status !== "running" && run.status !== "waiting")) {
         status = "cancelled";
         resolutionReason = run?.error ?? `Workflow run is ${run?.status ?? "missing"}`;
-      } else if (!step || step.runId !== run.id || step.status !== "running") {
+      } else if (
+        step !== undefined &&
+        (!step || step.runId !== run.id || step.status !== "running")
+      ) {
         status = "cancelled";
         resolutionReason = `Human-in-the-loop step is ${step?.status ?? "missing"}`;
+      } else {
+        const blocked = await getRunLineageBlock(run.id);
+        if (blocked) {
+          status = "cancelled";
+          resolutionReason = blocked;
+        }
       }
     }
 
-    return getDbClient().get<ApprovalRequestRow>(
-      `INSERT INTO approval_requests
-         (id, title, questions, workflowRunId, workflowRunStepId, sourceTaskId,
-          approvers, status, resolutionReason, resolvedAt, timeoutSeconds, expiresAt,
-          notificationChannels, created_by, createdAt, updatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-      [
-        data.id,
-        data.title,
-        JSON.stringify(data.questions),
-        data.workflowRunId ?? null,
-        data.workflowRunStepId ?? null,
-        data.sourceTaskId ?? null,
-        JSON.stringify(data.approvers),
-        status,
-        resolutionReason,
-        status === "cancelled" ? now : null,
-        data.timeoutSeconds ?? null,
-        expiresAt,
-        data.notificationChannels ? JSON.stringify(data.notificationChannels) : null,
-        data.createdBy ?? null,
-        now,
-        now,
-      ],
-    );
+    return getStorage().repos.workflows.insertApproval({
+      id: data.id,
+      title: scrubSecrets(data.title),
+      questions: scrubJsonValue(data.questions),
+      workflowRunId: data.workflowRunId ?? null,
+      workflowRunStepId: data.workflowRunStepId ?? null,
+      sourceTaskId: data.sourceTaskId ?? null,
+      approvers: JSON.stringify(data.approvers),
+      status,
+      resolutionReason: resolutionReason == null ? null : scrubSecrets(resolutionReason),
+      resolvedAt: status === "cancelled" ? now : null,
+      timeoutSeconds: data.timeoutSeconds ?? null,
+      expiresAt,
+      notificationChannels: data.notificationChannels
+        ? JSON.stringify(data.notificationChannels)
+        : null,
+      createdBy: data.createdBy ?? null,
+      now,
+    });
   });
 
-  return rowToApprovalRequest(row!);
+  const created = rowToApprovalRequest(row!);
+  getStorage().afterCommit(() => recordHitlCreated(created));
+  return created;
 }
 
 export async function getApprovalRequestById(id: string): Promise<ApprovalRequest | null> {
-  const row = await getDbClient().get<ApprovalRequestRow>(
-    "SELECT * FROM approval_requests WHERE id = ?",
-    [id],
-  );
+  const row = await getStorage().repos.workflows.findApprovalById(id);
   return row ? rowToApprovalRequest(row) : null;
 }
 
@@ -9080,45 +7611,52 @@ export async function resolveApprovalRequest(
   data: {
     status: "approved" | "rejected" | "timeout";
     responses?: unknown;
+    approvals?: ApprovalVote[];
     resolvedBy?: string;
+    resolutionReason?: string;
   },
   options?: { requireActionableWorkflow?: boolean },
 ): Promise<ApprovalRequest | null> {
   const now = new Date().toISOString();
-  const actionableWorkflowClause = options?.requireActionableWorkflow
-    ? `AND (
-         workflowRunId IS NULL
-         OR (
-           EXISTS (
-             SELECT 1 FROM workflow_runs
-             WHERE id = approval_requests.workflowRunId
-               AND status IN ('running', 'waiting')
-           )
-           AND EXISTS (
-           SELECT 1 FROM workflow_run_steps
-             WHERE id = approval_requests.workflowRunStepId
-               AND runId = approval_requests.workflowRunId
-               AND status = 'waiting'
-           )
-         )
-       )`
-    : "";
-  const row = await getDbClient().get<ApprovalRequestRow>(
-    `UPDATE approval_requests
-       SET status = ?, responses = ?, resolvedBy = ?, resolvedAt = ?, updatedAt = ?
-       WHERE id = ? AND status = 'pending'
-         ${actionableWorkflowClause}
-       RETURNING *`,
-    [
-      data.status,
-      data.responses ? JSON.stringify(data.responses) : null,
-      data.resolvedBy ?? null,
+  const row = await getStorage().repos.workflows.resolveApproval(
+    id,
+    {
+      status: data.status,
+      // Sealed, not scrubbed: recovery resumes the workflow from this answer,
+      // so it must stay byte-exact. Votes are diagnostic and get redacted.
+      responses: data.responses ? sealJson(data.responses) : null,
+      approvals: data.approvals ? scrubApprovalVotesJson(data.approvals) : null,
+      resolvedBy: data.resolvedBy ?? null,
+      resolutionReason: data.resolutionReason == null ? null : scrubSecrets(data.resolutionReason),
       now,
-      now,
-      id,
-    ],
+    },
+    options?.requireActionableWorkflow === true,
   );
-  return row ? rowToApprovalRequest(row) : null;
+  if (!row) return null;
+  const resolved = rowToApprovalRequest(row);
+  scheduleApprovalCardUpdates([resolved]);
+  getStorage().afterCommit(() => recordHitlSettled([resolved]));
+  return resolved;
+}
+
+// Cancels 1 pending request. The `status = 'pending'` guard lets a concurrent
+// human answer win; null means the row was not pending.
+export async function cancelApprovalRequestById(
+  id: string,
+  data: { reason: string; resolvedBy: string | null },
+): Promise<ApprovalRequest | null> {
+  const now = new Date().toISOString();
+  const row = await getStorage().repos.workflows.cancelApproval(
+    id,
+    scrubSecrets(data.reason),
+    data.resolvedBy,
+    now,
+  );
+  if (!row) return null;
+  const cancelled = rowToApprovalRequest(row);
+  scheduleApprovalCardUpdates([cancelled]);
+  getStorage().afterCommit(() => recordHitlSettled([cancelled]));
+  return cancelled;
 }
 
 export async function cancelPendingApprovalRequestsForRun(
@@ -9126,47 +7664,46 @@ export async function cancelPendingApprovalRequestsForRun(
   reason: string,
 ): Promise<ApprovalRequest[]> {
   const now = new Date().toISOString();
-  const rows = await getDbClient().query<ApprovalRequestRow>(
-    `UPDATE approval_requests
-       SET status = 'cancelled', resolutionReason = ?, resolvedAt = ?, updatedAt = ?
-       WHERE workflowRunId = ? AND status = 'pending'
-       RETURNING *`,
-    [reason, now, now, workflowRunId],
+  const rows = await getStorage().repos.workflows.cancelPendingApprovalsOfRun(
+    workflowRunId,
+    scrubSecrets(reason),
+    now,
   );
-  return rows.map(rowToApprovalRequest);
+  const cancelled = rows.map(rowToApprovalRequest);
+  scheduleApprovalCardUpdates(cancelled);
+  getStorage().afterCommit(() => recordHitlSettled(cancelled));
+  return cancelled;
 }
 
 export async function listCancelledApprovalRequestsForRun(
   workflowRunId: string,
 ): Promise<ApprovalRequest[]> {
-  const rows = await getDbClient().query<ApprovalRequestRow>(
-    `SELECT * FROM approval_requests
-       WHERE workflowRunId = ? AND status = 'cancelled'`,
-    [workflowRunId],
-  );
+  const rows = await getStorage().repos.workflows.listCancelledApprovalsOfRun(workflowRunId);
   return rows.map(rowToApprovalRequest);
 }
 
 export async function listCancelledApprovalRequestsForStep(
   workflowRunStepId: string,
 ): Promise<ApprovalRequest[]> {
-  const rows = await getDbClient().query<ApprovalRequestRow>(
-    `SELECT * FROM approval_requests
-       WHERE workflowRunStepId = ? AND status = 'cancelled'`,
-    [workflowRunStepId],
-  );
+  const rows = await getStorage().repos.workflows.listCancelledApprovalsOfStep(workflowRunStepId);
   return rows.map(rowToApprovalRequest);
 }
 
+/**
+ * Lease one Slack side effect of a settled request. `cancellationNotificationClaims`
+ * holds every such claim: the cancellation thread reply (`<channel>:<ts>`) and the
+ * in-place card edit (`card:<channel>:<ts>`), so a retry never repeats a delivered one.
+ * `anyTerminal` claims on every terminal status, not only `cancelled`.
+ */
 export async function claimApprovalCancellationNotification(
   id: string,
   notificationKey: string,
+  options?: { anyTerminal?: boolean },
 ): Promise<{ approval: ApprovalRequest; leaseToken: string } | null> {
-  return getDbClient().transaction(async () => {
-    const row = await getDbClient().get<ApprovalRequestRow>(
-      "SELECT * FROM approval_requests WHERE id = ? AND status = 'cancelled'",
-      [id],
-    );
+  const anyTerminal = options?.anyTerminal === true;
+  const workflows = getStorage().repos.workflows;
+  return getStorage().transaction(async () => {
+    const row = await workflows.findSettledApproval(id, anyTerminal);
     if (!row) return null;
     const claims = row.cancellationNotificationClaims
       ? (JSON.parse(row.cancellationNotificationClaims) as Record<
@@ -9187,12 +7724,7 @@ export async function claimApprovalCancellationNotification(
     const now = new Date().toISOString();
     const leaseToken = crypto.randomUUID();
     claims[notificationKey] = { claimedAt: now, leaseToken };
-    await getDbClient().run(
-      `UPDATE approval_requests
-         SET cancellationNotificationClaims = ?, updatedAt = ?
-         WHERE id = ? AND status = 'cancelled'`,
-      [JSON.stringify(claims), now, id],
-    );
+    await workflows.setApprovalNotificationClaims(id, JSON.stringify(claims), now, anyTerminal);
     return { approval: rowToApprovalRequest(row), leaseToken };
   });
 }
@@ -9219,11 +7751,9 @@ async function updateApprovalCancellationNotificationClaim(
   leaseToken: string,
   value: "delivered" | null,
 ): Promise<void> {
-  await getDbClient().transaction(async () => {
-    const row = await getDbClient().get<{ claims: string | null }>(
-      "SELECT cancellationNotificationClaims AS claims FROM approval_requests WHERE id = ?",
-      [id],
-    );
+  const workflows = getStorage().repos.workflows;
+  await getStorage().transaction(async () => {
+    const row = await workflows.getApprovalNotificationClaims(id);
     const claims = row?.claims
       ? (JSON.parse(row.claims) as Record<
           string,
@@ -9236,11 +7766,11 @@ async function updateApprovalCancellationNotificationClaim(
     }
     if (value === null) delete claims[notificationKey];
     else claims[notificationKey] = value;
-    await getDbClient().run(
-      `UPDATE approval_requests
-         SET cancellationNotificationClaims = ?, updatedAt = ?
-         WHERE id = ? AND status = 'cancelled'`,
-      [JSON.stringify(claims), new Date().toISOString(), id],
+    await workflows.setApprovalNotificationClaims(
+      id,
+      JSON.stringify(claims),
+      new Date().toISOString(),
+      true,
     );
   });
 }
@@ -9250,38 +7780,17 @@ export async function updateApprovalRequestNotifications(
   notificationChannels: Array<{ channel: string; target: string; messageTs?: string }>,
 ): Promise<void> {
   const now = new Date().toISOString();
-  await getDbClient().run(
-    "UPDATE approval_requests SET notificationChannels = ?, updatedAt = ? WHERE id = ?",
-    [JSON.stringify(notificationChannels), now, id],
+  await getStorage().repos.workflows.setApprovalNotificationChannels(
+    id,
+    JSON.stringify(notificationChannels),
+    now,
   );
 }
 
-export async function listApprovalRequests(filters?: {
-  status?: string;
-  workflowRunId?: string;
-  limit?: number;
-}): Promise<ApprovalRequest[]> {
-  const conditions: string[] = [];
-  const params: (string | number)[] = [];
-
-  if (filters?.status) {
-    conditions.push("status = ?");
-    params.push(filters.status);
-  }
-  if (filters?.workflowRunId) {
-    conditions.push("workflowRunId = ?");
-    params.push(filters.workflowRunId);
-  }
-
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const limit = filters?.limit ?? 100;
-  params.push(limit);
-
-  const rows = await getDbClient().query<ApprovalRequestRow>(
-    `SELECT * FROM approval_requests ${where} ORDER BY createdAt DESC LIMIT ?`,
-    params,
-  );
-
+export async function listApprovalRequests(
+  filters?: ApprovalRequestListFilters,
+): Promise<ApprovalRequest[]> {
+  const rows = await getStorage().repos.workflows.listApprovals(approvalListFilter(filters));
   return rows.map(rowToApprovalRequest);
 }
 
@@ -9297,41 +7806,36 @@ export interface StuckApprovalRun {
 }
 
 export async function getStuckApprovalRuns(): Promise<StuckApprovalRun[]> {
-  return getDbClient().query<StuckApprovalRun>(
-    `SELECT
-        wr.id as runId,
-        wrs.id as stepId,
-        wrs.nodeId,
-        wr.workflowId,
-        ar.id as approvalId,
-        ar.status as approvalStatus,
-        ar.responses as approvalResponses,
-        ar.expiresAt
-      FROM workflow_runs wr
-      JOIN workflow_run_steps wrs ON wrs.runId = wr.id AND wrs.status = 'waiting'
-      JOIN approval_requests ar ON ar.workflowRunStepId = wrs.id
-      WHERE wr.status = 'waiting'
-        AND (ar.status IN ('approved', 'rejected', 'timeout')
-             OR (ar.status = 'pending' AND ar.expiresAt IS NOT NULL AND ar.expiresAt < strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))`,
-  );
+  const rows = await getStorage().repos.workflows.listStuckApprovalRuns();
+  return rows.map((row) => ({
+    ...row,
+    approvalResponses:
+      row.approvalResponses === null ? null : JSON.stringify(openSealedJson(row.approvalResponses)),
+  }));
 }
 
 export async function getApprovalRequestByStepId(stepId: string): Promise<ApprovalRequest | null> {
-  const row = await getDbClient().get<ApprovalRequestRow>(
-    "SELECT * FROM approval_requests WHERE workflowRunStepId = ?",
-    [stepId],
-  );
+  const row = await getStorage().repos.workflows.findApprovalByStepId(stepId);
   return row ? rowToApprovalRequest(row) : null;
 }
 
-// TODO: Wire into a periodic cron/sweep to auto-timeout expired approval requests (Phase 2)
-export async function getExpiredPendingApprovals(): Promise<ApprovalRequest[]> {
-  const rows = await getDbClient().query<ApprovalRequestRow>(
-    `SELECT * FROM approval_requests
-       WHERE status = 'pending'
-         AND expiresAt IS NOT NULL
-         AND expiresAt < strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
+// Called by timeoutExpiredApprovalRequests in src/be/approval-sweeps.ts on each heartbeat tick.
+export async function getExpiredPendingApprovals(opts?: {
+  now?: string;
+}): Promise<ApprovalRequest[]> {
+  const rows = await getStorage().repos.workflows.listExpiredPendingApprovals(
+    opts?.now ?? new Date().toISOString(),
   );
+  return rows.map(rowToApprovalRequest);
+}
+
+// Pending requests with no explicit deadline created before `cutoff`. Served
+// by idx_approval_requests_pending_created (migration 166). Called by
+// autoCancelStaleApprovalRequests in src/be/approval-sweeps.ts.
+export async function getStaleApprovalRequests(opts: {
+  cutoff: string;
+}): Promise<ApprovalRequest[]> {
+  const rows = await getStorage().repos.workflows.listStalePendingApprovals(opts.cutoff);
   return rows.map(rowToApprovalRequest);
 }
 
@@ -9345,22 +7849,7 @@ export async function getExpiredPendingApprovals(): Promise<ApprovalRequest[]> {
 // race-safe transition gate — concurrent callers (poller + bus listener)
 // rely on `WHERE status='pending'` so only the first one wins.
 
-interface WaitStateRowDb {
-  id: string;
-  workflowRunId: string;
-  workflowRunStepId: string;
-  mode: string;
-  wakeUpAt: string | null;
-  eventName: string | null;
-  eventFilter: string | null;
-  expiresAt: string | null;
-  status: string;
-  firedPayload: string | null;
-  resolvedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-  eventScope: string;
-}
+type WaitStateRowDb = NonNullable<Awaited<ReturnType<WorkflowsRepo["findWaitStateById"]>>>;
 
 function rowToWaitState(row: WaitStateRowDb): WaitStateRow {
   let parsedFilter: WaitStateRow["eventFilter"] = null;
@@ -9408,34 +7897,26 @@ export interface CreateWaitStateInput {
 
 export async function createWaitState(input: CreateWaitStateInput): Promise<WaitStateRow> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<WaitStateRowDb>(
-    `INSERT INTO wait_states
-         (id, workflowRunId, workflowRunStepId, mode, wakeUpAt, eventName, eventFilter, expiresAt, eventScope, createdAt, updatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-    [
-      input.id,
-      input.workflowRunId,
-      input.workflowRunStepId,
-      input.mode,
-      input.wakeUpAt ?? null,
-      input.eventName ?? null,
+  const row = await getStorage().repos.workflows.insertWaitState({
+    id: input.id,
+    workflowRunId: input.workflowRunId,
+    workflowRunStepId: input.workflowRunStepId,
+    mode: input.mode,
+    wakeUpAt: input.wakeUpAt ?? null,
+    eventName: input.eventName ?? null,
+    eventFilter:
       input.eventFilter !== undefined && input.eventFilter !== null
         ? JSON.stringify(input.eventFilter)
         : null,
-      input.expiresAt ?? null,
-      input.scope ?? "run",
-      now,
-      now,
-    ],
-  );
+    expiresAt: input.expiresAt ?? null,
+    eventScope: input.scope ?? "run",
+    now,
+  });
   return rowToWaitState(row!);
 }
 
 export async function getWaitStateById(id: string): Promise<WaitStateRow | null> {
-  const row = await getDbClient().get<WaitStateRowDb>("SELECT * FROM wait_states WHERE id = ?", [
-    id,
-  ]);
+  const row = await getStorage().repos.workflows.findWaitStateById(id);
   return row ? rowToWaitState(row) : null;
 }
 
@@ -9444,10 +7925,7 @@ export async function getWaitStateById(id: string): Promise<WaitStateRow | null>
  * the same wait node finds its existing row instead of inserting a duplicate.
  */
 export async function getWaitStateByStepId(stepId: string): Promise<WaitStateRow | null> {
-  const row = await getDbClient().get<WaitStateRowDb>(
-    "SELECT * FROM wait_states WHERE workflowRunStepId = ?",
-    [stepId],
-  );
+  const row = await getStorage().repos.workflows.findWaitStateByStepId(stepId);
   return row ? rowToWaitState(row) : null;
 }
 
@@ -9457,17 +7935,7 @@ export async function getWaitStateByStepId(stepId: string): Promise<WaitStateRow
  *   - mode='event' with non-null `expiresAt <= now` (timeout branch).
  */
 export async function getDueWaitStates(): Promise<WaitStateRow[]> {
-  const rows = await getDbClient().query<WaitStateRowDb>(
-    `SELECT * FROM wait_states
-       WHERE status = 'pending'
-         AND (
-           (mode = 'time' AND wakeUpAt IS NOT NULL
-              AND wakeUpAt <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-           OR
-           (mode = 'event' AND expiresAt IS NOT NULL
-              AND expiresAt <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-         )`,
-  );
+  const rows = await getStorage().repos.workflows.listDueWaitStates();
   return rows.map(rowToWaitState);
 }
 
@@ -9476,11 +7944,7 @@ export async function getDueWaitStates(): Promise<WaitStateRow[]> {
  * by the wait-bus subscription system to register one listener per event name.
  */
 export async function getPendingEventWaitNames(): Promise<string[]> {
-  const rows = await getDbClient().query<{ eventName: string }>(
-    `SELECT DISTINCT eventName FROM wait_states
-       WHERE status = 'pending' AND eventName IS NOT NULL`,
-  );
-  return rows.map((r) => r.eventName);
+  return getStorage().repos.workflows.listPendingEventWaitNames();
 }
 
 /**
@@ -9492,44 +7956,25 @@ export async function getPendingWaitsByEvent(
   eventName: string,
   runId?: string,
 ): Promise<WaitStateRow[]> {
-  if (runId !== undefined) {
-    const rows = await getDbClient().query<WaitStateRowDb>(
-      `SELECT * FROM wait_states
-         WHERE status = 'pending' AND mode = 'event' AND eventName = ? AND workflowRunId = ?`,
-      [eventName, runId],
-    );
-    return rows.map(rowToWaitState);
-  }
-  const rows = await getDbClient().query<WaitStateRowDb>(
-    `SELECT * FROM wait_states
-       WHERE status = 'pending' AND mode = 'event' AND eventName = ?`,
-    [eventName],
-  );
+  const rows = await getStorage().repos.workflows.listPendingWaitsByEvent(eventName, runId);
   return rows.map(rowToWaitState);
 }
 
 /**
  * Atomic state transition: pending → fired|timeout. Returns `{updated: true}`
- * iff the caller won the race (UPDATE matched a pending row). Concurrent
- * callers see `{updated: false}` and should bail without further side effects.
+ * iff the caller won the race. While the run is live, a timer whose step is
+ * still running stays pending for the next poll and returns `{updated: false}`.
  */
 export async function resolveWaitState(
   id: string,
   data: { status: Exclude<WaitStateStatus, "pending">; firedPayload?: unknown },
 ): Promise<{ updated: boolean; row: WaitStateRow | null }> {
   const now = new Date().toISOString();
-  const row = await getDbClient().get<WaitStateRowDb>(
-    `UPDATE wait_states
-       SET status = ?, firedPayload = ?, resolvedAt = ?, updatedAt = ?
-       WHERE id = ? AND status = 'pending'
-       RETURNING *`,
-    [
-      data.status,
-      data.firedPayload !== undefined ? JSON.stringify(data.firedPayload) : null,
-      now,
-      now,
-      id,
-    ],
+  const row = await getStorage().repos.workflows.resolveWaitState(
+    id,
+    data.status,
+    data.firedPayload !== undefined ? JSON.stringify(data.firedPayload) : null,
+    now,
   );
   return { updated: row !== null, row: row ? rowToWaitState(row) : null };
 }
@@ -9557,70 +8002,12 @@ export interface StuckWaitRun {
  * recovery avoids the up-to-5s startup latency window for stuck runs.
  */
 export async function getStuckWaitRuns(): Promise<StuckWaitRun[]> {
-  return getDbClient().query<StuckWaitRun>(
-    `SELECT
-        wr.id as runId,
-        wrs.id as stepId,
-        wrs.nodeId,
-        wr.workflowId,
-        ws.id as waitId,
-        ws.mode as waitMode,
-        ws.status as waitStatus,
-        ws.wakeUpAt as wakeUpAt,
-        ws.expiresAt as expiresAt,
-        ws.firedPayload as firedPayload
-      FROM workflow_runs wr
-      JOIN workflow_run_steps wrs ON wrs.runId = wr.id AND wrs.status = 'waiting' AND wrs.nodeType = 'wait'
-      JOIN wait_states ws ON ws.workflowRunStepId = wrs.id
-      WHERE wr.status = 'waiting'
-        AND (
-          ws.status IN ('fired', 'timeout')
-          OR (
-            ws.status = 'pending'
-            AND (
-              (ws.wakeUpAt IS NOT NULL
-                AND ws.wakeUpAt <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-              OR
-              (ws.expiresAt IS NOT NULL
-                AND ws.expiresAt <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-            )
-          )
-        )`,
-  );
+  return getStorage().repos.workflows.listStuckWaitRuns();
 }
 
 // ============================================================================
 // Skills
 // ============================================================================
-
-type SkillRow = {
-  id: string;
-  name: string;
-  description: string;
-  content: string;
-  type: string;
-  scope: string;
-  ownerAgentId: string | null;
-  sourceUrl: string | null;
-  sourceRepo: string | null;
-  sourcePath: string | null;
-  sourceBranch: string;
-  sourceHash: string | null;
-  isComplex: number;
-  allowedTools: string | null;
-  model: string | null;
-  effort: string | null;
-  context: string | null;
-  agent: string | null;
-  disableModelInvocation: number;
-  userInvocable: number;
-  version: number;
-  isEnabled: number;
-  systemDefault: number;
-  createdAt: string;
-  lastUpdatedAt: string;
-  lastFetchedAt: string | null;
-};
 
 function rowToSkill(row: SkillRow): Skill {
   return {
@@ -9647,6 +8034,12 @@ function rowToSkill(row: SkillRow): Skill {
     version: row.version,
     isEnabled: row.isEnabled === 1,
     systemDefault: row.systemDefault === 1,
+    invocationCount: row.invocationCount,
+    lastInvokedAt: row.lastInvokedAt,
+    createdByAgentId: row.createdByAgentId ?? null,
+    updatedByAgentId: row.updatedByAgentId ?? null,
+    createdBy: row.created_by ?? null,
+    updatedBy: row.updated_by ?? null,
     createdAt: row.createdAt,
     lastUpdatedAt: row.lastUpdatedAt,
     lastFetchedAt: row.lastFetchedAt,
@@ -9671,13 +8064,6 @@ function rowToAgentSkill(row: AgentSkillRow): AgentSkill {
   };
 }
 
-type SkillWithInstallRow = SkillRow & {
-  isActive: number;
-  installedAt: string;
-  sourceRank?: number;
-  typeRank?: number;
-};
-
 function rowToSkillWithInstall(row: SkillWithInstallRow): SkillWithInstallInfo {
   return {
     ...rowToSkill(row),
@@ -9685,18 +8071,6 @@ function rowToSkillWithInstall(row: SkillWithInstallRow): SkillWithInstallInfo {
     installedAt: row.installedAt,
   };
 }
-
-type SkillFileRow = {
-  id: string;
-  skillId: string;
-  path: string;
-  content: string;
-  mimeType: string;
-  isBinary: number;
-  size: number | null;
-  createdAt: string;
-  lastUpdatedAt: string;
-};
 
 function rowToSkillFile(row: SkillFileRow): SkillFile {
   return {
@@ -9824,6 +8198,11 @@ export interface SkillInsert {
   disableModelInvocation?: boolean;
   userInvocable?: boolean;
   systemDefault?: boolean;
+  /** Defaults to true. Extensions create their skills disabled. */
+  isEnabled?: boolean;
+  /** Audit: the creating agent and person. Seeds leave both NULL. */
+  createdByAgentId?: string | null;
+  createdBy?: string | null;
 }
 
 /**
@@ -9835,165 +8214,114 @@ export async function createSkill(data: SkillInsert): Promise<Skill> {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<SkillRow>(
-    `INSERT INTO skills (
-        id, name, description, content, type, scope, ownerAgentId,
-        sourceUrl, sourceRepo, sourcePath, sourceBranch, sourceHash, isComplex,
-        allowedTools, model, effort, context, agent, disableModelInvocation, userInvocable,
-        version, isEnabled, systemDefault, createdAt, lastUpdatedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?) RETURNING *`,
-    [
-      id,
-      data.name,
-      data.description,
-      data.content,
-      data.type ?? "personal",
-      data.scope ?? "agent",
-      data.ownerAgentId ?? null,
-      data.sourceUrl ?? null,
-      data.sourceRepo ?? null,
-      data.sourcePath ?? null,
-      data.sourceBranch ?? "main",
-      data.sourceHash ?? null,
-      data.isComplex ? 1 : 0,
-      data.allowedTools ?? null,
-      data.model ?? null,
-      data.effort ?? null,
-      data.context ?? null,
-      data.agent ?? null,
-      data.disableModelInvocation ? 1 : 0,
-      data.userInvocable === false ? 0 : 1,
-      data.systemDefault ? 1 : 0,
-      now,
-      now,
-    ],
-  );
+  const row = await getStorage().repos.skills.insertSkill({
+    id,
+    name: data.name,
+    description: data.description,
+    content: data.content,
+    type: data.type ?? "personal",
+    scope: data.scope ?? "agent",
+    ownerAgentId: data.ownerAgentId ?? null,
+    sourceUrl: data.sourceUrl ?? null,
+    sourceRepo: data.sourceRepo ?? null,
+    sourcePath: data.sourcePath ?? null,
+    sourceBranch: data.sourceBranch ?? "main",
+    sourceHash: data.sourceHash ?? null,
+    isComplex: !!data.isComplex,
+    allowedTools: data.allowedTools ?? null,
+    model: data.model ?? null,
+    effort: data.effort ?? null,
+    context: data.context ?? null,
+    agent: data.agent ?? null,
+    disableModelInvocation: !!data.disableModelInvocation,
+    userInvocable: data.userInvocable !== false,
+    isEnabled: data.isEnabled !== false,
+    systemDefault: !!data.systemDefault,
+    createdAt: now,
+    lastUpdatedAt: now,
+    createdByAgentId: data.createdByAgentId ?? null,
+    updatedByAgentId: data.createdByAgentId ?? null,
+    created_by: data.createdBy ?? null,
+    updated_by: data.createdBy ?? null,
+  });
 
   if (!row) throw new Error("Failed to create skill");
   return rowToSkill(row);
 }
 
+/** Optional skill fields; `updateSkill` writes null to clear them. */
+type NullableSkillField =
+  | "allowedTools"
+  | "model"
+  | "effort"
+  | "context"
+  | "agent"
+  | "sourceUrl"
+  | "sourceRepo"
+  | "sourcePath"
+  | "sourceHash";
+
 export async function updateSkill(
   id: string,
-  updates: Partial<SkillInsert> & { isEnabled?: boolean; lastFetchedAt?: string },
+  updates: Partial<Omit<SkillInsert, NullableSkillField | "createdByAgentId" | "createdBy">> & {
+    [K in NullableSkillField]?: string | null;
+  } & {
+    isEnabled?: boolean;
+    lastFetchedAt?: string;
+    /**
+     * Audit pair for a user-intent write: pass both (null = unknown) so they
+     * describe the same write. Omitted (seed and system writes) leaves them untouched.
+     */
+    updatedBy?: string | null;
+    updatedByAgentId?: string | null;
+  },
 ): Promise<Skill | null> {
   const existing = await getSkillById(id);
   if (!existing) return null;
 
   const now = new Date().toISOString();
-  const sets: string[] = ["lastUpdatedAt = ?"];
-  const params: (string | number | null)[] = [now];
-
-  if (updates.name !== undefined) {
-    sets.push("name = ?");
-    params.push(updates.name);
-  }
-  if (updates.description !== undefined) {
-    sets.push("description = ?");
-    params.push(updates.description);
-  }
-  if (updates.content !== undefined) {
-    sets.push("content = ?");
-    params.push(updates.content);
-  }
-  if (updates.scope !== undefined) {
-    sets.push("scope = ?");
-    params.push(updates.scope);
-  }
-  if (updates.isEnabled !== undefined) {
-    sets.push("isEnabled = ?");
-    params.push(updates.isEnabled ? 1 : 0);
-  }
-  if (updates.systemDefault !== undefined) {
-    sets.push("systemDefault = ?");
-    params.push(updates.systemDefault ? 1 : 0);
-  }
-  if (updates.allowedTools !== undefined) {
-    sets.push("allowedTools = ?");
-    params.push(updates.allowedTools ?? null);
-  }
-  if (updates.model !== undefined) {
-    sets.push("model = ?");
-    params.push(updates.model ?? null);
-  }
-  if (updates.effort !== undefined) {
-    sets.push("effort = ?");
-    params.push(updates.effort ?? null);
-  }
-  if (updates.context !== undefined) {
-    sets.push("context = ?");
-    params.push(updates.context ?? null);
-  }
-  if (updates.agent !== undefined) {
-    sets.push("agent = ?");
-    params.push(updates.agent ?? null);
-  }
-  if (updates.disableModelInvocation !== undefined) {
-    sets.push("disableModelInvocation = ?");
-    params.push(updates.disableModelInvocation ? 1 : 0);
-  }
-  if (updates.userInvocable !== undefined) {
-    sets.push("userInvocable = ?");
-    params.push(updates.userInvocable ? 1 : 0);
-  }
-  if (updates.sourceUrl !== undefined) {
-    sets.push("sourceUrl = ?");
-    params.push(updates.sourceUrl ?? null);
-  }
-  if (updates.sourceRepo !== undefined) {
-    sets.push("sourceRepo = ?");
-    params.push(updates.sourceRepo ?? null);
-  }
-  if (updates.sourcePath !== undefined) {
-    sets.push("sourcePath = ?");
-    params.push(updates.sourcePath ?? null);
-  }
-  if (updates.sourceBranch !== undefined) {
-    sets.push("sourceBranch = ?");
-    params.push(updates.sourceBranch ?? "main");
-  }
-  if (updates.sourceHash !== undefined) {
-    sets.push("sourceHash = ?");
-    params.push(updates.sourceHash ?? null);
-  }
-  if (updates.isComplex !== undefined) {
-    sets.push("isComplex = ?");
-    params.push(updates.isComplex ? 1 : 0);
-  }
-  if (updates.lastFetchedAt !== undefined) {
-    sets.push("lastFetchedAt = ?");
-    params.push(updates.lastFetchedAt);
-  }
-
-  // Bump version when content changes
-  if (updates.content !== undefined) {
-    sets.push("version = version + 1");
-  }
-
-  params.push(id);
-  const row = await getDbClient().get<SkillRow>(
-    `UPDATE skills SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
-    params,
+  const nullable = (value: string | null | undefined) =>
+    value === undefined ? undefined : (value ?? null);
+  // Bumps the version when content changes.
+  const row = await getStorage().repos.skills.updateSkill(
+    id,
+    {
+      name: updates.name,
+      description: updates.description,
+      content: updates.content,
+      scope: updates.scope,
+      isEnabled: updates.isEnabled,
+      systemDefault: updates.systemDefault,
+      allowedTools: nullable(updates.allowedTools),
+      model: nullable(updates.model),
+      effort: nullable(updates.effort),
+      context: nullable(updates.context),
+      agent: nullable(updates.agent),
+      disableModelInvocation: updates.disableModelInvocation,
+      userInvocable: updates.userInvocable,
+      sourceUrl: nullable(updates.sourceUrl),
+      sourceRepo: nullable(updates.sourceRepo),
+      sourcePath: nullable(updates.sourcePath),
+      sourceBranch:
+        updates.sourceBranch === undefined ? undefined : (updates.sourceBranch ?? "main"),
+      sourceHash: nullable(updates.sourceHash),
+      isComplex: updates.isComplex,
+      lastFetchedAt: updates.lastFetchedAt,
+      updated_by: updates.updatedBy,
+      updatedByAgentId: updates.updatedByAgentId,
+    },
+    now,
   );
 
   return row ? rowToSkill(row) : null;
 }
 
 async function bumpSkillVersion(skillId: string, now = new Date().toISOString()) {
-  await getDbClient().run(
-    "UPDATE skills SET version = version + 1, lastUpdatedAt = ? WHERE id = ?",
-    [now, skillId],
-  );
+  await getStorage().repos.skills.bumpSkillVersion(skillId, now);
 }
 
 export async function listSkillFileManifest(skillId: string): Promise<SkillFileManifestEntry[]> {
-  const rows = await getDbClient().query<SkillFileRow>(
-    `SELECT id, skillId, path, content, mimeType, isBinary, size, createdAt, lastUpdatedAt
-       FROM skill_files
-       WHERE skillId = ?
-       ORDER BY path ASC`,
-    [skillId],
-  );
+  const rows = await getStorage().repos.skills.listSkillFiles(skillId);
   return rows.map((row) => {
     const { content: _content, ...manifest } = rowToSkillFile(row);
     return manifest;
@@ -10001,24 +8329,13 @@ export async function listSkillFileManifest(skillId: string): Promise<SkillFileM
 }
 
 export async function getSkillFiles(skillId: string): Promise<SkillFile[]> {
-  const rows = await getDbClient().query<SkillFileRow>(
-    `SELECT id, skillId, path, content, mimeType, isBinary, size, createdAt, lastUpdatedAt
-       FROM skill_files
-       WHERE skillId = ?
-       ORDER BY path ASC`,
-    [skillId],
-  );
+  const rows = await getStorage().repos.skills.listSkillFiles(skillId);
   return rows.map(rowToSkillFile);
 }
 
 export async function getSkillFile(skillId: string, path: string): Promise<SkillFile | null> {
   const normalizedPath = normalizeSkillFilePath(path);
-  const row = await getDbClient().get<SkillFileRow>(
-    `SELECT id, skillId, path, content, mimeType, isBinary, size, createdAt, lastUpdatedAt
-       FROM skill_files
-       WHERE skillId = ? AND path = ?`,
-    [skillId, normalizedPath],
-  );
+  const row = await getStorage().repos.skills.findSkillFile(skillId, normalizedPath);
   return row ? rowToSkillFile(row) : null;
 }
 
@@ -10042,29 +8359,17 @@ async function upsertSkillFileUnchecked(
   now: string,
   bumpVersion: boolean,
 ): Promise<SkillFile> {
-  const row = await getDbClient().get<SkillFileRow>(
-    `INSERT INTO skill_files (
-        id, skillId, path, content, mimeType, isBinary, size, createdAt, lastUpdatedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(skillId, path) DO UPDATE SET
-        content = excluded.content,
-        mimeType = excluded.mimeType,
-        isBinary = excluded.isBinary,
-        size = excluded.size,
-        lastUpdatedAt = excluded.lastUpdatedAt
-      RETURNING *`,
-    [
-      id,
-      skillId,
-      payload.path,
-      payload.content,
-      payload.mimeType,
-      payload.isBinary ? 1 : 0,
-      payload.size,
-      now,
-      now,
-    ],
-  );
+  const row = await getStorage().repos.skills.upsertSkillFile({
+    id,
+    skillId,
+    path: payload.path,
+    content: payload.content,
+    mimeType: payload.mimeType,
+    isBinary: !!payload.isBinary,
+    size: payload.size,
+    createdAt: now,
+    lastUpdatedAt: now,
+  });
 
   if (!row) throw new Error("Failed to upsert skill file");
   if (bumpVersion) await bumpSkillVersion(skillId, now);
@@ -10080,7 +8385,7 @@ export async function upsertSkillFiles(
   await assertSkillFileLimits(skillId, normalized, false);
 
   const now = new Date().toISOString();
-  return await getDbClient().transaction(async () => {
+  return await getStorage().transaction(async () => {
     const rows: SkillFile[] = [];
     for (const file of normalized) {
       rows.push(await upsertSkillFileUnchecked(skillId, file, crypto.randomUUID(), now, false));
@@ -10092,11 +8397,8 @@ export async function upsertSkillFiles(
 
 export async function deleteSkillFile(skillId: string, path: string): Promise<boolean> {
   const normalizedPath = normalizeSkillFilePath(path);
-  const result = await getDbClient().run("DELETE FROM skill_files WHERE skillId = ? AND path = ?", [
-    skillId,
-    normalizedPath,
-  ]);
-  if (result.changes > 0) {
+  const changes = await getStorage().repos.skills.deleteSkillFile(skillId, normalizedPath);
+  if (changes > 0) {
     await bumpSkillVersion(skillId);
     return true;
   }
@@ -10104,12 +8406,11 @@ export async function deleteSkillFile(skillId: string, path: string): Promise<bo
 }
 
 export async function deleteSkill(id: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM skills WHERE id = ?", [id]);
-  return result.changes > 0;
+  return (await getStorage().repos.skills.deleteSkill(id)) > 0;
 }
 
 export async function getSkillById(id: string): Promise<Skill | null> {
-  const row = await getDbClient().get<SkillRow>("SELECT * FROM skills WHERE id = ?", [id]);
+  const row = await getStorage().repos.skills.findSkillById(id);
   return row ? rowToSkill(row) : null;
 }
 
@@ -10118,10 +8419,7 @@ export async function getSkillByName(
   scope: SkillScope,
   ownerAgentId?: string,
 ): Promise<Skill | null> {
-  const row = await getDbClient().get<SkillRow>(
-    "SELECT * FROM skills WHERE name = ? AND scope = ? AND COALESCE(ownerAgentId, '') = ?",
-    [name, scope, ownerAgentId ?? ""],
-  );
+  const row = await getStorage().repos.skills.findSkillByName(name, scope, ownerAgentId ?? "");
   return row ? rowToSkill(row) : null;
 }
 
@@ -10135,67 +8433,42 @@ export interface SkillFilters {
   includeContent?: boolean;
 }
 
-/**
- * Explicit column list used when `includeContent: false` — selects every
- * skill column except the heavy `content` (the full SKILL.md, avg ~10 KB),
- * which is replaced with an empty string so the row still satisfies `Skill`.
- */
-const SKILL_SLIM_COLUMNS =
-  "id, name, description, type, scope, ownerAgentId, sourceUrl, sourceRepo, sourcePath, sourceBranch, sourceHash, isComplex, allowedTools, model, effort, context, agent, disableModelInvocation, userInvocable, version, isEnabled, systemDefault, createdAt, lastUpdatedAt, lastFetchedAt, '' as content";
-
 export async function listSkills(filters?: SkillFilters): Promise<Skill[]> {
-  const columns = filters?.includeContent === false ? SKILL_SLIM_COLUMNS : "*";
-  let query = `SELECT ${columns} FROM skills WHERE 1=1`;
-  const params: (string | number)[] = [];
-
-  if (filters?.type) {
-    query += " AND type = ?";
-    params.push(filters.type);
-  }
-  if (filters?.scope) {
-    query += " AND scope = ?";
-    params.push(filters.scope);
-  }
-  if (filters?.ownerAgentId) {
-    query += " AND ownerAgentId = ?";
-    params.push(filters.ownerAgentId);
-  }
-  if (filters?.isEnabled !== undefined) {
-    query += " AND isEnabled = ?";
-    params.push(filters.isEnabled ? 1 : 0);
-  }
-  if (filters?.search) {
-    query += " AND (name LIKE ? OR description LIKE ?)";
-    const term = `%${filters.search}%`;
-    params.push(term, term);
-  }
-
-  query += " ORDER BY name ASC";
-
-  if (filters?.limit) {
-    query += " LIMIT ?";
-    params.push(filters.limit);
-  }
-
-  const rows = await getDbClient().query<SkillRow>(query, params);
+  const rows = await getStorage().repos.skills.listSkills({
+    type: filters?.type,
+    scope: filters?.scope,
+    ownerAgentId: filters?.ownerAgentId,
+    isEnabled: filters?.isEnabled,
+    search: filters?.search,
+    limit: filters?.limit,
+    slim: filters?.includeContent === false,
+  });
   return rows.map(rowToSkill);
 }
 
+/**
+ * Ranked skill search (see searchSkillRowsRanked). Falls back to the unranked
+ * substring match when the ranked query finds nothing, e.g. a partial word or
+ * a query of only stopwords. The fallback also ranks an exact name first.
+ */
 export async function searchSkills(
   query: string,
   limit = 20,
   includeContent = true,
 ): Promise<Skill[]> {
+  const ranked = await searchSkillRowsRanked<SkillRow>(
+    query,
+    limit,
+    includeContent === false ? SKILL_SLIM_COLUMNS : "skills.*",
+  );
+  if (ranked.length > 0) return ranked.map(rowToSkill);
+
   const tokens = query.split(/\s+/).filter(Boolean);
-  const columns = includeContent === false ? SKILL_SLIM_COLUMNS : "*";
-  const searchClauses = tokens.map(() => "(name LIKE ? OR description LIKE ? OR content LIKE ?)");
-  const params = tokens.flatMap((token) => {
-    const term = `%${token}%`;
-    return [term, term, term];
-  });
-  const rows = await getDbClient().query<SkillRow>(
-    `SELECT ${columns} FROM skills WHERE ${[...searchClauses, "isEnabled = 1"].join(" AND ")} ORDER BY name ASC LIMIT ?`,
-    [...params, limit],
+  const rows = await getStorage().repos.skills.searchSkillsBySubstring(
+    tokens,
+    query.trim(),
+    limit,
+    includeContent === false,
   );
   return rows.map(rowToSkill);
 }
@@ -10204,22 +8477,14 @@ export async function installSkill(agentId: string, skillId: string): Promise<Ag
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<AgentSkillRow>(
-    `INSERT INTO agent_skills (id, agentId, skillId, isActive, installedAt)
-       VALUES (?, ?, ?, 1, ?)
-       ON CONFLICT(agentId, skillId) DO UPDATE SET isActive = 1
-       RETURNING *`,
-    [id, agentId, skillId, now],
-  );
+  const row = await getStorage().repos.agents.installSkill(id, agentId, skillId, now);
 
   if (!row) throw new Error("Failed to install skill");
   return rowToAgentSkill(row);
 }
 
 export async function getSystemDefaultSkills(): Promise<Skill[]> {
-  const rows = await getDbClient().query<SkillRow>(
-    "SELECT * FROM skills WHERE systemDefault = 1 AND isEnabled = 1 ORDER BY name ASC",
-  );
+  const rows = await getStorage().repos.skills.listSystemDefaultSkills();
   return rows.map(rowToSkill);
 }
 
@@ -10233,38 +8498,14 @@ export async function installSystemDefaultSkillsForAgent(agentId: string): Promi
 }
 
 export async function uninstallSkill(agentId: string, skillId: string): Promise<boolean> {
-  const result = await getDbClient().run(
-    "DELETE FROM agent_skills WHERE agentId = ? AND skillId = ?",
-    [agentId, skillId],
-  );
-  return result.changes > 0;
+  return (await getStorage().repos.agents.uninstallSkill(agentId, skillId)) > 0;
 }
 
 export async function getAgentSkills(
   agentId: string,
   activeOnly = true,
 ): Promise<SkillWithInstallInfo[]> {
-  const query = `
-    SELECT s.*, as2.isActive, as2.installedAt, 0 as sourceRank,
-      CASE WHEN s.type = 'personal' THEN 0 ELSE 1 END as typeRank
-    FROM skills s
-    JOIN agent_skills as2 ON s.id = as2.skillId
-    WHERE as2.agentId = ?
-      ${activeOnly ? "AND as2.isActive = 1" : ""}
-      AND s.isEnabled = 1
-    UNION ALL
-    SELECT s.*, 1 as isActive, s.createdAt as installedAt, 1 as sourceRank,
-      CASE WHEN s.type = 'personal' THEN 0 ELSE 1 END as typeRank
-    FROM skills s
-    WHERE (s.systemDefault = 1 OR s.scope = 'swarm')
-      AND s.isEnabled = 1
-    ORDER BY
-      sourceRank,
-      typeRank,
-      name
-  `;
-
-  const rows = await getDbClient().query<SkillWithInstallRow>(query, [agentId]);
+  const rows = await getStorage().repos.skills.listAgentSkills(agentId, activeOnly);
 
   // Deduplicate by name — personal skills take precedence (already sorted first)
   const seen = new Set<string>();
@@ -10282,35 +8523,10 @@ export async function toggleAgentSkill(
   skillId: string,
   isActive: boolean,
 ): Promise<boolean> {
-  const result = await getDbClient().run(
-    "UPDATE agent_skills SET isActive = ? WHERE agentId = ? AND skillId = ?",
-    [isActive ? 1 : 0, agentId, skillId],
-  );
-  return result.changes > 0;
+  return (await getStorage().repos.agents.setSkillActive(agentId, skillId, isActive)) > 0;
 }
 
 // ── MCP Servers ──────────────────────────────────────────────────────────
-
-type McpServerRow = {
-  id: string;
-  name: string;
-  description: string | null;
-  scope: string;
-  ownerAgentId: string | null;
-  transport: string;
-  command: string | null;
-  args: string | null;
-  url: string | null;
-  headers: string | null;
-  envConfigKeys: string | null;
-  headerConfigKeys: string | null;
-  extraAuthorizeParams: string | null;
-  authMethod: string | null;
-  isEnabled: number;
-  version: number;
-  createdAt: string;
-  lastUpdatedAt: string;
-};
 
 type AgentMcpServerRow = {
   id: string;
@@ -10319,8 +8535,6 @@ type AgentMcpServerRow = {
   isActive: number;
   installedAt: string;
 };
-
-type McpServerWithInstallRow = McpServerRow & { isActive: number; installedAt: string };
 
 function rowToMcpServer(row: McpServerRow): McpServer {
   return {
@@ -10382,31 +8596,23 @@ export async function createMcpServer(data: McpServerInsert): Promise<McpServer>
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<McpServerRow>(
-    `INSERT INTO mcp_servers (
-        id, name, description, scope, ownerAgentId, transport,
-        command, args, url, headers,
-        envConfigKeys, headerConfigKeys, extraAuthorizeParams,
-        isEnabled, version, createdAt, lastUpdatedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?) RETURNING *`,
-    [
-      id,
-      data.name,
-      data.description ?? null,
-      data.scope ?? "agent",
-      data.ownerAgentId ?? null,
-      data.transport,
-      data.command ?? null,
-      data.args ?? null,
-      data.url ?? null,
-      data.headers ?? null,
-      data.envConfigKeys ?? null,
-      data.headerConfigKeys ?? null,
-      data.extraAuthorizeParams ?? null,
-      now,
-      now,
-    ],
-  );
+  const row = await getStorage().repos.mcpServers.insertMcpServer({
+    id,
+    name: data.name,
+    description: data.description ?? null,
+    scope: data.scope ?? "agent",
+    ownerAgentId: data.ownerAgentId ?? null,
+    transport: data.transport,
+    command: data.command ?? null,
+    args: data.args ?? null,
+    url: data.url ?? null,
+    headers: data.headers ?? null,
+    envConfigKeys: data.envConfigKeys ?? null,
+    headerConfigKeys: data.headerConfigKeys ?? null,
+    extraAuthorizeParams: data.extraAuthorizeParams ?? null,
+    createdAt: now,
+    lastUpdatedAt: now,
+  });
 
   if (!row) throw new Error("Failed to create MCP server");
   return rowToMcpServer(row);
@@ -10415,10 +8621,8 @@ export async function createMcpServer(data: McpServerInsert): Promise<McpServer>
 /** Shared by HTTP and MCP-tool creation paths so each new server emits once. */
 export async function emitMcpServerConnectedTelemetry(): Promise<void> {
   try {
-    const row = await getDbClient().get<{ count: number }>(
-      "SELECT COUNT(*) as count FROM mcp_servers",
-    );
-    emitIntegrationConnected("other", undefined, row?.count === 1);
+    const count = await getStorage().repos.mcpServers.countMcpServers();
+    emitIntegrationConnected("other", undefined, count === 1);
   } catch {
     // Telemetry must never break MCP server creation.
   }
@@ -10435,85 +8639,29 @@ export async function updateMcpServer(
   if (!existing) return null;
 
   const now = new Date().toISOString();
-  const sets: string[] = ["lastUpdatedAt = ?"];
-  const params: (string | number | null)[] = [now];
-
-  if (updates.name !== undefined) {
-    sets.push("name = ?");
-    params.push(updates.name);
-  }
-  if (updates.description !== undefined) {
-    sets.push("description = ?");
-    params.push(updates.description ?? null);
-  }
-  if (updates.scope !== undefined) {
-    sets.push("scope = ?");
-    params.push(updates.scope);
-  }
-  if (updates.transport !== undefined) {
-    sets.push("transport = ?");
-    params.push(updates.transport);
-  }
-  if (updates.command !== undefined) {
-    sets.push("command = ?");
-    params.push(updates.command ?? null);
-  }
-  if (updates.args !== undefined) {
-    sets.push("args = ?");
-    params.push(updates.args ?? null);
-  }
-  if (updates.url !== undefined) {
-    sets.push("url = ?");
-    params.push(updates.url ?? null);
-  }
-  if (updates.headers !== undefined) {
-    sets.push("headers = ?");
-    params.push(updates.headers ?? null);
-  }
-  if (updates.envConfigKeys !== undefined) {
-    sets.push("envConfigKeys = ?");
-    params.push(updates.envConfigKeys ?? null);
-  }
-  if (updates.headerConfigKeys !== undefined) {
-    sets.push("headerConfigKeys = ?");
-    params.push(updates.headerConfigKeys ?? null);
-  }
-  if (updates.extraAuthorizeParams !== undefined) {
-    sets.push("extraAuthorizeParams = ?");
-    params.push(updates.extraAuthorizeParams ?? null);
-  }
-  if (updates.isEnabled !== undefined) {
-    sets.push("isEnabled = ?");
-    params.push(updates.isEnabled ? 1 : 0);
-  }
-  if (updates.ownerAgentId !== undefined) {
-    sets.push("ownerAgentId = ?");
-    params.push(updates.ownerAgentId ?? null);
-  }
-  if (updates.authMethod !== undefined) {
-    sets.push("authMethod = ?");
-    params.push(updates.authMethod);
-  }
-
-  // Bump version on config changes
-  const configFields = [
-    "command",
-    "args",
-    "url",
-    "headers",
-    "envConfigKeys",
-    "headerConfigKeys",
-    "extraAuthorizeParams",
-    "transport",
-  ];
-  if (configFields.some((f) => (updates as Record<string, unknown>)[f] !== undefined)) {
-    sets.push("version = version + 1");
-  }
-
-  params.push(id);
-  const row = await getDbClient().get<McpServerRow>(
-    `UPDATE mcp_servers SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
-    params,
+  const nullable = (value: string | null | undefined) =>
+    value === undefined ? undefined : (value ?? null);
+  // Config changes (command, args, url, headers, env/header keys, authorize
+  // params, transport) bump the version.
+  const row = await getStorage().repos.mcpServers.updateMcpServer(
+    id,
+    {
+      name: updates.name,
+      description: nullable(updates.description),
+      scope: updates.scope,
+      transport: updates.transport,
+      command: nullable(updates.command),
+      args: nullable(updates.args),
+      url: nullable(updates.url),
+      headers: nullable(updates.headers),
+      envConfigKeys: nullable(updates.envConfigKeys),
+      headerConfigKeys: nullable(updates.headerConfigKeys),
+      extraAuthorizeParams: nullable(updates.extraAuthorizeParams),
+      isEnabled: updates.isEnabled,
+      ownerAgentId: nullable(updates.ownerAgentId),
+      authMethod: updates.authMethod,
+    },
+    now,
   );
 
   return row ? rowToMcpServer(row) : null;
@@ -10525,27 +8673,22 @@ export type DeleteMcpServerResult = {
 };
 
 export async function deleteMcpServer(id: string): Promise<DeleteMcpServerResult> {
-  const existing = await getDbClient().get<{ id: string }>(
-    "SELECT id FROM mcp_servers WHERE id = ?",
-    [id],
-  );
+  const storage = getStorage();
+  const existing = await storage.repos.mcpServers.findMcpServerById(id);
   if (!existing) return { deleted: false, deletedScriptConnectionCount: 0 };
 
-  return await getDbClient().transaction(async (tx) => {
-    const deletedConnections = await tx.run(
-      "DELETE FROM script_connections WHERE mcp_server_id = ?",
-      [id],
-    );
-    const deletedServer = await tx.run("DELETE FROM mcp_servers WHERE id = ?", [id]);
+  return await storage.transaction(async () => {
+    const deleted = await storage.repos.mcpServers.deleteMcpServerCascade(id);
+    if (deleted.scriptConnections > 0) invalidateScriptConnectionCatalog();
     return {
-      deleted: deletedServer.changes > 0,
-      deletedScriptConnectionCount: deletedConnections.changes,
+      deleted: deleted.servers > 0,
+      deletedScriptConnectionCount: deleted.scriptConnections,
     };
   });
 }
 
 export async function getMcpServerById(id: string): Promise<McpServer | null> {
-  const row = await getDbClient().get<McpServerRow>("SELECT * FROM mcp_servers WHERE id = ?", [id]);
+  const row = await getStorage().repos.mcpServers.findMcpServerById(id);
   return row ? rowToMcpServer(row) : null;
 }
 
@@ -10554,9 +8697,10 @@ export async function getMcpServerByName(
   scope: McpServerScope,
   ownerAgentId: string | null,
 ): Promise<McpServer | null> {
-  const row = await getDbClient().get<McpServerRow>(
-    "SELECT * FROM mcp_servers WHERE name = ? AND scope = ? AND COALESCE(ownerAgentId, '') = ?",
-    [name, scope, ownerAgentId ?? ""],
+  const row = await getStorage().repos.mcpServers.findMcpServerByName(
+    name,
+    scope,
+    ownerAgentId ?? "",
   );
   return row ? rowToMcpServer(row) : null;
 }
@@ -10570,34 +8714,7 @@ export interface McpServerFilters {
 }
 
 export async function listMcpServers(filters?: McpServerFilters): Promise<McpServer[]> {
-  let query = "SELECT * FROM mcp_servers WHERE 1=1";
-  const params: (string | number)[] = [];
-
-  if (filters?.scope) {
-    query += " AND scope = ?";
-    params.push(filters.scope);
-  }
-  if (filters?.ownerAgentId) {
-    query += " AND ownerAgentId = ?";
-    params.push(filters.ownerAgentId);
-  }
-  if (filters?.transport) {
-    query += " AND transport = ?";
-    params.push(filters.transport);
-  }
-  if (filters?.isEnabled !== undefined) {
-    query += " AND isEnabled = ?";
-    params.push(filters.isEnabled ? 1 : 0);
-  }
-  if (filters?.search) {
-    query += " AND (name LIKE ? OR description LIKE ?)";
-    const term = `%${filters.search}%`;
-    params.push(term, term);
-  }
-
-  query += " ORDER BY name ASC";
-
-  const rows = await getDbClient().query<McpServerRow>(query, params);
+  const rows = await getStorage().repos.mcpServers.listMcpServers(filters ?? {});
   return rows.map(rowToMcpServer);
 }
 
@@ -10608,65 +8725,27 @@ export async function installMcpServer(
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  const row = await getDbClient().get<AgentMcpServerRow>(
-    `INSERT INTO agent_mcp_servers (id, agentId, mcpServerId, isActive, installedAt)
-       VALUES (?, ?, ?, 1, ?)
-       ON CONFLICT(agentId, mcpServerId) DO UPDATE SET isActive = 1
-       RETURNING *`,
-    [id, agentId, mcpServerId, now],
-  );
+  const row = await getStorage().repos.agents.installMcpServer(id, agentId, mcpServerId, now);
 
   if (!row) throw new Error("Failed to install MCP server");
   return rowToAgentMcpServer(row);
 }
 
 export async function uninstallMcpServer(agentId: string, mcpServerId: string): Promise<boolean> {
-  const result = await getDbClient().run(
-    "DELETE FROM agent_mcp_servers WHERE agentId = ? AND mcpServerId = ?",
-    [agentId, mcpServerId],
-  );
-  return result.changes > 0;
+  return (await getStorage().repos.agents.uninstallMcpServer(agentId, mcpServerId)) > 0;
 }
 
 export async function getAgentMcpServers(
   agentId: string,
   activeOnly = true,
 ): Promise<McpServerWithInstallInfo[]> {
-  const query = `
-    SELECT ms.*, ams.isActive, ams.installedAt
-    FROM mcp_servers ms
-    JOIN agent_mcp_servers ams ON ms.id = ams.mcpServerId
-    WHERE ams.agentId = ?
-      ${activeOnly ? "AND ams.isActive = 1" : ""}
-      AND ms.isEnabled = 1
-    ORDER BY ms.name ASC
-  `;
-
-  const rows = await getDbClient().query<McpServerWithInstallRow>(query, [agentId]);
+  const rows = await getStorage().repos.mcpServers.listAgentMcpServers(agentId, activeOnly);
   return rows.map(rowToMcpServerWithInstall);
 }
 
 // ============================================================================
 // Context Usage Snapshots
 // ============================================================================
-
-type ContextSnapshotRow = {
-  id: string;
-  taskId: string;
-  agentId: string;
-  sessionId: string;
-  contextUsedTokens: number | null;
-  contextTotalTokens: number | null;
-  contextPercent: number | null;
-  eventType: ContextSnapshotEventType;
-  compactTrigger: string | null;
-  preCompactTokens: number | null;
-  cumulativeInputTokens: number;
-  cumulativeOutputTokens: number;
-  // Migration 063 — see ContextFormulaSchema in src/types.ts for the value set.
-  contextFormula: string | null;
-  createdAt: string;
-};
 
 function rowToContextSnapshot(row: ContextSnapshotRow): ContextSnapshot {
   return {
@@ -10677,7 +8756,7 @@ function rowToContextSnapshot(row: ContextSnapshotRow): ContextSnapshot {
     contextUsedTokens: row.contextUsedTokens ?? undefined,
     contextTotalTokens: row.contextTotalTokens ?? undefined,
     contextPercent: row.contextPercent ?? undefined,
-    eventType: row.eventType,
+    eventType: row.eventType as ContextSnapshotEventType,
     compactTrigger: (row.compactTrigger as "auto" | "manual" | "auto-inferred" | null) ?? undefined,
     preCompactTokens: row.preCompactTokens ?? undefined,
     cumulativeInputTokens: row.cumulativeInputTokens,
@@ -10708,68 +8787,34 @@ export async function createContextSnapshot(
 ): Promise<ContextSnapshot> {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  const client = getDbClient();
+  const tasks = getStorage().repos.tasks;
 
-  await client.run(
-    `INSERT INTO task_context_snapshots (id, taskId, agentId, sessionId, contextUsedTokens, contextTotalTokens, contextPercent, eventType, compactTrigger, preCompactTokens, cumulativeInputTokens, cumulativeOutputTokens, contextFormula, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      id,
-      input.taskId,
-      input.agentId,
-      input.sessionId,
-      input.contextUsedTokens ?? null,
-      input.contextTotalTokens ?? null,
-      input.contextPercent ?? null,
-      input.eventType,
-      input.compactTrigger ?? null,
-      input.preCompactTokens ?? null,
-      input.cumulativeInputTokens ?? 0,
-      input.cumulativeOutputTokens ?? 0,
-      input.contextFormula ?? null,
-      now,
-    ],
-  );
+  await tasks.insertContextSnapshot({
+    id,
+    taskId: input.taskId,
+    agentId: input.agentId,
+    sessionId: input.sessionId,
+    contextUsedTokens: input.contextUsedTokens ?? null,
+    contextTotalTokens: input.contextTotalTokens ?? null,
+    contextPercent: input.contextPercent ?? null,
+    eventType: input.eventType,
+    compactTrigger: input.compactTrigger ?? null,
+    preCompactTokens: input.preCompactTokens ?? null,
+    cumulativeInputTokens: input.cumulativeInputTokens ?? 0,
+    cumulativeOutputTokens: input.cumulativeOutputTokens ?? 0,
+    contextFormula: input.contextFormula ?? null,
+    createdAt: now,
+  });
 
-  // Update aggregate columns on agent_tasks
-  if (input.contextPercent != null) {
-    await client.run(
-      `UPDATE agent_tasks SET peakContextPercent = MAX(COALESCE(peakContextPercent, 0), ?)
-         WHERE id = ?`,
-      [input.contextPercent, input.taskId],
-    );
-  }
-
-  // Migration 063: peakContextTokens is monotonic-max across snapshots, not a
-  // rolling latest. Mirrors Claude Code's status-line "peak context" semantic.
-  if (input.contextUsedTokens != null) {
-    await client.run(
-      `UPDATE agent_tasks
-         SET peakContextTokens = MAX(COALESCE(peakContextTokens, 0), ?)
-         WHERE id = ?`,
-      [input.contextUsedTokens, input.taskId],
-    );
-  }
-
-  if (input.eventType === "compaction") {
-    await client.run(
-      "UPDATE agent_tasks SET compactionCount = COALESCE(compactionCount, 0) + 1 WHERE id = ?",
-      [input.taskId],
-    );
-  }
-
-  // Phase 10: set contextWindowSize on the FIRST snapshot that carries one
-  // (was previously gated on eventType === 'completion', meaning the UI saw
-  // NULL throughout running tasks). Subsequent snapshots leave it alone — the
-  // window doesn't change mid-session.
-  if (input.contextTotalTokens != null) {
-    await client.run(
-      `UPDATE agent_tasks
-         SET contextWindowSize = ?
-         WHERE id = ? AND contextWindowSize IS NULL`,
-      [input.contextTotalTokens, input.taskId],
-    );
-  }
+  // Update aggregate columns on agent_tasks. Migration 063: peakContextTokens is
+  // monotonic-max across snapshots (Claude Code's status-line "peak context").
+  // contextWindowSize is set by the FIRST snapshot that carries one (Phase 10).
+  await tasks.applyContextSnapshotToTask(input.taskId, {
+    contextPercent: input.contextPercent ?? null,
+    contextUsedTokens: input.contextUsedTokens ?? null,
+    contextTotalTokens: input.contextTotalTokens ?? null,
+    compaction: input.eventType === "compaction",
+  });
 
   return {
     id,
@@ -10793,10 +8838,7 @@ export async function getContextSnapshotsByTaskId(
   taskId: string,
   limit = 500,
 ): Promise<ContextSnapshot[]> {
-  const rows = await getDbClient().query<ContextSnapshotRow>(
-    "SELECT * FROM task_context_snapshots WHERE taskId = ? ORDER BY createdAt ASC LIMIT ?",
-    [taskId, limit],
-  );
+  const rows = await getStorage().repos.tasks.listContextSnapshots({ taskId }, limit);
   return rows.map(rowToContextSnapshot);
 }
 
@@ -10804,10 +8846,7 @@ export async function getContextSnapshotsBySessionId(
   sessionId: string,
   limit = 500,
 ): Promise<ContextSnapshot[]> {
-  const rows = await getDbClient().query<ContextSnapshotRow>(
-    "SELECT * FROM task_context_snapshots WHERE sessionId = ? ORDER BY createdAt ASC LIMIT ?",
-    [sessionId, limit],
-  );
+  const rows = await getStorage().repos.tasks.listContextSnapshots({ sessionId }, limit);
   return rows.map(rowToContextSnapshot);
 }
 
@@ -10822,17 +8861,14 @@ export interface ContextSummary {
 
 export async function getContextSummaryByTaskId(taskId: string): Promise<ContextSummary> {
   const task = await getTaskById(taskId);
-  const countRow = await getDbClient().get<{ cnt: number }>(
-    "SELECT COUNT(*) as cnt FROM task_context_snapshots WHERE taskId = ?",
-    [taskId],
-  );
+  const snapshotCount = await getStorage().repos.tasks.countContextSnapshots(taskId);
 
   return {
     compactionCount: task?.compactionCount ?? 0,
     peakContextPercent: task?.peakContextPercent ?? null,
     peakContextTokens: task?.peakContextTokens ?? null,
     contextWindowSize: task?.contextWindowSize ?? null,
-    snapshotCount: countRow?.cnt ?? 0,
+    snapshotCount,
   };
 }
 
@@ -10847,6 +8883,8 @@ export interface ApiKeyStatus {
   scopeId: string | null;
   status: string;
   rateLimitedUntil: string | null;
+  /** The spend cap behind the current rate limit, or null for an ordinary one. */
+  spendCap: SpendCap | null;
   lastUsedAt: string | null;
   lastRateLimitAt: string | null;
   totalUsageCount: number;
@@ -10857,11 +8895,23 @@ export interface ApiKeyStatus {
   provider: string;
   /** Latest provider-emitted rate-limit window snapshots, keyed by window type. */
   rateLimitWindows: RateLimitWindowTelemetry;
+  providerAccount: ProviderAccountTelemetry | null;
+  /** Subscription plan id (`SUBSCRIPTION_PLANS`), when known. */
+  plan: string | null;
+  planSource: PlanSource | null;
+  detectedPlanRaw: string | null;
+  /** When the CLI last rejected a model with `credits_required` on this key. */
+  lastSeatMismatchAt: string | null;
+  /** Model family of that rejection (`fable`, `opus`, ...). */
+  lastSeatMismatchModel: string | null;
+  /** Auth failures in a row since the last success or clear. */
+  consecutiveAuthFailures: number;
+  lastAuthFailureAt: string | null;
+  lastValidationError: string | null;
+  lastValidationFailedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
-
-type ApiKeyStatusRow = Omit<ApiKeyStatus, "rateLimitWindows"> & { rateLimitWindows: string | null };
 
 function parseRateLimitWindowsJson(value: string | null | undefined): RateLimitWindowTelemetry {
   if (!value) return {};
@@ -10877,46 +8927,204 @@ function parseRateLimitWindowsJson(value: string | null | undefined): RateLimitW
 }
 
 function rowToApiKeyStatus(row: ApiKeyStatusRow): ApiKeyStatus {
-  return { ...row, rateLimitWindows: parseRateLimitWindowsJson(row.rateLimitWindows) };
+  return {
+    ...row,
+    planSource: row.planSource as PlanSource | null,
+    rateLimitWindows: parseRateLimitWindowsJson(row.rateLimitWindows),
+    providerAccount: parseProviderAccount(row.providerAccount),
+    spendCap: row.spendCap ? (JSON.parse(row.spendCap) as SpendCap) : null,
+  };
+}
+
+export interface AvailableKeyIndicesResult {
+  availableIndices: number[];
+  rejectedIndices: number[];
+  /** Indices excluded only by an active model-scoped window block (not key-wide). */
+  modelBlockedIndices: number[];
+  /** ISO of the earliest resetsAt among modelBlockedIndices, or null when none. */
+  earliestModelResetAt: string | null;
+  /** Indices excluded because the key's subscription plan cannot run the model family. */
+  seatBlockedIndices: number[];
+  /** Rate-limited indices whose limit is a provider spend cap: no retry helps before it resets. */
+  spendCappedIndices: number[];
+  authFailureFence: number; // highest `authFailureSeq` among these rows
+  /**
+   * Usage per pool position (`keyUsageFromWindows`: max of the live 5h and 7d
+   * utilization, 0 when unobserved or reset). Ranks admissible keys only.
+   */
+  keyUsage: number[];
+  /**
+   * Pace delta per pool position (`keyPaceFromWindows`: max of used minus elapsed
+   * share over the live 5h, 7d and `modelFamily` weekly windows, 0 when none).
+   * Ranks admissible keys under the `pace` strategy only.
+   */
+  keyPace: number[];
+  /**
+   * `in_progress` tasks per pool position whose `credentialKeyType` is this key
+   * type and whose `credentialKeySuffix` is the position's suffix. Breaks ties
+   * within the usage band; it never excludes a key.
+   */
+  activeSessions: number[];
 }
 
 /**
  * Get available (non-rate-limited) key indices for a credential type.
  * Automatically clears expired rate limits before returning.
+ *
+ * When `modelFamily` has a weekly window (fable/opus/sonnet), a key whose
+ * `rateLimitWindows` carries an active rejected window for that family is
+ * excluded from `availableIndices` and reported in `modelBlockedIndices`
+ * instead — the key itself stays `available` for every other model. A key
+ * whose `plan` cannot run the family (`planAllowsModelFamily`) is excluded
+ * and reported in `seatBlockedIndices`, also when it is key-wide or
+ * model-window blocked; a seat block has no reset time.
+ *
+ * With `keySuffixes` (the caller's own pool, in order), rows are matched by
+ * key suffix instead of the stored `keyIndex`, across every scope: a key has
+ * one state wherever it is pooled, and a key at the same index in another
+ * agent's pool is never blocked by it. A suffix listed more than once is read
+ * by `keyIndex` in `scope`/`scopeId`, as without the list. Returned indices
+ * are positions in `keySuffixes`. Without it, rows of `scope`/`scopeId` are
+ * read by `keyIndex`.
  */
 export async function getAvailableKeyIndices(
   keyType: string,
   totalKeys: number,
   scope = "global",
   scopeId: string | null = null,
-): Promise<number[]> {
+  modelFamily?: ModelFamily,
+  keySuffixes?: string[],
+): Promise<AvailableKeyIndicesResult> {
   const now = new Date().toISOString();
-  const client = getDbClient();
+  const nowMs = Date.now();
+  const keys = getStorage().repos.config;
   const effectiveScopeId = scopeId ?? "";
+  const suffixes = keySuffixes?.length ? keySuffixes : undefined;
+  const rowFilter = suffixes
+    ? { keyType, suffixes }
+    : { keyType, scope, scopeId: effectiveScopeId };
 
-  // Auto-clear expired rate limits
-  await client.run(
-    `UPDATE api_key_status
-     SET status = 'available', rateLimitedUntil = NULL, updatedAt = ?
-     WHERE keyType = ? AND scope = ? AND scopeId = ?
-       AND status = 'rate_limited' AND rateLimitedUntil IS NOT NULL AND rateLimitedUntil <= ?`,
-    [now, keyType, scope, effectiveScopeId, now],
+  // Auto-clear expired rate limits. Never an auth bench: only `clearAuthBench` lifts it.
+  await keys.clearExpiredRateLimits(rowFilter, now, CODEX_AUTH_FAILURE_BENCH_THRESHOLD);
+
+  const rows = await keys.listAdmissionRows(rowFilter);
+  // Pool positions a row applies to: the position holding its suffix, or its stored index.
+  // A suffix held by several pool members cannot tell them apart, so it falls back to
+  // the index read: only a row of the requested scope, at its stored index.
+  const positionsOf = (row: (typeof rows)[number]): number[] => {
+    if (!suffixes) return [row.keyIndex];
+    const positions = suffixes.flatMap((suffix, i) => (suffix === row.keySuffix ? [i] : []));
+    if (positions.length < 2) return positions;
+    const sameScope = row.scope === scope && row.scopeId === effectiveScopeId;
+    return sameScope && positions.includes(row.keyIndex) ? [row.keyIndex] : [];
+  };
+
+  const blockedIndices = new Set(
+    rows.filter((r) => r.status === "rate_limited").flatMap(positionsOf),
   );
+  const spendCappedIndices = [
+    ...new Set(rows.filter((r) => r.status === "rate_limited" && r.spendCap).flatMap(positionsOf)),
+  ];
+  const rejectedIndices = [
+    ...new Set(rows.filter((row) => row.lastValidationFailedAt !== null).flatMap(positionsOf)),
+  ];
+  for (const index of rejectedIndices) blockedIndices.add(index);
 
-  // Get currently rate-limited key indices
-  const rateLimited = await client.query<{ keyIndex: number }>(
-    `SELECT keyIndex FROM api_key_status
-       WHERE keyType = ? AND scope = ? AND scopeId = ?
-         AND status = 'rate_limited'`,
-    [keyType, scope, effectiveScopeId],
-  );
-
-  const blockedIndices = new Set(rateLimited.map((r) => r.keyIndex));
-  const available: number[] = [];
-  for (let i = 0; i < totalKeys; i++) {
-    if (!blockedIndices.has(i)) available.push(i);
+  const modelBlockedIndices: number[] = [];
+  let earliestModelResetsAtSec: number | undefined;
+  if (modelFamily) {
+    for (const row of rows) {
+      // A key already blocked key-wide doesn't need a separate model-block
+      // entry — it's excluded from availableIndices either way, and
+      // modelBlockedIndices means "excluded only by a model-scoped block".
+      const positions = positionsOf(row).filter(
+        (i) => !blockedIndices.has(i) && !modelBlockedIndices.includes(i),
+      );
+      if (positions.length === 0) continue;
+      const block = activeModelBlock(
+        parseRateLimitWindowsJson(row.rateLimitWindows),
+        modelFamily,
+        nowMs,
+      );
+      if (!block) continue;
+      modelBlockedIndices.push(...positions);
+      if (earliestModelResetsAtSec === undefined || block.resetsAt < earliestModelResetsAtSec) {
+        earliestModelResetsAtSec = block.resetsAt;
+      }
+    }
   }
-  return available;
+  const modelBlockedSet = new Set(modelBlockedIndices);
+
+  // A seat block is a plan fact: report it even when the key is also key-wide
+  // or model-window blocked, or the temporary block hides it from admission
+  // and the fallback pick can select a key that cannot run the model.
+  const seatBlockedIndices: number[] = [];
+  if (modelFamily) {
+    for (const row of rows) {
+      if (planAllowsModelFamily(row.plan, modelFamily)) continue;
+      for (const i of positionsOf(row)) {
+        if (!seatBlockedIndices.includes(i)) seatBlockedIndices.push(i);
+      }
+    }
+  }
+  const seatBlockedSet = new Set(seatBlockedIndices);
+
+  const availableIndices: number[] = [];
+  for (let i = 0; i < totalKeys; i++) {
+    if (blockedIndices.has(i) || modelBlockedSet.has(i) || seatBlockedSet.has(i)) continue;
+    availableIndices.push(i);
+  }
+
+  // A position several rows apply to (one key pooled in several scopes) takes the highest reading.
+  const keyUsage = new Array<number>(totalKeys).fill(0);
+  // The most over-pace reading wins; a position with no live window reads 0.
+  const keyPace = new Array<number | undefined>(totalKeys).fill(undefined);
+  for (const row of rows) {
+    const windows = parseRateLimitWindowsJson(row.rateLimitWindows);
+    const usage = keyUsageFromWindows(windows, nowMs);
+    const pace = keyPaceFromWindows(windows, nowMs, modelFamily);
+    for (const i of positionsOf(row)) {
+      if (i < 0 || i >= totalKeys) continue;
+      keyUsage[i] = Math.max(keyUsage[i]!, usage);
+      if (pace !== undefined) keyPace[i] = Math.max(keyPace[i] ?? Number.NEGATIVE_INFINITY, pace);
+    }
+  }
+
+  // Running sessions per position. A task stamps its key suffix at session start
+  // (`recordKeyUsage`), so this moves within seconds, before any usage report.
+  // Without `keySuffixes`, a position takes the suffix of its stored row in scope.
+  const suffixAt = (i: number): string | undefined =>
+    suffixes
+      ? suffixes[i]
+      : rows.find((r) => r.keyIndex === i && r.scope === scope && r.scopeId === effectiveScopeId)
+          ?.keySuffix;
+  const positionSuffixes = Array.from({ length: totalKeys }, (_, i) => suffixAt(i));
+  const distinctSuffixes = [...new Set(positionSuffixes.filter((s): s is string => !!s))];
+  const sessionsBySuffix = new Map<string, number>();
+  if (distinctSuffixes.length > 0) {
+    const counts = await getStorage().repos.tasks.countInProgressByCredentialSuffix(
+      keyType,
+      distinctSuffixes,
+    );
+    for (const { suffix, n } of counts) sessionsBySuffix.set(suffix, n);
+  }
+  const activeSessions = positionSuffixes.map((s) => (s ? (sessionsBySuffix.get(s) ?? 0) : 0));
+
+  return {
+    availableIndices,
+    rejectedIndices,
+    modelBlockedIndices,
+    seatBlockedIndices,
+    spendCappedIndices,
+    earliestModelResetAt:
+      earliestModelResetsAtSec !== undefined
+        ? new Date(earliestModelResetsAtSec * 1000).toISOString()
+        : null,
+    authFailureFence: Math.max(0, ...rows.map((r) => r.authFailureSeq)),
+    keyUsage,
+    keyPace: keyPace.map((pace) => pace ?? 0),
+    activeSessions,
+  };
 }
 
 /**
@@ -10929,39 +9137,77 @@ export async function recordKeyUsage(
   taskId: string | null,
   scope = "global",
   scopeId: string | null = null,
-): Promise<void> {
+  /** Plan id the worker detected on the credential (for example from the Codex JWT). */
+  reportedPlan: string | null = null,
+  planRaw?: string | null,
+): Promise<{ planChanged: boolean }> {
   const now = new Date().toISOString();
-  const client = getDbClient();
-  const effectiveScopeId = scopeId ?? "";
+  const storage = getStorage();
+  const keys = storage.repos.config;
+  return storage.transaction(async () => {
+    // A local copy: a replayed attempt (decision D6) must start from the report.
+    let plan = reportedPlan;
+    const effectiveScopeId = scopeId ?? "";
 
-  // Upsert key status record. Sets `provider` on insert (auto-derived from
-  // keyType — see deriveProviderFromKeyType in src/utils/credentials.ts).
-  // The `name` column is left null on insert and only set via the
-  // setApiKeyName API endpoint when the user manually labels the key.
-  const provider = deriveProviderFromKeyType(keyType);
-  await client.run(
-    `INSERT INTO api_key_status (keyType, keySuffix, keyIndex, scope, scopeId, lastUsedAt, totalUsageCount, provider, updatedAt)
-     VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-     ON CONFLICT(keyType, keySuffix, scope, scopeId)
-     DO UPDATE SET
-       lastUsedAt = excluded.lastUsedAt,
-       totalUsageCount = totalUsageCount + 1,
-       keyIndex = excluded.keyIndex,
-       updatedAt = excluded.updatedAt`,
-    [keyType, keySuffix, keyIndex, scope, effectiveScopeId, now, provider, now],
-  );
-
-  // Record which key was used on the task
-  if (taskId) {
-    await client.run(
-      "UPDATE agent_tasks SET credentialKeySuffix = ?, credentialKeyType = ? WHERE id = ?",
-      [keySuffix, keyType, taskId],
+    // Upsert key status record. Sets `provider` on insert (auto-derived from
+    // keyType, see deriveProviderFromKeyType in src/utils/credentials.ts).
+    // The `name` column is left null on insert and only set via the
+    // setApiKeyName API endpoint when the user manually labels the key.
+    const provider = deriveProviderFromKeyType(keyType);
+    await keys.upsertKeyUsage(
+      { keyType, keySuffix, scope, scopeId: effectiveScopeId },
+      keyIndex,
+      provider,
+      now,
     );
-  }
+
+    const ambiguousPro =
+      keyType === "CODEX_OAUTH" &&
+      (plan === "chatgpt_pro" || plan === "chatgpt_pro_5x" || plan === "chatgpt_pro_500");
+    let planChanged = false;
+    const rawIdentity = planRaw
+      ? scrubSecrets(planRaw).slice(0, 80)
+      : keyType === "CODEX_OAUTH" && plan === "chatgpt_pro"
+        ? "pro"
+        : null;
+    // A legacy plan report must not retain a contradictory raw claim.
+    if (rawIdentity || plan) {
+      await keys.setDetectedPlanRaw(keyType, keySuffix, rawIdentity);
+    }
+    if (ambiguousPro || (keyType === "CODEX_OAUTH" && planRaw && !codexPlanFromClaim(planRaw))) {
+      plan = null;
+      planChanged = (await keys.setDetectedPlan(keyType, keySuffix, null)) > 0;
+    }
+    // A detected plan replaces an estimate, never a plan the operator picked.
+    if (plan) {
+      planChanged = (await keys.setDetectedPlan(keyType, keySuffix, plan)) > 0;
+    }
+
+    // Record which key was used on the task
+    if (taskId) {
+      await storage.repos.tasks.setTaskCredentialKey(taskId, keySuffix, keyType);
+    }
+    return { planChanged };
+  });
 }
 
 /**
- * Mark a key as rate-limited with a retry-after timestamp.
+ * Set the subscription plan of a credential on all its scope rows, as picked
+ * by the operator. `null` removes the manual choice, so the next detection
+ * applies again. Returns false when no row exists for the credential.
+ */
+export async function setApiKeyPlan(
+  keyType: string,
+  keySuffix: string,
+  plan: string | null,
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  return (await getStorage().repos.config.setManualPlan(keyType, keySuffix, plan, now)) > 0;
+}
+
+/**
+ * Mark a key as rate-limited until a retry-after timestamp; never shortens an auth-failure bench.
+ * `spendCap` records a provider spend limit behind it; an ordinary rate limit clears it.
  */
 export async function markKeyRateLimited(
   keyType: string,
@@ -10970,25 +9216,75 @@ export async function markKeyRateLimited(
   rateLimitedUntil: string,
   scope = "global",
   scopeId: string | null = null,
+  spendCap: SpendCap | null = null,
 ): Promise<void> {
   const now = new Date().toISOString();
   const effectiveScopeId = scopeId ?? "";
   const provider = deriveProviderFromKeyType(keyType);
-  await getDbClient().run(
-    `INSERT INTO api_key_status (keyType, keySuffix, keyIndex, scope, scopeId, status, rateLimitedUntil, lastRateLimitAt, rateLimitCount, provider, updatedAt)
-       VALUES (?, ?, ?, ?, ?, 'rate_limited', ?, ?, 1, ?, ?)
-       ON CONFLICT(keyType, keySuffix, scope, scopeId)
-       DO UPDATE SET
-         status = 'rate_limited',
-         rateLimitedUntil = excluded.rateLimitedUntil,
-         lastRateLimitAt = excluded.lastRateLimitAt,
-         rateLimitCount = rateLimitCount + 1,
-         keyIndex = excluded.keyIndex,
-         updatedAt = excluded.updatedAt`,
-    [keyType, keySuffix, keyIndex, scope, effectiveScopeId, rateLimitedUntil, now, provider, now],
+  await getStorage().repos.config.markRateLimited(
+    { keyType, keySuffix, scope, scopeId: effectiveScopeId },
+    {
+      keyIndex,
+      rateLimitedUntil,
+      spendCap: spendCap ? JSON.stringify(spendCap) : null,
+      provider,
+      now,
+      benchThreshold: CODEX_AUTH_FAILURE_BENCH_THRESHOLD,
+    },
   );
 }
 
+export interface KeyAuthFailureResult {
+  consecutiveAuthFailures: number;
+  benched: boolean;
+  rateLimitedUntil: string | null;
+}
+
+/** Count an auth failure, ordered by `authFailureSeq`; at the threshold, bench (extend only). */
+export async function recordKeyAuthFailure(
+  keyType: string,
+  keySuffix: string,
+  keyIndex: number,
+  scope = "global",
+  scopeId: string | null = null,
+): Promise<KeyAuthFailureResult> {
+  const effectiveScopeId = scopeId ?? "";
+  const provider = deriveProviderFromKeyType(keyType);
+  const storage = getStorage();
+  const keys = storage.repos.config;
+  const ref: ApiKeyRef = { keyType, keySuffix, scope, scopeId: effectiveScopeId };
+  return await storage.transaction(async () => {
+    const now = new Date().toISOString();
+    const source = "report-auth-failure";
+    const row = await keys.recordAuthFailure(ref, keyIndex, provider, now);
+    if (!row) throw new Error("Failed to record auth failure");
+    const { consecutiveAuthFailures } = row;
+    if (consecutiveAuthFailures < CODEX_AUTH_FAILURE_BENCH_THRESHOLD) {
+      return { consecutiveAuthFailures, benched: false, rateLimitedUntil: row.rateLimitedUntil };
+    }
+    let benchedUntil = new Date(Date.parse(now) + CODEX_AUTH_FAILURE_BENCH_MS).toISOString();
+    if (row.rateLimitedUntil && Date.parse(row.rateLimitedUntil) > Date.parse(benchedUntil)) {
+      benchedUntil = row.rateLimitedUntil;
+    }
+    await keys.benchKey(ref, benchedUntil, now);
+    await upsertKv({
+      namespace: CODEX_AUTH_WATCH_NAMESPACE,
+      key: codexAuthBenchMarkerKey(keySuffix),
+      valueType: "json",
+      value: { keyIndex, keyType, benchedAt: now, benchedUntil, lastFailAt: now, source },
+      expiresAt: Date.parse(benchedUntil) + 86_400_000,
+    });
+    return { consecutiveAuthFailures, benched: true, rateLimitedUntil: benchedUntil };
+  });
+}
+
+/**
+ * Persists reported window snapshots for a key. Admission
+ * (`getAvailableKeyIndices`) reads these windows, so the read-merge-write
+ * runs in one `BEGIN IMMEDIATE` transaction: two concurrent reports for the
+ * same key (e.g. a Fable and an Opus rejection) both survive instead of the
+ * later write dropping the earlier one.
+ */
 export async function recordKeyRateLimitWindows(
   keyType: string,
   keySuffix: string,
@@ -10996,34 +9292,35 @@ export async function recordKeyRateLimitWindows(
   windows: RateLimitWindowTelemetry,
   scope = "global",
   scopeId: string | null = null,
+  account?: ProviderAccountTelemetry,
+  replace: RateLimitReplacement[] = [],
 ): Promise<void> {
-  if (Object.keys(windows).length === 0) return;
+  if (Object.keys(windows).length === 0 && !account && !replace.length) return;
 
   const now = new Date().toISOString();
   const effectiveScopeId = scopeId ?? "";
   const provider = deriveProviderFromKeyType(keyType);
-  const client = getDbClient();
-  const existing = await client.get<{ rateLimitWindows: string | null }>(
-    `SELECT rateLimitWindows FROM api_key_status
-       WHERE keyType = ? AND keySuffix = ? AND scope = ? AND scopeId = ?`,
-    [keyType, keySuffix, scope, effectiveScopeId],
-  );
-  const serialized = JSON.stringify({
-    ...parseRateLimitWindowsJson(existing?.rateLimitWindows),
-    ...windows,
+  const storage = getStorage();
+  const keys = storage.repos.config;
+  const ref: ApiKeyRef = { keyType, keySuffix, scope, scopeId: effectiveScopeId };
+  await storage.transaction(async () => {
+    const existing = await keys.getRateLimitWindows(ref);
+    const { windows: mergedWindows, account: mergedAccount } = applyProviderQuotaReport(
+      {
+        windows: parseRateLimitWindowsJson(existing?.rateLimitWindows),
+        account: parseProviderAccount(existing?.providerAccount),
+      },
+      scrubProviderQuotaReport({ windows, account, replace }),
+    );
+    assertProviderQuotaCapacity({ windows: mergedWindows, account: mergedAccount });
+    await keys.upsertRateLimitWindows(ref, {
+      keyIndex,
+      rateLimitWindows: JSON.stringify(mergedWindows),
+      providerAccount: mergedAccount ? JSON.stringify(mergedAccount) : null,
+      provider,
+      now,
+    });
   });
-
-  await client.run(
-    `INSERT INTO api_key_status (keyType, keySuffix, keyIndex, scope, scopeId, rateLimitWindows, provider, updatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(keyType, keySuffix, scope, scopeId)
-       DO UPDATE SET
-         rateLimitWindows = excluded.rateLimitWindows,
-         keyIndex = excluded.keyIndex,
-         provider = excluded.provider,
-         updatedAt = excluded.updatedAt`,
-    [keyType, keySuffix, keyIndex, scope, effectiveScopeId, serialized, provider, now],
-  );
 }
 
 /**
@@ -11038,34 +9335,55 @@ export async function setApiKeyName(
   scope = "global",
   scopeId: string | null = null,
 ): Promise<boolean> {
-  const result = await getDbClient().run(
-    `UPDATE api_key_status
-       SET name = ?, updatedAt = ?
-       WHERE keyType = ? AND keySuffix = ? AND scope = ? AND scopeId = ?`,
-    [name, new Date().toISOString(), keyType, keySuffix, scope, scopeId ?? ""],
+  const changes = await getStorage().repos.config.setKeyName(
+    { keyType, keySuffix, scope, scopeId: scopeId ?? "" },
+    name,
+    new Date().toISOString(),
   );
-  return result.changes > 0;
+  return changes > 0;
 }
 
 /**
- * Clear a stale rate-limit record after a successful use proves the key is healthy.
+ * Clear a stale rate-limit record after a successful use proves the key is healthy. With
+ * `clearAuthBench` + `authFence` (the `authFailureFence` read before the task or credential write),
+ * also lift an auth bench, reset the count and delete the Codex bench marker, but never for a
+ * failure recorded after the fence. `keyIndex` (slot re-login) also retires the slot's other logins.
  */
 export async function clearKeyRateLimit(
   keyType: string,
   keySuffix: string,
   scope = "global",
   scopeId: string | null = null,
+  opts: { clearAuthBench?: boolean; keyIndex?: number; authFence?: number } = {},
 ): Promise<boolean> {
   const now = new Date().toISOString();
   const effectiveScopeId = scopeId ?? "";
-  const result = await getDbClient().run(
-    `UPDATE api_key_status
-       SET status = 'available', rateLimitedUntil = NULL, updatedAt = ?
-       WHERE keyType = ? AND keySuffix = ? AND scope = ? AND scopeId = ?
-         AND status = 'rate_limited'`,
-    [now, keyType, keySuffix, scope, effectiveScopeId],
-  );
-  return result.changes > 0;
+  const { keyIndex = -1, authFence = null } = opts;
+  const clearAuthBench = opts.clearAuthBench === true && authFence !== null;
+  const storage = getStorage();
+  const keys = storage.repos.config;
+  return await storage.transaction(async () => {
+    // The key's rows in every scope: `getAvailableKeyIndices` reads them all by suffix.
+    const changes = await keys.clearRateLimit(keyType, keySuffix, {
+      now,
+      liftAuthBench: clearAuthBench,
+      authFence,
+      benchThreshold: CODEX_AUTH_FAILURE_BENCH_THRESHOLD,
+    });
+    const cleared = changes > 0;
+    if (!clearAuthBench) return cleared;
+    const lifted = await keys.liftAuthBench(
+      { keyType, keySuffix, scope, scopeId: effectiveScopeId },
+      { keyIndex, authFence, now },
+    );
+    const retired = lifted.filter((suffix) => suffix !== keySuffix);
+    if (keyType === "CODEX_OAUTH") {
+      for (const suffix of [...(cleared ? [keySuffix] : []), ...retired]) {
+        await deleteKv(CODEX_AUTH_WATCH_NAMESPACE, codexAuthBenchMarkerKey(suffix));
+      }
+    }
+    return cleared || retired.length > 0;
+  });
 }
 
 /**
@@ -11076,27 +9394,11 @@ export async function getKeyStatuses(
   scope?: string,
   scopeId?: string | null,
 ): Promise<ApiKeyStatus[]> {
-  const conditions: string[] = [];
-  const params: string[] = [];
-
-  if (keyType) {
-    conditions.push("keyType = ?");
-    params.push(keyType);
-  }
-  if (scope) {
-    conditions.push("scope = ?");
-    params.push(scope);
-    if (scopeId !== undefined) {
-      conditions.push("scopeId = ?");
-      params.push(scopeId ?? "");
-    }
-  }
-
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const rows = await getDbClient().query<ApiKeyStatusRow>(
-    `SELECT * FROM api_key_status ${where} ORDER BY keyIndex`,
-    params,
-  );
+  const rows = await getStorage().repos.config.listKeyStatuses({
+    keyType,
+    scope,
+    scopeId: scopeId === undefined ? undefined : (scopeId ?? ""),
+  });
   return rows.map(rowToApiKeyStatus);
 }
 
@@ -11110,38 +9412,10 @@ export interface KeyCostSummary {
 }
 
 /**
- * Aggregate cost data per API key by joining session_costs through agent_tasks.
+ * Aggregate cost data using immutable session credentials (legacy rows: the task's).
  */
 export async function getKeyCostSummary(keyType?: string): Promise<KeyCostSummary[]> {
-  const conditions = ["t.credentialKeySuffix IS NOT NULL"];
-  const params: string[] = [];
-
-  if (keyType) {
-    conditions.push("t.credentialKeyType = ?");
-    params.push(keyType);
-  }
-
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  // Phase 13: INNER JOIN -> LEFT JOIN. The `WHERE t.credentialKeySuffix IS NOT NULL`
-  // still filters out rows whose taskId doesn't link to a task with credentials,
-  // but switching to LEFT JOIN means a future change that drops the WHERE
-  // (or a debugging query that wants orphan rows visible) doesn't silently
-  // disappear them. Equivalent for the current `WHERE … IS NOT NULL` filter;
-  // makes the query's intent (cost rows owned by a credential) explicit.
-  return getDbClient().query<KeyCostSummary>(
-    `SELECT
-        t.credentialKeyType as keyType,
-        t.credentialKeySuffix as keySuffix,
-        COALESCE(SUM(sc.totalCostUsd), 0) as totalCost,
-        COALESCE(SUM(sc.inputTokens), 0) as totalInputTokens,
-        COALESCE(SUM(sc.outputTokens), 0) as totalOutputTokens,
-        COUNT(DISTINCT sc.taskId) as taskCount
-      FROM session_costs sc
-      LEFT JOIN agent_tasks t ON sc.taskId = t.id
-      ${where}
-      GROUP BY t.credentialKeyType, t.credentialKeySuffix`,
-    params,
-  );
+  return getStorage().repos.sessions.keyCostSummary(keyType);
 }
 
 // ============================================================================
@@ -11161,6 +9435,9 @@ type UserRow = {
   metadata: string | null;
   dailyBudgetUsd: number | null;
   status: string;
+  mergedIntoUserId: string | null;
+  // Migration 344: JSON of UserAvatar. NULL = initials.
+  avatar: string | null;
   createdAt: string;
   lastUpdatedAt: string;
 };
@@ -11170,6 +9447,7 @@ function rowToUser(row: UserRow): User {
     id: row.id,
     name: row.name,
     email: row.email ?? undefined,
+    title: row.role ?? undefined,
     role: row.role ?? undefined,
     notes: row.notes ?? undefined,
     emailAliases: row.emailAliases ? JSON.parse(row.emailAliases) : [],
@@ -11178,63 +9456,71 @@ function rowToUser(row: UserRow): User {
     metadata: row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : undefined,
     dailyBudgetUsd: row.dailyBudgetUsd ?? null,
     status: (row.status as "invited" | "active" | "suspended") ?? "active",
+    ...(row.mergedIntoUserId ? { mergedIntoUserId: row.mergedIntoUserId } : {}),
+    avatar: parseUserAvatar(row.avatar),
     createdAt: row.createdAt,
     lastUpdatedAt: row.lastUpdatedAt,
   };
 }
 
 export async function getUserById(id: string): Promise<User | null> {
-  const row = await getDbClient().get<UserRow>("SELECT * FROM users WHERE id = ?", [id]);
+  const row = await getStorage().repos.users.findUserById(id);
   return row ? rowToUser(row) : null;
 }
 
 export async function getAllUsers(): Promise<User[]> {
-  const rows = await getDbClient().query<UserRow>("SELECT * FROM users ORDER BY name");
+  const rows = await getStorage().repos.users.listUsers();
   return rows.map(rowToUser);
 }
 
-export async function createUser(data: {
-  name: string;
-  email?: string;
-  role?: string;
-  notes?: string;
-  emailAliases?: string[];
-  preferredChannel?: string;
-  timezone?: string;
-  metadata?: Record<string, unknown>;
-  dailyBudgetUsd?: number | null;
-  status?: "invited" | "active" | "suspended";
-}): Promise<User> {
+export async function createUser(
+  data: {
+    name: string;
+    email?: string;
+    role?: string;
+    notes?: string;
+    emailAliases?: string[];
+    preferredChannel?: string;
+    timezone?: string;
+    metadata?: Record<string, unknown>;
+    dailyBudgetUsd?: number | null;
+    status?: "invited" | "active" | "suspended";
+    avatar?: UserAvatar | null;
+  },
+  options?: { skipDefaultRole?: boolean },
+): Promise<User> {
   const id = crypto.randomUUID().replace(/-/g, "");
   const now = new Date().toISOString();
-  const row = await getDbClient().get<UserRow>(
-    `INSERT INTO users (id, name, email, role, notes, emailAliases, preferredChannel, timezone, metadata, dailyBudgetUsd, status, createdAt, lastUpdatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    [
+  const storage = getStorage();
+  return storage.transaction(async () => {
+    const row = await storage.repos.users.insertUser({
       id,
-      data.name,
-      data.email ?? null,
-      data.role ?? null,
-      data.notes ?? null,
-      JSON.stringify(data.emailAliases ?? []),
-      data.preferredChannel ?? "slack",
-      data.timezone ?? null,
-      data.metadata !== undefined ? JSON.stringify(data.metadata) : null,
-      data.dailyBudgetUsd ?? null,
-      data.status ?? "active",
+      name: data.name,
+      email: data.email ?? null,
+      role: data.role ?? null,
+      notes: data.notes ?? null,
+      emailAliases: JSON.stringify(data.emailAliases ?? []),
+      preferredChannel: data.preferredChannel ?? "slack",
+      timezone: data.timezone ?? null,
+      metadata: data.metadata !== undefined ? JSON.stringify(data.metadata) : null,
+      dailyBudgetUsd: data.dailyBudgetUsd ?? null,
+      status: data.status ?? "active",
+      avatar: data.avatar ? JSON.stringify(data.avatar) : null,
       now,
-      now,
-    ],
-  );
-  if (!row) throw new Error("Failed to create user");
-  return rowToUser(row);
+    });
+    if (!row) throw new Error("Failed to create user");
+    if (!options?.skipDefaultRole) await applyDefaultRole(id);
+    // The org's email domain may come from this user (debounced, post-commit).
+    storage.afterCommit(scheduleOrgDomainRecompute);
+    return rowToUser(row);
+  });
 }
 
 export async function updateUser(
   id: string,
   data: Partial<{
     name: string;
-    email: string;
+    email: string | null;
     role: string;
     notes: string;
     emailAliases: string[];
@@ -11243,96 +9529,63 @@ export async function updateUser(
     metadata: Record<string, unknown> | null;
     dailyBudgetUsd: number | null;
     status: "invited" | "active" | "suspended";
+    // null resets to initials.
+    avatar: UserAvatar | null;
   }>,
 ): Promise<User | null> {
-  const sets: string[] = [];
-  const params: (string | number | null)[] = [];
+  const update: import("@desplega/storage").UserColumnUpdate = {};
+  if (data.name !== undefined) update.name = data.name;
+  if (data.email !== undefined) update.email = data.email;
+  if (data.role !== undefined) update.role = data.role;
+  if (data.notes !== undefined) update.notes = data.notes;
+  if (data.emailAliases !== undefined) update.emailAliases = JSON.stringify(data.emailAliases);
+  if (data.preferredChannel !== undefined) update.preferredChannel = data.preferredChannel;
+  if (data.timezone !== undefined) update.timezone = data.timezone;
+  if (data.metadata !== undefined)
+    update.metadata = data.metadata === null ? null : JSON.stringify(data.metadata);
+  if (data.dailyBudgetUsd !== undefined) update.dailyBudgetUsd = data.dailyBudgetUsd;
+  if (data.status !== undefined) update.status = data.status;
+  if (data.avatar !== undefined)
+    update.avatar = data.avatar === null ? null : JSON.stringify(data.avatar);
 
-  if (data.name !== undefined) {
-    sets.push("name = ?");
-    params.push(data.name);
-  }
-  if (data.email !== undefined) {
-    sets.push("email = ?");
-    params.push(data.email);
-  }
-  if (data.role !== undefined) {
-    sets.push("role = ?");
-    params.push(data.role);
-  }
-  if (data.notes !== undefined) {
-    sets.push("notes = ?");
-    params.push(data.notes);
-  }
-  if (data.emailAliases !== undefined) {
-    sets.push("emailAliases = ?");
-    params.push(JSON.stringify(data.emailAliases));
-  }
-  if (data.preferredChannel !== undefined) {
-    sets.push("preferredChannel = ?");
-    params.push(data.preferredChannel);
-  }
-  if (data.timezone !== undefined) {
-    sets.push("timezone = ?");
-    params.push(data.timezone);
-  }
-  if (data.metadata !== undefined) {
-    sets.push("metadata = ?");
-    params.push(data.metadata === null ? null : JSON.stringify(data.metadata));
-  }
-  if (data.dailyBudgetUsd !== undefined) {
-    sets.push("dailyBudgetUsd = ?");
-    params.push(data.dailyBudgetUsd);
-  }
-  if (data.status !== undefined) {
-    sets.push("status = ?");
-    params.push(data.status);
-  }
+  if (Object.keys(update).length === 0) return getUserById(id);
 
-  if (sets.length === 0) return getUserById(id);
-
-  sets.push("lastUpdatedAt = ?");
-  params.push(new Date().toISOString());
-  params.push(id);
-
-  const row = await getDbClient().get<UserRow>(
-    `UPDATE users SET ${sets.join(", ")} WHERE id = ? RETURNING *`,
-    params,
-  );
+  const storage = getStorage();
+  const row = await storage.repos.users.updateUser(id, update, new Date().toISOString());
+  if (row) {
+    storage.afterCommit(() => {
+      invalidateTelemetryUserRole(id);
+      scheduleOrgDomainRecompute();
+      if (update.status !== undefined && update.status !== "active") {
+        realtimeBus.publish(userAccessTopic(id), null);
+      }
+    });
+  }
   return row ? rowToUser(row) : null;
 }
 
-type UserReferenceRow = {
-  tableName: string;
-  columnName: string;
-};
-
-function quoteSqlIdentifier(identifier: string): string {
-  return `"${identifier.replaceAll('"', '""')}"`;
-}
-
+/**
+ * Delete a user in one transaction, moving every retained reference to
+ * `replacementUserId` (or clearing it). Used by the manage-user tool. The
+ * merge route queues the same rewrite as a background job instead
+ * (src/be/user-merge-jobs.ts, built on the same SQL from
+ * src/be/db/user-references.ts), because on a large database this holds the
+ * event loop for minutes.
+ */
 export async function deleteUser(id: string, replacementUserId?: string): Promise<boolean> {
   if (replacementUserId === id) {
     throw new Error("Replacement user must differ from deleted user");
   }
 
-  return await getDbClient().transaction(async (tx) => {
-    const userExists = (
-      await tx.get<{ present: number }>(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?) AS present",
-        [id],
-      )
-    )?.present;
-    if (!userExists) return false;
+  return await getStorage().transaction(async () => {
+    const users = getStorage().repos.users;
+    if (!(await users.userExists(id))) return false;
+    await assertNotLastAdmin(id);
 
     if (replacementUserId) {
-      const replacementExists = (
-        await tx.get<{ present: number }>(
-          "SELECT EXISTS(SELECT 1 FROM users WHERE id = ?) AS present",
-          [replacementUserId],
-        )
-      )?.present;
-      if (!replacementExists) throw new Error("Replacement user not found");
+      if (!(await users.userExists(replacementUserId))) {
+        throw new Error("Replacement user not found");
+      }
     }
 
     // Preserve rows that carry user attribution but lack ON DELETE semantics.
@@ -11340,77 +9593,72 @@ export async function deleteUser(id: string, replacementUserId?: string): Promis
     // Migration 103 accidentally dropped the scheduled_tasks audit FKs while
     // recreating that table, so discover those two known logical references as
     // well until the table is next rebuilt with its original constraints.
-    const references = await tx.query<UserReferenceRow>(
-      `SELECT tables.name AS tableName, foreign_keys."from" AS columnName
-       FROM sqlite_schema AS tables
-       JOIN pragma_foreign_key_list(tables.name) AS foreign_keys
-       JOIN pragma_table_info(tables.name) AS columns
-         ON columns.name = foreign_keys."from"
-       WHERE tables.type = 'table'
-         AND foreign_keys."table" = 'users'
-         AND foreign_keys.on_delete IN ('NO ACTION', 'RESTRICT')
-         AND columns."notnull" = 0
-       UNION ALL
-       SELECT 'scheduled_tasks' AS tableName, columns.name AS columnName
-       FROM pragma_table_info('scheduled_tasks') AS columns
-       WHERE columns.name IN ('created_by', 'updated_by')
-         AND columns."notnull" = 0
-         AND NOT EXISTS (
-           SELECT 1
-           FROM pragma_foreign_key_list('scheduled_tasks') AS foreign_keys
-           WHERE foreign_keys."from" = columns.name
-             AND foreign_keys."table" = 'users'
-         )`,
-    );
+    const references = await users.listUserReferenceColumns();
     const replacement = replacementUserId ?? null;
-    for (const reference of references) {
-      const table = quoteSqlIdentifier(reference.tableName);
-      const column = quoteSqlIdentifier(reference.columnName);
-      await tx.run(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`, [replacement, id]);
-    }
-
+    // The human-free rule only asks whether a task's requester or its workflow
+    // run's creator is NULL, so only clearing them (no replacement) can change a
+    // stored flag. Gather the tasks now: after the rewrite nothing identifies
+    // them. The workflow branch covers roots whose requester was never set.
+    const reclassifySeedIds: string[] = replacementUserId
+      ? []
+      : await getStorage().repos.tasks.listTaskIdsRequestedByUser(id);
     // Workflow context is persisted JSON rather than a relational column, but
     // it exposes the same requester identity to downstream interpolation. Keep
     // it consistent with workflow_runs.created_by inside this transaction.
-    if (replacementUserId) {
-      await tx.run(
-        `UPDATE workflow_runs
-         SET context = json_set(context, '$.swarm.requestedByUserId', ?)
-         WHERE json_valid(context)
-           AND json_extract(context, '$.swarm.requestedByUserId') = ?`,
-        [replacementUserId, id],
-      );
-    } else {
-      await tx.run(
-        `UPDATE workflow_runs
-         SET context = json_remove(context, '$.swarm.requestedByUserId')
-         WHERE json_valid(context)
-           AND json_extract(context, '$.swarm.requestedByUserId') = ?`,
-        [id],
+    // Migration 319 indexes the context requester expression, so these passes
+    // touch only this user's runs instead of parsing the JSON of every row
+    // (153 s on 493k prod rows). The sealed replay copy is what a resume
+    // reads, so rewrite it first, while the scrubbed column still matches.
+    const requesterRunIds = await users.listWorkflowRunIdsRequestedBy(id);
+    const sealedContexts =
+      requesterRunIds.length > 0
+        ? await users.listSealedWorkflowContextsRequestedBy(requesterRunIds, id)
+        : [];
+    for (const row of sealedContexts) {
+      let context: Record<string, unknown>;
+      try {
+        context = openSealedJson(row.context_replay) as Record<string, unknown>;
+      } catch {
+        // Unreadable replay state fails the run on resume
+        // (WorkflowReplayStateError), so the stale id is never replayed.
+        continue;
+      }
+      const swarm = { ...(context.swarm as Record<string, unknown> | undefined) };
+      if (swarm.requestedByUserId !== id) continue;
+      if (replacementUserId) swarm.requestedByUserId = replacementUserId;
+      else delete swarm.requestedByUserId;
+      await getStorage().repos.workflows.setRunContextReplay(
+        row.id,
+        sealJson({ ...context, swarm }),
       );
     }
+    if (requesterRunIds.length > 0) {
+      await users.rewriteWorkflowRunContextRequester(requesterRunIds, id, replacement);
+    }
 
-    const result = await tx.run("DELETE FROM users WHERE id = ?", [id]);
-    return result.changes > 0;
+    // Migration 319 indexes every discovered column (the user-delete-perf test
+    // pins the plans), so these are index lookups rather than table scans.
+    for (const reference of references) {
+      await users.rewriteUserReferenceColumn(reference, id, replacement);
+    }
+
+    await reclassifyTaskHumanFree(reclassifySeedIds);
+
+    const deleted = await users.deleteUser(id);
+    if (deleted > 0) {
+      getStorage().afterCommit(() => {
+        invalidateTelemetryUserRole(id);
+        scheduleOrgDomainRecompute();
+        realtimeBus.publish(userAccessTopic(id), null);
+      });
+    }
+    return deleted > 0;
   });
 }
 
 // ============================================================================
 // Inbox Item State (per-user dismiss/snooze/done for action-items inbox)
 // ============================================================================
-
-interface InboxItemStateRow {
-  id: string;
-  userId: string;
-  itemType: string;
-  itemId: string;
-  status: string;
-  snoozeUntil: string | null;
-  dismissedAt: string | null;
-  doneAt: string | null;
-  createdAt: string;
-  lastUpdatedAt: string;
-}
 
 function rowToInboxItemState(row: InboxItemStateRow): InboxItemState {
   return {
@@ -11422,6 +9670,8 @@ function rowToInboxItemState(row: InboxItemStateRow): InboxItemState {
     snoozeUntil: row.snoozeUntil ?? undefined,
     dismissedAt: row.dismissedAt ?? undefined,
     doneAt: row.doneAt ?? undefined,
+    readAt: row.readAt ?? undefined,
+    lastReadAt: row.lastReadAt ?? undefined,
     createdAt: row.createdAt,
     lastUpdatedAt: row.lastUpdatedAt,
   };
@@ -11432,23 +9682,7 @@ export async function listInboxState(opts: {
   status?: InboxItemStatus;
   itemType?: InboxItemType;
 }): Promise<InboxItemState[]> {
-  const conditions: string[] = ["userId = ?"];
-  const params: string[] = [opts.userId];
-
-  if (opts.status) {
-    conditions.push("status = ?");
-    params.push(opts.status);
-  }
-  if (opts.itemType) {
-    conditions.push("itemType = ?");
-    params.push(opts.itemType);
-  }
-
-  const where = conditions.join(" AND ");
-  const rows = await getDbClient().query<InboxItemStateRow>(
-    `SELECT * FROM inbox_item_state WHERE ${where} ORDER BY lastUpdatedAt DESC`,
-    params,
-  );
+  const rows = await getStorage().repos.messaging.listInboxItemStates(opts);
   return rows.map(rowToInboxItemState);
 }
 
@@ -11460,35 +9694,36 @@ export async function upsertInboxState(opts: {
   snoozeUntil?: string;
   dismissedAt?: string;
   doneAt?: string;
+  /** First-viewed timestamp. Sticky: once set, later calls never clear or move it. */
+  readAt?: string;
+  lastReadAt?: string | null;
 }): Promise<InboxItemState> {
   const now = new Date().toISOString();
   // Auto-derive timestamps from status when not explicitly provided.
   const dismissedAt = opts.dismissedAt ?? (opts.status === "dismissed" ? now : null);
   const doneAt = opts.doneAt ?? (opts.status === "done" ? now : null);
   const snoozeUntil = opts.snoozeUntil ?? null;
+  const readAt = opts.readAt ?? null;
 
-  // SQLite upsert via UNIQUE(userId, itemType, itemId).
-  const row = await getDbClient().get<InboxItemStateRow>(
-    `INSERT INTO inbox_item_state (userId, itemType, itemId, status, snoozeUntil, dismissedAt, doneAt, createdAt, lastUpdatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(userId, itemType, itemId) DO UPDATE SET
-         status = excluded.status,
-         snoozeUntil = excluded.snoozeUntil,
-         dismissedAt = excluded.dismissedAt,
-         doneAt = excluded.doneAt,
-         lastUpdatedAt = excluded.lastUpdatedAt
-       RETURNING *`,
-    [
-      opts.userId,
-      opts.itemType,
-      opts.itemId,
-      opts.status,
+  // Upsert via UNIQUE(userId, itemType, itemId). readAt is sticky: the first
+  // non-null value written wins on every subsequent conflict.
+  // `triageSessionList` in src/be/db/session-tree.ts copies these conflict
+  // rules for whole-list triage. Keep the two in step.
+  const row = await getStorage().repos.messaging.upsertInboxItemState(
+    {
+      userId: opts.userId,
+      itemType: opts.itemType,
+      itemId: opts.itemId,
+      status: opts.status,
       snoozeUntil,
       dismissedAt,
       doneAt,
-      now,
-      now,
-    ],
+      readAt,
+      lastReadAt: opts.lastReadAt ?? null,
+      createdAt: now,
+      lastUpdatedAt: now,
+    },
+    opts.lastReadAt !== undefined,
   );
   if (!row) throw new Error("Failed to upsert inbox state");
   return rowToInboxItemState(row);
@@ -11528,23 +9763,7 @@ export async function listFavorites(opts: {
   itemType?: FavoriteItemType;
   itemIds?: string[];
 }): Promise<UserFavorite[]> {
-  const conditions = ["favoriteScope = ?"];
-  const params: string[] = [opts.favoriteScope];
-
-  if (opts.itemType) {
-    conditions.push("itemType = ?");
-    params.push(opts.itemType);
-  }
-
-  if (opts.itemIds && opts.itemIds.length > 0) {
-    conditions.push(`itemId IN (${opts.itemIds.map(() => "?").join(",")})`);
-    params.push(...opts.itemIds);
-  }
-
-  const rows = await getDbClient().query<UserFavoriteRow>(
-    `SELECT * FROM user_favorites WHERE ${conditions.join(" AND ")} ORDER BY lastUpdatedAt DESC`,
-    params,
-  );
+  const rows = await getStorage().repos.users.listFavorites(opts);
   return rows.map(rowToUserFavorite);
 }
 
@@ -11573,27 +9792,23 @@ export async function setFavorite(opts: {
   favorite: boolean;
   actorId?: string | null;
 }): Promise<UserFavorite | null> {
+  // A `key` item id arrives normalized: `PUT /api/favorites` normalizes it and answers 400.
+  const itemId = opts.itemId;
   if (!opts.favorite) {
-    await getDbClient().run(
-      "DELETE FROM user_favorites WHERE favoriteScope = ? AND itemType = ? AND itemId = ?",
-      [opts.favoriteScope, opts.itemType, opts.itemId],
-    );
+    await getStorage().repos.users.deleteFavorite(opts.favoriteScope, opts.itemType, itemId);
     return null;
   }
 
   const now = new Date().toISOString();
   const actor = opts.actorId ?? opts.userId ?? opts.favoriteScope;
-  const row = await getDbClient().get<UserFavoriteRow>(
-    `INSERT INTO user_favorites (
-         favoriteScope, userId, itemType, itemId, createdAt, lastUpdatedAt, created_by, updated_by
-       )
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(favoriteScope, itemType, itemId) DO UPDATE SET
-         lastUpdatedAt = excluded.lastUpdatedAt,
-         updated_by = excluded.updated_by
-       RETURNING *`,
-    [opts.favoriteScope, opts.userId ?? null, opts.itemType, opts.itemId, now, now, actor, actor],
-  );
+  const row = await getStorage().repos.users.upsertFavorite({
+    favoriteScope: opts.favoriteScope,
+    userId: opts.userId ?? null,
+    itemType: opts.itemType,
+    itemId,
+    actor,
+    now,
+  });
   if (!row) throw new Error("Failed to set favorite");
   return rowToUserFavorite(row);
 }
@@ -11631,18 +9846,6 @@ export async function withFavoriteFlags<T extends { id: string }>(
 // Task Templates ("To start" bucket — polymorphic starters registry)
 // ============================================================================
 
-interface TaskTemplateRow {
-  id: string;
-  title: string;
-  description: string;
-  prompt: string;
-  kind: string;
-  payload: string;
-  category: string | null;
-  tags: string;
-  createdAt: string;
-}
-
 function rowToTaskTemplate(row: TaskTemplateRow): TaskTemplate {
   let payload: Record<string, unknown> = {};
   try {
@@ -11670,30 +9873,8 @@ export async function listTaskTemplates(opts?: {
   kind?: TaskTemplateKind;
   query?: string;
 }): Promise<TaskTemplate[]> {
-  const conditions: string[] = [];
-  const params: string[] = [];
-
-  if (opts?.category) {
-    conditions.push("category = ?");
-    params.push(opts.category);
-  }
-  if (opts?.kind) {
-    conditions.push("kind = ?");
-    params.push(opts.kind);
-  }
-  if (opts?.query && opts.query.trim().length > 0) {
-    // Case-insensitive LIKE match against title OR description, single
-    // parameter-bound WHERE clause to prevent injection.
-    conditions.push("(LOWER(title) LIKE ? OR LOWER(description) LIKE ?)");
-    const needle = `%${opts.query.toLowerCase()}%`;
-    params.push(needle, needle);
-  }
-
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const rows = await getDbClient().query<TaskTemplateRow>(
-    `SELECT * FROM task_templates ${where} ORDER BY createdAt`,
-    params,
-  );
+  // `query` is a case-insensitive match against title OR description.
+  const rows = await getStorage().repos.tasks.listTaskTemplates(opts ?? {});
   return rows.map(rowToTaskTemplate);
 }
 
@@ -11702,27 +9883,23 @@ export async function listTaskTemplates(opts?: {
 // ============================================================================
 
 /**
- * Walk the parent→child chain rooted at `rootTaskId` via recursive CTE.
- * Returns the chain ordered by `createdAt` (so the root is first; siblings
- * appear in creation order; grand-children after their parents).
+ * Walk the chain rooted at `rootTaskId`, ordered by `createdAt` (root first; `rowid` breaks
+ * ties as idx_agent_tasks_created did). `CROSS JOIN` keeps the chain as the outer loop: with
+ * a plain JOIN, SQLite scanned all of agent_tasks to skip the sort. Each task carries its
+ * `totalCostUsd`, so the session header can total the whole chain, not only the root.
  */
-export async function getRootTaskChain(rootTaskId: string): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `WITH RECURSIVE chain(id) AS (
-         SELECT id FROM agent_tasks WHERE id = ?
-         UNION ALL
-         SELECT t.id FROM agent_tasks t
-         JOIN chain c ON t.parentTaskId = c.id
-       )
-       SELECT t.* FROM agent_tasks t
-       JOIN chain ON chain.id = t.id
-       ORDER BY t.createdAt`,
-    [rootTaskId],
-  );
+export async function getRootTaskChain(
+  rootTaskId: string,
+  opts?: { isRoot?: boolean },
+): Promise<AgentTask[]> {
+  const sessions = getStorage().repos.sessions;
+  const rows = opts?.isRoot
+    ? await sessions.listRootChainWithCosts(rootTaskId)
+    : await sessions.listChainWithCosts(rootTaskId);
   return rows.map(rowToAgentTask);
 }
 
-export interface SessionListItem {
+export interface SessionListItem extends SessionRowFields {
   root: AgentTask;
   chainTaskCount: number;
   lastActivityAt: string;
@@ -11735,33 +9912,17 @@ export interface SessionListItem {
  * The session list only renders a brief of the root; the full root + chain are
  * on `GET /api/sessions/{rootTaskId}`.
  */
-export interface SessionListItemSummary {
+export interface SessionListItemSummary extends SessionRowFields {
   root: AgentTaskSummary;
   chainTaskCount: number;
   lastActivityAt: string;
   latestStatus: AgentTaskStatus;
 }
 
-/**
- * List the most recent sessions ordered by chain-wide latest activity.
- * A "session" here is any task with `parentTaskId IS NULL` — its descendants
- * (children, grand-children, …) are summarized via the recursive CTE.
- *
- * Single-pass CTE: seeds with root tasks matching the filter, walks the full
- * descendant tree once, then aggregates chainCount / lastActivityAt /
- * latestStatus in two lightweight non-recursive CTEs — replacing the original
- * pattern of 3 correlated subqueries each re-running the recursion per row.
- */
-interface ListRecentSessionsOpts {
+interface ListRecentSessionsOpts extends SessionFilters {
   limit?: number;
   offset?: number;
-  /** Filter to root tasks whose `source` is in this list. Empty/undefined → no source filter. */
-  source?: string[];
-  /** Case-insensitive substring match against `r.task`. */
-  q?: string;
-  /** When set, restrict to root tasks where `requestedByUserId` equals this value. NULL rows are excluded. */
-  requestedByUserId?: string;
-  /** When true, return slim `SessionListItemSummary` rows (default: full). */
+  /** Return a slim root task summary instead of the full task. */
   slim?: boolean;
 }
 
@@ -11772,129 +9933,41 @@ export async function listRecentSessions(
   opts: ListRecentSessionsOpts & { slim: true },
 ): Promise<SessionListItemSummary[]>;
 export async function listRecentSessions(
-  opts?: ListRecentSessionsOpts,
+  opts: ListRecentSessionsOpts = {},
 ): Promise<SessionListItem[] | SessionListItemSummary[]> {
-  const limit = opts?.limit ?? 25;
-  const offset = opts?.offset ?? 0;
-  const sources = opts?.source?.filter((s) => s.length > 0) ?? [];
-  const q = opts?.q?.trim();
-  const requestedByUserId = opts?.requestedByUserId?.trim() || undefined;
-
-  const conditions: string[] = ["r.parentTaskId IS NULL"];
-  const params: (string | number)[] = [];
-
-  if (sources.length > 0) {
-    conditions.push(`r.source IN (${sources.map(() => "?").join(", ")})`);
-    params.push(...sources);
-  }
-  if (q && q.length > 0) {
-    conditions.push("(lower(r.task) LIKE ? OR lower(COALESCE(r.title, '')) LIKE ?)");
-    const like = `%${q.toLowerCase()}%`;
-    params.push(like, like);
-  }
-  if (requestedByUserId) {
-    conditions.push("r.requestedByUserId = ?");
-    params.push(requestedByUserId);
-  }
-  params.push(limit, offset);
-
-  const rootRows = await getDbClient().query<
-    AgentTaskRow & { __chainCount: number; __lastActivityAt: string; __latestStatus: string }
-  >(
-    `WITH RECURSIVE chain(root_id, id, lastUpdatedAt, status) AS (
-         SELECT r.id, r.id, r.lastUpdatedAt, r.status
-         FROM agent_tasks r
-         WHERE ${conditions.join(" AND ")}
-         UNION ALL
-         SELECT c.root_id, t.id, t.lastUpdatedAt, t.status
-         FROM agent_tasks t
-         JOIN chain c ON t.parentTaskId = c.id
-       ),
-       agg AS (
-         SELECT
-           root_id,
-           COUNT(*) AS chainCount,
-           MAX(lastUpdatedAt) AS lastActivityAt
-         FROM chain
-         GROUP BY root_id
-       ),
-       latest_status AS (
-         SELECT c.root_id, c.status AS latestStatus
-         FROM chain c
-         JOIN agg a ON c.root_id = a.root_id AND c.lastUpdatedAt = a.lastActivityAt
-         GROUP BY c.root_id
-       )
-       SELECT
-         r.*,
-         a.chainCount AS __chainCount,
-         a.lastActivityAt AS __lastActivityAt,
-         COALESCE(ls.latestStatus, r.status) AS __latestStatus
-       FROM agent_tasks r
-       JOIN agg a ON a.root_id = r.id
-       LEFT JOIN latest_status ls ON ls.root_id = r.id
-       ORDER BY a.lastActivityAt DESC
-       LIMIT ? OFFSET ?`,
-    params,
+  const rootRows = await listSessionPageRows<
+    AgentTaskRow & {
+      __chainCount: number;
+      __lastActivityAt: string;
+      __latestStatus: AgentTaskStatus;
+      __readState: SessionReadState | null;
+      __snoozeUntil: string | null;
+      __needsYou: number;
+      __threadRoots: number;
+    }
+  >(opts);
+  const fields = await sessionPageFields(
+    rootRows.map((row) => ({
+      id: row.id,
+      requestedByUserId: row.requestedByUserId ?? undefined,
+    })),
   );
-
-  if (opts?.slim) {
-    return rootRows.map((row): SessionListItemSummary => {
-      const { __chainCount, __lastActivityAt, __latestStatus, ...taskRow } = row;
-      return {
-        root: rowToAgentTaskSummary(taskRow as AgentTaskRow),
-        chainTaskCount: __chainCount,
-        lastActivityAt: __lastActivityAt ?? row.lastUpdatedAt,
-        latestStatus: (__latestStatus as AgentTaskStatus) ?? row.status,
-      };
-    });
-  }
-
-  return rootRows.map((row): SessionListItem => {
-    const { __chainCount, __lastActivityAt, __latestStatus, ...taskRow } = row;
-    return {
-      root: rowToAgentTask(taskRow as AgentTaskRow),
-      chainTaskCount: __chainCount,
-      lastActivityAt: __lastActivityAt ?? row.lastUpdatedAt,
-      latestStatus: (__latestStatus as AgentTaskStatus) ?? row.status,
-    };
-  });
+  return rootRows.map((row) => ({
+    root: opts.slim ? rowToAgentTaskSummary(row) : rowToAgentTask(row),
+    chainTaskCount: row.__chainCount,
+    lastActivityAt: row.__lastActivityAt,
+    latestStatus: row.__latestStatus,
+    ...(row.__readState ? { readState: row.__readState } : {}),
+    snoozeUntil: row.__snoozeUntil,
+    needsYou: !!row.__needsYou,
+    groupKey: sessionThreadGroupKey(row.key, row.__threadRoots),
+    ...fields.get(row.id),
+  }));
 }
 
-/**
- * Filter-aware count of sessions (root tasks) matching the same `source` / `q`
- * / `requestedByUserId` filters as `listRecentSessions`. Powers a correct
- * `total` in the `/api/sessions` pager — a session is a root task, so this is
- * a plain count, no recursive chain walk needed.
- */
-export async function countSessions(
-  opts?: Pick<ListRecentSessionsOpts, "source" | "q" | "requestedByUserId">,
-): Promise<number> {
-  const sources = opts?.source?.filter((s) => s.length > 0) ?? [];
-  const q = opts?.q?.trim();
-  const requestedByUserId = opts?.requestedByUserId?.trim() || undefined;
-
-  const conditions: string[] = ["parentTaskId IS NULL"];
-  const params: string[] = [];
-
-  if (sources.length > 0) {
-    conditions.push(`source IN (${sources.map(() => "?").join(", ")})`);
-    params.push(...sources);
-  }
-  if (q && q.length > 0) {
-    conditions.push("(lower(task) LIKE ? OR lower(COALESCE(title, '')) LIKE ?)");
-    const like = `%${q.toLowerCase()}%`;
-    params.push(like, like);
-  }
-  if (requestedByUserId) {
-    conditions.push("requestedByUserId = ?");
-    params.push(requestedByUserId);
-  }
-
-  const row = await getDbClient().get<{ count: number }>(
-    `SELECT COUNT(*) AS count FROM agent_tasks WHERE ${conditions.join(" AND ")}`,
-    params,
-  );
-  return row?.count ?? 0;
+/** Count roots directly unless a filter needs chain activity or participants. */
+export async function countSessions(opts: SessionFilters = {}): Promise<number> {
+  return countSessionRoots(opts);
 }
 
 // ============================================================================
@@ -11905,34 +9978,7 @@ export async function countSessions(
 // 044). All inserts here use `Date.now()` accordingly.
 // ============================================================================
 
-interface BudgetRow {
-  scope: string;
-  scope_id: string;
-  daily_budget_usd: number;
-  createdAt: number;
-  lastUpdatedAt: number;
-}
-
-interface BudgetRefusalNotificationRow {
-  task_id: string;
-  date: string;
-  agent_id: string;
-  cause: string;
-  agent_spend_usd: number | null;
-  agent_budget_usd: number | null;
-  global_spend_usd: number | null;
-  global_budget_usd: number | null;
-  user_spend_usd: number | null;
-  user_budget_usd: number | null;
-  follow_up_task_id: string | null;
-  createdAt: number;
-}
-
-interface CoalesceSumRow {
-  total: number;
-}
-
-function rowToBudget(row: BudgetRow): Budget {
+function rowToBudget(row: BudgetRowDb): Budget {
   return {
     scope: row.scope as BudgetScope,
     scopeId: row.scope_id,
@@ -11943,7 +9989,7 @@ function rowToBudget(row: BudgetRow): Budget {
 }
 
 function rowToBudgetRefusalNotification(
-  row: BudgetRefusalNotificationRow,
+  row: BudgetRefusalNotificationRowDb,
 ): BudgetRefusalNotification {
   return {
     taskId: row.task_id,
@@ -11966,10 +10012,7 @@ function rowToBudgetRefusalNotification(
  * exists — callers treat that as "unlimited / no budget configured".
  */
 export async function getBudget(scope: BudgetScope, scopeId: string): Promise<Budget | null> {
-  const row = await getDbClient().get<BudgetRow>(
-    "SELECT scope, scope_id, daily_budget_usd, createdAt, lastUpdatedAt FROM budgets WHERE scope = ? AND scope_id = ?",
-    [scope, scopeId],
-  );
+  const row = await getStorage().repos.sessions.findBudget(scope, scopeId);
   return row ? rowToBudget(row) : null;
 }
 
@@ -11978,9 +10021,7 @@ export async function getBudget(scope: BudgetScope, scopeId: string): Promise<Bu
  * Order is `(scope, scope_id)` for stable output across calls.
  */
 export async function getBudgets(): Promise<Budget[]> {
-  const rows = await getDbClient().query<BudgetRow>(
-    "SELECT scope, scope_id, daily_budget_usd, createdAt, lastUpdatedAt FROM budgets ORDER BY scope, scope_id",
-  );
+  const rows = await getStorage().repos.sessions.listBudgets();
   return rows.map(rowToBudget);
 }
 
@@ -11995,14 +10036,7 @@ export async function upsertBudget(
   dailyBudgetUsd: number,
 ): Promise<Budget> {
   const now = Date.now();
-  await getDbClient().run(
-    `INSERT INTO budgets (scope, scope_id, daily_budget_usd, createdAt, lastUpdatedAt)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(scope, scope_id) DO UPDATE SET
-         daily_budget_usd = excluded.daily_budget_usd,
-         lastUpdatedAt = excluded.lastUpdatedAt`,
-    [scope, scopeId, dailyBudgetUsd, now, now],
-  );
+  await getStorage().repos.sessions.upsertBudget(scope, scopeId, dailyBudgetUsd, now);
 
   const updated = await getBudget(scope, scopeId);
   if (!updated) {
@@ -12018,11 +10052,7 @@ export async function upsertBudget(
  * if `(scope, scopeId)` did not exist.
  */
 export async function deleteBudget(scope: BudgetScope, scopeId: string): Promise<boolean> {
-  const result = await getDbClient().run("DELETE FROM budgets WHERE scope = ? AND scope_id = ?", [
-    scope,
-    scopeId,
-  ]);
-  return result.changes > 0;
+  return (await getStorage().repos.sessions.deleteBudget(scope, scopeId)) > 0;
 }
 
 // ============================================================================
@@ -12035,16 +10065,6 @@ export async function deleteBudget(scope: BudgetScope, scopeId: string): Promise
 // `effective_from <= atEpochMs`, which is the correct "what price was in
 // effect at time T" semantics regardless of insertion order.
 // ============================================================================
-
-interface PricingRowDb {
-  provider: string;
-  model: string;
-  token_class: string;
-  effective_from: number;
-  price_per_million_usd: number;
-  createdAt: number;
-  lastUpdatedAt: number;
-}
 
 function rowToPricingRow(row: PricingRowDb): PricingRow {
   return {
@@ -12060,9 +10080,7 @@ function rowToPricingRow(row: PricingRowDb): PricingRow {
 
 /** Phase 6: list every pricing row, latest-effective first. */
 export async function getAllPricingRows(): Promise<PricingRow[]> {
-  const rows = await getDbClient().query<PricingRowDb>(
-    "SELECT provider, model, token_class, effective_from, price_per_million_usd, createdAt, lastUpdatedAt FROM pricing ORDER BY provider, model, token_class, effective_from DESC",
-  );
+  const rows = await getStorage().repos.sessions.listPricingRows();
   return rows.map(rowToPricingRow);
 }
 
@@ -12075,10 +10093,7 @@ export async function getPricingRows(
   model: string,
   tokenClass: PricingTokenClass,
 ): Promise<PricingRow[]> {
-  const rows = await getDbClient().query<PricingRowDb>(
-    "SELECT provider, model, token_class, effective_from, price_per_million_usd, createdAt, lastUpdatedAt FROM pricing WHERE provider = ? AND model = ? AND token_class = ? ORDER BY effective_from DESC",
-    [provider, model, tokenClass],
-  );
+  const rows = await getStorage().repos.sessions.listPricingRowsFor(provider, model, tokenClass);
   return rows.map(rowToPricingRow);
 }
 
@@ -12094,9 +10109,11 @@ export async function getActivePricingRow(
   tokenClass: PricingTokenClass,
   atEpochMs: number,
 ): Promise<PricingRow | null> {
-  const row = await getDbClient().get<PricingRowDb>(
-    "SELECT provider, model, token_class, effective_from, price_per_million_usd, createdAt, lastUpdatedAt FROM pricing WHERE provider = ? AND model = ? AND token_class = ? AND effective_from <= ? ORDER BY effective_from DESC LIMIT 1",
-    [provider, model, tokenClass, atEpochMs],
+  const row = await getStorage().repos.sessions.findActivePricingRow(
+    provider,
+    model,
+    tokenClass,
+    atEpochMs,
   );
   return row ? rowToPricingRow(row) : null;
 }
@@ -12116,19 +10133,15 @@ export interface InsertPricingRowInput {
  */
 export async function insertPricingRow(input: InsertPricingRowInput): Promise<PricingRow> {
   const now = Date.now();
-  await getDbClient().run(
-    `INSERT INTO pricing (provider, model, token_class, effective_from, price_per_million_usd, createdAt, lastUpdatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [
-      input.provider,
-      input.model,
-      input.tokenClass,
-      input.effectiveFrom,
-      input.pricePerMillionUsd,
-      now,
-      now,
-    ],
-  );
+  await getStorage().repos.sessions.insertPricingRow({
+    provider: input.provider,
+    model: input.model,
+    token_class: input.tokenClass,
+    effective_from: input.effectiveFrom,
+    price_per_million_usd: input.pricePerMillionUsd,
+    createdAt: now,
+    lastUpdatedAt: now,
+  });
   return {
     provider: input.provider,
     model: input.model,
@@ -12151,11 +10164,14 @@ export async function deletePricingRow(
   tokenClass: PricingTokenClass,
   effectiveFrom: number,
 ): Promise<boolean> {
-  const result = await getDbClient().run(
-    "DELETE FROM pricing WHERE provider = ? AND model = ? AND token_class = ? AND effective_from = ?",
-    [provider, model, tokenClass, effectiveFrom],
+  return (
+    (await getStorage().repos.sessions.deletePricingRow(
+      provider,
+      model,
+      tokenClass,
+      effectiveFrom,
+    )) > 0
   );
-  return result.changes > 0;
 }
 
 /**
@@ -12172,11 +10188,7 @@ export async function deletePricingRow(
  * in the test suite).
  */
 export async function getDailySpendForAgent(agentId: string, dateUtc: string): Promise<number> {
-  const row = await getDbClient().get<CoalesceSumRow>(
-    "SELECT COALESCE(SUM(totalCostUsd), 0) as total FROM session_costs WHERE agentId = ? AND substr(createdAt, 1, 10) = ?",
-    [agentId, dateUtc],
-  );
-  return row?.total ?? 0;
+  return getStorage().repos.sessions.dailySpendForAgent(agentId, dateUtc);
 }
 
 /**
@@ -12192,11 +10204,7 @@ export async function getDailySpendForAgent(agentId: string, dateUtc: string): P
  * functional index on `substr(createdAt, 1, 10)` would be the fix.
  */
 export async function getDailySpendGlobal(dateUtc: string): Promise<number> {
-  const row = await getDbClient().get<CoalesceSumRow>(
-    "SELECT COALESCE(SUM(totalCostUsd), 0) as total FROM session_costs WHERE substr(createdAt, 1, 10) = ?",
-    [dateUtc],
-  );
-  return row?.total ?? 0;
+  return getStorage().repos.sessions.dailySpendGlobal(dateUtc);
 }
 
 /**
@@ -12206,14 +10214,7 @@ export async function getDailySpendGlobal(dateUtc: string): Promise<number> {
  * `session_costs` stays task/session-scoped and does not grow a userId column.
  */
 export async function getDailySpendForUser(userId: string, dateUtc: string): Promise<number> {
-  const row = await getDbClient().get<CoalesceSumRow>(
-    `SELECT COALESCE(SUM(sc.totalCostUsd), 0) AS total
-       FROM session_costs sc
-       JOIN agent_tasks t ON sc.taskId = t.id
-       WHERE t.requestedByUserId = ? AND substr(sc.createdAt, 1, 10) = ?`,
-    [userId, dateUtc],
-  );
-  return row?.total ?? 0;
+  return getStorage().repos.sessions.dailySpendForUser(userId, dateUtc);
 }
 
 export interface RecordBudgetRefusalNotificationInput {
@@ -12242,30 +10243,24 @@ export async function recordBudgetRefusalNotification(
   inserted: boolean;
   row: BudgetRefusalNotification;
 }> {
-  const client = getDbClient();
   const now = Date.now();
-  const result = await client.run(
-    `INSERT OR IGNORE INTO budget_refusal_notifications
-       (task_id, date, agent_id, cause, agent_spend_usd, agent_budget_usd, global_spend_usd, global_budget_usd, user_spend_usd, user_budget_usd, follow_up_task_id, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-    [
-      input.taskId,
-      input.date,
-      input.agentId,
-      input.cause,
-      input.agentSpendUsd ?? null,
-      input.agentBudgetUsd ?? null,
-      input.globalSpendUsd ?? null,
-      input.globalBudgetUsd ?? null,
-      input.userSpendUsd ?? null,
-      input.userBudgetUsd ?? null,
-      now,
-    ],
-  );
+  const inserted = await getStorage().repos.sessions.insertBudgetRefusalNotification({
+    task_id: input.taskId,
+    date: input.date,
+    agent_id: input.agentId,
+    cause: input.cause,
+    agent_spend_usd: input.agentSpendUsd ?? null,
+    agent_budget_usd: input.agentBudgetUsd ?? null,
+    global_spend_usd: input.globalSpendUsd ?? null,
+    global_budget_usd: input.globalBudgetUsd ?? null,
+    user_spend_usd: input.userSpendUsd ?? null,
+    user_budget_usd: input.userBudgetUsd ?? null,
+    createdAt: now,
+  });
 
-  const existing = await client.get<BudgetRefusalNotificationRow>(
-    "SELECT * FROM budget_refusal_notifications WHERE task_id = ? AND date = ?",
-    [input.taskId, input.date],
+  const existing = await getStorage().repos.sessions.findBudgetRefusalNotification(
+    input.taskId,
+    input.date,
   );
 
   if (!existing) {
@@ -12277,7 +10272,7 @@ export async function recordBudgetRefusalNotification(
   }
 
   return {
-    inserted: result.changes > 0,
+    inserted: inserted > 0,
     row: rowToBudgetRefusalNotification(existing),
   };
 }
@@ -12289,10 +10284,7 @@ export async function getBudgetRefusalNotification(
   taskId: string,
   date: string,
 ): Promise<BudgetRefusalNotification | null> {
-  const row = await getDbClient().get<BudgetRefusalNotificationRow>(
-    "SELECT * FROM budget_refusal_notifications WHERE task_id = ? AND date = ?",
-    [taskId, date],
-  );
+  const row = await getStorage().repos.sessions.findBudgetRefusalNotification(taskId, date);
   return row ? rowToBudgetRefusalNotification(row) : null;
 }
 
@@ -12304,10 +10296,7 @@ export async function getBudgetRefusalNotification(
 export async function getRecentBudgetRefusalNotifications(
   limit = 50,
 ): Promise<BudgetRefusalNotification[]> {
-  const rows = await getDbClient().query<BudgetRefusalNotificationRow>(
-    "SELECT * FROM budget_refusal_notifications ORDER BY createdAt DESC LIMIT ?",
-    [limit],
-  );
+  const rows = await getStorage().repos.sessions.listRecentBudgetRefusalNotifications(limit);
   return rows.map(rowToBudgetRefusalNotification);
 }
 
@@ -12319,11 +10308,7 @@ export async function hasBudgetRefusalNotificationToday(
   taskId: string,
   date: string,
 ): Promise<boolean> {
-  const row = await getDbClient().get<{ one: number }>(
-    "SELECT 1 as one FROM budget_refusal_notifications WHERE task_id = ? AND date = ? LIMIT 1",
-    [taskId, date],
-  );
-  return row !== null;
+  return getStorage().repos.sessions.hasBudgetRefusalNotification(taskId, date);
 }
 
 /**
@@ -12340,10 +10325,7 @@ export async function setBudgetRefusalFollowUpTaskId(
   date: string,
   followUpTaskId: string,
 ): Promise<void> {
-  await getDbClient().run(
-    "UPDATE budget_refusal_notifications SET follow_up_task_id = ? WHERE task_id = ? AND date = ?",
-    [followUpTaskId, taskId, date],
-  );
+  await getStorage().repos.sessions.setBudgetRefusalFollowUpTaskId(taskId, date, followUpTaskId);
 }
 
 // ============================================================================
@@ -12364,20 +10346,21 @@ export async function getLiveAgentCounts(minutes: number = 5): Promise<{
   leads_alive: number;
   workers_alive: number;
 }> {
-  const row = await getDbClient().get<{ leads_alive: number | null; workers_alive: number | null }>(
-    `SELECT
-         SUM(CASE WHEN isLead = 1 THEN 1 ELSE 0 END) AS leads_alive,
-         SUM(CASE WHEN isLead = 0 THEN 1 ELSE 0 END) AS workers_alive
-       FROM agents
-       WHERE lastActivityAt IS NOT NULL
-         AND lastActivityAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-' || ?1 || ' minutes')
-         AND status != 'offline'`,
-    [minutes],
-  );
+  const row = await getStorage().repos.agents.countLiveAgents(minutes);
   return {
     leads_alive: row?.leads_alive ?? 0,
     workers_alive: row?.workers_alive ?? 0,
   };
+}
+
+/**
+ * Leads and workers that can take work right now (status idle or busy). Used
+ * by the onboarding signals: the step 6 agents readout uses the same rule,
+ * while the `/status` heartbeat window (`lastActivityAt`) lags for idle agents.
+ */
+export async function getReadyAgentCounts(): Promise<{ leads: number; workers: number }> {
+  const row = await getStorage().repos.agents.countReadyAgents();
+  return { leads: row?.leads ?? 0, workers: row?.workers ?? 0 };
 }
 
 /**
@@ -12394,14 +10377,11 @@ export async function getInstanceActivity(): Promise<{
   recent_tasks_count: number;
 }> {
   const { leads_alive, workers_alive } = await getLiveAgentCounts(5);
-  const tasksRow = await getDbClient().get<{ count: number }>(
-    `SELECT COUNT(*) AS count FROM agent_tasks
-       WHERE createdAt >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')`,
-  );
+  const recentTasks = await getStorage().repos.tasks.countTasksCreatedLastDay();
   return {
     agents_online: leads_alive + workers_alive,
     leads_online: leads_alive,
-    recent_tasks_count: tasksRow?.count ?? 0,
+    recent_tasks_count: recentTasks,
   };
 }
 
@@ -12421,14 +10401,10 @@ export interface SwarmMetrics {
  * grouping rides the indexes added in migration 069.
  */
 export async function getSwarmMetrics(): Promise<SwarmMetrics> {
-  const client = getDbClient();
-
-  const groupCounts = async (
-    table: string,
-  ): Promise<{ total: number; by_status: Record<string, number> }> => {
-    const rows = await client.query<{ status: string; count: number }>(
-      `SELECT status, COUNT(*) AS count FROM ${table} GROUP BY status`,
-    );
+  const repos = getStorage().repos;
+  const groupCounts = (
+    rows: { status: string; count: number }[],
+  ): { total: number; by_status: Record<string, number> } => {
     const by_status: Record<string, number> = {};
     let total = 0;
     for (const r of rows) {
@@ -12438,22 +10414,18 @@ export async function getSwarmMetrics(): Promise<SwarmMetrics> {
     return { total, by_status };
   };
 
-  const workflowRow = await client.get<{ total: number; enabled: number }>(
-    "SELECT COUNT(*) AS total, SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled FROM workflows",
-  );
-  const pagesRow = await client.get<{ count: number }>("SELECT COUNT(*) AS count FROM pages");
-  const sessionsRow = await client.get<{ count: number }>(
-    "SELECT COUNT(*) AS count FROM active_sessions",
-  );
-  const skillsRow = await client.get<{ count: number }>("SELECT COUNT(*) AS count FROM skills");
+  const workflowRow = await repos.workflows.countWorkflows();
+  const pages = await repos.pages.countPages({});
+  const sessions = await repos.agents.countActiveSessions();
+  const skills = await repos.skills.countSkills();
 
   return {
-    tasks: await groupCounts("agent_tasks"),
-    agents: await groupCounts("agents"),
+    tasks: groupCounts(await repos.tasks.countTasksByStatus()),
+    agents: groupCounts(await repos.agents.countAgentsByStatus()),
     workflows: { total: workflowRow?.total ?? 0, enabled: workflowRow?.enabled ?? 0 },
-    pages: { total: pagesRow?.count ?? 0 },
-    sessions: { active: sessionsRow?.count ?? 0 },
-    skills: { total: skillsRow?.count ?? 0 },
+    pages: { total: pages },
+    sessions: { active: sessions },
+    skills: { total: skills },
   };
 }
 
@@ -12462,10 +10434,7 @@ export async function getSwarmMetrics(): Promise<SwarmMetrics> {
  * Cheap LIMIT 1 probe; the row's contents don't matter, only existence.
  */
 export async function hasFirstCompletedTask(): Promise<boolean> {
-  const row = await getDbClient().get<{ one: number }>(
-    `SELECT 1 AS one FROM agent_tasks WHERE status = 'completed' LIMIT 1`,
-  );
-  return row !== null;
+  return await getStorage().repos.tasks.hasCompletedTask();
 }
 
 // ============================================================================
@@ -12486,82 +10455,17 @@ export async function hasFirstCompletedTask(): Promise<boolean> {
 //     need to mention an explicit timestamp keeps the math identical at ms
 //     resolution.
 
-interface KvRow {
-  namespace: string;
-  key: string;
-  value: string;
-  value_type: KvValueType;
-  expires_at: number | null;
-  created_at: number;
-  updated_at: number;
-}
-
-function decodeKvRow(row: KvRow): KvEntry {
-  let value: unknown;
-  if (row.value_type === "json") {
-    try {
-      value = JSON.parse(row.value);
-    } catch {
-      // Stored JSON is corrupt — surface as raw string rather than throwing
-      // on read; the row is still recoverable by the caller.
-      value = row.value;
-    }
-  } else if (row.value_type === "integer") {
-    value = Number(row.value);
-  } else {
-    value = row.value;
-  }
-  return {
-    namespace: row.namespace,
-    key: row.key,
-    value,
-    valueType: row.value_type,
-    expiresAt: row.expires_at,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function encodeKvValue(value: unknown, valueType: KvValueType): string {
-  if (valueType === "json") {
-    return JSON.stringify(value);
-  }
-  if (valueType === "integer") {
-    if (typeof value === "number") {
-      if (!Number.isInteger(value) || !Number.isSafeInteger(value)) {
-        throw new Error("integer value must be a JS-safe integer");
-      }
-      return String(value);
-    }
-    if (typeof value === "string" && /^-?\d+$/.test(value)) {
-      return value;
-    }
-    throw new Error("integer value must be a JS-safe integer");
-  }
-  // 'string'
-  if (typeof value !== "string") {
-    throw new Error("string value must be a string");
-  }
-  return value;
-}
-
 /**
  * Get a single KV entry. Returns null if missing OR expired; expired rows are
  * deleted inline (single-row DELETE WHERE) so the row count stays bounded over
  * time without a background sweeper.
  */
 export async function getKv(namespace: string, key: string): Promise<KvEntry | null> {
-  const row = await getDbClient().get<KvRow>(
-    `SELECT namespace, key, value, value_type, expires_at, created_at, updated_at
-         FROM kv_entries WHERE namespace = ? AND key = ?`,
-    [namespace, key],
-  );
+  const kv = getStorage().repos.kv;
+  const row = (await kv.findEntry(namespace, key)) as KvRow | null;
   if (!row) return null;
   if (row.expires_at !== null && row.expires_at <= Date.now()) {
-    await getDbClient().run(`DELETE FROM kv_entries WHERE namespace = ? AND key = ?`, [
-      namespace,
-      key,
-    ]);
+    await kv.deleteEntry(namespace, key);
     return null;
   }
   return decodeKvRow(row);
@@ -12570,29 +10474,37 @@ export async function getKv(namespace: string, key: string): Promise<KvEntry | n
 /** Delete expired entries in one namespace. Used by internal TTL-backed stores
  * that need proactive cleanup rather than waiting for a point read. */
 export async function sweepExpiredKv(namespace: string, now = Date.now()): Promise<number> {
-  const result = await getDbClient().run(
-    `DELETE FROM kv_entries
-        WHERE namespace = ?
-          AND expires_at IS NOT NULL
-          AND expires_at <= ?`,
-    [namespace, now],
-  );
-  return result.changes;
+  return await getStorage().repos.kv.deleteExpired(namespace, now);
 }
 
 /** Delete expired entries across a namespace family (`prefix` and
  * `prefix:*`). Used by per-agent internal stores whose inactive owners may
  * never return to trigger a namespace-local sweep. */
-export async function sweepExpiredKvPrefix(prefix: string, now = Date.now()): Promise<number> {
+export async function sweepExpiredKvPrefix(
+  prefix: string,
+  now = Date.now(),
+  /** Rows per DELETE, capped at 50 for multi-MB values. Yields between batches. */
+  batchSize = 50,
+): Promise<number> {
+  batchSize = Math.max(1, Math.min(batchSize, 50));
   const escaped = prefix.replace(/[\\%_]/g, "\\$&");
-  const result = await getDbClient().run(
-    `DELETE FROM kv_entries
-        WHERE (namespace = ? OR namespace LIKE ? ESCAPE '\\')
-          AND expires_at IS NOT NULL
-          AND expires_at <= ?`,
-    [prefix, `${escaped}:%`, now],
-  );
-  return result.changes;
+  // Batched, with a macrotask yield between batches: one DELETE of every
+  // expired multi-MB overflow row blocked the event loop for seconds and
+  // starved the Slack socket ping. `now` is fixed for the whole sweep, so the
+  // batches delete the same row set as one statement. kv_entries is WITHOUT
+  // ROWID, so a batch selects the (namespace, key) primary key.
+  let removed = 0;
+  for (;;) {
+    const changes = await getStorage().repos.kv.deleteExpiredInFamilyBatch(
+      prefix,
+      `${escaped}:%`,
+      now,
+      batchSize,
+    );
+    removed += changes;
+    if (changes < batchSize) return removed;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
 }
 
 /**
@@ -12612,17 +10524,15 @@ export async function upsertKv(input: {
   const encoded = encodeKvValue(input.value, input.valueType);
   const expiresAt = input.expiresAt ?? null;
   const now = Date.now();
-  const row = await getDbClient().get<KvRow>(
-    `INSERT INTO kv_entries (namespace, key, value, value_type, expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(namespace, key) DO UPDATE SET
-         value = excluded.value,
-         value_type = excluded.value_type,
-         expires_at = excluded.expires_at,
-         updated_at = excluded.updated_at
-       RETURNING namespace, key, value, value_type, expires_at, created_at, updated_at`,
-    [input.namespace, input.key, encoded, input.valueType, expiresAt, now, now],
-  );
+  const row = (await getStorage().repos.kv.upsertEntry({
+    namespace: input.namespace,
+    key: input.key,
+    value: encoded,
+    value_type: input.valueType,
+    expires_at: expiresAt,
+    created_at: now,
+    updated_at: now,
+  })) as KvRow | null;
   if (!row) throw new Error("Failed to upsert kv entry");
   return decodeKvRow(row);
 }
@@ -12644,18 +10554,19 @@ export async function claimKv(input: {
   const encoded = encodeKvValue(input.value, input.valueType);
   const expiresAt = input.expiresAt ?? null;
   const now = Date.now();
-  const result = await getDbClient().run(
-    `INSERT INTO kv_entries (namespace, key, value, value_type, expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(namespace, key) DO UPDATE SET
-         value = excluded.value,
-         value_type = excluded.value_type,
-         expires_at = excluded.expires_at,
-         updated_at = excluded.updated_at
-       WHERE kv_entries.expires_at IS NOT NULL AND kv_entries.expires_at <= ?`,
-    [input.namespace, input.key, encoded, input.valueType, expiresAt, now, now, now],
+  const changes = await getStorage().repos.kv.claimEntry(
+    {
+      namespace: input.namespace,
+      key: input.key,
+      value: encoded,
+      value_type: input.valueType,
+      expires_at: expiresAt,
+      created_at: now,
+      updated_at: now,
+    },
+    now,
   );
-  return result.changes > 0;
+  return changes > 0;
 }
 
 /**
@@ -12663,11 +10574,7 @@ export async function claimKv(input: {
  * existed. Does not differentiate expired-but-not-yet-swept from never-existed.
  */
 export async function deleteKv(namespace: string, key: string): Promise<boolean> {
-  const result = await getDbClient().run(`DELETE FROM kv_entries WHERE namespace = ? AND key = ?`, [
-    namespace,
-    key,
-  ]);
-  return result.changes > 0;
+  return (await getStorage().repos.kv.deleteEntry(namespace, key)) > 0;
 }
 
 export class KvTypeCollisionError extends Error {
@@ -12689,12 +10596,10 @@ export async function incrKv(namespace: string, key: string, by: number): Promis
   if (!Number.isInteger(by) || !Number.isSafeInteger(by)) {
     throw new Error("INCR `by` must be a JS-safe integer");
   }
-  return await getDbClient().transaction(async (tx): Promise<KvEntry> => {
-    const existing = await tx.get<KvRow>(
-      `SELECT namespace, key, value, value_type, expires_at, created_at, updated_at
-           FROM kv_entries WHERE namespace = ? AND key = ?`,
-      [namespace, key],
-    );
+  const storage = getStorage();
+  const kv = storage.repos.kv;
+  return await storage.transaction(async (): Promise<KvEntry> => {
+    const existing = (await kv.findEntry(namespace, key)) as KvRow | null;
 
     const now = Date.now();
     const expired =
@@ -12706,17 +10611,15 @@ export async function incrKv(namespace: string, key: string, by: number): Promis
     if (!existing || expired) {
       // Insert (or replace if expired). `upsertKv` re-enters the prepared
       // statement cache cheaply; inlining keeps this in one transaction.
-      const row = await tx.get<KvRow>(
-        `INSERT INTO kv_entries (namespace, key, value, value_type, expires_at, created_at, updated_at)
-             VALUES (?, ?, ?, 'integer', ?, ?, ?)
-           ON CONFLICT(namespace, key) DO UPDATE SET
-             value = excluded.value,
-             value_type = excluded.value_type,
-             expires_at = excluded.expires_at,
-             updated_at = excluded.updated_at
-           RETURNING namespace, key, value, value_type, expires_at, created_at, updated_at`,
-        [namespace, key, String(by), null, now, now],
-      );
+      const row = (await kv.upsertEntry({
+        namespace,
+        key,
+        value: String(by),
+        value_type: "integer",
+        expires_at: null,
+        created_at: now,
+        updated_at: now,
+      })) as KvRow | null;
       if (!row) throw new Error("Failed to insert kv entry on INCR");
       return decodeKvRow(row);
     }
@@ -12734,15 +10637,59 @@ export async function incrKv(namespace: string, key: string, by: number): Promis
       throw new Error("INCR would overflow JS-safe integer range");
     }
 
-    const row = await tx.get<KvRow>(
-      `UPDATE kv_entries SET value = ?, updated_at = ?
-           WHERE namespace = ? AND key = ?
-         RETURNING namespace, key, value, value_type, expires_at, created_at, updated_at`,
-      [String(next), now, namespace, key],
-    );
+    const row = (await kv.setEntryValue(namespace, key, String(next), now)) as KvRow | null;
     if (!row) throw new Error("Failed to update kv entry on INCR");
     return decodeKvRow(row);
   });
+}
+
+/**
+ * Smallest string greater than every string that starts with `prefix`, in
+ * code-point order (which is SQLite's BINARY order over UTF-8). `null` means
+ * no upper bound exists (the prefix is all U+10FFFF).
+ */
+export function kvPrefixUpperBound(prefix: string): string | null {
+  const codePoints = Array.from(prefix);
+  while (codePoints.length > 0) {
+    const last = codePoints.pop()!.codePointAt(0)!;
+    if (last < 0x10ffff) {
+      const next = last + 1 === 0xd800 ? 0xe000 : last + 1;
+      return codePoints.join("") + String.fromCodePoint(next);
+    }
+  }
+  return null;
+}
+
+/**
+ * Key-prefix predicate as a range on the (namespace, key) primary key.
+ * `key LIKE 'p%'` cannot use that index (LIKE is case-insensitive, the PK is
+ * BINARY), so it scanned every row of the namespace. A range seeks straight
+ * to the prefix and matches it exactly (case-sensitive).
+ */
+function kvPrefixCondition(prefix: string | undefined): KvKeyRange {
+  if (prefix === undefined || prefix.length === 0) return {};
+  const upper = kvPrefixUpperBound(prefix);
+  return upper === null ? { from: prefix } : { from: prefix, before: upper };
+}
+
+/** Top-level JSON field equality, evaluated in SQLite before rows reach JS. */
+export type KvJsonFieldEquals = { field: string; value: string | number | boolean };
+
+function kvJsonFieldConditions(filters: KvJsonFieldEquals[] | undefined): KvJsonFieldFilter[] {
+  const out: KvJsonFieldFilter[] = [];
+  for (const filter of filters ?? []) {
+    // JSON path quoting has no escape for these characters.
+    if (/["\\]/.test(filter.field)) {
+      throw new Error(`unsupported JSON field name: ${filter.field}`);
+    }
+    // Only safe integers compare exactly: SQLite parses a stored literal like
+    // 1000000000000000100 as an exact INTEGER (and fractions with its own
+    // float parser) while the bound JS number is a double, so SQL could drop
+    // a row that JS `===` matches. Other numbers are left to the caller.
+    if (typeof filter.value === "number" && !Number.isSafeInteger(filter.value)) continue;
+    out.push({ path: `$."${filter.field}"`, value: filter.value });
+  }
+  return out;
 }
 
 /**
@@ -12750,38 +10697,47 @@ export async function incrKv(namespace: string, key: string, by: number): Promis
  * are filtered out by the SELECT (no inline DELETE — listing should be a
  * stable cursor; sweeping happens on point-reads instead).
  *
+ * `jsonFieldEquals` narrows the rows in SQL so non-matching values are never
+ * decoded. SQL equality is looser than JS `===` (JSON `true` equals `1`) and
+ * numbers that are not safe integers are not filtered at all, so callers that
+ * need exact semantics re-check the decoded values.
+ *
  * `limit` is capped by the caller (HTTP enforces ≤1000); helper does no extra
  * bounds-check beyond what SQL accepts.
  */
 export async function listKv(
   namespace: string,
-  opts: { prefix?: string; limit: number; offset: number },
+  opts: {
+    prefix?: string;
+    limit: number;
+    offset: number;
+    jsonFieldEquals?: KvJsonFieldEquals[];
+    /**
+     * Scan only the keys after `keyAfter` (through `keyThrough`, else to the end of the
+     * prefix). Replaces the prefix range: one range per column keeps SQLite from
+     * walking past the window.
+     */
+    keyAfter?: string;
+    keyThrough?: string;
+  },
 ): Promise<KvEntry[]> {
   const now = Date.now();
-  if (opts.prefix !== undefined && opts.prefix.length > 0) {
-    // LIKE-escape `\` `%` `_` so a user-supplied prefix can't run wildcards.
-    const escaped = opts.prefix.replace(/[\\%_]/g, "\\$&");
-    const rows = await getDbClient().query<KvRow>(
-      `SELECT namespace, key, value, value_type, expires_at, created_at, updated_at
-           FROM kv_entries
-          WHERE namespace = ?
-            AND (expires_at IS NULL OR expires_at > ?)
-            AND key LIKE ? ESCAPE '\\'
-          ORDER BY key
-          LIMIT ? OFFSET ?`,
-      [namespace, now, `${escaped}%`, opts.limit, opts.offset],
-    );
-    return rows.map(decodeKvRow);
-  }
-  const rows = await getDbClient().query<KvRow>(
-    `SELECT namespace, key, value, value_type, expires_at, created_at, updated_at
-         FROM kv_entries
-        WHERE namespace = ?
-          AND (expires_at IS NULL OR expires_at > ?)
-        ORDER BY key
-        LIMIT ? OFFSET ?`,
-    [namespace, now, opts.limit, opts.offset],
-  );
+  const upper = opts.prefix === undefined ? null : kvPrefixUpperBound(opts.prefix);
+  const range: KvKeyRange =
+    opts.keyAfter === undefined
+      ? kvPrefixCondition(opts.prefix)
+      : opts.keyThrough !== undefined
+        ? { after: opts.keyAfter, through: opts.keyThrough }
+        : upper === null
+          ? { after: opts.keyAfter }
+          : { after: opts.keyAfter, before: upper };
+  const rows = (await getStorage().repos.kv.listLiveEntries(namespace, {
+    nowMs: now,
+    range,
+    jsonFieldEquals: kvJsonFieldConditions(opts.jsonFieldEquals),
+    limit: opts.limit,
+    offset: opts.offset,
+  })) as KvRow[];
   return rows.map(decodeKvRow);
 }
 
@@ -12791,63 +10747,14 @@ export async function listKv(
  */
 export async function countKv(namespace: string, opts: { prefix?: string }): Promise<number> {
   const now = Date.now();
-  if (opts.prefix !== undefined && opts.prefix.length > 0) {
-    const escaped = opts.prefix.replace(/[\\%_]/g, "\\$&");
-    const row = await getDbClient().get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM kv_entries
-          WHERE namespace = ?
-            AND (expires_at IS NULL OR expires_at > ?)
-            AND key LIKE ? ESCAPE '\\'`,
-      [namespace, now, `${escaped}%`],
-    );
-    return row?.n ?? 0;
-  }
-  const row = await getDbClient().get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM kv_entries
-        WHERE namespace = ?
-          AND (expires_at IS NULL OR expires_at > ?)`,
-    [namespace, now],
+  return await getStorage().repos.kv.countLiveEntries(
+    namespace,
+    now,
+    kvPrefixCondition(opts.prefix),
   );
-  return row?.n ?? 0;
 }
 
 // ─── Script Runs ────────────────────────────────────────────────────────────
-
-type ScriptRunRow = {
-  id: string;
-  agentId: string;
-  scriptName: string | null;
-  source: string;
-  args: string;
-  kind: string;
-  status: string;
-  pid: number | null;
-  startedAt: string;
-  finishedAt: string | null;
-  output: string | null;
-  error: string | null;
-  last_heartbeat_at: string | null;
-  idempotencyKey: string | null;
-  requestedByUserId: string | null;
-  created_by: string | null;
-  updated_by: string | null;
-};
-
-type ScriptRunListRow = Pick<
-  ScriptRunRow,
-  | "id"
-  | "agentId"
-  | "scriptName"
-  | "kind"
-  | "status"
-  | "pid"
-  | "startedAt"
-  | "finishedAt"
-  | "error"
-  | "last_heartbeat_at"
-  | "idempotencyKey"
-  | "requestedByUserId"
->;
 
 function parseJsonColumn(value: string | null): unknown | undefined {
   if (value === null) return undefined;
@@ -12856,11 +10763,16 @@ function parseJsonColumn(value: string | null): unknown | undefined {
 
 function rowToScriptRun(row: ScriptRunRow): ScriptRun {
   return {
+    objectScriptId: row.objectScriptId ?? undefined,
+    objectId: row.objectId == null ? undefined : scrubSecrets(row.objectId),
+    objectMethod: row.objectMethod ?? undefined,
     id: row.id,
     agentId: row.agentId,
     scriptName: row.scriptName ?? undefined,
-    source: row.source,
-    args: JSON.parse(row.args),
+    source: row.storedSource ?? row.source,
+    // Durable-run args are sealed replay state; callers get the redacted view.
+    // The supervisor reads the exact value via getScriptRunExecutionArgs.
+    args: sealedJsonForDisplay(row.args),
     kind: row.kind as ScriptRunKind,
     status: row.status as ScriptRunStatus,
     pid: row.pid ?? undefined,
@@ -12871,11 +10783,18 @@ function rowToScriptRun(row: ScriptRunRow): ScriptRun {
     lastHeartbeatAt: row.last_heartbeat_at ?? undefined,
     idempotencyKey: row.idempotencyKey ?? undefined,
     requestedByUserId: row.requestedByUserId ?? undefined,
+    sourceTaskId: row.sourceTaskId ?? undefined,
+    sourceStepId: row.sourceStepId ?? undefined,
+    workflowRunId: row.workflowRunId ?? undefined,
+    scheduleId: row.scheduleId ?? undefined,
   };
 }
 
 function rowToScriptRunListItem(row: ScriptRunListRow): ScriptRunListItem {
   return {
+    objectScriptId: row.objectScriptId ?? undefined,
+    objectId: row.objectId == null ? undefined : scrubSecrets(row.objectId),
+    objectMethod: row.objectMethod ?? undefined,
     id: row.id,
     agentId: row.agentId,
     scriptName: row.scriptName ?? undefined,
@@ -12888,6 +10807,9 @@ function rowToScriptRunListItem(row: ScriptRunListRow): ScriptRunListItem {
     lastHeartbeatAt: row.last_heartbeat_at ?? undefined,
     idempotencyKey: row.idempotencyKey ?? undefined,
     requestedByUserId: row.requestedByUserId ?? undefined,
+    sourceStepId: row.sourceStepId ?? undefined,
+    workflowRunId: row.workflowRunId ?? undefined,
+    scheduleId: row.scheduleId ?? undefined,
   };
 }
 
@@ -12899,180 +10821,143 @@ export async function createScriptRun(data: {
   scriptName?: string;
   idempotencyKey?: string;
   requestedByUserId?: string;
+  sourceTaskId?: string;
   createdBy?: string;
   updatedBy?: string;
+  parentScriptRunId?: string;
 }): Promise<{ run: ScriptRun; existing: boolean }> {
-  const client = getDbClient();
-  if (data.idempotencyKey) {
-    const existing = await client.get<ScriptRunRow>(
-      "SELECT * FROM script_runs WHERE idempotencyKey = ?",
-      [data.idempotencyKey],
-    );
-    if (existing) return { run: rowToScriptRun(existing), existing: true };
-  }
+  const storage = getStorage();
+  return storage.transaction(async () => {
+    if (data.idempotencyKey) {
+      const existing = await storage.repos.scripts.findScriptRunByIdempotencyKey(
+        data.idempotencyKey,
+      );
+      if (existing) return { run: rowToScriptRun(existing), existing: true };
+    }
 
-  const row = await client.get<ScriptRunRow>(
-    `INSERT INTO script_runs
-        (id, agentId, scriptName, source, args, idempotencyKey, requestedByUserId, created_by, updated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-    [
-      data.id,
-      data.agentId,
-      data.scriptName ?? null,
-      data.source,
-      JSON.stringify(data.args ?? null),
-      data.idempotencyKey ?? null,
-      data.requestedByUserId ?? null,
-      data.createdBy ?? null,
-      data.updatedBy ?? data.createdBy ?? null,
-    ],
-  );
-  if (!row) throw new Error("Failed to create script run");
-  return { run: rowToScriptRun(row), existing: false };
+    const sourceHash = await storeScriptRunSource(data.source);
+    const row = await storage.repos.scripts.insertScriptRun({
+      id: data.id,
+      agentId: data.agentId,
+      scriptName: data.scriptName ?? null,
+      sourceHash,
+      // Sealed, not scrubbed: this is the run's execution input. The supervisor
+      // launches (and relaunches after a restart or pause) from it, so a
+      // redacted value would change what the script receives.
+      args: sealJson(data.args ?? null),
+      idempotencyKey: data.idempotencyKey ?? null,
+      requestedByUserId: data.requestedByUserId ?? null,
+      sourceTaskId: data.sourceTaskId ?? null,
+      created_by: data.createdBy ?? null,
+      updated_by: data.updatedBy ?? data.createdBy ?? null,
+      // ISO like finishedAt and the inline path, not the column's datetime('now') default.
+      startedAt: new Date().toISOString(),
+      // A run launched through another run's token joins that run's tree.
+      parentScriptRunId:
+        getCurrentRunProvenance()?.sourceScriptRunId ?? data.parentScriptRunId ?? null,
+    });
+    if (!row) throw new Error("Failed to create script run");
+    return { run: rowToScriptRun({ ...row, storedSource: data.source }), existing: false };
+  });
 }
 
 // Persist a synchronous inline run (POST /api/scripts/run) as an already-terminal
-// row. Unlike createScriptRun these never get a journal and never use the
-// idempotencyKey column (inline idempotency lives in the kv table).
+// row, or (an app action's root) as `running` before it executes, finished later
+// with updateScriptRunIfRunning. Unlike createScriptRun these never get a journal
+// and never use the idempotencyKey column (inline idempotency lives in the kv table).
 export async function recordInlineScriptRun(data: {
   id: string;
   agentId: string;
   source: string;
   args: unknown;
   scriptName?: string;
-  status: "completed" | "failed";
+  objectScriptId?: string;
+  objectId?: string;
+  objectMethod?: string;
+  status: "running" | "completed" | "failed";
   output?: unknown;
-  error?: string;
+  error?: ScrubbedText;
   startedAt: string;
-  finishedAt: string;
+  finishedAt?: string;
   requestedByUserId?: string;
   createdBy?: string;
   /** Set when this run originated from an external API endpoint (POST /api/x/script/<id>). */
   apiEndpointId?: string | null;
+  /** A checked caller-named parent; a run token's provenance wins over it. */
+  parentScriptRunId?: string;
+  /** A workflow swarm-script step's own row: its run and step. */
+  workflowRunId?: string;
+  sourceStepId?: string;
+  /** The schedule that triggered this inline script run (migration 424). */
+  scheduleId?: string;
 }): Promise<ScriptRun> {
-  const row = await getDbClient().get<ScriptRunRow>(
-    `INSERT INTO script_runs
-        (id, agentId, scriptName, source, args, kind, status, output, error,
-         startedAt, finishedAt, requestedByUserId, created_by, updated_by, apiEndpointId)
-       VALUES (?, ?, ?, ?, ?, 'inline', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       RETURNING *`,
-    [
-      data.id,
-      data.agentId,
-      data.scriptName ?? null,
-      data.source,
-      JSON.stringify(data.args ?? null),
-      data.status,
-      data.output === undefined ? null : JSON.stringify(data.output),
-      data.error ?? null,
-      data.startedAt,
-      data.finishedAt,
-      data.requestedByUserId ?? null,
-      data.createdBy ?? null,
-      data.createdBy ?? null,
-      data.apiEndpointId ?? null,
-    ],
-  );
-  if (!row) throw new Error("Failed to record inline script run");
-  return rowToScriptRun(row);
+  // The run already executed, so args and output are a record, not an input:
+  // redact them here so every caller is covered.
+  const args = scrubJsonValue(data.args ?? null);
+  const output = data.output === undefined ? null : scrubJsonValue(data.output);
+  const provenance = getCurrentRunProvenance();
+  const storage = getStorage();
+  return storage.transaction(async () => {
+    const sourceHash = await storeScriptRunSource(data.source);
+    const row = await storage.repos.scripts.insertInlineScriptRun({
+      id: data.id,
+      agentId: data.agentId,
+      scriptName: data.scriptName ?? null,
+      sourceHash,
+      args,
+      status: data.status,
+      output,
+      error: data.error ?? null,
+      startedAt: data.startedAt,
+      finishedAt: data.finishedAt ?? null,
+      requestedByUserId: data.requestedByUserId ?? null,
+      created_by: data.createdBy ?? null,
+      updated_by: data.createdBy ?? null,
+      apiEndpointId: data.apiEndpointId ?? null,
+      // A run called through another script run's token (a nested
+      // ctx.swarm.script_run) records that run and its workflow step.
+      sourceStepId: data.sourceStepId ?? provenance?.sourceStepId ?? null,
+      parentScriptRunId: provenance?.sourceScriptRunId ?? data.parentScriptRunId ?? null,
+      objectScriptId: data.objectScriptId ?? null,
+      objectId: data.objectId ?? null,
+      objectMethod: data.objectMethod ?? null,
+      workflowRunId: data.workflowRunId ?? null,
+      scheduleId: data.scheduleId ?? null,
+    });
+    if (!row) throw new Error("Failed to record inline script run");
+    return rowToScriptRun({ ...row, storedSource: data.source });
+  });
 }
 
 export async function getScriptRun(id: string): Promise<ScriptRun | null> {
-  const row = await getDbClient().get<ScriptRunRow>("SELECT * FROM script_runs WHERE id = ?", [id]);
+  const row = await getStorage().repos.scripts.findScriptRun(id);
   return row ? rowToScriptRun(row) : null;
 }
 
 export async function getScriptRunByIdempotencyKey(
   idempotencyKey: string,
 ): Promise<ScriptRun | null> {
-  const row = await getDbClient().get<ScriptRunRow>(
-    "SELECT * FROM script_runs WHERE idempotencyKey = ?",
-    [idempotencyKey],
-  );
+  const row = await getStorage().repos.scripts.findScriptRunByIdempotencyKey(idempotencyKey);
   return row ? rowToScriptRun(row) : null;
 }
 
-export async function listScriptRuns(opts?: {
-  status?: ScriptRunStatus;
-  agentId?: string;
-  scriptName?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<ScriptRunListItem[]> {
-  const conditions: string[] = [];
-  const params: Array<string | number> = [];
-  if (opts?.status) {
-    conditions.push("status = ?");
-    params.push(opts.status);
-  }
-  if (opts?.agentId) {
-    conditions.push("agentId = ?");
-    params.push(opts.agentId);
-  }
-  if (opts?.scriptName) {
-    conditions.push("scriptName = ?");
-    params.push(opts.scriptName);
-  }
-
-  const limit = opts?.limit ?? 50;
-  const offset = opts?.offset ?? 0;
-  params.push(limit, offset);
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const rows = await getDbClient().query<ScriptRunListRow>(
-    `SELECT
-        id,
-        agentId,
-        scriptName,
-        kind,
-        status,
-        pid,
-        startedAt,
-        finishedAt,
-        error,
-        last_heartbeat_at,
-        idempotencyKey,
-        requestedByUserId
-       FROM script_runs ${where}
-       ORDER BY startedAt DESC
-       LIMIT ? OFFSET ?`,
-    params,
+export async function listScriptRuns(
+  opts?: ScriptRunFilter & { limit?: number; offset?: number },
+): Promise<ScriptRunListItem[]> {
+  const rows = await getStorage().repos.scripts.listScriptRuns(
+    opts ?? {},
+    opts?.limit ?? 50,
+    opts?.offset ?? 0,
   );
   return rows.map(rowToScriptRunListItem);
 }
 
-export async function countScriptRuns(opts?: {
-  status?: ScriptRunStatus;
-  agentId?: string;
-  scriptName?: string;
-}): Promise<number> {
-  const conditions: string[] = [];
-  const params: string[] = [];
-  if (opts?.status) {
-    conditions.push("status = ?");
-    params.push(opts.status);
-  }
-  if (opts?.agentId) {
-    conditions.push("agentId = ?");
-    params.push(opts.agentId);
-  }
-  if (opts?.scriptName) {
-    conditions.push("scriptName = ?");
-    params.push(opts.scriptName);
-  }
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const row = await getDbClient().get<{ count: number }>(
-    `SELECT COUNT(*) AS count FROM script_runs ${where}`,
-    params,
-  );
-  return row?.count ?? 0;
+export async function countScriptRuns(opts?: ScriptRunFilter): Promise<number> {
+  return await getStorage().repos.scripts.countScriptRuns(opts ?? {});
 }
 
 export async function countActiveScriptRuns(): Promise<number> {
-  const row = await getDbClient().get<{ count: number }>(
-    "SELECT COUNT(*) AS count FROM script_runs WHERE status IN ('running', 'paused')",
-  );
-  return row?.count ?? 0;
+  return await getStorage().repos.scripts.countActiveScriptRuns();
 }
 
 export type ScriptRunPatch = Partial<{
@@ -13085,48 +10970,33 @@ export type ScriptRunPatch = Partial<{
   updatedBy: string | null;
 }>;
 
-function scriptRunUpdateSets(patch: ScriptRunPatch): {
-  sets: string[];
-  vals: Array<string | number | null>;
-} {
-  const sets: string[] = [];
-  const vals: Array<string | number | null> = [];
-  if (patch.status !== undefined) {
-    sets.push("status = ?");
-    vals.push(patch.status);
-  }
-  if (patch.pid !== undefined) {
-    sets.push("pid = ?");
-    vals.push(patch.pid);
-  }
-  if (patch.finishedAt !== undefined) {
-    sets.push("finishedAt = ?");
-    vals.push(patch.finishedAt);
-  }
-  if ("output" in patch) {
-    sets.push("output = ?");
-    vals.push(patch.output === undefined ? null : JSON.stringify(patch.output));
-  }
-  if (patch.error !== undefined) {
-    sets.push("error = ?");
-    vals.push(patch.error);
-  }
-  if (patch.lastHeartbeatAt !== undefined) {
-    sets.push("last_heartbeat_at = ?");
-    vals.push(patch.lastHeartbeatAt);
-  }
-  if (patch.updatedBy !== undefined) {
-    sets.push("updated_by = ?");
-    vals.push(patch.updatedBy);
-  }
-  return { sets, vals };
+function scriptRunUpdateSets(patch: ScriptRunPatch): ScriptRunColumnUpdate {
+  return {
+    status: patch.status,
+    pid: patch.pid,
+    finishedAt: patch.finishedAt,
+    // Every script_runs UPDATE builds its SET list here, so this is the
+    // chokepoint for the output and error columns. Output is a record of the
+    // finished run (nothing re-reads it as input), so redaction is safe.
+    output:
+      "output" in patch
+        ? patch.output === undefined
+          ? null
+          : scrubJsonValue(patch.output)
+        : undefined,
+    error:
+      patch.error === undefined
+        ? undefined
+        : patch.error === null
+          ? null
+          : scrubSecrets(patch.error),
+    last_heartbeat_at: patch.lastHeartbeatAt,
+    updated_by: patch.updatedBy,
+  };
 }
 
 export async function updateScriptRun(id: string, patch: ScriptRunPatch): Promise<void> {
-  const { sets, vals } = scriptRunUpdateSets(patch);
-  if (sets.length === 0) return;
-  vals.push(id);
-  await getDbClient().run(`UPDATE script_runs SET ${sets.join(", ")} WHERE id = ?`, vals);
+  await getStorage().repos.scripts.updateScriptRun(id, scriptRunUpdateSets(patch));
 }
 
 /**
@@ -13144,11 +11014,7 @@ export async function updateScriptRunIfNotTerminal(
   id: string,
   patch: ScriptRunPatch,
 ): Promise<boolean> {
-  return await updateScriptRunGuarded(
-    id,
-    patch,
-    "status NOT IN ('completed', 'failed', 'cancelled', 'aborted_limit')",
-  );
+  return await updateScriptRunGuarded(id, patch, "not-terminal");
 }
 
 /**
@@ -13161,50 +11027,31 @@ export async function updateScriptRunIfRunning(
   id: string,
   patch: ScriptRunPatch,
 ): Promise<boolean> {
-  return await updateScriptRunGuarded(id, patch, "status = 'running'");
+  return await updateScriptRunGuarded(id, patch, "running");
 }
 
 async function updateScriptRunGuarded(
   id: string,
   patch: ScriptRunPatch,
-  predicate: string,
+  guard: "not-terminal" | "running",
 ): Promise<boolean> {
-  const { sets, vals } = scriptRunUpdateSets(patch);
-  if (sets.length === 0) return false;
-  vals.push(id);
-  const result = await getDbClient().run(
-    `UPDATE script_runs SET ${sets.join(", ")} WHERE id = ? AND ${predicate}`,
-    vals,
+  return (
+    (await getStorage().repos.scripts.updateScriptRun(id, scriptRunUpdateSets(patch), guard)) > 0
   );
-  return result.changes > 0;
 }
 
 export async function getRunningScriptRuns(): Promise<ScriptRun[]> {
-  const rows = await getDbClient().query<ScriptRunRow>(
-    "SELECT * FROM script_runs WHERE status IN ('running', 'paused')",
-  );
+  const rows = await getStorage().repos.scripts.listActiveScriptRuns();
   return rows.map(rowToScriptRun);
 }
 
 // ─── Script Run Journal ─────────────────────────────────────────────────────
 
-type ScriptRunJournalRow = {
-  id: string;
-  runId: string;
-  stepKey: string;
-  stepType: string;
-  config: string;
-  status: string;
-  result: string | null;
-  error: string | null;
-  startedAt: string;
-  completedAt: string | null;
-  durationMs: number | null;
-  created_by: string | null;
-  updated_by: string | null;
-};
-
-function rowToScriptRunJournalEntry(row: ScriptRunJournalRow): ScriptRunJournalEntry {
+function rowToScriptRunJournalEntry(
+  row: ScriptRunJournalRow,
+  view: "display" | "replay" = "display",
+): ScriptRunJournalEntry {
+  const open = view === "replay" ? openSealedJson : sealedJsonForDisplay;
   return {
     id: row.id,
     runId: row.runId,
@@ -13212,7 +11059,7 @@ function rowToScriptRunJournalEntry(row: ScriptRunJournalRow): ScriptRunJournalE
     stepType: row.stepType,
     config: JSON.parse(row.config),
     status: row.status as "completed" | "failed",
-    result: parseJsonColumn(row.result),
+    result: row.result === null ? undefined : open(row.result),
     error: row.error ?? undefined,
     startedAt: row.startedAt,
     completedAt: row.completedAt ?? undefined,
@@ -13220,15 +11067,16 @@ function rowToScriptRunJournalEntry(row: ScriptRunJournalRow): ScriptRunJournalE
   };
 }
 
+/**
+ * One journal step with its exact `result`, for the harness replay route only.
+ * Everything that shows a journal to a person uses listScriptRunJournalSteps.
+ */
 export async function getScriptRunJournalStep(
   runId: string,
   stepKey: string,
 ): Promise<ScriptRunJournalEntry | null> {
-  const row = await getDbClient().get<ScriptRunJournalRow>(
-    "SELECT * FROM script_run_journal WHERE runId = ? AND stepKey = ?",
-    [runId, stepKey],
-  );
-  return row ? rowToScriptRunJournalEntry(row) : null;
+  const row = await getStorage().repos.scripts.findScriptRunJournalStep(runId, stepKey);
+  return row ? rowToScriptRunJournalEntry(row, "replay") : null;
 }
 
 export async function upsertScriptRunJournalStep(data: {
@@ -13238,47 +11086,35 @@ export async function upsertScriptRunJournalStep(data: {
   config: unknown;
   status: "completed" | "failed";
   result?: unknown;
-  error?: string;
+  error?: ScrubbedText;
   durationMs?: number;
 }): Promise<void> {
-  await getDbClient().run(
-    `INSERT OR IGNORE INTO script_run_journal
-      (id, runId, stepKey, stepType, config, status, result, error, durationMs, completedAt)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
-    [
-      crypto.randomUUID(),
-      data.runId,
-      data.stepKey,
-      data.stepType,
-      JSON.stringify(data.config ?? {}),
-      data.status,
-      data.result !== undefined ? JSON.stringify(data.result) : null,
-      data.error ?? null,
-      data.durationMs ?? null,
-    ],
-  );
+  // `config` is diagnostic only (the step GET never returns it), so it is
+  // redacted. `result` is sealed instead: the harness replays it verbatim as
+  // the step's return value on resume, so redaction would change what later
+  // steps see.
+  await getStorage().repos.scripts.insertScriptRunJournalStep({
+    id: crypto.randomUUID(),
+    runId: data.runId,
+    stepKey: data.stepKey,
+    stepType: data.stepType,
+    config: scrubJsonValue(data.config ?? {}),
+    status: data.status,
+    result: data.result !== undefined ? sealJson(data.result) : null,
+    error: data.error ?? null,
+    durationMs: data.durationMs ?? null,
+  });
 }
 
 export async function listScriptRunJournalSteps(runId: string): Promise<ScriptRunJournalEntry[]> {
-  const rows = await getDbClient().query<ScriptRunJournalRow>(
-    "SELECT * FROM script_run_journal WHERE runId = ? ORDER BY startedAt ASC",
-    [runId],
-  );
-  return rows.map(rowToScriptRunJournalEntry);
+  const rows = await getStorage().repos.scripts.listScriptRunJournalSteps(runId);
+  return rows.map((row) => rowToScriptRunJournalEntry(row));
 }
 
 export async function countScriptRunJournalSteps(runId: string): Promise<number> {
-  const row = await getDbClient().get<{ count: number }>(
-    "SELECT COUNT(*) AS count FROM script_run_journal WHERE runId = ?",
-    [runId],
-  );
-  return row?.count ?? 0;
+  return await getStorage().repos.scripts.countScriptRunJournalSteps(runId);
 }
 
 export async function countScriptRunJournalAgentTaskSteps(runId: string): Promise<number> {
-  const row = await getDbClient().get<{ count: number }>(
-    "SELECT COUNT(*) AS count FROM script_run_journal WHERE runId = ? AND stepType = 'agent-task'",
-    [runId],
-  );
-  return row?.count ?? 0;
+  return await getStorage().repos.scripts.countScriptRunJournalSteps(runId, "agent-task");
 }

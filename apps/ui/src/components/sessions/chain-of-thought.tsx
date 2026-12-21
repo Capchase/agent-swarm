@@ -1,42 +1,46 @@
 /**
- * Chain-of-thought indicator — inline activity feed for an agent turn.
+ * Chain-of-thought indicator: one agent turn's activity inline in the
+ * Sessions timeline, rendered by the shared <Transcript> (work only, no
+ * prose: the turn's answer is its own row in the timeline).
  *
- * Pulls the canonical `AgentLog[]` activity stream via `useTask(id)` (the
- * same data source the task-detail page renders in its right rail under
- * "Activity"). Each step renders as one short prose line, with the
- * latest line shimmering while the task is still running.
+ * Merges three sources into one chronological list:
+ *   - the canonical `AgentLog[]` activity stream via `useTask(id)`,
+ *   - the main agent's tool calls and reasoning, parsed from the session
+ *     transcript (`useTaskSessionLogs`). Sub-agent steps stay in the detail
+ *     sheet's transcript,
+ *   - steering messages (≥1.122.1), rendered as a distinct user-injected line.
  *
  * Visible states:
- *   - active (`pending` / `offered` / `in_progress`): always rendered, last
- *     line shimmers. While the task is active the underlying `useTask`
- *     query polls every 4 s so new events flow into the list live.
- *   - terminal (`completed` / `failed` / `cancelled` / `superseded`): collapsible. Collapsed
- *     by default with a quiet "Activity (N steps)" header that expands on
- *     click — the user gets the ability to keep the breadcrumb without it
- *     dominating the timeline.
+ *   - active (`pending` / `offered` / `in_progress`): always rendered, the
+ *     newest step shimmers. Only an `in_progress` task polls (4 s activity,
+ *     5 s transcript and steering) so new steps flow in live. A queued task
+ *     reads once and waits for the caller's session poll to flip it live; a
+ *     caller that passes no task row gets its row polled instead.
+ *   - terminal (`completed` / `failed` / `cancelled` / `superseded`): one
+ *     "Worked for 3m 12s" line, collapsed by default, that expands on click.
  *
- * Steering messages (≥1.122.1) interleave into the same feed at their
- * `createdAt`, rendered as a distinct user-injected block. Polling cost is
- * deliberately bounded: the steering fetch is enabled only for tasks that are
- * still active, or terminal tasks the user has explicitly expanded — a long
- * session's historical rows never fire a request.
+ * Transcript fetches run only once an agent started the task, or for
+ * expanded history.
+ * Steering history loads even when folded, so messages remain visible.
+ * A caller that passes its task row skips the task fetch until expansion.
+ * Finished tasks do not poll their steering history.
  */
 
-import {
-  Check,
-  ChevronDown,
-  ChevronRight,
-  CircleDot,
-  MessageSquareShare,
-  Sparkles,
-} from "lucide-react";
-import { useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useFeatureGate } from "@/api/hooks/use-feature-gate";
 import { useSteeringEnabled } from "@/api/hooks/use-stats";
-import { useTask, useTaskSteeringMessages } from "@/api/hooks/use-tasks";
-import type { AgentLog, AgentTaskStatus, SteeringMessage } from "@/api/types";
-import { SteeringLine } from "@/components/steering/steering-message-chips";
-import { cn, formatRelativeTime } from "@/lib/utils";
+import { useTask, useTaskSessionLogs, useTaskSteeringMessages } from "@/api/hooks/use-tasks";
+import type { AgentTask, AgentTaskStatus } from "@/api/types";
+import { RelativeTime } from "@/components/shared/relative-time";
+import { resumeLabel, Transcript } from "@/components/shared/transcript/transcript";
+import {
+  buildTranscriptRows,
+  workedForLabel,
+  workedForTotalLabel,
+} from "@/components/shared/transcript/transcript-rows";
+import { formatRelative } from "@/lib/relative-time";
+import { parseSessionLogs } from "@/logs-parser";
+import { useSessionPaneActive } from "./session-pane-active";
 
 const ACTIVE_STATUSES = new Set<AgentTaskStatus>([
   "pending",
@@ -49,213 +53,222 @@ const ACTIVE_STATUSES = new Set<AgentTaskStatus>([
   "reviewing",
 ]);
 
-function summarizeAgentLog(log: AgentLog): string | null {
-  switch (log.eventType) {
-    case "task_created":
-      return "Created";
-    case "task_offered":
-      return "Offered to agent";
-    case "task_accepted":
-      return "Accepted";
-    case "task_rejected":
-      return "Rejected";
-    case "task_claimed":
-      return "Claimed";
-    case "task_released":
-      return "Released";
-    case "task_status_change": {
-      const old = log.oldValue ?? "";
-      const next = log.newValue ?? "";
-      if (!next) return null;
-      if (old) return `${old} → ${next}`;
-      return next;
-    }
-    case "task_progress": {
-      const v = log.newValue?.trim();
-      if (!v) return "Progress update";
-      // Skip JSON envelopes — only show plain prose progress notes.
-      if (v.startsWith("{") || v.startsWith("[")) return null;
-      return v.length > 140 ? `${v.slice(0, 140)}…` : v;
-    }
-    case "channel_message":
-    case "agent_joined":
-    case "agent_left":
-    case "agent_status_change":
-      // Not interesting at the per-task level.
-      return null;
+/**
+ * The live line of an active task that is not running yet. Lifecycle rows
+ * ("Created", "Offered") alone never replace it, so a fresh task always says
+ * where it stands.
+ */
+function waitingLabelFor(status: AgentTaskStatus): string {
+  switch (status) {
+    case "paused":
+      return "Paused";
+    case "reviewing":
+      return "In review";
+    case "draft":
+      return "Draft. Not queued yet";
     default:
-      return null;
+      return "Queued. Waiting for an agent to pick this up…";
   }
 }
-
-type Step =
-  | { kind: "log"; id: string; text: string; createdAt: string }
-  | { kind: "steer"; id: string; message: SteeringMessage; createdAt: string };
 
 export interface ChainOfThoughtProps {
   taskId: string;
   status: AgentTaskStatus;
+  /** The task row the caller already has (a session chain row): it labels a closed fold. */
+  task?: AgentTask;
+  /**
+   * The earlier tries of the same answer, oldest first: a deploy or a crash
+   * cut each one, and the server resumed the work in the next. The fold
+   * counts every try, and open, shows each try's activity over a line that
+   * says why the next one started.
+   */
+  earlier?: AgentTask[];
+  /** Extra step(s) shown at the top of the open fold (e.g. resolved deferrals). */
+  before?: ReactNode;
+  /** Rendered inside another task's fold: no fold of its own, every row shown. */
+  embedded?: boolean;
   className?: string;
 }
 
-export function ChainOfThought({ taskId, status, className }: ChainOfThoughtProps) {
+export function ChainOfThought({
+  taskId,
+  status,
+  task: known,
+  earlier = [],
+  before,
+  embedded = false,
+  className,
+}: ChainOfThoughtProps) {
+  const paneActive = useSessionPaneActive();
   const isActive = ACTIVE_STATUSES.has(status);
-  // Poll while the task is active so new activity rows flow in. Stop polling
-  // once the task reaches a terminal state.
-  const { data: task } = useTask(taskId, { refetchInterval: isActive ? 4000 : false });
-
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(embedded);
+  // The enabled id depends on the caller's status only: a closed fold over a
+  // known row needs no task fetch, and hidden kept-alive panes pause polling.
+  const taskQueryEnabled = paneActive && !(known && !isActive && !expanded);
+  const { data: fetched, refetch: refetchTask } = useTask(taskId, {
+    enabled: taskQueryEnabled,
+    // Only a working task polls. A queued one with no caller row polls its
+    // own row to notice the start; with a row, the session poll does that.
+    refetchInterval: (query) =>
+      !paneActive || !isActive
+        ? false
+        : status === "in_progress" ||
+            query.state.data?.status === "in_progress" ||
+            (isActive && !known)
+          ? 4000
+          : false,
+  });
+  // A disabled observer (collapsed terminal fold or hidden pane) or a stale
+  // active snapshot after the caller reports a terminal status must not
+  // override `known` metadata (such as `finishedAt`). `fetched?.logs` is read
+  // separately below so live-watched activity stays visible after completion.
+  const freshFetched =
+    fetched && taskQueryEnabled && (isActive || !ACTIVE_STATUSES.has(fetched.status))
+      ? fetched
+      : undefined;
+  const task = known ? (freshFetched ?? known) : fetched;
+  // Either source may be the fresher one while active: the caller's session
+  // poll or an enabled task poll. A terminal caller status is never live.
+  const isLive = isActive && (status === "in_progress" || freshFetched?.status === "in_progress");
 
   // Same gate as everywhere else. Both hooks are react-query-cached globals
   // (`/health` version + `/stats`), so calling them per timeline row costs one
-  // shared subscription rather than one request each.
+  // shared subscription rather than one request each. When `GET /api/sessions/:id`
+  // already batched steering history for a terminal task, skip the per-task GET
+  // and prefer the batched list over any stale disabled query cache.
   const steerGate = useFeatureGate("1.122.1");
   const { data: steeringEnabled = true } = useSteeringEnabled();
-  const { data: steeringMessages } = useTaskSteeringMessages(taskId, {
-    enabled: steerGate.supported && steeringEnabled && (isActive || expanded),
-    refetchInterval: isActive ? 5000 : false,
+  const knownSteering = known?.steeringMessages;
+  const skipSteeringFetch = !isActive && knownSteering !== undefined;
+  const { data: fetchedSteering, refetch: refetchSteering } = useTaskSteeringMessages(taskId, {
+    enabled: paneActive && steerGate.supported && steeringEnabled && !skipSteeringFetch,
+    refetchInterval: paneActive && isLive ? 5000 : false,
+    staleTime: !isActive ? Number.POSITIVE_INFINITY : undefined,
   });
-
-  const steps = useMemo<Step[]>(() => {
-    const logs = task?.logs ?? [];
-    const out: Step[] = [];
-    for (const log of logs) {
-      const text = summarizeAgentLog(log);
-      if (!text) continue;
-      out.push({ kind: "log", id: log.id, text, createdAt: log.createdAt });
+  const steeringMessages = skipSteeringFetch ? knownSteering : (fetchedSteering ?? knownSteering);
+  const wasLive = useRef(isLive);
+  useEffect(() => {
+    if (!paneActive) return;
+    // A queued row read once is stale when the session poll says it started.
+    if (!wasLive.current && isLive) void refetchTask();
+    // Read the final acknowledgement once the task stops working and polling
+    // (only when the server did not already batch terminal steering history).
+    if (
+      wasLive.current &&
+      !isLive &&
+      steerGate.supported &&
+      steeringEnabled &&
+      !skipSteeringFetch
+    ) {
+      void refetchSteering();
     }
-    for (const message of steeringMessages ?? []) {
-      out.push({
-        kind: "steer",
-        id: `steer-${message.id}`,
-        message,
-        createdAt: message.createdAt,
-      });
-    }
-    // Stable chronological merge. Logs already arrive ordered; the sort only
-    // has to place the steering rows among them.
-    out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    return out;
-  }, [task?.logs, steeringMessages]);
+    wasLive.current = isLive;
+  }, [
+    paneActive,
+    isLive,
+    steerGate.supported,
+    steeringEnabled,
+    skipSteeringFetch,
+    refetchSteering,
+    refetchTask,
+  ]);
+  // Shares the detail sheet's query key, so opening the sheet reuses it. A
+  // disabled query still returns the cached transcript, so a turn watched
+  // live keeps its steps once it ends. A queued task has no transcript yet:
+  // it loads once an agent accepted the task (a paused one keeps its steps).
+  const started = isLive || !!task?.acceptedAt;
+  const { data: sessionLogs } = useTaskSessionLogs(taskId, {
+    enabled: paneActive && ((isActive && started) || expanded),
+    refetchInterval: paneActive && isLive ? 5000 : false,
+  });
+  const rows = useMemo(
+    () =>
+      buildTranscriptRows({
+        messages: parseSessionLogs(sessionLogs ?? []),
+        logs: fetched?.logs,
+        steering: steeringMessages,
+        withMessages: false,
+      }),
+    [sessionLogs, fetched?.logs, steeringMessages],
+  );
 
-  // Active task with no events yet — show a shimmering placeholder so the row
-  // never reads as silent immediately after the user sends.
-  if (steps.length === 0) {
-    if (!isActive) return null;
-    return (
-      <div className={cn("flex items-center gap-2 text-xs", className)} aria-live="polite">
-        <CircleDot className="h-3 w-3 text-primary shrink-0" aria-hidden="true" />
-        <span className="shimmer-text">
-          {status === "in_progress" ? "Thinking…" : "Waiting for an agent to pick this up…"}
-        </span>
-      </div>
-    );
-  }
+  if (!isActive && !task) return null;
 
-  // Terminal state — collapsible. Collapsed shows just a single muted line
-  // with the count + the last step text.
-  if (!isActive && !expanded) {
-    const last = steps[steps.length - 1];
-    return (
-      <button
-        type="button"
-        onClick={() => setExpanded(true)}
-        className={cn(
-          "group flex items-center gap-1.5 text-[11px] text-muted-foreground/80 hover:text-foreground transition-colors text-left min-w-0",
-          className,
-        )}
-        aria-expanded={false}
-        aria-label={`Show ${steps.length} activity steps`}
-      >
-        <ChevronRight className="h-3 w-3 shrink-0 group-hover:text-foreground" aria-hidden="true" />
-        <Sparkles className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
-        <span className="font-mono uppercase tracking-wider text-[9px]">
-          Activity · {steps.length}
-        </span>
-        <span aria-hidden="true">·</span>
-        <span className="truncate italic">
-          {last?.kind === "steer" ? "Steering message" : last?.text}
-        </span>
-      </button>
-    );
-  }
+  // The polled row is fresher than the caller's (a session poll) while active:
+  // a queued task flips to "Working for…" as soon as an agent starts it.
+  const liveStatus = isActive && freshFetched ? freshFetched.status : status;
+  const workingSince =
+    liveStatus === "in_progress" && task ? (task.acceptedAt ?? task.createdAt) : undefined;
 
   return (
-    <div className={cn("flex flex-col gap-1", className)} aria-live="polite">
-      {!isActive ? (
-        <button
-          type="button"
-          onClick={() => setExpanded(false)}
-          className="group flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-muted-foreground hover:text-foreground transition-colors text-left min-w-0 self-start"
-          aria-expanded={true}
-          aria-label={`Hide ${steps.length} activity steps`}
-        >
-          <ChevronDown
-            className="h-3 w-3 shrink-0 group-hover:text-foreground"
-            aria-hidden="true"
-          />
-          <Sparkles className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
-          <span>Activity · {steps.length}</span>
-        </button>
-      ) : null}
-      <ol className="flex flex-col gap-1 text-xs" aria-label="Agent reasoning">
-        {steps.map((step, idx) => {
-          const isLast = idx === steps.length - 1;
-          if (step.kind === "steer") {
-            return (
-              <li key={step.id} className="min-w-0">
-                <SteeringLine
-                  message={step.message}
-                  marker={
-                    <MessageSquareShare
-                      className="h-3 w-3 shrink-0 text-primary"
-                      aria-hidden="true"
-                    />
-                  }
-                  trailing={
-                    <span
-                      className="text-[10px] font-mono text-muted-foreground/60 shrink-0"
-                      title={new Date(step.createdAt).toLocaleString()}
-                    >
-                      {formatRelativeTime(step.createdAt)}
-                    </span>
-                  }
-                />
-              </li>
-            );
-          }
-          const shimmer = isLast && isActive;
-          return (
-            <li key={step.id} className="flex items-start gap-2 min-w-0 break-words">
-              {shimmer ? (
-                <CircleDot
-                  className="h-3 w-3 mt-0.5 text-primary shrink-0 animate-pulse"
-                  aria-hidden="true"
-                />
-              ) : (
-                <Check
-                  className="h-3 w-3 mt-0.5 text-muted-foreground/70 shrink-0"
-                  aria-hidden="true"
-                />
-              )}
-              <span
-                className={cn(
-                  "min-w-0 break-words flex-1",
-                  shimmer ? "shimmer-text font-medium" : "text-muted-foreground/85",
-                )}
-              >
-                {step.text}
-              </span>
-              <span
-                className="text-[10px] font-mono text-muted-foreground/60 shrink-0 mt-0.5"
-                title={new Date(step.createdAt).toLocaleString()}
-              >
-                {formatRelativeTime(step.createdAt)}
-              </span>
-            </li>
-          );
-        })}
-      </ol>
+    <Transcript
+      className={className}
+      rows={rows}
+      running={isActive}
+      workingSince={workingSince}
+      // A working task shows "Working for …" instead (`workingSince`).
+      waitingLabel={
+        liveStatus === "in_progress"
+          ? workingSince
+            ? undefined
+            : "Thinking…"
+          : waitingLabelFor(liveStatus)
+      }
+      fold={
+        task && !embedded
+          ? {
+              label:
+                earlier.length > 0
+                  ? workedForTotalLabel([...earlier, task])
+                  : workedForLabel(task.acceptedAt ?? task.createdAt, task.finishedAt),
+              open: expanded,
+              onOpenChange: setExpanded,
+            }
+          : null
+      }
+      earlier={
+        before || (task && earlier.length > 0) ? (
+          <>
+            {before}
+            {task && earlier.length > 0 ? <EarlierTries tries={earlier} last={task} /> : null}
+          </>
+        ) : undefined
+      }
+    />
+  );
+}
+
+/**
+ * The earlier tries of an answer, each its own activity, then a line that
+ * says why the next try started ("Resumed after a shutdown · 4m ago").
+ */
+function EarlierTries({ tries, last }: { tries: AgentTask[]; last: AgentTask }) {
+  return (
+    <>
+      {tries.map((attempt, index) => {
+        const next = tries[index + 1] ?? last;
+        return (
+          <div key={attempt.id} className="flex min-w-0 flex-col gap-3">
+            <ChainOfThought taskId={attempt.id} status={attempt.status} task={attempt} embedded />
+            <ResumeRule next={next} />
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+/** A rule between two tries: why the later one started, and when. */
+function ResumeRule({ next }: { next: AgentTask }) {
+  return (
+    <div className="flex min-w-0 items-center gap-2 font-mono text-meta tracking-wider text-muted-foreground uppercase">
+      <span aria-hidden className="h-px flex-1 bg-border" />
+      <span className="truncate">{resumeLabel(next.tags)}</span>
+      <span aria-hidden>·</span>
+      <RelativeTime at={next.createdAt} focusable={false} className="shrink-0 whitespace-nowrap">
+        {formatRelative(next.createdAt)}
+      </RelativeTime>
+      <span aria-hidden className="h-px flex-1 bg-border" />
     </div>
   );
 }

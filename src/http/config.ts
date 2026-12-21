@@ -9,38 +9,49 @@ import {
   getSwarmConfigs,
   maskSecrets,
 } from "../be/db";
+import { modelProfileRefError } from "../be/db/model-profiles";
+import { runtimeReadsRepoSecrets } from "../be/model-profile-check";
 import {
   AGENT_MAX_TASKS_CONFIG_KEY,
   resetAgentMaxTasksMirror,
   upsertSwarmConfigWithPolicyMirror,
 } from "../be/multi-runtime";
+import { fillOrgLogoFromWebsite } from "../be/org-profile";
 import { getUserGrant } from "../be/rbac-roles";
 import {
-  isReservedConfigKey,
-  reservedKeyError,
-  validateConfigValue,
+  DefaultRoleConfigError,
+  humanOnlyConfigKeyError,
+  humanOnlyConfigKeyPageError,
+  internalConfigKeyError,
+  isHiddenFromConfigReads,
+  isHumanOnlyConfigKey,
+  isInternalConfigKey,
+  RBAC_DEFAULT_ROLE_KEY,
+  validateConfigEntry,
 } from "../be/swarm-config-guard";
-import { can, isRbacEnabled, type PermissionVerb } from "../rbac";
-import { SwarmConfigSchema } from "../types";
-import { getRequestAuth } from "../utils/request-auth-context";
+import { isScriptRunToken } from "../be/users";
+import { isTelegramReactionConfigKey } from "../integrations/chat-sdk/telegram-settings";
+import { can, decide, isRbacEnabled, type PermissionVerb, type RbacCheck } from "../rbac";
+import { isSlackIconConfigKey } from "../slack/reaction-shortcode";
+import { type SwarmConfig, SwarmConfigSchema } from "../types";
+import { authUserId, getRequestAuth, type HttpRequestAuth } from "../utils/request-auth-context";
 import { registerVolatileSecret } from "../utils/secret-scrubber";
-import { reloadGlobalConfigsAndIntegrations, scheduleIntegrationsReload } from "./core";
+import {
+  getDeploymentEnvValue,
+  reloadGlobalConfigsAndIntegrations,
+  scheduleIntegrationsReload,
+} from "./core";
+import { syncRankingAfterConfigChange } from "./ranking";
+import { requestPrincipal } from "./request-principal";
 import { route } from "./route-def";
-import { jsonError } from "./utils";
+import { duplicateGuardedQueryKey, jsonError } from "./utils";
 
 const MAX_ENV_PRESENCE_KEYS = 200;
 const SECRETS_FORCE_MASK_NOTE =
-  " (secret values masked: reading unmasked secrets requires the lead agent)";
-
-// Config keys the API server owns for its own use and must NEVER hand out over
-// HTTP — workers/entrypoints read config to build their env, and the agent-fs
-// bootstrap admin key would let a compromised worker administer the shared org.
-// The API materializes these into its own process.env at boot via
-// getInjectableGlobalConfigs, so no HTTP consumer legitimately needs them.
-const API_ONLY_CONFIG_KEYS = new Set(["API_AGENT_FS_API_KEY"]);
+  " (secret values masked: this token cannot read secrets in this scope)";
 
 function stripApiOnlyKeys<T extends { key: string }>(configs: T[]): T[] {
-  return configs.filter((config) => !API_ONLY_CONFIG_KEYS.has(config.key));
+  return configs.filter((config) => !isHiddenFromConfigReads(config.key));
 }
 
 function singleHeader(req: IncomingMessage, name: string): string | undefined {
@@ -48,23 +59,108 @@ function singleHeader(req: IncomingMessage, name: string): string | undefined {
   return Array.isArray(raw) ? raw[0] : raw;
 }
 
-async function userMayReadSecrets(req: IncomingMessage): Promise<boolean> {
-  const auth = getRequestAuth(req);
-  if (auth?.kind === "operator") return true;
-  // Agent/no-user HTTP reads keep their pre-RBAC behavior; MCP get-config has
-  // the per-agent config.read.secrets gate.
-  if (auth?.kind !== "user") return true;
-  if (!isRbacEnabled()) return true;
-
-  const grant = await getUserGrant(auth.userId);
-  return grant.grantsAll || grant.verbs.has("config.read.secrets");
+/**
+ * Whether this caller's `/api/config/resolved` carries secret repo rows (the
+ * `includeRepoSecrets` of {@link resolveSecretsRead}): a runtime-token agent
+ * gets them only with `config.read.secrets`. Claim uses it so an agent's
+ * default profile yields only to repo rows that worker's env really gets.
+ */
+export function readsRepoSecrets(
+  auth: HttpRequestAuth | null,
+  agent: { isLead?: boolean } | null | undefined,
+): boolean {
+  if (auth?.kind !== "agent" || !auth.runtimeId) return true;
+  return runtimeReadsRepoSecrets({ id: auth.agentId, isLead: agent?.isLead });
 }
 
-async function resolveSecretsRead(req: IncomingMessage, includeSecrets: boolean) {
-  if (!includeSecrets || (await userMayReadSecrets(req))) {
-    return { effectiveIncludeSecrets: includeSecrets, secretsNote: "" };
+export async function requestSecretReadScope(
+  req: IncomingMessage,
+  resolvedScope?: { agentId?: string; repoId?: string },
+): Promise<"all" | "self" | "none"> {
+  const principal = await requestPrincipal(req, undefined);
+  // Preserve legacy reads without a user or session-token principal.
+  if (!principal || principal.kind === "operator") return "all";
+  // An HTTP request never resolves to an extension principal; refuse one all the same.
+  if (principal.kind === "guest" || principal.kind === "extension") return "none";
+  if (principal.kind === "agent") {
+    const check: RbacCheck = {
+      principal,
+      verb: "config.read.secrets",
+      resource: { kind: "none" },
+      source: "http",
+    };
+    const auth = getRequestAuth(req);
+    // Runtime and agent tokens stand in for a worker and read their own agent's
+    // scope. Task tokens are ACP harness credentials and read no secrets.
+    const ownScope =
+      !(auth?.kind === "agent" && auth.tokenKind === "task") &&
+      resolvedScope?.agentId === principal.agentId;
+    // A worker's own-scope read is never refused, so its non-lead deny is not
+    // audited: every pooled runtime's config reload would log one.
+    if (ownScope && !decide(check).allow) return "self";
+    return can(check).allow ? "all" : "none";
   }
-  return { effectiveIncludeSecrets: false, secretsNote: SECRETS_FORCE_MASK_NOTE };
+  if (!isRbacEnabled()) return "all";
+
+  const grant = await getUserGrant(principal.userId);
+  return grant.grantsAll || grant.verbs.has("config.read.secrets") ? "all" : "none";
+}
+
+async function resolveSecretsRead(
+  req: IncomingMessage,
+  includeSecrets: boolean,
+  resolvedScope?: { agentId?: string; repoId?: string },
+) {
+  const scope = await requestSecretReadScope(req, resolvedScope);
+  const auth = getRequestAuth(req);
+  return {
+    effectiveIncludeSecrets: includeSecrets && scope !== "none",
+    includeRepoSecrets: !(auth?.kind === "agent" && auth.tokenKind !== "task" && scope !== "all"),
+    secretsNote: includeSecrets && scope === "none" ? SECRETS_FORCE_MASK_NOTE : "",
+  };
+}
+
+/**
+ * Ids of the rows a script run's token reads unmasked on its own
+ * `/api/config/resolved` (its agent over global, no repo secrets). The run
+ * already holds these values in `ctx.swarm.config`. `undefined` for any other
+ * caller.
+ */
+async function scriptRunHeldConfigIds(req: IncomingMessage): Promise<Set<string> | undefined> {
+  const auth = getRequestAuth(req);
+  if (auth?.kind !== "agent" || auth.tokenKind !== "agent") return undefined;
+  if (!(await isScriptRunToken(auth.tokenId))) return undefined;
+  const held = stripApiOnlyKeys(
+    await getResolvedConfig(auth.agentId, undefined, { includeRepoSecrets: false }),
+  );
+  return new Set(held.map((config) => config.id));
+}
+
+/**
+ * Mask a raw list or by-id read for this caller. A script run's token gets
+ * the rows it holds (see {@link scriptRunHeldConfigIds}) unmasked, so
+ * `config_list` and `ctx.swarm.config` agree; every other secret row stays
+ * masked. Unmasked secret values are registered with the scrubber.
+ */
+async function maskConfigRead(
+  req: IncomingMessage,
+  configs: SwarmConfig[],
+  includeSecrets: boolean,
+): Promise<{ result: SwarmConfig[]; secretsNote: string }> {
+  const { effectiveIncludeSecrets, secretsNote } = await resolveSecretsRead(req, includeSecrets);
+  const held =
+    includeSecrets && !effectiveIncludeSecrets ? await scriptRunHeldConfigIds(req) : undefined;
+  const reveal = (config: SwarmConfig) => effectiveIncludeSecrets || !!held?.has(config.id);
+  const result = configs.map((config) =>
+    config.isSecret && !reveal(config) ? maskSecrets([config])[0]! : config,
+  );
+  for (const config of result) {
+    if (config.isSecret && config.value && reveal(config)) {
+      registerVolatileSecret(config.value, `config:${config.key}`);
+    }
+  }
+  const anyMasked = result.some((config) => config.isSecret && !reveal(config));
+  return { result, secretsNote: held && !anyMasked ? "" : secretsNote };
 }
 
 /**
@@ -75,36 +171,124 @@ async function resolveSecretsRead(req: IncomingMessage, includeSecrets: boolean)
  * operator/user-before-agent ordering used by fs.ts (Appendix A row 36). This
  * preserves every existing HTTP caller (dashboard, codex-oauth token refresh,
  * devin playbook cache — all operate as operator). Only an agent-context
- * principal (X-Agent-ID without operator/user request auth) is gated to lead;
+ * principal is gated to lead, using the authenticated session identity ahead
+ * of the legacy X-Agent-ID fallback;
  * the real per-agent enforcement lives on the MCP set-config/delete-config
  * tools, where the principal is always an agent.
  *
  * Returns true when the request may proceed; on denial it writes a 403 and
  * returns false.
  */
-async function ensureConfigAdmin(
+export async function ensureConfigAdmin(
   req: IncomingMessage,
   res: ServerResponse,
   verb: Extract<PermissionVerb, "config.write.any" | "config.delete.any">,
 ): Promise<boolean> {
+  return ensureHttpPermission(
+    req,
+    res,
+    verb,
+    verb === "config.write.any"
+      ? "Writing swarm config requires the lead agent"
+      : "Deleting swarm config requires the lead agent",
+  );
+}
+
+/**
+ * Gate an explicit config reload. A reload stops and restarts every shared
+ * integration, so it takes the same permission as a config write: the
+ * operator, users and the lead pass, other agents get a 403. Shared by
+ * `POST /api/config/reload` and `POST /internal/reload-config`.
+ */
+export async function ensureConfigReloadAllowed(
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<boolean> {
+  return ensureHttpPermission(
+    req,
+    res,
+    "config.write.any",
+    "Reloading swarm config requires the lead agent",
+  );
+}
+
+/**
+ * A human-only key (see `isHumanOnlyConfigKey`) needs a user token or dashboard
+ * user session, with admin access when RBAC is enabled. The operator key resolves to the operator,
+ * and every worker holds it, so it is refused like an agent or a guest. A
+ * page session is refused whoever its viewer is. The operator key can still
+ * mint an admin user token; see the limit on `HUMAN_ONLY_CONFIG_KEYS`.
+ * Returns true when the request may proceed; on denial it writes a 403.
+ */
+export async function ensureHumanOnlyConfigWrite(
+  req: IncomingMessage,
+  res: ServerResponse,
+  key: string,
+): Promise<boolean> {
+  if (!isHumanOnlyConfigKey(key)) return true;
   const auth = getRequestAuth(req);
-  if (auth?.kind === "operator" || auth?.kind === "user") return true;
-  const agentId = singleHeader(req, "x-agent-id");
-  const agent = agentId ? await getAgentById(agentId) : undefined;
+  // A page session carries its viewer's identity, but the page's code is
+  // agent-authored and the page proxy forwards any /api/* route, so a
+  // user-bound page session would pass as that admin. Refuse every page.
+  if (auth?.page) {
+    jsonError(res, humanOnlyConfigKeyPageError(key), 403);
+    return false;
+  }
+  const userId = authUserId(auth);
+  const requireGrantAll = key.toUpperCase() === RBAC_DEFAULT_ROLE_KEY || isRbacEnabled();
+  if (userId && (!requireGrantAll || (await getUserGrant(userId)).grantsAll)) return true;
+  jsonError(res, humanOnlyConfigKeyError(key), 403);
+  return false;
+}
+
+/**
+ * What a committed config write triggers beyond the row itself. Shared by
+ * `PUT /api/config` and HITL `config` answers.
+ */
+export async function runConfigWriteSideEffects(
+  scope: "global" | "agent" | "repo",
+  key: string,
+  value: string,
+): Promise<void> {
+  if (scope !== "global") return;
+  if (key === "SWARM_ORG_WEBSITE") await fillOrgLogoFromWebsite(value);
+  await syncRankingAfterConfigChange(key, value);
+  // Auto-reload integrations when a global-scoped config changes so callers
+  // (CLI, automation, dashboard) don't have to remember to hit /reload.
+  // Debounced to coalesce sequential single-key upserts from the dashboard
+  // batch save (no bulk endpoint exists).
+  scheduleIntegrationsReload();
+}
+
+/**
+ * The general form of `ensureConfigAdmin`: operators and users pass, guests
+ * get a plain 403, and an agent principal (session identity first, then the
+ * legacy X-Agent-ID header) must hold `verb`. On denial it writes a 403 with
+ * `forbiddenMessage` and returns false.
+ */
+export async function ensureHttpPermission(
+  req: IncomingMessage,
+  res: ServerResponse,
+  verb: PermissionVerb,
+  forbiddenMessage: string,
+  callerAgentId?: string,
+): Promise<boolean> {
+  const principal = await requestPrincipal(req, callerAgentId ?? singleHeader(req, "x-agent-id"), {
+    unauthenticatedFallback: "anonymous-agent",
+  });
+  if (principal.kind === "operator" || principal.kind === "user") return true;
+  if (principal.kind === "guest") {
+    jsonError(res, "Forbidden", 403);
+    return false;
+  }
   const decision = can({
-    principal: { kind: "agent", agentId: agentId ?? "", isLead: agent?.isLead ?? false },
+    principal,
     verb,
     resource: { kind: "none" },
     source: "http",
   });
   if (!decision.allow) {
-    jsonError(
-      res,
-      verb === "config.write.any"
-        ? "Writing swarm config requires the lead agent"
-        : "Deleting swarm config requires the lead agent",
-      403,
-    );
+    jsonError(res, forbiddenMessage, 403);
     return false;
   }
   return true;
@@ -121,6 +305,11 @@ const getResolvedConfigRoute = route({
   query: z.object({
     agentId: z.string().optional(),
     repoId: z.string().optional(),
+    key: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Return only the entry with this exact key. Omit to return every resolved entry."),
     includeSecrets: z.enum(["true", "false"]).optional(),
   }),
   responses: {
@@ -146,7 +335,8 @@ const envPresence = route({
   }),
   responses: {
     200: {
-      description: "Map of key -> boolean (true iff set in process.env)",
+      description:
+        "Map of key -> boolean. Empty values are normally absent; an explicitly empty WORKFLOW_INPUT_ENV_ALLOWLIST or Slack icon setting counts as present.",
       schema: z.object({ presence: z.record(z.string(), z.boolean()) }),
     },
     400: { description: "Validation error" },
@@ -173,6 +363,7 @@ const reloadConfigRoute = route({
     },
     500: { description: "Reload failed" },
   },
+  rbac: { permission: "config.write.any" },
 });
 
 const getConfigById = route({
@@ -203,6 +394,11 @@ const listConfig = route({
   query: z.object({
     scope: z.string().optional(),
     scopeId: z.string().optional(),
+    key: z
+      .string()
+      .min(1)
+      .optional()
+      .describe("Return only entries with this exact key. Omit to return every entry."),
     includeSecrets: z.enum(["true", "false"]).optional(),
   }),
   responses: {
@@ -232,6 +428,12 @@ const upsertConfig = route({
     isSecret: z.boolean().optional(),
     envPath: z.string().nullish(),
     description: z.string().nullish(),
+    exportToEnv: z
+      .boolean()
+      .optional()
+      .describe(
+        "Export this row into agent process env (default true on create, false for a few server-side secrets; omitted on update keeps the stored flag). Rejected as true for keys only the API server reads.",
+      ),
   }),
   responses: {
     200: { description: "Config entry upserted", schema: SwarmConfigSchema },
@@ -265,14 +467,45 @@ export async function handleConfig(
   pathSegments: string[],
   queryParams: URLSearchParams,
 ): Promise<boolean> {
+  if (getRequestAuth(req)?.kind === "agent") {
+    const duplicate = duplicateGuardedQueryKey(queryParams);
+    if (duplicate) {
+      jsonError(res, `Duplicate query parameter: ${duplicate}`, 400);
+      return true;
+    }
+  }
   if (getResolvedConfigRoute.match(req.method, pathSegments)) {
     const parsed = await getResolvedConfigRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
     const includeSecrets = parsed.query.includeSecrets === "true";
-    const { effectiveIncludeSecrets, secretsNote } = await resolveSecretsRead(req, includeSecrets);
-    const configs = stripApiOnlyKeys(
-      await getResolvedConfig(parsed.query.agentId || undefined, parsed.query.repoId || undefined),
+    const key = parsed.query.key;
+    const auth = getRequestAuth(req);
+    const resolvedScope = {
+      agentId:
+        parsed.query.agentId ||
+        (auth?.kind === "agent" && auth.tokenKind !== "task" ? auth.agentId : undefined),
+      repoId: parsed.query.repoId || undefined,
+    };
+    const { effectiveIncludeSecrets, includeRepoSecrets, secretsNote } = await resolveSecretsRead(
+      req,
+      includeSecrets,
+      resolvedScope,
     );
+    // Filter by key before masking and before any secret is registered, so a
+    // caller asking for one key never receives the rest (matches get-config).
+    const resolved = stripApiOnlyKeys(
+      await getResolvedConfig(resolvedScope.agentId, resolvedScope.repoId, { includeRepoSecrets }),
+    ).filter((c) => !key || c.key === key);
+    // A worker created from an agent profile holds its own copy. A template (a global or agent
+    // TEMPLATE_ID) would fill the files the copy leaves empty on purpose, so this worker never
+    // gets one. That includes an agent-scope TEMPLATE_ID that someone sets on the worker later:
+    // the row is stored, but this response and the supervisor (provisionRuntime) ignore it.
+    // The stored setting stays as it is for every other agent.
+    const fromProfile =
+      resolvedScope.agentId && resolved.some((c) => c.key === "TEMPLATE_ID")
+        ? Boolean((await getAgentById(resolvedScope.agentId))?.sourceAgentProfileId)
+        : false;
+    const configs = fromProfile ? resolved.filter((c) => c.key !== "TEMPLATE_ID") : resolved;
     const result = effectiveIncludeSecrets ? configs : maskSecrets(configs);
     if (effectiveIncludeSecrets) {
       for (const c of result) {
@@ -301,13 +534,28 @@ export async function handleConfig(
     }
     const presence: Record<string, boolean> = {};
     for (const key of keys) {
-      presence[key] = process.env[key] !== undefined && process.env[key] !== "";
+      // Organization identity is trimmed by both /status and telemetry.
+      // Match that definition without changing presence semantics for secrets.
+      const value =
+        key === RBAC_DEFAULT_ROLE_KEY
+          ? getDeploymentEnvValue(key)
+          : key === "SWARM_ORG_NAME"
+            ? process.env[key]?.trim()
+            : process.env[key];
+      // An empty workflow allowlist is an active deny-all setting.
+      presence[key] =
+        value !== undefined &&
+        (key === "WORKFLOW_INPUT_ENV_ALLOWLIST" ||
+          isSlackIconConfigKey(key) ||
+          isTelegramReactionConfigKey(key) ||
+          value !== "");
     }
     envPresence.respond(res, 200, { presence });
     return true;
   }
 
   if (reloadConfigRoute.match(req.method, pathSegments)) {
+    if (!(await ensureConfigReloadAllowed(req, res))) return true;
     try {
       const result = await reloadGlobalConfigsAndIntegrations();
       console.log(
@@ -327,17 +575,13 @@ export async function handleConfig(
     if (!parsed) return true;
     const includeSecrets = parsed.query.includeSecrets === "true";
     const config = await getSwarmConfigById(parsed.params.id);
-    if (!config) {
+    if (!config || isHiddenFromConfigReads(config.key)) {
       jsonError(res, "Config not found", 404);
       return true;
     }
-    const { effectiveIncludeSecrets, secretsNote } = await resolveSecretsRead(req, includeSecrets);
-    const singleResult = effectiveIncludeSecrets ? config : maskSecrets([config])[0]!;
-    if (effectiveIncludeSecrets && singleResult.isSecret && singleResult.value) {
-      registerVolatileSecret(singleResult.value, `config:${singleResult.key}`);
-    }
+    const { result, secretsNote } = await maskConfigRead(req, [config], includeSecrets);
     getConfigById.respond(res, 200, {
-      ...singleResult,
+      ...result[0]!,
       ...(secretsNote ? { message: `Found 1 config(s).${secretsNote}` } : {}),
     });
     return true;
@@ -347,21 +591,14 @@ export async function handleConfig(
     const parsed = await listConfig.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
     const includeSecrets = parsed.query.includeSecrets === "true";
-    const { effectiveIncludeSecrets, secretsNote } = await resolveSecretsRead(req, includeSecrets);
     const configs = stripApiOnlyKeys(
       await getSwarmConfigs({
         scope: parsed.query.scope || undefined,
         scopeId: parsed.query.scopeId || undefined,
+        key: parsed.query.key,
       }),
     );
-    const listResult = effectiveIncludeSecrets ? configs : maskSecrets(configs);
-    if (effectiveIncludeSecrets) {
-      for (const c of listResult) {
-        if (c.isSecret && c.value) {
-          registerVolatileSecret(c.value, `config:${c.key}`);
-        }
-      }
-    }
+    const { result: listResult, secretsNote } = await maskConfigRead(req, configs, includeSecrets);
     listConfig.respond(res, 200, {
       configs: listResult,
       ...(secretsNote ? { message: `Found ${listResult.length} config(s).${secretsNote}` } : {}),
@@ -373,24 +610,10 @@ export async function handleConfig(
     const parsed = await upsertConfig.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
     if (!(await ensureConfigAdmin(req, res, "config.write.any"))) return true;
-    const { scope, scopeId, key, value, isSecret, envPath, description } = parsed.body;
+    const { scope, scopeId, key, value, isSecret, envPath, description, exportToEnv } = parsed.body;
+    if (!(await ensureHumanOnlyConfigWrite(req, res, key))) return true;
 
-    if (scope === "global" && scopeId) {
-      jsonError(res, "Global scope must not have scopeId", 400);
-      return true;
-    }
-
-    if ((scope === "agent" || scope === "repo") && !scopeId) {
-      jsonError(res, "Agent/repo scope requires scopeId", 400);
-      return true;
-    }
-
-    if (isReservedConfigKey(key)) {
-      jsonError(res, reservedKeyError(key).message, 400);
-      return true;
-    }
-
-    const validationError = validateConfigValue(key, value);
+    const validationError = validateConfigEntry({ scope, scopeId, key, value, exportToEnv });
     if (validationError) {
       jsonError(res, validationError, 400);
       return true;
@@ -406,17 +629,20 @@ export async function handleConfig(
         isSecret: isSecret || false,
         envPath: envPath || null,
         description: description || null,
+        exportToEnv,
       });
-      // Auto-reload integrations when a global-scoped config changes so callers
-      // (CLI, automation, dashboard) don't have to remember to hit /reload.
-      // Debounced to coalesce sequential single-key upserts from the dashboard
-      // batch save (no bulk endpoint exists).
-      if (scope === "global") {
-        scheduleIntegrationsReload();
-      }
+      await runConfigWriteSideEffects(scope, config.key, String(value));
       const result = includeSecrets || !config.isSecret ? config : maskSecrets([config])[0]!;
       upsertConfig.respond(res, 200, result);
-    } catch (_error) {
+    } catch (error) {
+      if (error instanceof DefaultRoleConfigError) {
+        jsonError(res, error.message, 400);
+        return true;
+      }
+      if (modelProfileRefError(error) === "missing") {
+        jsonError(res, `Unknown model profile "${String(value)}"`, 400);
+        return true;
+      }
       jsonError(res, "Failed to upsert config", 500);
     }
     return true;
@@ -431,12 +657,18 @@ export async function handleConfig(
       jsonError(res, "Config not found", 404);
       return true;
     }
+    if (isInternalConfigKey(existing.key)) {
+      jsonError(res, internalConfigKeyError(existing.key).message, 400);
+      return true;
+    }
+    if (!(await ensureHumanOnlyConfigWrite(req, res, existing.key))) return true;
     const deleted = await deleteSwarmConfig(parsed.params.id);
     if (!deleted) {
       jsonError(res, "Config not found", 404);
       return true;
     }
     if (existing.scope === "global") {
+      await syncRankingAfterConfigChange(existing.key, null);
       scheduleIntegrationsReload();
     }
     if (

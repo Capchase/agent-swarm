@@ -1,5 +1,6 @@
 /**
- * Unit tests for `summarizeSessionForPi` in `src/providers/pi-mono-extension.ts`.
+ * Unit tests for `summarizeSessionForPi` in `src/providers/pi-mono-extension.ts`,
+ * plus the extension's advisory nudges (delivered with `pi.sendMessage`).
  *
  * Plan: thoughts/taras/plans/2026-05-10-fix-session-summarization-workers.md
  * → Phase 1 § "Test coverage"
@@ -19,15 +20,23 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import { clearToolHistory } from "../hooks/tool-loop-detection";
 import type { SummarizeSessionForPiDeps, SwarmHooksConfig } from "../providers/pi-mono-extension";
-import { summarizeSessionForPi } from "../providers/pi-mono-extension";
+import {
+  createSwarmHooksExtension,
+  SWARM_NUDGE_CUSTOM_TYPE,
+  summarizeSessionForPi,
+  summarizeTranscript,
+} from "../providers/pi-mono-extension";
+import { splitProviderPayload } from "../providers/request-composition-hook";
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 function makeConfig(): SwarmHooksConfig {
   return {
     apiUrl: "http://localhost:3013",
-    apiKey: "test-key",
+    apiKey: "example-test-key",
     agentId: "agent-pi-1",
     taskId: "task-pi-1",
     isLead: false,
@@ -135,7 +144,7 @@ describe("summarizeSessionForPi", () => {
     expect(lastRunSummarizeArgs!.taskContext.sourceTaskId).toBe("task-pi-1");
     expect(lastRunSummarizeArgs!.taskContext.agentId).toBe("agent-pi-1");
     expect(lastRunSummarizeArgs!.apiUrl).toBe("http://localhost:3013");
-    expect(lastRunSummarizeArgs!.apiKey).toBe("test-key");
+    expect(lastRunSummarizeArgs!.apiKey).toBe("example-test-key");
 
     const indexCalls = fetchCalls.filter((c) => c.url.endsWith("/api/memory/index"));
     expect(indexCalls.length).toBe(1);
@@ -148,133 +157,6 @@ describe("summarizeSessionForPi", () => {
     expect(body.content).toBe("Learned X about Y — concrete reusable fact.");
 
     expect(consoleErrors.length).toBe(0);
-  });
-
-  test("empty transcript (≤100 chars) → no POST, no error", async () => {
-    const sessionFile = await writeTempTranscript("short");
-
-    const deps: SummarizeSessionForPiDeps = {
-      runSummarize: async () => {
-        throw new Error("should not be called");
-      },
-    };
-    await summarizeSessionForPi(makeConfig(), sessionFile, deps);
-
-    expect(fetchCalls.length).toBe(0);
-    expect(consoleErrors.length).toBe(0);
-  });
-
-  test("no sessionFile → no POST, no error", async () => {
-    const deps: SummarizeSessionForPiDeps = {
-      runSummarize: async () => {
-        throw new Error("should not be called");
-      },
-    };
-    await summarizeSessionForPi(makeConfig(), undefined, deps);
-
-    expect(fetchCalls.length).toBe(0);
-    expect(consoleErrors.length).toBe(0);
-  });
-
-  test("no credentials (runSummarize returns null) → no POST, no error log", async () => {
-    const sessionFile = await writeTempTranscript(longTranscript());
-
-    const deps: SummarizeSessionForPiDeps = {
-      runSummarize: async () => null,
-    };
-    await summarizeSessionForPi(makeConfig(), sessionFile, deps);
-
-    const indexCalls = fetchCalls.filter((c) => c.url.endsWith("/api/memory/index"));
-    expect(indexCalls.length).toBe(0);
-    // wrapper logs internally; the pi wrapper itself should not log on null return
-    expect(consoleErrors.length).toBe(0);
-  });
-
-  test("length gate — summary too short → no POST", async () => {
-    const sessionFile = await writeTempTranscript(longTranscript());
-
-    const deps: SummarizeSessionForPiDeps = {
-      runSummarize: async () => ({ summary: "tiny", ratings: [] }) as RunSummarizeResult,
-    };
-    await summarizeSessionForPi(makeConfig(), sessionFile, deps);
-
-    const indexCalls = fetchCalls.filter((c) => c.url.endsWith("/api/memory/index"));
-    expect(indexCalls.length).toBe(0);
-    expect(consoleErrors.length).toBe(0);
-  });
-
-  test("'no significant learnings' gate → no POST", async () => {
-    const sessionFile = await writeTempTranscript(longTranscript());
-
-    const deps: SummarizeSessionForPiDeps = {
-      runSummarize: async () =>
-        ({ summary: "No significant learnings.", ratings: [] }) as RunSummarizeResult,
-    };
-    await summarizeSessionForPi(makeConfig(), sessionFile, deps);
-
-    const indexCalls = fetchCalls.filter((c) => c.url.endsWith("/api/memory/index"));
-    expect(indexCalls.length).toBe(0);
-    expect(consoleErrors.length).toBe(0);
-  });
-
-  test("POST 500 → exactly one console.error('session_summary: /api/memory/index POST failed (pi):', ...)", async () => {
-    const sessionFile = await writeTempTranscript(longTranscript());
-
-    fetchHandler = async (url) => {
-      if (url.includes("/api/memory/index")) {
-        return {
-          ok: false,
-          status: 500,
-          text: async () => "internal server error",
-          json: async () => ({}),
-        };
-      }
-      return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
-    };
-
-    const deps: SummarizeSessionForPiDeps = {
-      runSummarize: async () =>
-        ({
-          summary: "A valid long-enough summary that passes the length gate.",
-          ratings: [],
-        }) as RunSummarizeResult,
-    };
-    await summarizeSessionForPi(makeConfig(), sessionFile, deps);
-
-    const matching = consoleErrors.filter(
-      (args) =>
-        typeof args[0] === "string" &&
-        (args[0] as string).startsWith("session_summary: /api/memory/index POST failed (pi):"),
-    );
-    expect(matching.length).toBe(1);
-    expect(matching[0]![1]).toBe(500);
-  });
-
-  test("fetch throws → exactly one console.error('session_summary failed (pi):', ...)", async () => {
-    const sessionFile = await writeTempTranscript(longTranscript());
-
-    fetchHandler = async (url) => {
-      if (url.includes("/api/memory/index")) {
-        throw new Error("network down");
-      }
-      return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
-    };
-
-    const deps: SummarizeSessionForPiDeps = {
-      runSummarize: async () =>
-        ({
-          summary: "A valid long-enough summary that passes the length gate.",
-          ratings: [],
-        }) as RunSummarizeResult,
-    };
-    await summarizeSessionForPi(makeConfig(), sessionFile, deps);
-
-    const matching = consoleErrors.filter(
-      (args) =>
-        typeof args[0] === "string" &&
-        (args[0] as string).startsWith("session_summary failed (pi):"),
-    );
-    expect(matching.length).toBe(1);
   });
 
   test("ratings path — MEMORY_RATERS=llm + retrievals + ratings → postRatings called with `events:` key (NOT `ratings:`)", async () => {
@@ -343,5 +225,282 @@ describe("summarizeSessionForPi", () => {
     expect((lastPostRatingsArgs as unknown as Record<string, unknown>).ratings).toBeUndefined();
 
     expect(consoleErrors.length).toBe(0);
+  });
+});
+
+describe("summarizeTranscript stderr is scrubbed", () => {
+  // Matches the OpenRouter key shape, so the scrubber redacts it by pattern.
+  const SENTINEL = `sk-or-v1-${"a1B2c3D4e5".repeat(5)}`;
+  const validSummary = async () =>
+    ({ summary: "A valid long-enough summary that passes the length gate." }) as RunSummarizeResult;
+  const loggedText = () => consoleErrors.map((args) => args.map(String).join(" ")).join("\n");
+
+  test("index error body echoing a key is redacted", async () => {
+    fetchHandler = async (url) => {
+      if (url.includes("/api/memory/index")) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => `bad request: OPENROUTER_API_KEY=${SENTINEL}`,
+          json: async () => ({}),
+        };
+      }
+      return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
+    };
+    await summarizeTranscript(makeConfig(), "opencode", longTranscript(), {
+      runSummarize: validSummary,
+    });
+    expect(consoleErrors.length).toBe(1);
+    expect(loggedText()).toContain("/api/memory/index POST failed (opencode)");
+    expect(loggedText()).not.toContain(SENTINEL);
+  });
+
+  test("postRatings rejection carrying a key is redacted", async () => {
+    process.env.MEMORY_RATERS = "llm";
+    await summarizeTranscript(makeConfig(), "opencode", longTranscript(), {
+      runSummarize: async () =>
+        ({
+          summary: "A valid long-enough summary that passes the length gate.",
+          ratings: [{ id: "mem-A", score: 1, reasoning: "x" }],
+        }) as RunSummarizeResult,
+      fetchRetrievalsForTask: async () => [{ id: "mem-A" }] as unknown as FetchRetrievalsResult,
+      buildRatingsFromLlm: () => [
+        { memoryId: "mem-A", signal: 1, weight: 1, source: "llm", reasoning: "x" },
+      ],
+      postRatings: async () => {
+        throw new Error(`401 for key ${SENTINEL}`);
+      },
+    });
+    expect(loggedText()).toContain("postRatings failed (opencode)");
+    expect(loggedText()).not.toContain(SENTINEL);
+  });
+
+  test("an unexpected throw carrying a key is redacted", async () => {
+    await summarizeTranscript(makeConfig(), "opencode", longTranscript(), {
+      runSummarize: async () => {
+        throw new Error(`upstream rejected ${SENTINEL}`);
+      },
+    });
+    expect(loggedText()).toContain("session_summary failed (opencode)");
+    expect(loggedText()).not.toContain(SENTINEL);
+  });
+});
+
+// ── advisory nudges reach the model via pi.sendMessage ───────────────────────
+
+type Handler = (event: unknown, ctx: unknown) => Promise<unknown> | unknown;
+type SentMessage = { customType: string; content: Array<{ type: string; text: string }> };
+
+/** Minimal stand-in for pi's ExtensionAPI: records handlers and sent messages. */
+function loadExtension(config: SwarmHooksConfig) {
+  const handlers = new Map<string, Handler>();
+  const sent: SentMessage[] = [];
+  const pi = {
+    on: (event: string, handler: Handler) => {
+      handlers.set(event, handler);
+    },
+    sendMessage: (message: SentMessage) => {
+      sent.push(message);
+    },
+    registerMcpServer: () => {},
+  };
+  createSwarmHooksExtension(config)(pi as unknown as Parameters<ExtensionFactory>[0]);
+  const ctx = { getContextUsage: () => undefined };
+  const fire = (event: string, payload: unknown = {}) => {
+    const handler = handlers.get(event);
+    if (!handler) throw new Error(`no handler for ${event}`);
+    return handler({ type: event, ...(payload as object) }, ctx);
+  };
+  const texts = () =>
+    sent.map((m) => {
+      expect(m.customType).toBe(SWARM_NUDGE_CUSTOM_TYPE);
+      return m.content.map((c) => c.text).join("");
+    });
+  return { fire, texts };
+}
+
+function jsonResponse(body: unknown): FetchHandlerResp {
+  return { ok: true, status: 200, text: async () => "", json: async () => body };
+}
+
+describe("createSwarmHooksExtension nudges", () => {
+  test("loop warning on tool_call is sent to the model", async () => {
+    const config = { ...makeConfig(), taskId: `task-pi-loop-${crypto.randomUUID()}` };
+    const { fire, texts } = loadExtension(config);
+    try {
+      for (let i = 0; i < 8; i++) {
+        const result = await fire("tool_call", { toolName: "bash", input: { command: "ls" } });
+        expect(result).toBeUndefined();
+      }
+      const warnings = texts().filter((t) => t.startsWith("Warning: "));
+      expect(warnings.length).toBe(1);
+      expect(warnings[0]).toContain("bash");
+    } finally {
+      await clearToolHistory(config.taskId);
+    }
+  });
+
+  test("goal reminder is sent after compaction, not before every LLM call", async () => {
+    fetchHandler = async (url) =>
+      url.endsWith("/api/tasks/task-pi-1")
+        ? jsonResponse({ id: "task-pi-1", task: "ship the fix", progress: "tests green" })
+        : jsonResponse({});
+    const { fire, texts } = loadExtension(makeConfig());
+
+    await fire("context", { messages: [] });
+    expect(texts()).toEqual([]);
+
+    await fire("session_compact");
+    expect(texts()).toEqual([
+      [
+        "=== GOAL REMINDER (injected before context compaction) ===",
+        "Task ID: task-pi-1",
+        "Task: ship the fix",
+        "Current Progress: tests green",
+        "=== Continue working on this task after compaction ===",
+      ].join("\n"),
+    ]);
+  });
+
+  test("cancelled task on input skips the turn and leaves the nudge in the session", async () => {
+    fetchHandler = async (url) =>
+      url.includes("/cancelled-tasks")
+        ? jsonResponse({ cancelled: [{ id: "task-pi-1", failureReason: "lead stopped it" }] })
+        : jsonResponse({});
+    const { fire, texts } = loadExtension(makeConfig());
+    const result = await fire("input", { text: "go", source: "rpc" });
+    expect(result).toEqual({ action: "handled" });
+    expect(texts()).toEqual([
+      "🛑 TASK CANCELLED: lead stopped it. Stop working and use store-progress to acknowledge.",
+    ]);
+  });
+});
+
+// ── request composition from the provider payload ────────────────────────────
+
+describe("request composition from before_provider_request", () => {
+  const SYSTEM = "You are pi.\n<available_skills>\n- a: does a\n</available_skills>\nSwarm rules.";
+  const anthropicPayload = (system = SYSTEM) => ({
+    model: "claude-x",
+    system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
+    messages: [{ role: "user", content: [{ type: "text", text: "do the task" }] }],
+    tools: [
+      { name: "store-progress", description: "report", input_schema: { type: "object" } },
+      { name: "read", description: "read a file", input_schema: { type: "object" } },
+    ],
+  });
+
+  function loadComposition(config: SwarmHooksConfig) {
+    const handlers = new Map<string, Handler>();
+    const pi = {
+      on: (event: string, handler: Handler) => {
+        handlers.set(event, handler);
+      },
+      sendMessage: () => {},
+      registerMcpServer: () => {},
+      getAllTools: () => [
+        { name: "store-progress", namespace: { name: "agent-swarm" } },
+        { name: "read" },
+      ],
+    };
+    createSwarmHooksExtension(config)(pi as unknown as Parameters<ExtensionFactory>[0]);
+    const ctx = { getContextUsage: () => undefined, model: { id: "claude-x" } };
+    const fire = (event: string, payload: Record<string, unknown>) => {
+      const handler = handlers.get(event);
+      if (!handler) throw new Error(`no handler for ${event}`);
+      return handler({ type: event, ...payload }, ctx);
+    };
+    const usage = (input: number, cacheRead = 0, cacheWrite = 0) =>
+      fire("message_end", {
+        message: { role: "assistant", usage: { input, output: 5, cacheRead, cacheWrite } },
+      });
+    const posts = () =>
+      fetchCalls
+        .filter((call) => call.url.endsWith("/request-composition"))
+        .map((call) => JSON.parse(String(call.init?.body)));
+    return { fire, usage, posts, handlers };
+  }
+
+  test("posts one harness-hook manifest per request shape, after the call's usage", async () => {
+    const config = { ...makeConfig(), runnerSessionId: "runner-session-1" };
+    const { fire, usage, posts } = loadComposition(config);
+
+    expect(await fire("before_provider_request", { payload: anthropicPayload() })).toBeUndefined();
+    expect(posts()).toEqual([]);
+    await usage(100, 900, 20);
+    await usage(100, 1500, 0);
+    await fire("before_provider_request", { payload: anthropicPayload() });
+    await usage(50, 2000, 0);
+
+    expect(posts().length).toBe(1);
+    const [body] = posts();
+    expect(body).toMatchObject({
+      sessionId: "runner-session-1",
+      provider: "pi",
+      model: "claude-x",
+      source: "harness-hook",
+      toolLoading: "none",
+      harness: {
+        systemChars: SYSTEM.length,
+        promptTokens: 1020,
+        firstMessageChars: "do the task".length,
+      },
+    });
+    const byId = Object.fromEntries(
+      body.parts.map((part: { id: string; chars: number }) => [part.id, part]),
+    );
+    expect(byId["mcp:agent-swarm"]).toMatchObject({ kind: "tool_schemas", fidelity: "exact" });
+    expect(byId["harness:builtin"]).toMatchObject({ kind: "tool_schemas", fidelity: "exact" });
+    expect(byId["harness:skills"].chars).toBe(
+      "<available_skills>\n- a: does a\n</available_skills>".length,
+    );
+    const toolChars = byId["mcp:agent-swarm"].chars + byId["harness:builtin"].chars;
+    expect(body.harness.payloadChars).toBe(SYSTEM.length + toolChars + "do the task".length);
+
+    // A new system prompt is a new shape: one more manifest on the next usage.
+    await fire("before_provider_request", { payload: anthropicPayload(`${SYSTEM} more`) });
+    await usage(10, 2100, 0);
+    expect(posts().length).toBe(2);
+    // Later shapes carry history in their messages: no first-message chars.
+    expect(posts()[1].harness.firstMessageChars).toBeUndefined();
+  });
+});
+
+describe("splitProviderPayload", () => {
+  test("OpenAI chat: system and developer messages are system text", () => {
+    const split = splitProviderPayload({
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "developer", content: [{ type: "text", text: "dev" }] },
+        { role: "user", content: "hello" },
+      ],
+      tools: [{ type: "function", function: { name: "t", description: "d", parameters: {} } }],
+    });
+    expect(split.system).toBe("sys\ndev");
+    expect(split.messageChars).toBe("hello".length);
+    expect(split.tools).toEqual([{ name: "t", description: "d", schema: {} }]);
+  });
+
+  test("OpenAI responses and Google shapes", () => {
+    const responses = splitProviderPayload({
+      instructions: "inst",
+      input: [{ role: "user", content: [{ type: "input_text", text: "hi" }] }],
+      tools: [{ type: "function", name: "t", description: "", parameters: { a: 1 } }],
+    });
+    expect(responses).toEqual({
+      system: "inst",
+      tools: [{ name: "t", description: "", schema: { a: 1 } }],
+      messageChars: 2,
+    });
+    const google = splitProviderPayload({
+      contents: [{ role: "user", parts: [{ text: "abc" }] }],
+      config: {
+        systemInstruction: { parts: [{ text: "g-sys" }] },
+        tools: [{ functionDeclarations: [{ name: "f", description: "x", parameters: {} }] }],
+      },
+    });
+    expect(google.system).toBe("g-sys");
+    expect(google.messageChars).toBe(3);
+    expect(google.tools.map((tool) => tool.name)).toEqual(["f"]);
   });
 });

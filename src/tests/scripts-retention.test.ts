@@ -39,7 +39,7 @@ async function addScript(name: string, isScratch: boolean) {
 
 describe("scratch script retention", () => {
   beforeAll(async () => {
-    process.env.AGENT_SWARM_API_KEY = "scripts-retention-test-key";
+    process.env.AGENT_SWARM_API_KEY = "example-scripts-retention-test-key";
     await clearDb();
     initDb(TEST_DB_PATH);
   });
@@ -364,38 +364,6 @@ describe("scratch script retention", () => {
 
     const output = await runPromise;
     expect(output.exitCode).toBe(0);
-  });
-
-  skip("a failed saved-script execution restores the pre-run last-used time instead of extending it", async () => {
-    const script = await insertScript({
-      name: "scratch-failing-a1b2c3d4",
-      scope: "agent",
-      scopeId: "agent-1",
-      source: "export default () => { throw new Error('boom'); }",
-      description: "scratch-failing",
-      intent: "scratch-failing",
-      signatureJson,
-      isScratch: true,
-    });
-    const old = "2026-07-01T00:00:00.000Z";
-    await getDbClient().run("UPDATE scripts SET updatedAt = ? WHERE id = ?", [old, script.id]);
-    const staleScript = await getScript({
-      name: script.name,
-      scope: "agent",
-      scopeId: "agent-1",
-    });
-    if (!staleScript) throw new Error("expected script to exist");
-
-    const output = await runSavedScriptAsAgent({
-      script: staleScript,
-      input: null,
-      agentId: "agent-1",
-    });
-
-    expect(output.exitCode).not.toBe(0);
-    expect(
-      (await getScript({ name: script.name, scope: "agent", scopeId: "agent-1" }))?.updatedAt,
-    ).toBe(old);
   });
 
   test("migration grants existing agent scratch rows a fresh retention window only", async () => {

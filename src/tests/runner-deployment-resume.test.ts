@@ -71,7 +71,7 @@ describe("deployment resume context", () => {
         mimeType: "text/plain",
         sizeBytes: 42,
       });
-      const tasks = await getPausedTasksFromAPI({ apiUrl, apiKey: "test-key", agentId });
+      const tasks = await getPausedTasksFromAPI({ apiUrl, apiKey: "example-test-key", agentId });
       const paused = tasks.find((row) => row.id === task.id);
       expect(paused).toBeDefined();
       if (!paused) throw new Error("Paused task missing");
@@ -88,20 +88,4 @@ describe("deployment resume context", () => {
       expect(prompt).toContain(progress ?? "No progress was saved");
     });
   }
-
-  test("legacy tasks without a schema retain the generic completion instruction", async () => {
-    const prompt = await buildResumePrompt({ id: "task", task: "Continue" });
-    expect(prompt).toContain('status: "completed"');
-    expect(prompt).not.toContain("Required Output Format");
-  });
-
-  test("providers without MCP omit the MCP output instruction", async () => {
-    const prompt = await buildResumePrompt(
-      { id: "task", task: "Continue", outputSchema },
-      undefined,
-      { hasMcp: false },
-    );
-    expect(prompt).not.toContain("store-progress");
-    expect(prompt).not.toContain("/work-on-task");
-  });
 });

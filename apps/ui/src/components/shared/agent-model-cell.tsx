@@ -1,43 +1,42 @@
+import { ModelEffortLabel } from "@/components/shared/model-effort-label";
 import { ReasoningEffortIcon } from "@/components/shared/reasoning-effort-icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import type { LiveModelsCatalog } from "@/lib/agent-runtime-models";
 import { type AgentModelDisplay, getAgentModelPresentation } from "@/lib/agents-list-model-display";
 import { ProviderIcon } from "./provider-icon";
 
 interface AgentModelCellProps {
   display: AgentModelDisplay;
+  liveCatalog?: LiveModelsCatalog;
 }
 
-export function AgentModelCell({ display }: AgentModelCellProps) {
-  const primary = getAgentModelPresentation(display.primary);
+export function AgentModelCell({ display, liveCatalog }: AgentModelCellProps) {
+  const primary = getAgentModelPresentation(display.primary, liveCatalog);
 
   if (!primary) {
     return <span className="text-muted-foreground">—</span>;
   }
 
-  const configured = getAgentModelPresentation(display.configured);
-  const lastUsed = getAgentModelPresentation(display.lastUsed);
-  // "off" is a real, explicit setting but not visually distinct enough to
-  // warrant a badge next to the model name — only show one for low/medium/high/xhigh.
-  const showBadge = display.reasoningEffort && display.reasoningEffort !== "off";
+  const configured = getAgentModelPresentation(display.configured, liveCatalog);
+  const lastUsed = getAgentModelPresentation(display.lastUsed, liveCatalog);
 
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span className="inline-flex max-w-full min-w-0 cursor-default items-center gap-1.5 text-xs leading-none">
-          <ProviderIcon provider={primary.providerId} className="text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate font-medium text-foreground">
-            {primary.label}
-          </span>
-          {showBadge ? (
-            <ReasoningEffortIcon
-              level={display.reasoningEffort}
-              className="h-3 w-3 shrink-0 text-muted-foreground"
-            />
-          ) : null}
+          <ModelEffortLabel
+            model={primary.raw}
+            effort={display.reasoningEffort}
+            catalog={liveCatalog}
+            className="flex-1 font-medium text-foreground"
+          />
           {display.diverged ? (
             <span className="shrink-0 text-[11px] font-medium text-status-warning-strong">
               next task
             </span>
+          ) : null}
+          {display.showingLastUsed ? (
+            <span className="shrink-0 text-[11px] text-muted-foreground">last used</span>
           ) : null}
         </span>
       </TooltipTrigger>
@@ -62,6 +61,23 @@ export function AgentModelCell({ display }: AgentModelCellProps) {
                   <ReasoningEffortIcon level={display.reasoningEffort} />
                   {display.reasoningEffort}
                 </dd>
+              </>
+            ) : null}
+
+            {display.lastUsedFromTask ? (
+              <>
+                <dt className="opacity-60">Last task ran</dt>
+                <dd className="break-all font-mono">{lastUsed?.raw}</dd>
+
+                <dt className="opacity-60">Why</dt>
+                <dd>that task set its own model, tier or profile</dd>
+              </>
+            ) : null}
+
+            {display.showingLastUsed ? (
+              <>
+                <dt className="opacity-60">Configured</dt>
+                <dd className="break-all font-mono">{configured?.raw}</dd>
               </>
             ) : null}
 

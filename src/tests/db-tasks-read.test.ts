@@ -36,122 +36,48 @@ beforeEach(async () => {
 });
 afterEach(() => db.closeDb());
 
-// Characterized against the pre-extraction facade at 8a8b7b53.
-const cases: {
-  name: string;
-  filters: db.TaskFilters;
-  params: string[];
-  ids: string[];
-  total?: number;
-}[] = [
-  { name: "defaults and priority tie", filters: {}, params: [], ids: ["c", "a", "b"] },
-  { name: "single status", filters: { status: "completed" }, params: ["completed"], ids: ["b"] },
-  { name: "empty statuses", filters: { status: [] }, params: [], ids: ["c", "a", "b"] },
-  {
-    name: "singleton statuses",
-    filters: { status: ["pending"] },
-    params: ["pending"],
-    ids: ["c", "a"],
-  },
-  {
-    name: "status array ordering",
-    filters: { status: ["completed", "pending"] },
-    params: ["completed", "pending"],
-    ids: ["c", "a", "b"],
-  },
-  {
-    name: "requester",
-    filters: { requestedByUserId: "requester" },
-    params: ["requester"],
-    ids: ["c", "b"],
-  },
-  {
-    name: "null wins",
-    filters: { requestedByUserId: "requester", requestedByUserIdIsNull: true },
-    params: [],
-    ids: ["a"],
-  },
-  { name: "search", filters: { search: "b" }, params: ["%b%", "%b%"], ids: ["b"] },
-  {
-    name: "combined ordering",
-    filters: {
-      status: ["pending", "completed"],
-      search: "needle",
-      taskType: "feature",
-      tags: ["blue"],
-      source: ["api"],
-      requestedByUserId: "requester",
-    },
-    params: [
-      "pending",
-      "completed",
-      "%needle%",
-      "%needle%",
-      "feature",
-      '%"blue"%',
-      "api",
-      "requester",
-    ],
-    ids: ["c", "b"],
-  },
-  {
-    name: "include heartbeat",
-    filters: { includeHeartbeat: true },
-    params: [],
-    ids: ["z", "k", "t", "h", "c", "a", "b"],
-  },
-  {
-    name: "created rowid tie",
-    filters: { orderBy: "createdAt" },
-    params: [],
-    ids: ["c", "b", "a"],
-  },
-  { name: "pagination", filters: { limit: 1, offset: 1 }, params: [], ids: ["a"], total: 3 },
-  { name: "zero limit", filters: { limit: 0 }, params: [], ids: [], total: 3 },
-  {
-    name: "namespace prefix",
-    filters: { keyPrefix: "shared/demo/" },
-    params: ["shared/demo/%"],
-    ids: ["c", "a", "b"],
-  },
-];
-
-for (const { name, filters, params, ids, total } of cases) {
-  test(name, async () => {
-    const client = db.getDbClient();
-    const listSpy = spyOn(client, "query");
-    const countSpy = spyOn(client, "get");
-    try {
-      expect((await db.getAllTasks(filters)).map((task) => task.id)).toEqual(ids);
-      expect(listSpy.mock.calls[0]?.[1]).toEqual(params);
-      const sql = listSpy.mock.calls[0]?.[0] ?? "";
-      expect(sql).toContain(`LIMIT ${filters.limit ?? 25} OFFSET ${filters.offset ?? 0}`);
-      expect(sql).toContain(
-        filters.orderBy === "createdAt"
-          ? "ORDER BY createdAt DESC, rowid DESC"
-          : "ORDER BY lastUpdatedAt DESC, priority DESC",
+test("unfiltered small pages use the lastUpdatedAt index without planner statistics", async () => {
+  const client = db.getDbClient();
+  for (const includeHeartbeat of [false, true]) {
+    for (const limit of [1, 5, 50]) {
+      const query = spyOn(client, "query");
+      let sql = "";
+      let params: unknown[] = [];
+      try {
+        await db.getAllTasks({ limit, includeHeartbeat });
+        [sql, params = []] = query.mock.calls.find(([s]) => s.includes("WITH page AS"))!;
+      } finally {
+        query.mockRestore();
+      }
+      const plan = await client.query<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, params);
+      expect(plan.map((row) => row.detail).join("\n")).toContain(
+        "SCAN agent_tasks USING INDEX idx_agent_tasks_last_updated",
       );
-      expect(await db.getTasksCount(filters)).toBe(total ?? ids.length);
-      expect(countSpy.mock.calls[0]?.[1]).toEqual(params);
-      expect((await db.getAllTasks({ ...filters, limit: 100, offset: 0 })).length).toBe(
-        await db.getTasksCount(filters),
-      );
-      expect((await db.getAllTasks(filters, { slim: true })).map((task) => task.id)).toEqual(ids);
-    } finally {
-      listSpy.mockRestore();
-      countSpy.mockRestore();
     }
-  });
-}
+  }
+});
 
-test("facade dependency callback preserves post-pagination readiness and propagates errors", async () => {
+test("readyOnly filters dependencies in SQL before pagination and matches count", async () => {
   await db.getDbClient().run("UPDATE agent_tasks SET dependsOn = '[\"a\"]' WHERE id = 'c'");
-  expect(await db.getAllTasks({ readyOnly: true, limit: 1 })).toEqual([]);
-  expect(await db.getAllTasks({ readyOnly: true, limit: 1 }, { slim: true })).toEqual([]);
+  // c is blocked by pending a, so SQL skips c before LIMIT 1 and returns a.
+  expect((await db.getAllTasks({ readyOnly: true, limit: 1 })).map((t) => t.id)).toEqual(["a"]);
+  expect(
+    (await db.getAllTasks({ readyOnly: true, limit: 1 }, { slim: true })).map((t) => t.id),
+  ).toEqual(["a"]);
+  expect((await db.getAllTasks({ readyOnly: true, limit: 1, offset: 1 })).map((t) => t.id)).toEqual(
+    ["b"],
+  );
+  expect(await db.getTasksCount({ readyOnly: true })).toBe(2);
+
+  // Completed prerequisite makes c ready again.
   await db.getDbClient().run("UPDATE agent_tasks SET status = 'completed' WHERE id = 'a'");
   expect((await db.getAllTasks({ readyOnly: true, limit: 1 })).map((t) => t.id)).toEqual(["c"]);
-  await db.getDbClient().run("UPDATE agent_tasks SET tags = '{' WHERE id = 'a'");
-  await expect(db.getAllTasks({ readyOnly: true, limit: 1 })).rejects.toThrow();
+  expect(await db.getTasksCount({ readyOnly: true })).toBe(3);
+
+  // Skipped prerequisite also satisfies dependsOn.
+  await db.getDbClient().run("UPDATE agent_tasks SET status = 'skipped' WHERE id = 'a'");
+  expect((await db.getAllTasks({ readyOnly: true, limit: 1 })).map((t) => t.id)).toEqual(["c"]);
+  expect(await db.getTasksCount({ readyOnly: true })).toBe(3);
 });
 
 test("row defaults, malformed guarded JSON and slim preview remain unchanged", async () => {

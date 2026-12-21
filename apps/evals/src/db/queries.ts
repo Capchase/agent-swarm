@@ -1,6 +1,8 @@
 import type { Client, Row } from "@libsql/client";
 import type {
+  ApiExtensionPlan,
   ArtifactRow,
+  AttemptExclusion,
   AttemptRow,
   AttemptStatus,
   CostSource,
@@ -8,6 +10,7 @@ import type {
   JudgeStep,
   JudgmentRow,
   PhaseTimings,
+  ReasoningEffortLevel,
   RunStatus,
   SandboxInfo,
   TokenTotals,
@@ -24,6 +27,13 @@ function rowToRun(r: Row): EvalRunRow {
     attemptsPerCell: Number(r.attempts_per_cell),
     concurrency: Number(r.concurrency),
     judgeModel: (r.judge_model as string) ?? null,
+    efforts: parseJsonColumn<Record<string, ReasoningEffortLevel>>(r.efforts_json),
+    apiExtension: parseJsonColumn<ApiExtensionPlan>(r.api_extension_json),
+    maxMeteredUsd: r.max_metered_usd == null ? null : Number(r.max_metered_usd),
+    preset: (r.preset as string) ?? null,
+    rerunOf: (r.rerun_of as string) ?? null,
+    summaryPostedAt: (r.summary_posted_at as string) ?? null,
+    autoResumes: r.auto_resumes == null ? 0 : Number(r.auto_resumes),
     createdAt: r.created_at as string,
     finishedAt: (r.finished_at as string) ?? null,
   };
@@ -46,6 +56,9 @@ function rowToAttempt(r: Row): AttemptRow {
     configId: r.config_id as string,
     attemptIndex: Number(r.attempt_index),
     status: r.status as AttemptStatus,
+    scenarioVersion: r.scenario_version == null ? null : Number(r.scenario_version),
+    suiteVersion: (r.suite_version as string) ?? null,
+    exclusion: (r.exclusion as AttemptExclusion) ?? null,
     retries: Number(r.retries),
     sandboxId: (r.sandbox_id as string) ?? null,
     apiUrl: (r.api_url as string) ?? null,
@@ -57,6 +70,8 @@ function rowToAttempt(r: Row): AttemptRow {
     costSource: (r.cost_source as CostSource) ?? null,
     judgeCostUsd: r.judge_cost_usd === null ? null : Number(r.judge_cost_usd),
     tokens: parseJsonColumn<TokenTotals>(r.tokens_json),
+    reasoningEffort: (r.reasoning_effort as ReasoningEffortLevel) ?? null,
+    appliedReasoningEffort: (r.applied_reasoning_effort as ReasoningEffortLevel) ?? null,
     sandbox: parseJsonColumn<SandboxInfo>(r.sandbox_json),
     // v7 §10.1 — null on pre-v7 rows (readers fall back to sandbox.workers).
     workers: parseJsonColumn<WorkerRosterEntry[]>(r.workers_json),
@@ -103,11 +118,22 @@ export async function createRun(
     attemptsPerCell: number;
     concurrency: number;
     judgeModel?: string;
+    /** Effective effort per config id (see `planRunEfforts`); `{}` when no config has one. */
+    efforts?: Record<string, ReasoningEffortLevel>;
+    /** Hard cap on metered spend in USD; omit for no cap. */
+    maxMeteredUsd?: number;
+    /** Opt-in api extension installed in each attempt's sandbox API. */
+    apiExtension?: ApiExtensionPlan;
+    /** Preset the run was started from (POST /api/runs `preset`); scheduled presets get a summary. */
+    preset?: string;
+    /** The scheduled run this run is an automatic rerun of. */
+    rerunOf?: string;
   },
 ): Promise<void> {
   await db.execute({
-    sql: `INSERT INTO eval_runs (id, name, scenario_ids, config_ids, attempts_per_cell, concurrency, judge_model)
-          VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    sql: `INSERT INTO eval_runs
+            (id, name, scenario_ids, config_ids, attempts_per_cell, concurrency, judge_model, efforts_json, max_metered_usd, preset, rerun_of, api_extension_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       run.id,
       run.name ?? null,
@@ -116,6 +142,11 @@ export async function createRun(
       run.attemptsPerCell,
       run.concurrency,
       run.judgeModel ?? null,
+      JSON.stringify(run.efforts ?? {}),
+      run.maxMeteredUsd ?? null,
+      run.preset ?? null,
+      run.rerunOf ?? null,
+      run.apiExtension ? JSON.stringify(run.apiExtension) : null,
     ],
   });
 }
@@ -139,14 +170,95 @@ export async function listRuns(db: Client): Promise<EvalRunRow[]> {
   return res.rows.map(rowToRun);
 }
 
+/**
+ * The most recent finished runs of one preset that started before `beforeCreatedAt`,
+ * newest first: the regression baseline's nights. Reruns (`rerun_of` set) and runs that
+ * did not finish cleanly are not nights.
+ */
+export async function listBaselineRunIds(
+  db: Client,
+  opts: { preset: string; beforeCreatedAt: string; limit: number },
+): Promise<string[]> {
+  const res = await db.execute({
+    sql: `SELECT id FROM eval_runs
+          WHERE preset = ? AND rerun_of IS NULL AND status = 'done' AND created_at < ?
+          ORDER BY created_at DESC LIMIT ?`,
+    args: [opts.preset, opts.beforeCreatedAt, opts.limit],
+  });
+  return res.rows.map((r) => r.id as string);
+}
+
+/** The automatic reruns of a scheduled run, oldest first. */
+export async function listRerunRuns(db: Client, parentRunId: string): Promise<EvalRunRow[]> {
+  const res = await db.execute({
+    sql: "SELECT * FROM eval_runs WHERE rerun_of = ? ORDER BY created_at ASC",
+    args: [parentRunId],
+  });
+  return res.rows.map(rowToRun);
+}
+
+/** An attempt row plus the concrete model it ran on (`attempts.resolved_model`). */
+export type AttemptWithModel = AttemptRow & { resolvedModel: string | null };
+
+/** Every attempt of the given runs, oldest run first. Chunked: SQLite caps bound variables. */
+export async function listAttemptsForRuns(
+  db: Client,
+  runIds: string[],
+): Promise<AttemptWithModel[]> {
+  const out: AttemptWithModel[] = [];
+  for (let i = 0; i < runIds.length; i += 200) {
+    const chunk = runIds.slice(i, i + 200);
+    const res = await db.execute({
+      sql: `SELECT a.*, r.created_at AS run_created_at FROM attempts a
+            JOIN eval_runs r ON r.id = a.run_id
+            WHERE a.run_id IN (${chunk.map(() => "?").join(",")})
+            ORDER BY r.created_at ASC, a.attempt_index ASC`,
+      args: chunk,
+    });
+    for (const r of res.rows) {
+      out.push({ ...rowToAttempt(r), resolvedModel: (r.resolved_model as string) ?? null });
+    }
+  }
+  return out;
+}
+
+/** Record that a run's Slack summary went out. False when it was already recorded. */
+export async function markSummaryPosted(db: Client, runId: string): Promise<boolean> {
+  const res = await db.execute({
+    sql: `UPDATE eval_runs SET summary_posted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE id = ? AND summary_posted_at IS NULL`,
+    args: [runId],
+  });
+  return res.rowsAffected > 0;
+}
+
 export async function insertAttempt(
   db: Client,
-  a: { id: string; runId: string; scenarioId: string; configId: string; attemptIndex: number },
+  a: {
+    id: string;
+    runId: string;
+    scenarioId: string;
+    configId: string;
+    attemptIndex: number;
+    /** Version of the scenario at scheduling time (see scenarios/suite.ts). */
+    scenarioVersion?: number | null;
+    /** Suite version when the scenario at that version is in the manifest. */
+    suiteVersion?: string | null;
+  },
 ): Promise<void> {
   await db.execute({
-    sql: `INSERT OR IGNORE INTO attempts (id, run_id, scenario_id, config_id, attempt_index)
-          VALUES (?, ?, ?, ?, ?)`,
-    args: [a.id, a.runId, a.scenarioId, a.configId, a.attemptIndex],
+    sql: `INSERT OR IGNORE INTO attempts
+            (id, run_id, scenario_id, config_id, attempt_index, scenario_version, suite_version)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    args: [
+      a.id,
+      a.runId,
+      a.scenarioId,
+      a.configId,
+      a.attemptIndex,
+      a.scenarioVersion ?? null,
+      a.suiteVersion ?? null,
+    ],
   });
 }
 
@@ -155,6 +267,9 @@ export async function updateAttempt(
   id: string,
   patch: Partial<{
     status: AttemptStatus;
+    exclusion: AttemptExclusion | null;
+    scenarioVersion: number | null;
+    suiteVersion: string | null;
     retries: number;
     sandboxId: string | null;
     apiUrl: string | null;
@@ -167,6 +282,9 @@ export async function updateAttempt(
     judgeCostUsd: number | null;
     /** Pre-serialized JSON strings — callers JSON.stringify, stored as-is. */
     tokensJson: string | null;
+    resolvedModel: string | null;
+    reasoningEffort: ReasoningEffortLevel | null;
+    appliedReasoningEffort: ReasoningEffortLevel | null;
     sandboxJson: string | null;
     workersJson: string | null;
     timingsJson: string | null;
@@ -179,6 +297,9 @@ export async function updateAttempt(
   const args: (string | number | null)[] = [];
   const map: Record<string, string> = {
     status: "status",
+    exclusion: "exclusion",
+    scenarioVersion: "scenario_version",
+    suiteVersion: "suite_version",
     retries: "retries",
     sandboxId: "sandbox_id",
     apiUrl: "api_url",
@@ -190,6 +311,9 @@ export async function updateAttempt(
     costSource: "cost_source",
     judgeCostUsd: "judge_cost_usd",
     tokensJson: "tokens_json",
+    resolvedModel: "resolved_model",
+    reasoningEffort: "reasoning_effort",
+    appliedReasoningEffort: "applied_reasoning_effort",
     sandboxJson: "sandbox_json",
     workersJson: "workers_json",
     timingsJson: "timings_json",
@@ -254,12 +378,65 @@ export async function listAttemptsByScenario(
   return res.rows.map(rowToAttempt);
 }
 
-/** Reset errored attempts to pending so `resume` retries them (e.g. after a bug fix). */
+/**
+ * Reset errored attempts to pending so `resume` retries them (e.g. after a bug fix).
+ * Also clears `exclusion`: a retried attempt is a real attempt again, and cancelled
+ * attempts (dead run, cost cap) come back through here too.
+ */
 export async function resetErrorAttempts(db: Client, runId: string): Promise<number> {
   const res = await db.execute({
-    sql: `UPDATE attempts SET status = 'pending', retries = 0, error = NULL,
+    sql: `UPDATE attempts SET status = 'pending', retries = 0, error = NULL, exclusion = NULL,
           started_at = NULL, finished_at = NULL WHERE run_id = ? AND status = 'error'`,
     args: [runId],
+  });
+  return res.rowsAffected;
+}
+
+/**
+ * Re-queue the attempts the boot reaper closed out with `reason` (a restart cut them).
+ * Unlike `resetErrorAttempts`, real errors stay closed, so a boot resume never pays
+ * to re-run an attempt that already failed on its own.
+ */
+export async function resetReapedAttempts(
+  db: Client,
+  runId: string,
+  reason: string,
+): Promise<number> {
+  const res = await db.execute({
+    sql: `UPDATE attempts SET status = 'pending', retries = 0, error = NULL, exclusion = NULL,
+          started_at = NULL, finished_at = NULL
+          WHERE run_id = ? AND status = 'error' AND exclusion = 'cancelled' AND error = ?`,
+    args: [runId, reason],
+  });
+  return res.rowsAffected;
+}
+
+/** Count one boot resume of a run. False once the run already used `max` of them. */
+export async function claimAutoResume(db: Client, runId: string, max: number): Promise<boolean> {
+  const res = await db.execute({
+    sql: "UPDATE eval_runs SET auto_resumes = auto_resumes + 1 WHERE id = ? AND auto_resumes < ?",
+    args: [runId, max],
+  });
+  return res.rowsAffected > 0;
+}
+
+/**
+ * Close out attempts that will never finish: `pending`/`running`/`judging` rows of a run
+ * that is no longer executing. They end as `error` with `exclusion = 'cancelled'` (the
+ * status CHECK cannot take a new value additively), so they no longer read as work in
+ * flight and never count toward a score. `resume` resets them to `pending`.
+ * `runId` omitted = every run (boot: nothing is executing in a fresh process).
+ */
+export async function cancelUnfinishedAttempts(
+  db: Client,
+  opts: { reason: string; runId?: string },
+): Promise<number> {
+  const res = await db.execute({
+    sql: `UPDATE attempts
+          SET status = 'error', exclusion = 'cancelled', error = ?,
+              finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+          WHERE status IN ('pending','running','judging')${opts.runId ? " AND run_id = ?" : ""}`,
+    args: opts.runId ? [opts.reason, opts.runId] : [opts.reason],
   });
   return res.rowsAffected;
 }

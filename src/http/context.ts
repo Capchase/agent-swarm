@@ -43,6 +43,7 @@ const postContext = route({
   method: "post",
   path: "/api/tasks/{id}/context",
   pattern: ["api", "tasks", null, "context"],
+  session: { taskParam: "id" },
   summary: "Record a context usage snapshot for a task",
   tags: ["Tasks"],
   params: z.object({ id: z.string() }),
@@ -66,12 +67,17 @@ const postContext = route({
     404: { description: "Task not found" },
   },
   auth: { apiKey: true, agentId: true },
+  rbac: {
+    ungated:
+      "worker runner endpoint for its own task; the route's session posture gates any user caller",
+  },
 });
 
 const getContext = route({
   method: "get",
   path: "/api/tasks/{id}/context",
   pattern: ["api", "tasks", null, "context"],
+  session: { taskParam: "id" },
   summary: "Get context usage history for a task",
   tags: ["Tasks"],
   params: z.object({ id: z.string() }),

@@ -2,21 +2,43 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CronExpressionParser } from "cron-parser";
 import * as z from "zod";
 import { authorizeAssetKeyWrite } from "@/be/asset-key-auth";
-import { resolveTaskAuditUserId } from "@/be/audit-user";
-import { createScheduledTask, getAgentById, getScheduledTaskByName, getWorkflow } from "@/be/db";
+import { resolveTaskAuditUserId, resolveTaskGroupKey } from "@/be/audit-user";
+import { fileCallerSessionIntoGroup } from "@/be/caller-session-group";
+import {
+  extensionAgentAssignmentError,
+  getAgentById,
+  getScheduledTaskByName,
+  getWorkflow,
+  isExtensionAgent,
+} from "@/be/db";
+import { modelGroupRefError, modelProfileRefError, taskProfileError } from "@/be/db/model-profiles";
+import { explicitModelErrorForAgent } from "@/be/model-validation";
+import { assertCanCreateSchedule, createSchedule } from "@/be/resources/schedules";
 import { getScript } from "@/be/scripts/db";
+import { workerWritesRestricted } from "@/be/worker-write-restriction";
+import { writePrincipal } from "@/http/request-principal";
 import { calculateNextRun } from "@/scheduler";
-import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
+import {
+  createToolRegistrar,
+  modelTierDeprecatedOutputSchema,
+  modelTierDeprecation,
+  resourceErrorToToolErr,
+  swarmToolOutputSchema,
+  toolErr,
+  toolOk,
+} from "@/tools/utils";
+import { getCurrentRequestAuth } from "@/utils/request-auth-context";
 import {
   AssetKeySchema,
   ModelTierSchema,
+  type ProviderName,
   ScheduledTaskTargetTypeSchema,
   splitLegacyModelAlias,
 } from "../../types";
 
-export const createScheduleInputSchema = z.object({
+const createScheduleInputSchema = z.object({
   key: AssetKeySchema.optional().describe(
-    "Logical namespace. Defaults to a shared/schedule:<id>/ resource key.",
+    "Logical namespace. Defaults to the calling task's group key when it has one, else shared/schedule:<id>/. An explicit use-case group key also files the calling task's session into that group while the session still has its default key, so the planning session, the schedule and its runs share one key.",
   ),
   name: z.string().min(1).max(100).describe("Unique name for the schedule (e.g., 'daily-cleanup')"),
   taskTemplate: z
@@ -97,11 +119,33 @@ export const createScheduleInputSchema = z.object({
     .min(1)
     .optional()
     .describe(
-      "Concrete model override for tasks created by this schedule. Interpreted by each assignee's harness/provider and does not switch providers. Prefer modelTier for portable intent.",
+      "Concrete model override for tasks created by this schedule. Interpreted by each assignee's harness/provider and does not switch providers. Prefer `profile` for a named harness + model + effort. The model must run on the assignee's harness (an Anthropic model on a Claude agent, an OpenAI model on a Codex agent); a mismatch is rejected.",
     ),
   modelTier: ModelTierSchema.optional().describe(
-    "Portable model tier for tasks created by this schedule: 'smol', 'regular', 'smart', or 'ultra'. Resolved by each assignee's harness/provider at run time.",
+    "Deprecated: pass modelGroup \"<tier>\" (the tier's group) or profile \"<harness>-<tier>\" (same model) instead. Portable model tier for tasks created by this schedule: 'smol', 'regular', 'smart', or 'ultra'. Resolved at claim time through the model group named after the tier, else the seeded <harness>-<tier> profile of each assignee's harness.",
   ),
+  profile: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "Model profile name for tasks created by this schedule (see list-model-profiles): a named harness + model + effort, applied when each task is claimed. Must run on the target agent. Exclusive with model and modelTier.",
+    ),
+  modelGroup: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe(
+      "Model group name for tasks created by this schedule (GET /api/model-groups): an ordered list of profiles that may span harnesses. Each fired task runs the first member that runs on the claiming agent and hops to the next one on a provider error. With a target agent, one member must run there. Exclusive with model, modelTier and profile.",
+    ),
+  allowCustomModel: z
+    .boolean()
+    .optional()
+    .describe(
+      "Accept a `model` the model catalog does not list. Without it an unknown model id is rejected. Only for ids the catalog cannot know yet.",
+    ),
 });
 
 const scheduleDataShape = {
@@ -124,6 +168,8 @@ const scheduleDataShape = {
   timezone: z.string().optional(),
   model: z.string().optional(),
   modelTier: ModelTierSchema.optional(),
+  profile: z.string().optional(),
+  modelGroup: z.string().optional(),
   scheduleType: z.string().optional(),
   targetType: ScheduledTaskTargetTypeSchema.optional(),
   workflowId: z.string().optional(),
@@ -145,6 +191,8 @@ export const registerCreateScheduleTool = (server: McpServer) => {
       outputSchema: swarmToolOutputSchema({
         yourAgentId: z.string().optional(),
         schedule: z.looseObject(scheduleDataShape).optional(),
+        modelTierDeprecated: modelTierDeprecatedOutputSchema.optional(),
+        movedSessionRootId: z.string().optional(),
       }),
     },
     async (
@@ -170,12 +218,27 @@ export const registerCreateScheduleTool = (server: McpServer) => {
         enabled,
         model,
         modelTier,
+        profile,
+        modelGroup,
+        allowCustomModel,
       },
       requestInfo,
       _meta,
     ) => {
-      if (!requestInfo.agentId) {
+      if (!workerWritesRestricted() && !requestInfo.agentId) {
         return toolErr('Agent ID not found. Set the "X-Agent-ID" header.');
+      }
+      const principal = await writePrincipal(
+        getCurrentRequestAuth(),
+        requestInfo.agentId,
+        "anonymous-agent",
+      );
+      try {
+        assertCanCreateSchedule(principal, "mcp");
+      } catch (error) {
+        const refused = resourceErrorToToolErr(error, { yourAgentId: requestInfo.agentId });
+        if (refused) return refused;
+        throw error;
       }
 
       const isOneTime = scheduleType === "one_time";
@@ -224,11 +287,16 @@ export const registerCreateScheduleTool = (server: McpServer) => {
       }
 
       // Validate targetAgentId if provided
+      let targetHarness: ProviderName | null | undefined = null;
       if (targetAgentId) {
         const agent = await getAgentById(targetAgentId);
         if (!agent) {
           return toolErr(`Target agent not found: ${targetAgentId}`);
         }
+        if (isExtensionAgent(agent)) {
+          return toolErr(extensionAgentAssignmentError(agent));
+        }
+        targetHarness = agent.harnessProvider;
       }
 
       // Cross-field targetType validation
@@ -253,15 +321,28 @@ export const registerCreateScheduleTool = (server: McpServer) => {
         }
       }
 
+      const normalizedModel = splitLegacyModelAlias({ model, modelTier });
+      const modelError = await explicitModelErrorForAgent({
+        model: normalizedModel.model,
+        allowCustomModel,
+        agentId: targetAgentId,
+      });
+      if (modelError) return toolErr(modelError);
+      const profileError = await taskProfileError({
+        profile,
+        model,
+        modelTier,
+        modelGroup,
+        agentId: targetAgentId,
+      });
+      if (profileError) return toolErr(profileError);
+
       try {
-        const normalizedModel = splitLegacyModelAlias({ model, modelTier });
         // Calculate initial nextRunAt
         let nextRunAt: string | undefined;
-        if (enabled === false) {
-          nextRunAt = undefined;
-        } else if (isOneTime) {
+        if (isOneTime) {
           nextRunAt = delayMs ? new Date(Date.now() + delayMs).toISOString() : runAt!;
-        } else {
+        } else if (enabled !== false) {
           const tempSchedule = {
             cronExpression,
             intervalMs,
@@ -270,46 +351,87 @@ export const registerCreateScheduleTool = (server: McpServer) => {
           nextRunAt = calculateNextRun(tempSchedule, new Date());
         }
 
+        // Not the audit task: a schedule fires its tasks as requested by created_by.
         const createdBy =
           (await resolveTaskAuditUserId(requestInfo.sourceTaskId, requestInfo.agentId)) ??
           undefined;
-        const assetKey = key ? await authorizeAssetKeyWrite(key, createdBy) : undefined;
+        const resolvedKey =
+          key ?? (await resolveTaskGroupKey(requestInfo.sourceTaskId, requestInfo.agentId));
+        const assetKey = resolvedKey
+          ? await authorizeAssetKeyWrite(resolvedKey, createdBy)
+          : undefined;
 
-        const schedule = await createScheduledTask({
-          key: assetKey,
-          name,
-          taskTemplate,
-          targetType,
-          workflowId,
-          scriptName,
-          scriptArgs,
-          cronExpression,
-          intervalMs,
-          description,
-          taskType,
-          tags,
-          priority,
-          targetAgentId,
-          timezone,
-          enabled,
-          nextRunAt,
-          createdByAgentId: requestInfo.agentId,
-          model: normalizedModel.model,
-          modelTier: normalizedModel.modelTier,
-          scheduleType: scheduleType ?? "recurring",
-          createdBy,
-        });
+        const schedule = await createSchedule(
+          principal,
+          {
+            key: assetKey,
+            name,
+            taskTemplate,
+            targetType,
+            workflowId,
+            scriptName,
+            scriptArgs,
+            cronExpression,
+            intervalMs,
+            description,
+            taskType,
+            tags,
+            priority,
+            targetAgentId,
+            timezone,
+            enabled,
+            nextRunAt,
+            createdByAgentId: requestInfo.agentId || undefined,
+            model: normalizedModel.model,
+            modelTier: normalizedModel.modelTier,
+            profile,
+            modelGroup,
+            scheduleType: scheduleType ?? "recurring",
+            createdBy,
+          },
+          { source: "mcp" },
+        );
+
+        const movedSessionRootId =
+          key !== undefined && assetKey
+            ? await fileCallerSessionIntoGroup({
+                sourceTaskId: requestInfo.sourceTaskId,
+                agentId: requestInfo.agentId,
+                key: assetKey,
+                changedBy: createdBy,
+              })
+            : null;
 
         const scheduleDesc = isOneTime
           ? `one-time at ${schedule.nextRunAt}`
           : cronExpression || `every ${intervalMs}ms`;
+        const modelTierDeprecated = modelTierDeprecation(modelTier, targetHarness);
+        const movedNote = movedSessionRootId ? `. This session moved into ${assetKey}.` : "";
         return toolOk(
-          `Created schedule "${name}" (${scheduleDesc}). Next run: ${schedule.nextRunAt || "disabled"}`,
+          `Created schedule "${name}" (${scheduleDesc}). Next run: ${schedule.nextRunAt || "disabled"}${movedNote}`,
           {
-            data: { yourAgentId: requestInfo.agentId, schedule },
+            data: {
+              yourAgentId: requestInfo.agentId,
+              schedule,
+              ...(modelTierDeprecated ? { modelTierDeprecated } : {}),
+              ...(movedSessionRootId ? { movedSessionRootId } : {}),
+            },
           },
         );
       } catch (error) {
+        const refused = resourceErrorToToolErr(error, { yourAgentId: requestInfo.agentId });
+        if (refused) return refused;
+        // The profile or group was deleted between taskProfileError and the insert.
+        if (modelGroupRefError(error)) {
+          return toolErr(`Unknown model group "${modelGroup}".`, {
+            data: { yourAgentId: requestInfo.agentId },
+          });
+        }
+        if (modelProfileRefError(error) === "missing") {
+          return toolErr(`Unknown model profile "${profile}".`, {
+            data: { yourAgentId: requestInfo.agentId },
+          });
+        }
         const message = error instanceof Error ? error.message : "Unknown error";
         return toolErr(`Failed to create schedule: ${message}`, {
           data: { yourAgentId: requestInfo.agentId },

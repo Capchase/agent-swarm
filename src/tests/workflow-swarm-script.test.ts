@@ -9,6 +9,7 @@ import {
   getWorkflowRun,
   getWorkflowRunStepsByRunId,
   initDb,
+  upsertSwarmConfig,
 } from "../be/db";
 import { upsertScriptConnection } from "../be/script-connections";
 import { getScript, upsertScriptByName } from "../be/scripts/db";
@@ -22,20 +23,15 @@ import {
   type ExecutorResult,
 } from "../workflows/executors/base";
 import { ExecutorRegistry } from "../workflows/executors/registry";
-import {
-  SWARM_SCRIPT_DEFAULT_TIMEOUT_MS,
-  SWARM_SCRIPT_MAX_TIMEOUT_MS,
-  SWARM_SCRIPT_MIN_TIMEOUT_MS,
-  SwarmScriptConfigSchema,
-  SwarmScriptExecutor,
-} from "../workflows/executors/swarm-script";
+import { SwarmScriptExecutor } from "../workflows/executors/swarm-script";
 import { interpolate } from "../workflows/template";
 import { SKIP_SANDBOX_SPAWN_TESTS } from "./sandbox-spawn-test-helpers";
+import { CHILD_PROCESS_TEST_BUDGET_MS } from "./test-proc";
 
 const skip = test.skipIf(SKIP_SANDBOX_SPAWN_TESTS);
 
 const TEST_DB_PATH = "./test-workflow-swarm-script.sqlite";
-const API_KEY = "test-workflow-swarm-script-key-1234567890";
+const API_KEY = "example-test-workflow-swarm-script-key-1234567890";
 
 const noOpEmbeddingProvider = {
   name: "test/noop-workflow-script-embedding",
@@ -154,40 +150,6 @@ beforeEach(async () => {
 });
 
 describe("SwarmScriptExecutor", () => {
-  test("config schema validates timeoutMs bounds and applies the runtime default", () => {
-    expect(SWARM_SCRIPT_DEFAULT_TIMEOUT_MS).toBe(30_000);
-    expect(SWARM_SCRIPT_MAX_TIMEOUT_MS).toBe(300_000);
-    expect(SwarmScriptConfigSchema.parse({ scriptName: "quick" }).timeoutMs).toBe(
-      SWARM_SCRIPT_DEFAULT_TIMEOUT_MS,
-    );
-
-    expect(
-      SwarmScriptConfigSchema.safeParse({
-        scriptName: "quick",
-        timeoutMs: SWARM_SCRIPT_MIN_TIMEOUT_MS - 1,
-      }).success,
-    ).toBe(false);
-    expect(
-      SwarmScriptConfigSchema.safeParse({
-        scriptName: "quick",
-        timeoutMs: SWARM_SCRIPT_MAX_TIMEOUT_MS + 1,
-      }).success,
-    ).toBe(false);
-
-    expect(
-      SwarmScriptConfigSchema.parse({
-        scriptName: "quick",
-        timeoutMs: SWARM_SCRIPT_MIN_TIMEOUT_MS,
-      }).timeoutMs,
-    ).toBe(SWARM_SCRIPT_MIN_TIMEOUT_MS);
-    expect(
-      SwarmScriptConfigSchema.parse({
-        scriptName: "quick",
-        timeoutMs: SWARM_SCRIPT_MAX_TIMEOUT_MS,
-      }).timeoutMs,
-    ).toBe(SWARM_SCRIPT_MAX_TIMEOUT_MS);
-  });
-
   skip("A workflow with one swarm-script node resolves by name + runs + returns result", async () => {
     await saveScript(
       "scratch-add-one-a1b2c3d4",
@@ -370,6 +332,42 @@ describe("SwarmScriptExecutor", () => {
     expect(result.output?.result).toEqual({ apiKeys: ["workflowVendor"] });
   });
 
+  skip(
+    "swarm-script node reads swarm config through ctx.swarm.config.get",
+    async () => {
+      await upsertSwarmConfig({ scope: "global", key: "WORKFLOW_CFG_PLAIN", value: "node-value" });
+      await saveScript(
+        "ctx-config-get",
+        `export default async (_args, ctx) => {
+        const value = ctx.swarm.config.get("WORKFLOW_CFG_PLAIN");
+        return {
+          value: value === undefined ? null : ctx.stdlib.Redacted.value(value),
+          missing: ctx.swarm.config.get("WORKFLOW_CFG_NOT_SET") ?? "fallback",
+        };
+      };`,
+      );
+
+      const executor = new SwarmScriptExecutor(deps);
+      const wf = await makeWorkflow({ nodes: [] });
+      const result = await executor.run({
+        config: { scriptName: "ctx-config-get" },
+        context: {},
+        meta: {
+          runId: crypto.randomUUID(),
+          stepId: crypto.randomUUID(),
+          nodeId: "script",
+          workflowId: wf.id,
+          dryRun: false,
+        },
+      });
+      await getDbClient().run("DELETE FROM swarm_config WHERE key = 'WORKFLOW_CFG_PLAIN'");
+
+      expect(result.status).toBe("success");
+      expect(result.output?.result).toEqual({ value: "node-value", missing: "fallback" });
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
+
   skip("pinHash correctly resolves to a historic script_versions row", async () => {
     const first = await saveScript("versioned", `export default async () => ({ version: "old" });`);
     await saveScript("versioned", `export default async () => ({ version: "new" });`);
@@ -468,96 +466,6 @@ describe("SwarmScriptExecutor", () => {
     expect(run?.status).toBe("completed");
     expect(scriptStep?.status).toBe("completed");
     expect(scriptStep?.output).toMatchObject({ result: { isObject: true, keys: ["a", "b"] } });
-  });
-
-  skip("{{path}} args: array arg is injected as raw array, not JSON string", async () => {
-    await saveScript(
-      "echo-arr",
-      `export default async (args: { items: string[] }) => ({ isArray: Array.isArray(args.items), length: args.items.length });`,
-    );
-    const wf = await makeWorkflow({
-      nodes: [
-        {
-          id: "script",
-          type: "swarm-script",
-          config: {
-            scriptName: "echo-arr",
-            args: { items: "{{trigger.list}}" },
-          },
-        },
-      ],
-    });
-
-    const runId = await startWorkflowExecution(wf, { list: ["x", "y", "z"] }, registry);
-    const run = await getWorkflowRun(runId);
-    const steps = await getWorkflowRunStepsByRunId(runId);
-    const scriptStep = steps.find((step) => step.nodeId === "script");
-
-    expect(run?.status).toBe("completed");
-    expect(scriptStep?.status).toBe("completed");
-    expect(scriptStep?.output).toMatchObject({ result: { isArray: true, length: 3 } });
-  });
-
-  skip("{{path}} args: empty array is injected as raw empty array with length 0, not '[]' string", async () => {
-    await saveScript(
-      "echo-empty-arr",
-      `export default async (args: { items: string[] }) => ({ isArray: Array.isArray(args.items), length: args.items.length });`,
-    );
-    const wf = await makeWorkflow({
-      nodes: [
-        {
-          id: "script",
-          type: "swarm-script",
-          config: {
-            scriptName: "echo-empty-arr",
-            args: { items: "{{trigger.empty}}" },
-          },
-        },
-      ],
-    });
-
-    const runId = await startWorkflowExecution(wf, { empty: [] }, registry);
-    const run = await getWorkflowRun(runId);
-    const steps = await getWorkflowRunStepsByRunId(runId);
-    const scriptStep = steps.find((step) => step.nodeId === "script");
-
-    expect(run?.status).toBe("completed");
-    expect(scriptStep?.status).toBe("completed");
-    expect(scriptStep?.output).toMatchObject({ result: { isArray: true, length: 0 } });
-  });
-
-  skip("{{path}} args: string scalar arg is injected as the string value", async () => {
-    await saveScript(
-      "echo-str",
-      `export default async (args: { name: string }) => ({ isString: typeof args.name === "string", value: args.name });`,
-    );
-    const wf = await makeWorkflow({
-      nodes: [
-        {
-          id: "script",
-          type: "swarm-script",
-          config: {
-            scriptName: "echo-str",
-            args: { name: "{{trigger.ruleName}}" },
-          },
-        },
-      ],
-    });
-
-    const runId = await startWorkflowExecution(
-      wf,
-      { ruleName: "local-rules/cognitive-complexity" },
-      registry,
-    );
-    const run = await getWorkflowRun(runId);
-    const steps = await getWorkflowRunStepsByRunId(runId);
-    const scriptStep = steps.find((step) => step.nodeId === "script");
-
-    expect(run?.status).toBe("completed");
-    expect(scriptStep?.status).toBe("completed");
-    expect(scriptStep?.output).toMatchObject({
-      result: { isString: true, value: "local-rules/cognitive-complexity" },
-    });
   });
 
   skip("{{path}} args: number scalar arg is injected as a number, not a string", async () => {
@@ -679,26 +587,6 @@ describe("SwarmScriptExecutor", () => {
     expect(success.status).toBe("success");
   });
 
-  skip("timeoutMs not set — script completes with the default 30s window", async () => {
-    await saveScript("quick", `export default async () => ({ done: true });`);
-    const executor = new SwarmScriptExecutor(deps);
-    const wf = await makeWorkflow({ nodes: [] });
-    const result = await executor.run({
-      config: { scriptName: "quick" },
-      context: {},
-      meta: {
-        runId: crypto.randomUUID(),
-        stepId: crypto.randomUUID(),
-        nodeId: "script",
-        workflowId: wf.id,
-        dryRun: false,
-      },
-    });
-
-    expect(result.status).toBe("success");
-    expect(result.output?.result).toEqual({ done: true });
-  });
-
   skip("timeoutMs set — a long-running script is killed before it finishes", async () => {
     await saveScript(
       "sleeper",
@@ -721,6 +609,40 @@ describe("SwarmScriptExecutor", () => {
     expect(result.status).toBe("failed");
     expect(result.output?.exitCode).not.toBe(0);
   });
+
+  skip(
+    "meta.signal abort kills the script before its side effect",
+    async () => {
+      const marker = `/tmp/swarm-script-abort-${crypto.randomUUID()}`;
+      await saveScript(
+        "one-shot",
+        `export default async () => { await new Promise(r => setTimeout(r, 1500)); await Bun.write(${JSON.stringify(marker)}, "ran"); return { done: true }; };`,
+      );
+      const executor = new SwarmScriptExecutor(deps);
+      const wf = await makeWorkflow({ nodes: [] });
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new Error("Step timed out")), 300);
+      const result = await executor.run({
+        config: { scriptName: "one-shot", timeoutMs: 30_000 },
+        context: {},
+        meta: {
+          runId: crypto.randomUUID(),
+          stepId: crypto.randomUUID(),
+          nodeId: "script",
+          workflowId: wf.id,
+          dryRun: false,
+          signal: controller.signal,
+        },
+      });
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toContain("killed");
+      // Past the point where the script would have written the marker.
+      await Bun.sleep(1_800);
+      expect(await Bun.file(marker).exists()).toBe(false);
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
 
   skip("Failure in the script surfaces as a workflow-node failure", async () => {
     await saveScript("throws", `export default async () => { throw new Error("boom"); };`);

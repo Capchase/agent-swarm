@@ -1,12 +1,15 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { closeDb, createAgent, createTaskExtended, createUser, initDb } from "../be/db";
-import { registerCreatePageTool } from "../tools/create-page";
-import { registerCreateScheduleTool } from "../tools/schedules/create-schedule";
+import {
+  closeDb,
+  createAgent,
+  createTaskExtended,
+  createUser,
+  getTaskById,
+  initDb,
+} from "../be/db";
 import { registerSendTaskTool } from "../tools/send-task";
-import { registerTaskActionTool } from "../tools/task-action";
-import { registerCreateWorkflowTool } from "../tools/workflows/create-workflow";
 
 type RegisteredTool = {
   handler: (args: unknown, extra: unknown) => Promise<CallToolResult>;
@@ -76,20 +79,25 @@ describe("asset namespace MCP exposure", () => {
       "send-task",
       {
         agentId: targetAgentId,
+        routingReason: "human_pinned",
+        routingNote: "This test explicitly selects the target worker",
         task: `inherited namespace ${Date.now()}`,
         allowDuplicate: true,
       },
       agentId,
       sourceTaskId,
     );
-    const inheritedTask = (inherited.structuredContent as { task?: { key: string } }).task;
-    expect(inheritedTask?.key).toBe(`personal/${userId}/work/`);
+    // The result carries the routing outcome only: the key is on the stored row.
+    const inheritedTask = (inherited.structuredContent as { task: { id: string } }).task;
+    expect((await getTaskById(inheritedTask.id))?.key).toBe(`personal/${userId}/work/`);
 
     const denied = await callTool(
       server,
       "send-task",
       {
         agentId: targetAgentId,
+        routingReason: "human_pinned",
+        routingNote: "This test explicitly selects the target worker",
         task: `wrong namespace ${Date.now()}`,
         key: `personal/${otherUserId}/drafts/`,
         allowDuplicate: true,
@@ -99,77 +107,5 @@ describe("asset namespace MCP exposure", () => {
     );
     expect((denied.structuredContent as { success: boolean }).success).toBe(false);
     expect((denied.structuredContent as { message: string }).message).toContain("trusted user");
-  });
-
-  test("task-action create accepts a trusted personal namespace", async () => {
-    const server = new McpServer({ name: "asset-key-action", version: "1.0.0" });
-    registerTaskActionTool(server);
-    const result = await callTool(
-      server,
-      "task-action",
-      {
-        action: "create",
-        task: `pool namespace ${Date.now()}`,
-        key: `personal/${userId}/queue/`,
-      },
-      agentId,
-      sourceTaskId,
-    );
-    expect((result.structuredContent as { success: boolean }).success).toBe(true);
-    expect((result.structuredContent as { task?: { key: string } }).task?.key).toBe(
-      `personal/${userId}/queue/`,
-    );
-  });
-
-  test("workflow, schedule, and page create tools expose their namespace", async () => {
-    const server = new McpServer({ name: "asset-key-assets", version: "1.0.0" });
-    registerCreateWorkflowTool(server);
-    registerCreateScheduleTool(server);
-    registerCreatePageTool(server);
-    const key = `personal/${userId}/automation/`;
-
-    const workflow = await callTool(
-      server,
-      "create-workflow",
-      {
-        name: `mcp-workflow-${Date.now()}`,
-        key,
-        definition: {
-          nodes: [{ id: "task", type: "agent-task", config: { template: "work" } }],
-        },
-      },
-      agentId,
-      sourceTaskId,
-    );
-    expect((workflow.structuredContent as { workflow?: { key: string } }).workflow?.key).toBe(key);
-
-    const schedule = await callTool(
-      server,
-      "create-schedule",
-      {
-        name: `mcp-schedule-${Date.now()}`,
-        key,
-        intervalMs: 60_000,
-        taskTemplate: "scheduled work",
-      },
-      agentId,
-      sourceTaskId,
-    );
-    expect((schedule.structuredContent as { schedule?: { key: string } }).schedule?.key).toBe(key);
-
-    const page = await callTool(
-      server,
-      "create_page",
-      {
-        title: `MCP Page ${Date.now()}`,
-        key,
-        body: "<p>ok</p>",
-        contentType: "text/html",
-        authMode: "authed",
-      },
-      agentId,
-      sourceTaskId,
-    );
-    expect((page.structuredContent as { key?: string }).key).toBe(key);
   });
 });

@@ -1,28 +1,35 @@
 import * as z from "zod";
 import { deleteKv, getAllTasks, getKv, type TaskFilters, upsertKv } from "../be/db";
-import { listScriptConnections } from "../be/script-connections";
+import { isScriptConnectionReachable } from "../be/script-connections";
+import { buildScriptCredentialBindingsWithFailures } from "../be/script-credential-broker";
 import { getScriptById } from "../be/scripts/db";
 import { runSavedScriptAsAgent } from "../be/scripts/run-saved";
+import { getStorage } from "../be/storage";
+import { appPackageScriptRefusal, EXTENSION_SCRIPT_NOT_RUNNABLE } from "../extensions/principal";
+import { withSpan } from "../otel";
 import { type AgentTask, AgentTaskStatusSchema } from "../types";
-import { scrubObject, scrubSecrets } from "../utils/secret-scrubber";
+import { createSweepScrubber, scrubObject, scrubSecrets } from "../utils/secret-scrubber";
 import {
   type AppDefinition,
   type AppValidationIssue,
   type ColumnDef,
-  isIso8601Date,
+  isValidColumnValue,
   type ModelDef,
   type SourceDef,
   type SourceTransform,
 } from "./definition";
 import {
   type AppRow,
+  type AppRowPatch,
+  appExists,
   appsNamespace,
   createAppRowUnlocked,
   listAllAppRowsForMigrationUnlocked,
-  patchAppRowUnlocked,
+  patchAppRowsUnlocked,
   withMutationLock,
+  yieldToEventLoop,
 } from "./row-store";
-import { appDefinitionNeedsRepair, getApp } from "./store";
+import { type AppRecord, appDefinitionNeedsRepair, getApp } from "./store";
 import { resolveSyncRunAs } from "./sync-run-as";
 
 /** One record a source pull produced: an identity plus its raw field bag. */
@@ -64,6 +71,11 @@ export type AppSyncResult = {
   ok: boolean;
   passes: SyncPassResult[];
   issues?: AppValidationIssue[];
+  /**
+   * `extension_script_not_runnable`: a selected source names a principal-mode package script
+   * (`appPackageScriptRefusal`). No pass ran.
+   */
+  code?: typeof EXTENSION_SCRIPT_NOT_RUNNABLE;
 };
 
 /** Last-pass state per pair. No history — the current state is the whole story. */
@@ -260,18 +272,23 @@ async function pullFromScript(args: {
   model: string;
   sourceName: string;
   source: Extract<SourceDef, { connector: "script" }>;
+  buildCredentials?: typeof buildScriptCredentialBindingsWithFailures;
 }): Promise<PullResult> {
   const warnings: string[] = [];
   const { source } = args;
-  const script = await getScriptById(source.scriptId);
+  // Per-phase spans (no-ops when OTel is off) so SigNoz shows where an app-sync
+  // pass spends its time before the script itself runs.
+  const script = await withSpan("app.sync.getScript", () => getScriptById(source.scriptId));
   if (!script) throw new SyncPassError(`script "${source.scriptId}" not found`);
-  const agentId = await resolveSyncRunAs(script);
+  // Before the run identity: package code never runs as the Lead or the script's old creator.
+  const refusal = await appPackageScriptRefusal(script, "sync source");
+  if (refusal) throw new SyncPassError(`${EXTENSION_SCRIPT_NOT_RUNNABLE}: ${refusal}`);
+  const agentId = await withSpan("app.sync.resolveRunAs", () => resolveSyncRunAs(script));
 
   // Re-run the definition-time connection check at runtime: a connection
   // disabled after the write must fail the pass before the script is invoked.
   if (source.connection !== undefined) {
-    const reachable = listScriptConnections({ agentId });
-    if (!reachable.some((connection) => connection.slug === source.connection)) {
+    if (!(await isScriptConnectionReachable(source.connection, { agentId }))) {
       throw new SyncPassError(
         `connection "${source.connection}" not found or disabled for the sync run-as identity`,
       );
@@ -281,17 +298,20 @@ async function pullFromScript(args: {
   // runSavedScriptAsAgent is the entire credential story: egress secrets,
   // ctx.api.<slug> and ctx.mcp.<slug> for this identity. The engine never
   // reads, resolves, or forwards secret material.
-  const output = await runSavedScriptAsAgent({
-    script,
-    agentId,
-    input: {
-      ...source.args,
-      app: { id: args.appId },
-      model: args.model,
-      source: args.sourceName,
-      ...(source.connection ? { connection: source.connection } : {}),
+  const output = await runSavedScriptAsAgent(
+    {
+      script,
+      agentId,
+      input: {
+        ...source.args,
+        app: { id: args.appId },
+        model: args.model,
+        source: args.sourceName,
+        ...(source.connection ? { connection: source.connection } : {}),
+      },
     },
-  });
+    args.buildCredentials ? { buildCredentials: args.buildCredentials } : {},
+  );
   const failure = scriptFailure(output);
   if (failure) throw new SyncPassError(failure);
   return parsePullPayload(output.result, warnings);
@@ -483,19 +503,6 @@ function applyTransform(value: unknown, transform: SourceTransform | undefined):
   }
 }
 
-/**
- * Mirrors the row-store's per-kind value check. Projections are pre-validated
- * here so one bad field nulls one column instead of throwing mid-reconcile and
- * leaving the pass half-applied.
- */
-function validForKind(column: ColumnDef, value: unknown): boolean {
-  if (column.kind === "string") return typeof value === "string";
-  if (column.kind === "number") return typeof value === "number" && Number.isFinite(value);
-  if (column.kind === "boolean") return typeof value === "boolean";
-  if (column.kind === "date") return typeof value === "string" && isIso8601Date(value);
-  return typeof value === "string" && Boolean(column.enum?.includes(value));
-}
-
 function projectRecord(args: {
   record: SourceRecord;
   bindings: Array<[string, ColumnDef]>;
@@ -517,7 +524,10 @@ function projectRecord(args: {
       );
       value = null;
     }
-    if (value !== null && !validForKind(column, value)) {
+    // Projections are pre-validated with the row store's own kind check so one
+    // bad field nulls one column instead of throwing mid-reconcile and leaving
+    // the pass half-applied.
+    if (value !== null && !isValidColumnValue(column, value)) {
       warn(
         args.warnings,
         `column "${name}": field "${binding.field}" produced a value that is not a valid ${column.kind}`,
@@ -529,9 +539,20 @@ function projectRecord(args: {
   return values;
 }
 
-/** A missing column and an explicit null are the same absence of a value. */
-function sameValue(existing: unknown, projected: unknown): boolean {
-  return Object.is(existing ?? null, projected ?? null);
+/**
+ * A missing column and an explicit null are the same absence of a value. A
+ * json column compares structurally — the value decoded from storage is never
+ * the same object as a fresh projection — every other kind by identity.
+ */
+function sameValue(
+  column: ModelDef["columns"][string] | undefined,
+  existing: unknown,
+  projected: unknown,
+): boolean {
+  const before = existing ?? null;
+  const after = projected ?? null;
+  if (column?.kind === "json") return Bun.deepEquals(before, after);
+  return Object.is(before, after);
 }
 
 // ---------------------------------------------------------------------------
@@ -585,6 +606,63 @@ type ReconcileCounts = {
   staleSweepSkipped?: boolean;
 };
 
+type ReconcileTally = Omit<ReconcileCounts, "staleSweepSkipped">;
+
+/** Rows written per transaction. Big enough to amortize COMMIT, small enough
+ * that one chunk holds the event loop for milliseconds, not seconds. */
+export const RECONCILE_CHUNK_SIZE = 200;
+
+/**
+ * Run `write` on each RECONCILE_CHUNK_SIZE slice of `items` in its own transaction, yielding
+ * to the event loop between chunks. A chunk's tally lands in `counts` only
+ * after it commits, so a failing chunk rolls back its writes and its counts
+ * together while earlier chunks stay committed and counted.
+ */
+/**
+ * In-memory state that chunk writes change. A transaction attempt can roll back
+ * and run again (decision D6), so each attempt first undoes what the previous
+ * attempt of the same chunk changed, and a commit makes the changes final.
+ */
+interface ChunkState {
+  /** Called at the start of each attempt of a chunk transaction. */
+  attempt(): void;
+  /** Called once the chunk transaction committed. */
+  committed(): void;
+}
+
+async function writeInChunks<T>(
+  appId: string,
+  items: readonly T[],
+  counts: ReconcileCounts,
+  write: (chunk: readonly T[], tally: ReconcileTally, appPresent: boolean) => Promise<void>,
+  state?: ChunkState,
+): Promise<void> {
+  for (let start = 0; start < items.length; start += RECONCILE_CHUNK_SIZE) {
+    const chunk = items.slice(start, start + RECONCILE_CHUNK_SIZE);
+    const tally = await getStorage().transaction(async () => {
+      state?.attempt();
+      const chunkTally: ReconcileTally = {
+        created: 0,
+        updated: 0,
+        refreshed: 0,
+        unchanged: 0,
+        markedStale: 0,
+      };
+      // One app check per chunk transaction, not one per row write.
+      const appPresent = await appExists(appId);
+      await write(chunk, chunkTally, appPresent);
+      return chunkTally;
+    });
+    state?.committed();
+    counts.created += tally.created;
+    counts.updated += tally.updated;
+    counts.refreshed += tally.refreshed;
+    counts.unchanged += tally.unchanged;
+    counts.markedStale += tally.markedStale;
+    await yieldToEventLoop();
+  }
+}
+
 function reconcile(args: {
   appId: string;
   model: string;
@@ -594,13 +672,15 @@ function reconcile(args: {
   pull: PullResult;
   warnings: string[];
   /**
-   * Mutated write-by-write so a mid-pass failure still reports the row churn
-   * that actually committed — the writes are independent KV upserts, not a
-   * transaction, and a thrown error must not zero them out.
+   * Mutated chunk-by-chunk so a mid-pass failure still reports the row churn
+   * that actually committed: writes run in chunked transactions, and a thrown
+   * error must not zero out the chunks that landed before it.
    */
   counts: ReconcileCounts;
 }): Promise<void> {
   const { appId, model, sourceName, joinKey, pull, warnings, counts } = args;
+  // Lock order: the mutation lock is taken here, and every chunk transaction
+  // opens beneath it (see withMutationLock).
   return withMutationLock(appId, model, async () => {
     // Re-read under the lock: the pull ran unlocked, so the definition it was
     // planned against may be gone. Anything that moves the identity or the
@@ -639,44 +719,115 @@ function reconcile(args: {
     const actor = `sync:${sourceName}`;
     const seen = new Set<string>();
 
-    for (const record of pull.records) {
-      if (seen.has(record.key)) {
-        warn(warnings, `source returned duplicate key "${record.key}"; the last record wins`);
-      }
-      seen.add(record.key);
-      const values = projectRecord({ record, bindings, joinKey, warnings });
-      const envelope = { source: sourceName, syncedAt: now, stale: false };
-      const existing = mine.get(record.key);
-      if (!existing) {
-        // No adoption: a row with no source of its own is not ours to take.
-        const created = await createAppRowUnlocked(appId, model, modelDef, values, {
-          allowSourceManaged: true,
-          envelope,
-          actor,
-        });
-        mine.set(record.key, created);
-        counts.created += 1;
-        continue;
-      }
-      const differs = Object.entries(values).some(
-        ([name, value]) => !sameValue(existing[name], value),
-      );
-      const updated = await patchAppRowUnlocked(appId, model, modelDef, existing.id, values, {
-        allowSourceManaged: true,
-        envelope,
-        actor,
-        // Freshness must be meaningful: syncedAt advances on every confirmed
-        // row, updatedAt only when projected data actually moved.
-        ...(differs ? {} : { skipUpdatedAt: true }),
-      });
-      if (!updated) {
-        warn(warnings, `row "${existing.id}" vanished before it could be updated`);
-        continue;
-      }
-      mine.set(record.key, updated);
-      if (differs) counts.updated += 1;
-      else counts.refreshed += 1;
-    }
+    // Undo journal for `seen`, `mine` and `warnings` (see ChunkState).
+    const undo: (() => void)[] = [];
+    let warningsAtChunk = warnings.length;
+    const chunkState: ChunkState = {
+      attempt() {
+        while (undo.length > 0) undo.pop()?.();
+        warnings.length = warningsAtChunk;
+      },
+      committed() {
+        undo.length = 0;
+        warningsAtChunk = warnings.length;
+      },
+    };
+    const markSeen = (key: string) => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      undo.push(() => seen.delete(key));
+    };
+    const setMine = (key: string, row: AppRow) => {
+      const previous = mine.get(key);
+      mine.set(key, row);
+      undo.push(() => (previous === undefined ? mine.delete(key) : mine.set(key, previous)));
+    };
+
+    await writeInChunks(
+      appId,
+      pull.records,
+      counts,
+      async (records, tally, appPresent) => {
+        // Patches are collected and written in one batch per chunk; a create
+        // still writes at once. Reconcile holds the mutation lock, so each
+        // `mine` row is the stored row and the batch needs no re-read.
+        let pending: Array<{ key: string; differs: boolean; patch: AppRowPatch }> = [];
+        const flush = async () => {
+          if (pending.length === 0) return;
+          const batch = pending;
+          pending = [];
+          const results = await patchAppRowsUnlocked(
+            appId,
+            model,
+            modelDef,
+            batch.map((entry) => entry.patch),
+            appPresent,
+          );
+          batch.forEach((entry, index) => {
+            const updated = results[index];
+            if (!updated) {
+              warn(warnings, `row "${entry.patch.rowId}" vanished before it could be updated`);
+              return;
+            }
+            setMine(entry.key, updated);
+            if (entry.differs) tally.updated += 1;
+            else tally.refreshed += 1;
+          });
+        };
+        for (const record of records) {
+          if (seen.has(record.key)) {
+            warn(warnings, `source returned duplicate key "${record.key}"; the last record wins`);
+            // The repeat must start from the earlier record's write.
+            if (pending.some((entry) => entry.key === record.key)) await flush();
+          }
+          markSeen(record.key);
+          const values = projectRecord({ record, bindings, joinKey, warnings });
+          const envelope = { source: sourceName, syncedAt: now, stale: false };
+          const existing = mine.get(record.key);
+          if (!existing) {
+            // No adoption: a row with no source of its own is not ours to take.
+            const created = await createAppRowUnlocked(
+              appId,
+              model,
+              modelDef,
+              values,
+              { allowSourceManaged: true, envelope, actor },
+              appPresent,
+            );
+            setMine(record.key, created);
+            tally.created += 1;
+            continue;
+          }
+          if (!appPresent) {
+            // Warn in record order, as a per-row write did.
+            warn(warnings, `row "${existing.id}" vanished before it could be updated`);
+            continue;
+          }
+          const differs = Object.entries(values).some(
+            ([name, value]) => !sameValue(modelDef.columns[name], existing[name], value),
+          );
+          pending.push({
+            key: record.key,
+            differs,
+            patch: {
+              rowId: existing.id,
+              prior: existing,
+              values,
+              options: {
+                allowSourceManaged: true,
+                envelope,
+                actor,
+                // Freshness must be meaningful: syncedAt advances on every confirmed
+                // row, updatedAt only when projected data actually moved.
+                ...(differs ? {} : { skipUpdatedAt: true }),
+              },
+            },
+          });
+        }
+        await flush();
+      },
+      chunkState,
+    );
 
     const unseen = [...mine.entries()]
       .filter(([key]) => !seen.has(key))
@@ -688,30 +839,32 @@ function reconcile(args: {
       warn(warnings, "pull reported an incomplete window; stale sweep skipped");
       return;
     }
-    for (const row of unseen) {
-      if (row.stale === true) {
-        counts.unchanged += 1;
-        continue;
-      }
-      await patchAppRowUnlocked(
-        appId,
-        model,
-        modelDef,
-        row.id,
-        {},
-        {
-          allowSourceManaged: true,
-          skipUpdatedAt: true,
-          // syncedAt records last confirmed presence, so it stays frozen here.
-          envelope: {
-            source: sourceName,
-            syncedAt: typeof row.syncedAt === "string" ? row.syncedAt : now,
-            stale: true,
+    await writeInChunks(appId, unseen, counts, async (rows, tally, appPresent) => {
+      const patches: AppRowPatch[] = [];
+      for (const row of rows) {
+        if (row.stale === true) {
+          tally.unchanged += 1;
+          continue;
+        }
+        patches.push({
+          rowId: row.id,
+          prior: row,
+          values: {},
+          options: {
+            allowSourceManaged: true,
+            skipUpdatedAt: true,
+            // syncedAt records last confirmed presence, so it stays frozen here.
+            envelope: {
+              source: sourceName,
+              syncedAt: typeof row.syncedAt === "string" ? row.syncedAt : now,
+              stale: true,
+            },
           },
-        },
-      );
-      counts.markedStale += 1;
-    }
+        });
+        tally.markedStale += 1;
+      }
+      await patchAppRowsUnlocked(appId, model, modelDef, patches, appPresent);
+    });
   });
 }
 
@@ -721,6 +874,7 @@ function reconcile(args: {
 
 /** In-process single-flight guard, keyed `<appId>:<model>:<source>`. */
 const inFlight = new Map<string, Promise<SyncPassResult>>();
+const SYNC_PASS_CONCURRENCY = 3;
 
 function passBase(args: {
   model: string;
@@ -750,6 +904,7 @@ async function executePass(args: {
   sourceName: string;
   source: SourceDef;
   invokedBy?: string;
+  buildCredentials?: typeof buildScriptCredentialBindingsWithFailures;
 }): Promise<SyncPassResult> {
   const startedMs = Date.now();
   const lastStartedAt = new Date(startedMs).toISOString();
@@ -767,7 +922,9 @@ async function executePass(args: {
   // for a pair that changed or vanished while it was in flight.
   let plannedFingerprint: string | null = null;
 
-  const finish = async (result: SyncPassResult): Promise<SyncPassResult> => {
+  const finish = (result: SyncPassResult): Promise<SyncPassResult> =>
+    withSpan("app.sync.finish", () => finishPass(result));
+  const finishPass = async (result: SyncPassResult): Promise<SyncPassResult> => {
     const scrubbed = scrubObject({ ...result, warnings, durationMs: Date.now() - startedMs });
     const current = await resolvePair(args.appId, args.model, args.sourceName);
     const stillCurrent =
@@ -778,7 +935,7 @@ async function executePass(args: {
     return scrubbed;
   };
 
-  // Reconcile mutates this accumulator write-by-write, so the error path below
+  // Reconcile mutates this accumulator chunk-by-chunk, so the error path below
   // reports the churn that actually committed instead of the zero-count base.
   const counts: ReconcileCounts = {
     created: 0,
@@ -809,29 +966,43 @@ async function executePass(args: {
     // Pull OUTSIDE the lock; reconcile inside it. Pulled values persist into
     // rows any app.use principal can later read, so secrets are redacted here
     // at the persistence boundary — the finish() scrub only covers the pass
-    // summary, never pull.records.
-    const pull = scrubObject(
-      source.connector === "script"
-        ? await pullFromScript({
-            appId: args.appId,
-            model: args.model,
-            sourceName: args.sourceName,
-            source,
-          })
-        : await pullFromSwarmTasks(source, args.invokedBy),
+    // summary, never pull.records. The sweep scrubber skips rules a clean text
+    // cannot trigger: the default one re-reads the env per string and blocks
+    // the event loop for tens of ms on a few hundred rows.
+    const pulledRaw = await withSpan(
+      "app.sync.pull",
+      () =>
+        source.connector === "script"
+          ? pullFromScript({
+              appId: args.appId,
+              model: args.model,
+              sourceName: args.sourceName,
+              source,
+              ...(args.buildCredentials ? { buildCredentials: args.buildCredentials } : {}),
+            })
+          : pullFromSwarmTasks(source, args.invokedBy),
+      { connector: source.connector },
+    );
+    const pull = await withSpan("app.sync.scrub", () =>
+      scrubObject(pulledRaw, undefined, undefined, createSweepScrubber()),
     );
     pulled = pull.records.length;
     for (const warning of pull.warnings) warn(warnings, warning);
-    await reconcile({
-      appId: args.appId,
-      model: args.model,
-      sourceName: args.sourceName,
-      fingerprint,
-      joinKey: source.joinKey,
-      pull,
-      warnings,
-      counts,
-    });
+    await withSpan(
+      "app.sync.reconcile",
+      () =>
+        reconcile({
+          appId: args.appId,
+          model: args.model,
+          sourceName: args.sourceName,
+          fingerprint,
+          joinKey: source.joinKey,
+          pull,
+          warnings,
+          counts,
+        }),
+      { records: pull.records.length },
+    );
     return finish({ ...base, ...counts, pulled });
   } catch (error) {
     const message =
@@ -850,6 +1021,7 @@ async function runPass(args: {
   sourceName: string;
   source: SourceDef;
   invokedBy?: string;
+  buildCredentials?: typeof buildScriptCredentialBindingsWithFailures;
 }): Promise<SyncPassResult> {
   const key = `${args.appId}:${args.model}:${args.sourceName}`;
   if (inFlight.has(key)) {
@@ -892,9 +1064,71 @@ function noPairIssue(input: { model?: string; source?: string }): AppValidationI
 }
 
 /**
- * Run every `(model x source)` pair the input selects, sequentially. Each pass
+ * One credential build per run-as agent for the passes of one sync call. Every
+ * pass of an app resolves the same bindings, and the build costs about ten
+ * statements (config, bindings, OAuth authorizations), so a 9-pass call paid
+ * ninety for what one build returns. Concurrent passes share the in-flight
+ * promise; a failed build is dropped so the next pass retries.
+ * shortcut: the memo lives for one runAppSync call, so a binding changed
+ * mid-call reaches the next call, not the passes already started.
+ */
+function sharedCredentialBuilder(): typeof buildScriptCredentialBindingsWithFailures {
+  const builds = new Map<string, ReturnType<typeof buildScriptCredentialBindingsWithFailures>>();
+  return (input) => {
+    const key = `${input.agentId ?? ""}|${input.repoId ?? ""}`;
+    let build = builds.get(key);
+    if (!build) {
+      build = buildScriptCredentialBindingsWithFailures(input);
+      build.catch(() => builds.delete(key));
+      builds.set(key, build);
+    }
+    return build;
+  };
+}
+
+/**
+ * Run every `(model x source)` pair the input selects, up to
+ * `SYNC_PASS_CONCURRENCY` at a time. Each pass
  * pulls outside the per-(app, model) mutation lock and reconciles inside it.
  */
+/** The (model, source) pairs a sync call selects. */
+function selectedPairs(
+  models: AppDefinition["models"],
+  input: { model?: string; source?: string },
+): Array<{ model: string; sourceName: string; source: SourceDef }> {
+  return (input.model !== undefined ? [input.model] : Object.keys(models)).flatMap((model) =>
+    Object.entries(models[model]?.sources ?? {})
+      .filter(([sourceName]) => input.source === undefined || sourceName === input.source)
+      .map(([sourceName, source]) => ({ model, sourceName, source })),
+  );
+}
+
+/**
+ * The refusal of a sync call whose selection is one pair, on a principal-mode package script
+ * (`appPackageScriptRefusal`): `code` and the issue. The doors (the HTTP route, the sync action
+ * and `app-sync`, which scheduled syncs call) answer it before `runAppSync`. A selection of more
+ * pairs runs: the other pairs sync, and the pass of such a source fails in `pullFromScript`,
+ * before any run identity, with an error that starts with the code. Null otherwise.
+ */
+export async function packageScriptSyncRefusal(
+  app: AppRecord,
+  input: { model?: string; source?: string },
+): Promise<(AppSyncResult & { issues: AppValidationIssue[] }) | null> {
+  if (appDefinitionNeedsRepair(app)) return null;
+  const pairs = selectedPairs(app.definition.models, input);
+  if (pairs.length !== 1) return null;
+  const issues: AppValidationIssue[] = [];
+  for (const { model, sourceName, source } of pairs) {
+    if (source.connector !== "script") continue;
+    const script = await getScriptById(source.scriptId);
+    const refusal = script ? await appPackageScriptRefusal(script, "sync source") : null;
+    if (refusal) issues.push({ path: `models.${model}.sources.${sourceName}`, message: refusal });
+  }
+  return issues.length > 0
+    ? { ok: false, passes: [], issues, code: EXTENSION_SCRIPT_NOT_RUNNABLE }
+    : null;
+}
+
 export async function runAppSync(input: {
   appId: string;
   model?: string;
@@ -925,18 +1159,29 @@ export async function runAppSync(input: {
     };
   }
 
-  const pairs = (input.model !== undefined ? [input.model] : Object.keys(models)).flatMap((model) =>
-    Object.entries(models[model]?.sources ?? {})
-      .filter(([sourceName]) => input.source === undefined || sourceName === input.source)
-      .map(([sourceName, source]) => ({ model, sourceName, source })),
-  );
+  const pairs = selectedPairs(models, input);
   if (pairs.length === 0) {
     return { ok: false, passes: [], issues: [noPairIssue(input)] };
   }
 
-  const passes: SyncPassResult[] = [];
-  for (const pair of pairs) {
-    passes.push(await runPass({ appId: app.id, ...pair, invokedBy: input.invokedBy }));
-  }
+  // Passes pull outside the per-(app, model) lock and reconcile inside it, so
+  // they overlap safely; results stay in `pairs` order.
+  // shortcut: fixed limit of 3 script subprocesses per sync call, make it
+  // configurable if one app's passes need more or fewer.
+  const passes: SyncPassResult[] = new Array(pairs.length);
+  const buildCredentials = sharedCredentialBuilder();
+  let next = 0;
+  const worker = async () => {
+    while (next < pairs.length) {
+      const i = next++;
+      passes[i] = await runPass({
+        appId: app.id,
+        ...(pairs[i] as (typeof pairs)[number]),
+        invokedBy: input.invokedBy,
+        buildCredentials,
+      });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(SYNC_PASS_CONCURRENCY, pairs.length) }, worker));
   return { ok: passes.every((pass) => pass.error === undefined), passes };
 }

@@ -1,77 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   parseMaxConcurrentTasks,
   resolveNonInteractiveProvider,
 } from "../commands/onboard/non-interactive.ts";
-import { CHILD_PROCESS_TEST_BUDGET_MS, runChild } from "./test-proc.ts";
-
-const CLI_PATH = new URL("../cli.tsx", import.meta.url).pathname;
-
-describe("non-interactive onboarding CLI", () => {
-  test(
-    "--yes without --preset errors before provisioning",
-    async () => {
-      const outputDir = await mkdtemp(join(tmpdir(), "onboard-no-preset-"));
-      try {
-        const result = await runChild(["bun", CLI_PATH, "onboard", "--yes"], {
-          cwd: outputDir,
-          env: { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: "test-oauth" },
-        });
-
-        expect(result.exitCode).not.toBe(0);
-        expect(result.stdout).toContain("--preset is required in non-interactive mode (--yes)");
-        expect(result.stdout).toContain("full, dev, content, research, solo");
-        expect(result.stdout).not.toContain("Preset: Full");
-        expect(await readdir(outputDir)).toEqual([]);
-      } finally {
-        await rm(outputDir, { recursive: true, force: true });
-      }
-    },
-    CHILD_PROCESS_TEST_BUDGET_MS,
-  );
-
-  test(
-    "rejects an invalid CLI concurrency override before provisioning",
-    async () => {
-      const outputDir = await mkdtemp(join(tmpdir(), "onboard-invalid-concurrency-"));
-      try {
-        const result = await runChild(
-          ["bun", CLI_PATH, "onboard", "--yes", "--preset=solo", "--max-concurrent-tasks=0"],
-          {
-            cwd: outputDir,
-            env: { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: "test-oauth" },
-          },
-        );
-
-        expect(result.exitCode).not.toBe(0);
-        expect(result.stdout).toContain(
-          "--max-concurrent-tasks must be an integer between 1 and 100",
-        );
-        expect(await readdir(outputDir)).toEqual([]);
-      } finally {
-        await rm(outputDir, { recursive: true, force: true });
-      }
-    },
-    CHILD_PROCESS_TEST_BUDGET_MS,
-  );
-
-  test(
-    "documents explicit unattended presets and conservative concurrency",
-    async () => {
-      const result = await runChild(["bun", CLI_PATH, "onboard", "--help"]);
-
-      expect(result.exitCode).toBe(0);
-      expect(result.stdout).toContain("required with --yes");
-      expect(result.stdout).toContain("onboard --yes --preset=full");
-      expect(result.stdout).toContain("default: lead 2, worker 1");
-      expect(result.stdout).not.toContain("default: full");
-    },
-    CHILD_PROCESS_TEST_BUDGET_MS,
-  );
-});
+import { INITIAL_STATE, nextStep } from "../commands/onboard/types.ts";
 
 describe("parseMaxConcurrentTasks", () => {
   test("validates the explicit concurrency override", () => {
@@ -110,10 +42,10 @@ describe("resolveNonInteractiveProvider", () => {
   });
 
   test("detects OpenAI and maps it to codex", () => {
-    const result = resolveNonInteractiveProvider({ OPENAI_API_KEY: "sk-openai" });
+    const result = resolveNonInteractiveProvider({ OPENAI_API_KEY: "example-sk-openai" });
     expect(result).toMatchObject({
       ok: true,
-      state: { provider: "openai", harness: "codex", openaiApiKey: "sk-openai" },
+      state: { provider: "openai", harness: "codex", openaiApiKey: "example-sk-openai" },
     });
   });
 
@@ -149,27 +81,27 @@ describe("resolveNonInteractiveProvider", () => {
     });
   });
 
-  test("accepts generated pi/Bedrock configuration with access keys", () => {
-    const result = resolveNonInteractiveProvider({
-      HARNESS_PROVIDER: "pi",
-      AWS_ACCESS_KEY_ID: "AKIA-test",
-      AWS_SECRET_ACCESS_KEY: "secret",
-      AWS_REGION: "eu-west-1",
-      MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-3-haiku-20240307-v1:0",
-    });
+  test("defaults to Claude with a /setup warning when no credential is configured", () => {
+    const result = resolveNonInteractiveProvider({});
     expect(result).toMatchObject({
       ok: true,
-      state: { provider: "bedrock", harness: "pi", awsAccessKeyId: "AKIA-test" },
+      credentialLabel: "no credential yet",
+      state: { provider: "claude", harness: "claude", claudeOAuthToken: "", anthropicApiKey: "" },
     });
+    if (!result.ok) return;
+    expect(result.missingCredentialWarning).toContain("/setup");
+    expect(result.missingCredentialWarning).toContain("CLAUDE_CODE_OAUTH_TOKEN");
+    expect(result.missingCredentialWarning).toContain("OPENAI_API_KEY");
+    expect(result.missingCredentialWarning).toContain("OPENROUTER_API_KEY");
+    expect(result.missingCredentialWarning).toContain("AWS_REGION");
   });
+});
 
-  test("lists all accepted credential sets when none is configured", () => {
-    const result = resolveNonInteractiveProvider({});
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error).toContain("CLAUDE_CODE_OAUTH_TOKEN");
-    expect(result.error).toContain("OPENAI_API_KEY");
-    expect(result.error).toContain("OPENROUTER_API_KEY");
-    expect(result.error).toContain("AWS_REGION");
+describe("nextStep after the health check", () => {
+  test("--yes ends at done instead of the interactive post-deploy prompts", () => {
+    expect(nextStep("health_check", { ...INITIAL_STATE, nonInteractive: true })).toBe("done");
+    expect(nextStep("health_check", { ...INITIAL_STATE, nonInteractive: false })).toBe(
+      "post_connect",
+    );
   });
 });

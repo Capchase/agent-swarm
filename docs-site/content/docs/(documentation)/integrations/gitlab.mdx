@@ -34,6 +34,9 @@ GITLAB_URL=https://gitlab.com
 # Optional: Bot name for @mentions (default: agent-swarm-bot)
 GITLAB_BOT_NAME=your-bot-name
 
+# Optional: usernames allowed to trigger mention tasks without a linked swarm user
+GITLAB_ALLOWED_SENDERS=alex,external-reviewer
+
 # Optional: Disable GitLab integration
 GITLAB_DISABLE=true
 ```
@@ -46,6 +49,8 @@ GITLAB_DISABLE=true
 | `@bot-name` in comment/issue/MR | Creates a task with the mention context |
 | Pipeline failure (on MRs with existing tasks) | Creates a CI notification task |
 
+A mention creates a task only when the sender is a linked swarm user or a username listed in `GITLAB_ALLOWED_SENDERS` (comma-separated, case-insensitive). A sender whose public email belongs to an existing swarm user is linked to that user on first contact; other senders are dropped, logged, and listed as unmapped identities on the People page. Assigning the bot to an issue needs Reporter access on GitLab, so it is not gated.
+
 ## Worker Git Configuration
 
 Workers have `glab` CLI pre-installed for GitLab operations. Configure git credentials for GitLab repos:
@@ -57,6 +62,8 @@ GITLAB_NAME=Worker Agent          # Git commit name for GitLab repos
 ```
 
 The runner automatically detects whether a task targets a GitHub or GitLab repository and uses the appropriate CLI tool (`gh` or `glab`).
+
+At boot, `docker-entrypoint.sh` also adds a git credential helper for the GitLab host (`GITLAB_URL`, default `https://gitlab.com`) that reads `GITLAB_TOKEN` from the environment, so the token is never written to disk. Registered GitLab repos that auto-clone at boot use plain `git clone` with it, because `gh repo clone` only speaks GitHub.
 
 ## VCS Provider Detection
 

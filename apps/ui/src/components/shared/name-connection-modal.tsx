@@ -1,5 +1,5 @@
-import { Loader2 } from "lucide-react";
 import { useState } from "react";
+import { Spinner } from "@/components/kibo-ui/spinner";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -12,12 +12,15 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useConfig } from "@/hooks/use-config";
-import { generateSlug } from "@/lib/slugs";
+import { connectionName } from "@/lib/config";
 
 export function NameConnectionModal() {
   const { pendingConnection, clearPendingConnection, addConnection, switchConnection } =
     useConfig();
-  const [name, setName] = useState(() => generateSlug());
+  // Named after the API host by default, like a connection from `/setup`.
+  const [name, setName] = useState(() =>
+    pendingConnection ? connectionName(pendingConnection.apiUrl) : "",
+  );
   const [status, setStatus] = useState<"idle" | "saving">("idle");
 
   if (!pendingConnection) return null;
@@ -27,7 +30,7 @@ export function NameConnectionModal() {
     setStatus("saving");
     try {
       const created = addConnection({
-        name: name.trim() || generateSlug(),
+        name: name.trim() || connectionName(pendingConnection.apiUrl),
         apiUrl: pendingConnection.apiUrl,
         apiKey: pendingConnection.apiKey,
       });
@@ -85,7 +88,7 @@ export function NameConnectionModal() {
           >
             {status === "saving" ? (
               <>
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                <Spinner className="mr-2 size-4" />
                 Saving...
               </>
             ) : (

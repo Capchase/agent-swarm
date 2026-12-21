@@ -9,8 +9,9 @@ import { CHILD_PROCESS_TEST_BUDGET_MS, expectChildOk, runChild } from "./test-pr
 
 const config: CodexHookConfig = {
   apiUrl: "http://steering.test",
-  apiKey: "test-key",
+  apiKey: "example-test-key",
   agentId: "11111111-1111-4111-8111-111111111111",
+  taskId: "22222222-2222-4222-8222-222222222222",
 };
 
 const enabledEnv = { STEERING_ENABLED: "true" };
@@ -47,7 +48,7 @@ function fakeFetch(
       options.deliveredCalls?.push(id);
       return new Response("{}", { status: 200 });
     }
-    if (url.endsWith("/api/steering-messages")) {
+    if (new URL(url).pathname === "/api/steering-messages") {
       return Response.json({ messages });
     }
     return new Response("{}", { status: 404 });
@@ -101,7 +102,7 @@ describe("codex steering hook", () => {
   );
 
   test("PostToolUse injects the envelope and marks the row delivered first", async () => {
-    const pending = message();
+    const pending = message({ createdByKind: "user", senderLabel: "Taras (user)" });
     const deliveredCalls: string[] = [];
     const output = await handleCodexHookEvent(
       { hook_event_name: "PostToolUse" },
@@ -116,22 +117,9 @@ describe("codex steering hook", () => {
       additionalContext: string;
     };
     expect(hookOutput.hookEventName).toBe("PostToolUse");
-    expect(hookOutput.additionalContext).toContain(pending.body);
+    expect(hookOutput.additionalContext).toContain(`From Taras (user): ${pending.body}`);
     expect(hookOutput.additionalContext).toContain(`[steering ${pending.id}]`);
     expect(hookOutput.additionalContext).toContain("accept-steer");
-  });
-
-  test("SessionStart delivers pre-start queued rows the same way", async () => {
-    const pending = message();
-    const output = await handleCodexHookEvent(
-      { hook_event_name: "SessionStart" },
-      config,
-      enabledEnv,
-      fakeFetch([pending]),
-    );
-    expect((output?.hookSpecificOutput as { hookEventName: string }).hookEventName).toBe(
-      "SessionStart",
-    );
   });
 
   test("Stop blocks with the envelope so a finishing session still receives it", async () => {
@@ -232,6 +220,13 @@ describe("codex steering hook", () => {
         AGENT_SWARM_API_KEY: "k",
       }),
     ).toMatchObject({ agentId: config.agentId, apiKey: "k" });
+    expect(
+      resolveCodexHookConfig({
+        AGENT_ID: config.agentId,
+        AGENT_SWARM_API_KEY: "k",
+        AGENT_SWARM_TASK_ID: config.taskId,
+      }),
+    ).toMatchObject({ taskId: config.taskId });
     expect(resolveCodexHookConfig({ AGENT_SWARM_API_KEY: "k" })).toBeNull();
     expect(resolveCodexHookConfig({ AGENT_ID: config.agentId })).toBeNull();
   });

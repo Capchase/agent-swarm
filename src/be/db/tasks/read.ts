@@ -1,3 +1,15 @@
+import {
+  readableSessionSql,
+  sqlColumnRef,
+  TASK_PREVIEW_LENGTH,
+  TASK_SIBLING_BLOCK,
+  type TaskListFilters,
+  type TaskRoutingReason,
+  type TaskRoutingSource,
+  type TaskRow,
+  type TaskSource,
+  type TaskStatus,
+} from "@desplega/storage";
 import { normalizeAssetKey } from "../../../assets/key";
 import type {
   Agent,
@@ -5,23 +17,38 @@ import type {
   AgentTaskSource,
   AgentTaskStatus,
   AgentTaskSummary,
+  AgentTaskTimelineItem,
+  DeferredWait,
+  FallbackHop,
   FollowUpConfig,
   ProviderName,
   ReasoningEffort,
   RoutingAffinity,
+  RoutingReason,
+  RoutingSource,
+  TaskDependencyFailurePolicy,
+  TaskSlackParticipants,
+  TaskStatusKind,
 } from "../../../types";
 import {
+  FallbackHopSchema,
   FollowUpConfigSchema,
   parseModelTier,
   ReasoningEffortSchema,
   RoutingAffinitySchema,
+  SUPERSEDED_WORKFLOW_TASK_REASON,
+  TaskSlackParticipantsSchema,
+  TaskStatusKindSchema,
+  TERMINAL_TASK_STATUSES,
 } from "../../../types";
+import { normalizeOutputSchema } from "../../../utils/output-schema";
 import { parseProviderMeta } from "../../../utils/provider-metadata";
+import { scrubSecrets } from "../../../utils/secret-scrubber";
+import { memoizedRead } from "../../request-memo";
+import { getStorage } from "../../storage";
 import { getAgentById } from "../agents";
-import { getDbClient } from "../runtime";
 
 type TaskReadDependencies = {
-  checkDependencies: (taskId: string) => Promise<{ ready: boolean; blockedBy: string[] }>;
   assetKeyPrefixPattern: (input: string) => string;
   previewText: (text: string | null | undefined, maxChars: number) => string;
 };
@@ -33,83 +60,185 @@ export function configureTaskReadDependencies(value: TaskReadDependencies): void
   dependencies = value;
 }
 
-/** Preview length for a task's `task` text (pool-triage needs to read it). */
-const TASK_PREVIEW_LENGTH = 300;
+/** Preview length for a task's `task` text (pool-triage needs to read it): TASK_PREVIEW_LENGTH. */
 
-export type AgentTaskRow = {
-  id: string;
-  key: string;
-  agentId: string | null;
-  creatorAgentId: string | null;
-  task: string;
-  title: string | null;
-  status: AgentTaskStatus;
-  source: AgentTaskSource;
-  taskType: string | null;
-  tags: string | null;
-  priority: number;
-  dependsOn: string | null;
-  offeredTo: string | null;
-  offeredAt: string | null;
-  acceptedAt: string | null;
-  rejectionReason: string | null;
-  slackChannelId: string | null;
-  slackThreadTs: string | null;
-  slackTriggerMessageTs: string | null;
-  slackUserId: string | null;
-  slackReplySent: number;
-  slackProgressMessageTs: string | null;
-  slackTreeRootMessageTs: string | null;
-  vcsProvider: string | null;
-  vcsRepo: string | null;
-  vcsEventType: string | null;
-  vcsNumber: number | null;
-  vcsCommentId: number | null;
-  vcsAuthor: string | null;
-  vcsUrl: string | null;
-  vcsInstallationId: number | null;
-  vcsNodeId: string | null;
-  agentmailInboxId: string | null;
-  agentmailMessageId: string | null;
-  agentmailThreadId: string | null;
-  mentionMessageId: string | null;
-  mentionChannelId: string | null;
-  dir: string | null;
-  parentTaskId: string | null;
-  claudeSessionId: string | null;
-  model: string | null;
-  modelTier: string | null;
-  effort: string | null;
-  scheduleId: string | null;
-  workflowRunId: string | null;
-  workflowRunStepId: string | null;
-  outputSchema: string | null;
-  followUpConfig: string | null;
-  contextKey: string | null;
-  createdAt: string;
-  lastUpdatedAt: string;
-  finishedAt: string | null;
-  notifiedAt: string | null;
-  failureReason: string | null;
-  output: string | null;
-  progress: string | null;
-  compactionCount: number | null;
-  peakContextPercent: number | null;
-  peakContextTokens: number | null;
-  contextWindowSize: number | null;
-  was_paused: number;
-  credentialKeySuffix: string | null;
-  credentialKeyType: string | null;
-  requestedByUserId: string | null;
-  requestedByUserIdInherited: number;
-  swarmVersion: string | null;
-  provider: string | null;
-  providerMeta: string | null;
-  harnessVariant: string | null;
-  harnessVariantMeta: string | null;
-  totalCostUsd?: number | null;
-  routingAffinity: string | null;
-};
+/** The repository row. Storage types its enum columns with the domain values. */
+export type AgentTaskRow = TaskRow;
+
+// Compile-time drift check: storage and `src/types.ts` list the same values.
+type SameValues<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+const enumColumnsMatch: [
+  SameValues<TaskStatus, AgentTaskStatus>,
+  SameValues<TaskSource, AgentTaskSource>,
+  SameValues<TaskRoutingReason, RoutingReason>,
+  SameValues<TaskRoutingSource, RoutingSource>,
+] = [true, true, true, true];
+void enumColumnsMatch;
+
+function parseTaskMetadata(raw: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function toTask(row: TaskRow): AgentTask {
+  return rowToAgentTask(row);
+}
+
+function tasksRepo() {
+  return getStorage().repos.tasks;
+}
+
+/**
+ * `task` as the list projections read it: the full text, or the UTF-8 byte
+ * prefix `TASK_PREVIEW_SQL` selects.
+ */
+type TaskPreviewSource = { task: string | Uint8Array | null };
+type AgentTaskListRow = Omit<AgentTaskRow, "task"> & TaskPreviewSource;
+
+/** Columns the slim list mapper reads; `task` may already be a SQL prefix. */
+type AgentTaskSummaryRow = Pick<
+  AgentTaskListRow,
+  | "id"
+  | "key"
+  | "agentId"
+  | "creatorAgentId"
+  | "task"
+  | "title"
+  | "status"
+  | "source"
+  | "taskType"
+  | "tags"
+  | "priority"
+  | "dependsOn"
+  | "offeredTo"
+  | "acceptedAt"
+  | "parentTaskId"
+  | "scheduleId"
+  | "model"
+  | "modelTier"
+  | "resolvedModel"
+  | "modelSource"
+  | "modelAlias"
+  | "effort"
+  | "resolvedEffort"
+  | "profile"
+  | "resolvedProfile"
+  | "modelGroup"
+  | "provider"
+  | "requestedByUserId"
+  | "progress"
+  | "createdAt"
+  | "lastUpdatedAt"
+  | "finishedAt"
+  | "statusKind"
+  | "peakContextPercent"
+  | "totalCostUsd"
+>;
+
+type AgentTaskTimelineRow = Pick<
+  AgentTaskListRow,
+  | "id"
+  | "agentId"
+  | "parentTaskId"
+  | "task"
+  | "title"
+  | "status"
+  | "createdAt"
+  | "lastUpdatedAt"
+  | "finishedAt"
+  | "peakContextTokens"
+  | "totalCostUsd"
+>;
+
+/**
+ * The list projections (the repository's `listTasks`) cut `task` to the UTF-8
+ * bytes that can hold one char past the preview length, after a leading
+ * `<sibling_tasks_in_progress>` block (`src/tasks/sibling-block.ts`) and the
+ * `\n\n` `prependSiblingBlock` puts after it. `taskPreview` decodes the bytes
+ * and truncates them exactly as it would the full text.
+ */
+const SIBLING_OPEN = TASK_SIBLING_BLOCK.open;
+const SIBLING_CLOSE = TASK_SIBLING_BLOCK.close;
+// ignoreBOM keeps a leading U+FEFF, which the full-text preview keeps too.
+const taskPreviewDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** What the repository's preview cut does in SQL, for a full-text row. */
+function skipSiblingBlock(text: string): string {
+  if (!text.startsWith(SIBLING_OPEN)) return text;
+  const close = text.indexOf(SIBLING_CLOSE);
+  if (close === -1) return text;
+  const end = close + SIBLING_CLOSE.length;
+  return text.slice(text.startsWith("\n\n", end) ? end + 2 : end);
+}
+
+function taskPreview(task: TaskPreviewSource["task"]): string {
+  // Bytes come from the repository's preview cut, which already skipped the block.
+  const text =
+    task instanceof Uint8Array ? taskPreviewDecoder.decode(task) : skipSiblingBlock(task ?? "");
+  return dependencies.previewText(text, TASK_PREVIEW_LENGTH);
+}
+
+/** Unknown or NULL policy reads as the default "cascade". */
+function parseOnDependencyFailed(value: string | null | undefined): TaskDependencyFailurePolicy {
+  return value === "hold" ? "hold" : "cascade";
+}
+
+/** A kind this build does not know (written by a newer one) reads as unknown. */
+function parseStatusKind(value: string | null | undefined): TaskStatusKind | undefined {
+  const parsed = TaskStatusKindSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/** The stored hop list; entries that do not parse are dropped, none reads as unset. */
+function parseFallbackHops(value: string | null | undefined): FallbackHop[] | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) return undefined;
+    const hops = parsed.flatMap((entry) => {
+      const hop = FallbackHopSchema.safeParse(entry);
+      return hop.success ? [hop.data] : [];
+    });
+    return hops.length > 0 ? hops : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The stored participants; a value that does not parse reads as unset. */
+/** Stored JSON to `DeferredWait`; a migration backfill may hold a null repo or number. */
+function parseDeferredWait(value: string | null | undefined): DeferredWait | undefined {
+  if (!value) return undefined;
+  const wait = JSON.parse(value) as Record<string, unknown>;
+  if (wait.kind === "tasks") return { kind: "tasks" };
+  if (wait.kind !== "event" || typeof wait.source !== "string" || typeof wait.event !== "string")
+    return undefined;
+  return {
+    kind: "event",
+    source: wait.source,
+    event: wait.event,
+    ...(typeof wait.repo === "string" ? { repo: wait.repo } : {}),
+    ...(Number.isInteger(wait.number) ? { number: wait.number as number } : {}),
+  };
+}
+
+function parseSlackParticipants(
+  value: string | null | undefined,
+): TaskSlackParticipants | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed = TaskSlackParticipantsSchema.safeParse(JSON.parse(value));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export function rowToAgentTask(row: AgentTaskRow): AgentTask {
   let followUpConfig: FollowUpConfig | undefined;
@@ -165,10 +294,17 @@ export function rowToAgentTask(row: AgentTaskRow): AgentTask {
     title: row.title ?? undefined,
     status: row.status,
     source: row.source,
+    routingReason: row.routing_reason ?? undefined,
+    routingSource: row.routing_source ?? undefined,
+    routingNote: row.routing_note ?? undefined,
+    poolWakeAt: row.pool_wake_at ?? undefined,
     taskType: row.taskType ?? undefined,
     tags: row.tags ? JSON.parse(row.tags) : [],
     priority: row.priority ?? 50,
     dependsOn: row.dependsOn ? JSON.parse(row.dependsOn) : [],
+    onDependencyFailed: parseOnDependencyFailed(row.onDependencyFailed),
+    claimEpoch: row.claimEpoch ?? 0,
+    reopenCount: row.reopenCount ?? 0,
     offeredTo: row.offeredTo ?? undefined,
     offeredAt: row.offeredAt ?? undefined,
     acceptedAt: row.acceptedAt ?? undefined,
@@ -177,10 +313,12 @@ export function rowToAgentTask(row: AgentTaskRow): AgentTask {
     slackThreadTs: row.slackThreadTs ?? undefined,
     slackTriggerMessageTs: row.slackTriggerMessageTs ?? undefined,
     slackUserId: row.slackUserId ?? undefined,
+    slackParticipants: parseSlackParticipants(row.slackParticipants),
     slackReplySent: !!row.slackReplySent,
     slackProgressMessageTs: row.slackProgressMessageTs ?? undefined,
     slackTreeRootMessageTs: row.slackTreeRootMessageTs ?? undefined,
-    vcsProvider: (row.vcsProvider as "github" | "gitlab" | null) ?? undefined,
+    vcsProvider:
+      (row.vcsProvider as "github" | "gitlab" | "azure-devops" | "bitbucket" | null) ?? undefined,
     vcsRepo: row.vcsRepo ?? undefined,
     vcsEventType: row.vcsEventType ?? undefined,
     vcsNumber: row.vcsNumber ?? undefined,
@@ -196,17 +334,33 @@ export function rowToAgentTask(row: AgentTaskRow): AgentTask {
     mentionChannelId: row.mentionChannelId ?? undefined,
     dir: row.dir ?? undefined,
     parentTaskId: row.parentTaskId ?? undefined,
+    dispatchedByTaskId: row.dispatchedByTaskId ?? undefined,
     claudeSessionId: row.claudeSessionId ?? undefined,
     model: row.model ?? undefined,
     modelTier: parseModelTier(row.modelTier) ?? undefined,
+    resolvedModel: row.resolvedModel ?? undefined,
+    modelSource: row.modelSource ?? undefined,
+    modelAlias: row.modelAlias ?? undefined,
     effort: ReasoningEffortSchema.safeParse(row.effort).success
       ? (row.effort as ReasoningEffort)
       : undefined,
+    resolvedEffort: ReasoningEffortSchema.safeParse(row.resolvedEffort).success
+      ? (row.resolvedEffort as ReasoningEffort)
+      : undefined,
+    profile: row.profile ?? undefined,
+    resolvedProfile: row.resolvedProfile ?? undefined,
+    modelGroup: row.modelGroup ?? undefined,
+    fallbackHops: parseFallbackHops(row.fallbackHops),
     scheduleId: row.scheduleId ?? undefined,
     workflowRunId: row.workflowRunId ?? undefined,
     workflowRunStepId: row.workflowRunStepId ?? undefined,
-    outputSchema: row.outputSchema ? JSON.parse(row.outputSchema) : undefined,
+    // A stored '{}' (legacy rows, defer-task resumes that copied it) means no
+    // schema: expose it as absent so no harness or validator treats it as one.
+    outputSchema: row.outputSchema
+      ? normalizeOutputSchema(JSON.parse(row.outputSchema))
+      : undefined,
     followUpConfig,
+    metadata: row.metadata ? parseTaskMetadata(row.metadata) : undefined,
     contextKey: row.contextKey ?? undefined,
     compactionCount: row.compactionCount ?? undefined,
     peakContextPercent: row.peakContextPercent ?? undefined,
@@ -217,9 +371,13 @@ export function rowToAgentTask(row: AgentTaskRow): AgentTask {
     finishedAt: row.finishedAt ?? undefined,
     notifiedAt: row.notifiedAt ?? undefined,
     failureReason: row.failureReason ?? undefined,
+    statusKind: parseStatusKind(row.statusKind),
     output: row.output ?? undefined,
     progress: row.progress ?? undefined,
     wasPaused: !!row.was_paused,
+    deferredAt: row.deferredAt ?? undefined,
+    deferredUntil: row.deferredUntil ?? undefined,
+    deferredWait: parseDeferredWait(row.deferredWait),
     credentialKeySuffix: row.credentialKeySuffix ?? undefined,
     credentialKeyType: row.credentialKeyType ?? undefined,
     requestedByUserId: row.requestedByUserId ?? undefined,
@@ -241,50 +399,149 @@ export function rowToAgentTask(row: AgentTaskRow): AgentTask {
  * context-window fields). The preview is long enough for pool-triage; the full
  * brief is on `get-task-details` / `GET /api/tasks/{id}`.
  */
-export function rowToAgentTaskSummary(row: AgentTaskRow): AgentTaskSummary {
-  const t = rowToAgentTask(row);
+export function rowToAgentTaskSummary(row: AgentTaskSummaryRow): AgentTaskSummary {
   return {
-    id: t.id,
-    key: t.key,
-    agentId: t.agentId,
-    creatorAgentId: t.creatorAgentId,
-    task: dependencies.previewText(t.task, TASK_PREVIEW_LENGTH),
-    title: t.title,
-    status: t.status,
-    source: t.source,
-    taskType: t.taskType,
-    tags: t.tags,
-    priority: t.priority,
-    dependsOn: t.dependsOn,
-    offeredTo: t.offeredTo,
-    acceptedAt: t.acceptedAt,
-    parentTaskId: t.parentTaskId,
-    scheduleId: t.scheduleId,
-    model: t.model,
-    modelTier: t.modelTier,
-    effort: t.effort,
-    provider: t.provider,
-    requestedByUserId: t.requestedByUserId,
-    progress: t.progress,
-    createdAt: t.createdAt,
-    lastUpdatedAt: t.lastUpdatedAt,
-    finishedAt: t.finishedAt,
-    peakContextPercent: t.peakContextPercent,
-    totalCostUsd: t.totalCostUsd,
+    id: row.id,
+    key: row.key,
+    agentId: row.agentId,
+    creatorAgentId: row.creatorAgentId ?? undefined,
+    task: taskPreview(row.task),
+    title: row.title ?? undefined,
+    status: row.status,
+    source: row.source,
+    taskType: row.taskType ?? undefined,
+    tags: row.tags ? JSON.parse(row.tags) : [],
+    priority: row.priority ?? 50,
+    dependsOn: row.dependsOn ? JSON.parse(row.dependsOn) : [],
+    offeredTo: row.offeredTo ?? undefined,
+    acceptedAt: row.acceptedAt ?? undefined,
+    parentTaskId: row.parentTaskId ?? undefined,
+    scheduleId: row.scheduleId ?? undefined,
+    model: row.model ?? undefined,
+    modelTier: parseModelTier(row.modelTier) ?? undefined,
+    resolvedModel: row.resolvedModel ?? undefined,
+    modelSource: row.modelSource ?? undefined,
+    modelAlias: row.modelAlias ?? undefined,
+    effort: ReasoningEffortSchema.safeParse(row.effort).success
+      ? (row.effort as ReasoningEffort)
+      : undefined,
+    resolvedEffort: ReasoningEffortSchema.safeParse(row.resolvedEffort).success
+      ? (row.resolvedEffort as ReasoningEffort)
+      : undefined,
+    profile: row.profile ?? undefined,
+    resolvedProfile: row.resolvedProfile ?? undefined,
+    modelGroup: row.modelGroup ?? undefined,
+    provider: (row.provider as ProviderName | null) ?? undefined,
+    requestedByUserId: row.requestedByUserId ?? undefined,
+    progress: row.progress ?? undefined,
+    createdAt: row.createdAt,
+    lastUpdatedAt: row.lastUpdatedAt,
+    finishedAt: row.finishedAt ?? undefined,
+    statusKind: parseStatusKind(row.statusKind),
+    peakContextPercent: row.peakContextPercent ?? undefined,
+    totalCostUsd: row.totalCostUsd ?? undefined,
+  };
+}
+
+/** Timeline list-row mapper: only what the dashboard timeline draws. */
+function rowToAgentTaskTimelineItem(row: AgentTaskTimelineRow): AgentTaskTimelineItem {
+  return {
+    id: row.id,
+    agentId: row.agentId,
+    parentTaskId: row.parentTaskId ?? undefined,
+    task: taskPreview(row.task),
+    title: row.title ?? undefined,
+    status: row.status,
+    createdAt: row.createdAt,
+    lastUpdatedAt: row.lastUpdatedAt,
+    finishedAt: row.finishedAt ?? undefined,
+    peakContextTokens: row.peakContextTokens ?? undefined,
+    totalCostUsd: row.totalCostUsd ?? undefined,
   };
 }
 
 export async function getTaskById(id: string): Promise<AgentTask | null> {
-  const row = await getDbClient().get<AgentTaskRow>("SELECT * FROM agent_tasks WHERE id = ?", [id]);
-  return row ? rowToAgentTask(row) : null;
+  return memoizedRead("task", id, async () => {
+    const row = await tasksRepo().findTaskById(id);
+    return row ? toTask(row) : null;
+  });
 }
 
 export async function getChildTasks(parentTaskId: string): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks WHERE parentTaskId = ? ORDER BY createdAt ASC, rowid ASC`,
-    [parentTaskId],
-  );
-  return rows.map(rowToAgentTask);
+  return (await tasksRepo().listChildTasks(parentTaskId)).map(toTask);
+}
+
+/** Caps for {@link getTaskLineage}: a fan-out of thousands still answers in one bounded read. */
+export const TASK_LINEAGE_LIMITS = { maxNodes: 500, maxDepth: 30, maxAncestors: 50 } as const;
+
+/** One task in a lineage tree: the slim list row plus the workflow run it belongs to. */
+type TaskLineageNode = AgentTaskSummary & { workflowRunId?: string };
+
+interface TaskLineage {
+  /** The topmost ancestor reached (the session root unless `truncated`). */
+  rootTaskId: string;
+  /** Root first, then descendants; always holds the path root → `taskId`. */
+  tasks: TaskLineageNode[];
+  /** True when some ancestor or descendant is missing from `tasks`. */
+  truncated: boolean;
+}
+
+type TaskLineageRow = AgentTaskSummaryRow & { workflowRunId: string | null };
+
+function rowToTaskLineageNode(row: TaskLineageRow): TaskLineageNode {
+  return { ...rowToAgentTaskSummary(row), workflowRunId: row.workflowRunId ?? undefined };
+}
+
+/**
+ * The whole tree `taskId` belongs to, following `parentTaskId`: up to the
+ * topmost ancestor, then every descendant of that root breadth-first. The
+ * descendants of `taskId` itself are walked first, so a wide tree cut at
+ * `maxNodes` still shows the task's own subtree. Read-only and bounded: at
+ * most `maxAncestors` hops up, `maxDepth` levels down and about `2 * maxNodes`
+ * rows. Null when the task does not exist.
+ */
+export async function getTaskLineage(
+  taskId: string,
+  limits: { maxNodes?: number; maxDepth?: number; maxAncestors?: number } = {},
+): Promise<TaskLineage | null> {
+  const maxNodes = limits.maxNodes ?? TASK_LINEAGE_LIMITS.maxNodes;
+  const maxDepth = limits.maxDepth ?? TASK_LINEAGE_LIMITS.maxDepth;
+  const maxAncestors = limits.maxAncestors ?? TASK_LINEAGE_LIMITS.maxAncestors;
+  const repo = tasksRepo();
+  // Hops are counted, so a parentTaskId cycle stops at the cap instead of looping.
+  const path = await repo.listTaskAncestors(taskId, maxAncestors);
+  if (path.length === 0) return null;
+  const top = path[path.length - 1]!;
+  // A parent that no longer exists ends the walk like a root; a cap does not.
+  let truncated = top.hops === maxAncestors && top.parentTaskId !== null;
+
+  const descendants = async (startId: string) =>
+    (await repo.listTaskDescendants(startId, maxDepth, maxNodes + 1)) as TaskLineageRow[];
+
+  const byId = new Map<string, TaskLineageNode>();
+  const add = (rows: TaskLineageRow[]) => {
+    for (const row of rows) {
+      if (!byId.has(row.id)) byId.set(row.id, rowToTaskLineageNode(row));
+    }
+  };
+  const ownSubtree = await descendants(taskId);
+  const fromRoot = top.id === taskId ? ownSubtree : await descendants(top.id);
+  add(fromRoot.slice(0, maxNodes));
+  add(ownSubtree.slice(0, maxNodes));
+
+  // The path root → task is always present, even past the depth or node cap.
+  const missing = path.map((row) => row.id).filter((id) => !byId.has(id));
+  if (missing.length > 0) {
+    add((await repo.listTaskLineageRows(missing)) as TaskLineageRow[]);
+  }
+
+  // The caps cut the walk at many points (depth, node count, either walk), so
+  // ask the table directly: is any child of a returned task not returned?
+  if (!truncated) {
+    truncated = await repo.hasChildOutside([...byId.keys()]);
+  }
+
+  return { rootTaskId: top.id, tasks: [...byId.values()], truncated };
 }
 
 /**
@@ -300,15 +557,61 @@ export async function getChildTasks(parentTaskId: string): Promise<AgentTask[]> 
  * path for a crashed worker that had delegated subtasks (PR #594 review).
  */
 export async function hasNonTerminalResumeChild(parentId: string): Promise<boolean> {
-  const row = await getDbClient().get(
-    `SELECT 1 FROM agent_tasks
-       WHERE parentTaskId = ?
-         AND taskType = 'resume'
-         AND status NOT IN ('completed', 'failed', 'cancelled', 'superseded')
-       LIMIT 1`,
-    [parentId],
+  return tasksRepo().hasOpenChildOfType(parentId, "resume");
+}
+
+/** How far back the heartbeat repairs a superseded task that never got a resume. */
+export const SUPERSEDED_RESUME_REPAIR_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Superseded tasks that never got a resume child. Both supersede paths
+ * (heartbeat remediation and `POST /api/tasks/:id/supersede`) supersede
+ * first and create the resume in a later, separate write, so a process
+ * crash between the two leaves this state. Workflow steps are excluded: a cut
+ * step is failed, and one the workflow carried on without (a queued retry,
+ * which clears its step id, or a step that still completed) is superseded with
+ * its `failureReason` kept, so it is matched on the reason.
+ * `finishedBefore` keeps the sweep from racing
+ * an in-flight supersede; `finishedAfter` bounds how far back it repairs.
+ */
+export async function getSupersededTasksWithoutResume(
+  finishedBefore: string,
+  finishedAfter: string,
+): Promise<AgentTask[]> {
+  const rows = await tasksRepo().listSupersededWithoutResume(
+    finishedBefore,
+    finishedAfter,
+    SUPERSEDED_WORKFLOW_TASK_REASON,
   );
-  return row !== undefined && row !== null;
+  return rows.map(toTask);
+}
+
+/** Statuses a dependent can hold before it ever started running. */
+export const NEVER_STARTED_TASK_STATUSES = [
+  "draft",
+  "backlog",
+  "unassigned",
+  "offered",
+  "reviewing",
+  "pending",
+];
+
+/**
+ * Superseded tasks that already have a resume child but still have
+ * never-started dependents waiting on them, paired with their latest resume.
+ * A crash after the resume is created but before
+ * `backfillSupersedeTaskResumeTaskId` leaves this state, and
+ * {@link getSupersededTasksWithoutResume} no longer sees it.
+ */
+export async function getSupersededTasksWithUnsettledDependents(
+  finishedBefore: string,
+  finishedAfter: string,
+): Promise<{ taskId: string; resumeTaskId: string }[]> {
+  return tasksRepo().listSupersededWithUnsettledDependents(
+    finishedBefore,
+    finishedAfter,
+    NEVER_STARTED_TASK_STATUSES,
+  );
 }
 
 /**
@@ -324,23 +627,24 @@ export async function hasNonTerminalResumeChild(parentId: string): Promise<boole
  * is mistaken for one.
  */
 export async function hasNonTerminalRerouteDecisionChild(parentId: string): Promise<boolean> {
-  const row = await getDbClient().get<Record<string, number>>(
-    `SELECT 1 FROM agent_tasks
-       WHERE parentTaskId = ?
-         AND taskType = 'reroute-decision'
-         AND status NOT IN ('completed', 'failed', 'cancelled', 'superseded')
-       LIMIT 1`,
-    [parentId],
-  );
-  return row !== undefined && row !== null;
+  return tasksRepo().hasOpenChildOfType(parentId, "reroute-decision");
 }
 
-export async function getTasksByAgentId(agentId: string): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    "SELECT * FROM agent_tasks WHERE agentId = ? ORDER BY createdAt DESC",
-    [agentId],
-  );
-  return rows.map(rowToAgentTask);
+export async function getTasksByAgentId(
+  agentId: string,
+  readableBy?: { userId: string | null },
+): Promise<AgentTask[]> {
+  return (await tasksRepo().listTasksByAgent(agentId, readableBy)).map(toTask);
+}
+
+/**
+ * Tasks that one of `taskIds` dispatched (send-task) and that are not in
+ * `taskIds`. A continuation keeps parentTaskId on an earlier task, so the
+ * task that sent it does not reach it by the parentTaskId walk.
+ */
+export async function getTasksDispatchedFrom(taskIds: string[]): Promise<AgentTask[]> {
+  if (taskIds.length === 0) return [];
+  return (await tasksRepo().listTasksDispatchedFrom(taskIds)).map(toTask);
 }
 
 /**
@@ -352,19 +656,12 @@ export async function getTasksByAgentId(agentId: string): Promise<AgentTask[]> {
  * is the authoritative source when available.
  */
 export async function getAgentCurrentTask(agentId: string): Promise<AgentTask | null> {
-  const row = await getDbClient().get<AgentTaskRow>(
-    "SELECT * FROM agent_tasks WHERE agentId = ? AND status = 'in_progress' ORDER BY lastUpdatedAt DESC LIMIT 1",
-    [agentId],
-  );
-  return row ? rowToAgentTask(row) : null;
+  const row = await tasksRepo().findAgentCurrentTask(agentId);
+  return row ? toTask(row) : null;
 }
 
 export async function getTasksByStatus(status: AgentTaskStatus): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    "SELECT * FROM agent_tasks WHERE status = ? ORDER BY createdAt DESC",
-    [status],
-  );
-  return rows.map(rowToAgentTask);
+  return (await tasksRepo().listTasksByStatus(status)).map(toTask);
 }
 
 /**
@@ -375,16 +672,69 @@ export async function getTasksByStatus(status: AgentTaskStatus): Promise<AgentTa
  * in `src/types.ts`. SQL strings can't import a TS const — if you add a
  * new terminal status, grep for `NOT IN ('completed'` across this file.
  */
-export async function findTaskByVcs(vcsRepo: string, vcsNumber: number): Promise<AgentTask | null> {
-  const row = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE vcsRepo = ? AND vcsNumber = ?
-       AND status NOT IN ('completed', 'failed', 'cancelled', 'superseded')
-       ORDER BY createdAt DESC
-       LIMIT 1`,
-    [vcsRepo, vcsNumber],
+/**
+ * Most recent active task for a provider + repo + PR/issue number. The
+ * provider is required: `owner/repo` exists on GitHub, GitLab and Bitbucket
+ * alike, so an unscoped lookup lets one host's webhook act on another host's
+ * task. A NULL `vcsProvider` is a legacy GitHub row (pre-provider writers), so
+ * the GitHub lookup still matches it.
+ */
+export async function findTaskByVcs(
+  vcsRepo: string,
+  vcsNumber: number,
+  vcsProvider: NonNullable<AgentTask["vcsProvider"]>,
+): Promise<AgentTask | null> {
+  const row = await tasksRepo().findActiveTaskByVcs({
+    repo: vcsRepo,
+    number: vcsNumber,
+    provider: vcsProvider,
+    includeNullProvider: vcsProvider === "github",
+  });
+  return row ? toTask(row) : null;
+}
+
+/**
+ * Every active task for a provider + repo + PR/issue number, newest first.
+ * Same scoping as `findTaskByVcs`; for callers that must settle all of them
+ * (a PR close leaves no task worth running).
+ */
+export async function findActiveTasksByVcs(
+  vcsRepo: string,
+  vcsNumber: number,
+  vcsProvider: NonNullable<AgentTask["vcsProvider"]>,
+): Promise<AgentTask[]> {
+  const rows = await tasksRepo().listActiveTasksByVcs({
+    repo: vcsRepo,
+    number: vcsNumber,
+    provider: vcsProvider,
+    includeNullProvider: vcsProvider === "github",
+  });
+  return rows.map(toTask);
+}
+
+/**
+ * Newest active GitHub (or legacy no-provider) task of `vcsRepo` whose brief
+ * opens with the PR review pipeline header for `#vcsNumber` at the full
+ * `headSha`. Workflow review tasks carry `vcsRepo` and that header but no
+ * `vcsNumber`, so `findTaskByVcs` misses them. The match is anchored at the
+ * start of the brief, so PR titles and bodies quoted later in any brief cannot
+ * forge it, and a task bound to another PR number never matches. Anything but
+ * a full 40-character hex SHA returns null.
+ */
+export async function findActiveTaskNamingPrHead(
+  vcsRepo: string,
+  vcsNumber: number,
+  headSha: string,
+): Promise<AgentTask | null> {
+  if (!/^[0-9a-f]{40}$/i.test(headSha)) return null;
+  // If the pipeline's header wording changes this stops matching, and the request
+  // opens a lead task as before this guard existed.
+  const header = `PR review, pipeline mode: ${vcsRepo}#${vcsNumber} at head \`${headSha.toLowerCase()}\``;
+  const row = await tasksRepo().findActiveRepoTaskStartingWith(
+    { repo: vcsRepo, number: vcsNumber, provider: "github", includeNullProvider: true },
+    header,
   );
-  return row ? rowToAgentTask(row) : null;
+  return row ? toTask(row) : null;
 }
 
 /** @deprecated Use findTaskByVcs instead */
@@ -393,6 +743,8 @@ export const findTaskByGitHub = findTaskByVcs;
 export interface TaskFilters {
   /** Single status (back-compat) OR array of statuses (multi-status filter). */
   status?: AgentTaskStatus | AgentTaskStatus[];
+  /** Why the task ended (e.g. `error`); combine with `status` to tell `failed` kinds apart. */
+  statusKind?: TaskStatusKind;
   agentId?: string;
   search?: string;
   // New filters
@@ -402,6 +754,7 @@ export interface TaskFilters {
   taskType?: string;
   tags?: string[];
   scheduleId?: string;
+  workflowRunId?: string;
   /** Exact canonical asset namespace. */
   key?: string;
   /** Canonical namespace subtree prefix. */
@@ -421,265 +774,110 @@ export interface TaskFilters {
   limit?: number;
   offset?: number;
   includeHeartbeat?: boolean;
+  /** Only tasks of sessions this user may read; `userId: null` is a guest. */
+  readableBy?: { userId: string | null };
 }
+
+/**
+ * The SQL twin of `sessionAccessForRoot` (../../session-shares). A session's
+ * root is its topmost existing task; the session is hidden when the root has
+ * an owner other than the user, is not a schedule run (`scheduleId`), and no
+ * active share names the user or everyone. Descending from hidden roots is linear in their tasks at any chain
+ * depth, and as a WHERE term it keeps paging and `COUNT(*)` on the same rows.
+ * `parentTaskId` is fixed at insert to an existing task, so no parent cycle
+ * (which would have no root) can form.
+ *
+ * `taskIdColumn` applies the same filter to any table keyed by task id. A
+ * nullable column keeps its task-less rows: they belong to no session.
+ */
+export function readableSessionCondition(
+  userId: string | null,
+  taskIdColumn = "agent_tasks.id",
+  opts: { nullable?: boolean } = {},
+): { sql: string; params: string[] } {
+  // String form for callers that still build SQL text; the repository uses the fragment.
+  const rendered = readableSessionSql(userId, sqlColumnRef(taskIdColumn), opts).render(
+    getStorage().dialect,
+  );
+  return { sql: rendered.text, params: rendered.params as string[] };
+}
+
+/** The repository's normalized filters for a {@link TaskFilters}. */
+function toListFilters(filters: TaskFilters | undefined): TaskListFilters {
+  const status = filters?.status;
+  return {
+    statuses: !status ? undefined : Array.isArray(status) ? status : [status],
+    statusKind: filters?.statusKind,
+    agentId: filters?.agentId,
+    search: filters?.search,
+    unassigned: filters?.unassigned,
+    offeredTo: filters?.offeredTo,
+    readyOnly: filters?.readyOnly,
+    taskType: filters?.taskType,
+    tags: filters?.tags,
+    scheduleId: filters?.scheduleId,
+    workflowRunId: filters?.workflowRunId,
+    key: filters?.key ? normalizeAssetKey(filters.key) : undefined,
+    keyPrefixPattern:
+      !filters?.key && filters?.keyPrefix
+        ? dependencies.assetKeyPrefixPattern(filters.keyPrefix)
+        : undefined,
+    sources: filters?.source,
+    createdAfter: filters?.createdAfter,
+    createdBefore: filters?.createdBefore,
+    requestedByUserId: filters?.requestedByUserId,
+    requestedByUserIdIsNull: filters?.requestedByUserIdIsNull,
+    includeHeartbeat: filters?.includeHeartbeat,
+    readableBy: filters?.readableBy,
+  };
+}
+
+type AgentTaskListItem = AgentTaskSummary & { runModel?: string };
 
 export function getAllTasks(filters?: TaskFilters): Promise<AgentTask[]>;
 export function getAllTasks(
   filters: TaskFilters | undefined,
   opts: { slim: true },
-): Promise<AgentTaskSummary[]>;
+): Promise<AgentTaskListItem[]>;
+export function getAllTasks(
+  filters: TaskFilters | undefined,
+  opts: { fields: "timeline" },
+): Promise<AgentTaskTimelineItem[]>;
 export async function getAllTasks(
   filters?: TaskFilters,
-  opts?: { slim?: boolean },
-): Promise<AgentTask[] | AgentTaskSummary[]> {
-  const conditions: string[] = [];
-  const params: (string | AgentTaskStatus)[] = [];
-
-  if (filters?.status) {
-    if (Array.isArray(filters.status)) {
-      if (filters.status.length === 1) {
-        conditions.push("status = ?");
-        params.push(filters.status[0]!);
-      } else if (filters.status.length > 1) {
-        const placeholders = filters.status.map(() => "?").join(", ");
-        conditions.push(`status IN (${placeholders})`);
-        for (const s of filters.status) params.push(s);
-      }
-    } else {
-      conditions.push("status = ?");
-      params.push(filters.status);
-    }
-  }
-
-  if (filters?.agentId) {
-    conditions.push("agentId = ?");
-    params.push(filters.agentId);
-  }
-
-  if (filters?.search) {
-    conditions.push("(task LIKE ? OR id LIKE ?)");
-    params.push(`%${filters.search}%`, `%${filters.search}%`);
-  }
-
-  // New filters
-  if (filters?.unassigned) {
-    conditions.push("(agentId IS NULL OR status = 'unassigned')");
-  }
-
-  if (filters?.offeredTo) {
-    conditions.push("offeredTo = ?");
-    params.push(filters.offeredTo);
-  }
-
-  if (filters?.taskType) {
-    conditions.push("taskType = ?");
-    params.push(filters.taskType);
-  }
-
-  if (filters?.tags && filters.tags.length > 0) {
-    // Match any of the tags
-    const tagConditions = filters.tags.map(() => "tags LIKE ?");
-    conditions.push(`(${tagConditions.join(" OR ")})`);
-    for (const tag of filters.tags) {
-      params.push(`%"${tag}"%`);
-    }
-  }
-
-  if (filters?.scheduleId) {
-    conditions.push("scheduleId = ?");
-    params.push(filters.scheduleId);
-  }
-
-  if (filters?.key) {
-    conditions.push('"key" = ?');
-    params.push(normalizeAssetKey(filters.key));
-  } else if (filters?.keyPrefix) {
-    conditions.push(`"key" LIKE ? ESCAPE '\\'`);
-    params.push(dependencies.assetKeyPrefixPattern(filters.keyPrefix));
-  }
-
-  if (filters?.source && filters.source.length > 0) {
-    const placeholders = filters.source.map(() => "?").join(", ");
-    conditions.push(`source IN (${placeholders})`);
-    for (const s of filters.source) params.push(s);
-  }
-
-  if (filters?.createdAfter) {
-    conditions.push("createdAt >= ?");
-    params.push(filters.createdAfter);
-  }
-
-  if (filters?.createdBefore) {
-    conditions.push("createdAt < ?");
-    params.push(filters.createdBefore);
-  }
-
-  if (filters?.requestedByUserIdIsNull) {
-    conditions.push("requestedByUserId IS NULL");
-  } else if (filters?.requestedByUserId) {
-    conditions.push("requestedByUserId = ?");
-    params.push(filters.requestedByUserId);
-  }
-
-  // Exclude system/heartbeat tasks by default. The flag is still called
-  // `includeHeartbeat` for backward compat with existing API callers, but we
-  // also gate boot-triage + heartbeat-checklist behind it since those are
-  // equally noisy in the dashboard task list.
-  if (!filters?.includeHeartbeat) {
-    conditions.push(
-      "(IFNULL(taskType, '') NOT IN ('heartbeat', 'heartbeat-checklist', 'boot-triage') AND tags NOT LIKE '%\"heartbeat\"%')",
-    );
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const limit = filters?.limit ?? 25;
-  const offset = filters?.offset ?? 0;
-  const orderBy =
-    filters?.orderBy === "createdAt"
-      ? "createdAt DESC, rowid DESC"
-      : "lastUpdatedAt DESC, priority DESC";
-  const query = `SELECT agent_tasks.*,
-    (SELECT SUM(totalCostUsd) FROM session_costs WHERE session_costs.taskId = agent_tasks.id) AS totalCostUsd
-    FROM agent_tasks ${whereClause}
-    ORDER BY ${orderBy} LIMIT ${limit} OFFSET ${offset}`;
-
-  const rows = await getDbClient().query<AgentTaskRow>(query, params);
-
-  // Filter for ready tasks (dependencies met) if requested. Both the full and
-  // the slim row shapes carry `id` + `dependsOn`, so the same predicate works.
-  const filterReady = async <T extends { id: string; dependsOn: string[] }>(
-    items: T[],
-  ): Promise<T[]> => {
-    const readyFlags = await Promise.all(
-      items.map(async (task) => {
-        if (!task.dependsOn || task.dependsOn.length === 0) return true;
-        return (await dependencies.checkDependencies(task.id)).ready;
-      }),
-    );
-    return items.filter((_, i) => readyFlags[i]);
+  opts?: { slim?: boolean; fields?: "timeline" },
+): Promise<AgentTask[] | AgentTaskListItem[] | AgentTaskTimelineItem[]> {
+  // One call per projection, so each branch sees the row type of its own fields value.
+  const listFilters = toListFilters(filters);
+  const page = {
+    orderBy: filters?.orderBy,
+    limit: filters?.limit ?? 25,
+    offset: filters?.offset ?? 0,
   };
 
-  if (opts?.slim) {
-    let tasks = rows.map(rowToAgentTaskSummary);
-    if (filters?.readyOnly) tasks = await filterReady(tasks);
-    return tasks;
+  if (opts?.fields === "timeline") {
+    const rows = await tasksRepo().listTasks(listFilters, page, "timeline");
+    return rows.map(rowToAgentTaskTimelineItem);
   }
 
-  let tasks = rows.map(rowToAgentTask);
-  if (filters?.readyOnly) tasks = await filterReady(tasks);
-  return tasks;
+  if (opts?.slim) {
+    const rows = await tasksRepo().listTasks(listFilters, page, "slim");
+    return rows.map((row) => ({
+      ...rowToAgentTaskSummary(row),
+      runModel: row.runModel ?? undefined,
+    }));
+  }
+
+  const rows = await tasksRepo().listTasks(listFilters, page, "full");
+  return rows.map(rowToAgentTask);
 }
 
 /**
  * Get total count of tasks matching the given filters (ignoring limit).
  * Used alongside getAllTasks to display accurate total counts in UI.
  */
-export async function getTasksCount(
-  filters?: Omit<TaskFilters, "limit" | "readyOnly">,
-): Promise<number> {
-  const conditions: string[] = [];
-  const params: (string | AgentTaskStatus)[] = [];
-
-  if (filters?.status) {
-    if (Array.isArray(filters.status)) {
-      if (filters.status.length === 1) {
-        conditions.push("status = ?");
-        params.push(filters.status[0]!);
-      } else if (filters.status.length > 1) {
-        const placeholders = filters.status.map(() => "?").join(", ");
-        conditions.push(`status IN (${placeholders})`);
-        for (const s of filters.status) params.push(s);
-      }
-    } else {
-      conditions.push("status = ?");
-      params.push(filters.status);
-    }
-  }
-
-  if (filters?.agentId) {
-    conditions.push("agentId = ?");
-    params.push(filters.agentId);
-  }
-
-  if (filters?.search) {
-    conditions.push("(task LIKE ? OR id LIKE ?)");
-    params.push(`%${filters.search}%`, `%${filters.search}%`);
-  }
-
-  if (filters?.unassigned) {
-    conditions.push("(agentId IS NULL OR status = 'unassigned')");
-  }
-
-  if (filters?.offeredTo) {
-    conditions.push("offeredTo = ?");
-    params.push(filters.offeredTo);
-  }
-
-  if (filters?.taskType) {
-    conditions.push("taskType = ?");
-    params.push(filters.taskType);
-  }
-
-  if (filters?.tags && filters.tags.length > 0) {
-    const tagConditions = filters.tags.map(() => "tags LIKE ?");
-    conditions.push(`(${tagConditions.join(" OR ")})`);
-    for (const tag of filters.tags) {
-      params.push(`%"${tag}"%`);
-    }
-  }
-
-  if (filters?.scheduleId) {
-    conditions.push("scheduleId = ?");
-    params.push(filters.scheduleId);
-  }
-
-  if (filters?.key) {
-    conditions.push('"key" = ?');
-    params.push(normalizeAssetKey(filters.key));
-  } else if (filters?.keyPrefix) {
-    conditions.push(`"key" LIKE ? ESCAPE '\\'`);
-    params.push(dependencies.assetKeyPrefixPattern(filters.keyPrefix));
-  }
-
-  if (filters?.source && filters.source.length > 0) {
-    const placeholders = filters.source.map(() => "?").join(", ");
-    conditions.push(`source IN (${placeholders})`);
-    for (const s of filters.source) params.push(s);
-  }
-
-  if (filters?.createdAfter) {
-    conditions.push("createdAt >= ?");
-    params.push(filters.createdAfter);
-  }
-
-  if (filters?.createdBefore) {
-    conditions.push("createdAt < ?");
-    params.push(filters.createdBefore);
-  }
-
-  if (filters?.requestedByUserIdIsNull) {
-    conditions.push("requestedByUserId IS NULL");
-  } else if (filters?.requestedByUserId) {
-    conditions.push("requestedByUserId = ?");
-    params.push(filters.requestedByUserId);
-  }
-
-  // Exclude system/heartbeat tasks by default. The flag is still called
-  // `includeHeartbeat` for backward compat with existing API callers, but we
-  // also gate boot-triage + heartbeat-checklist behind it since those are
-  // equally noisy in the dashboard task list.
-  if (!filters?.includeHeartbeat) {
-    conditions.push(
-      "(IFNULL(taskType, '') NOT IN ('heartbeat', 'heartbeat-checklist', 'boot-triage') AND tags NOT LIKE '%\"heartbeat\"%')",
-    );
-  }
-
-  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-  const query = `SELECT COUNT(*) as count FROM agent_tasks ${whereClause}`;
-
-  const result = await getDbClient().get<{ count: number }>(query, params);
-
-  return result?.count ?? 0;
+export async function getTasksCount(filters?: Omit<TaskFilters, "limit">): Promise<number> {
+  return tasksRepo().countTasks(toListFilters(filters));
 }
 
 /**
@@ -697,29 +895,7 @@ export async function getTaskStats(): Promise<{
   completed: number;
   failed: number;
 }> {
-  const row = await getDbClient().get<{
-    total: number;
-    unassigned: number;
-    offered: number;
-    reviewing: number;
-    pending: number;
-    in_progress: number;
-    paused: number;
-    completed: number;
-    failed: number;
-  }>(
-    `SELECT
-        COUNT(*) as total,
-        SUM(CASE WHEN status = 'unassigned' THEN 1 ELSE 0 END) as unassigned,
-        SUM(CASE WHEN status = 'offered' THEN 1 ELSE 0 END) as offered,
-        SUM(CASE WHEN status = 'reviewing' THEN 1 ELSE 0 END) as reviewing,
-        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
-        SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) as in_progress,
-        SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) as paused,
-        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed
-      FROM agent_tasks`,
-  );
+  const row = await tasksRepo().taskStats();
 
   return (
     row ?? {
@@ -737,14 +913,7 @@ export async function getTaskStats(): Promise<{
 }
 
 export async function getCompletedSlackTasks(): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE slackChannelId IS NOT NULL
-       AND status IN ('completed', 'failed')
-       ORDER BY lastUpdatedAt DESC
-       LIMIT 200`,
-  );
-  return rows.map(rowToAgentTask);
+  return (await tasksRepo().listFinishedSlackTasks()).map(toTask);
 }
 
 /**
@@ -753,61 +922,129 @@ export async function getCompletedSlackTasks(): Promise<AgentTask[]> {
  * terminal status transition, so a process restart cannot lose the send.
  */
 export async function getPendingSlackRelayTasks(): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT task.* FROM slack_relay_obligations obligation
-       JOIN agent_tasks task ON task.id = obligation.task_id
-       WHERE obligation.delivered_at IS NULL
-       AND task.status IN ('completed', 'failed', 'cancelled')
-       ORDER BY obligation.last_attempt_at IS NOT NULL,
-                obligation.last_attempt_at ASC,
-                obligation.created_at ASC
-       LIMIT 200`,
-  );
-  return rows.map(rowToAgentTask);
+  return (await getStorage().repos.messaging.listPendingSlackRelayTasks()).map(toTask);
 }
 
 /** Rotate attempted rows behind fresh obligations so poison rows cannot starve the queue. */
 export async function markSlackRelayAttempted(taskId: string): Promise<boolean> {
   const now = new Date().toISOString();
-  const result = await getDbClient().run(
-    `UPDATE slack_relay_obligations
-       SET attempt_count = attempt_count + 1,
-           last_attempt_at = ?,
-           updated_at = ?
-       WHERE task_id = ? AND delivered_at IS NULL`,
-    [now, now, taskId],
-  );
-  return result.changes > 0;
+  return (await getStorage().repos.messaging.markSlackRelayAttempted(taskId, now)) > 0;
 }
 
 /** Mark a relay obligation delivered only after Slack accepted the final result. */
 export async function markSlackRelayDelivered(taskId: string): Promise<boolean> {
   const now = new Date().toISOString();
-  const result = await getDbClient().run(
-    `UPDATE slack_relay_obligations
-       SET delivered_at = ?, updated_at = ?
-       WHERE task_id = ? AND delivered_at IS NULL`,
-    [now, now, taskId],
-  );
-  return result.changes > 0;
+  return (await getStorage().repos.messaging.markSlackRelayDelivered(taskId, now)) > 0;
 }
 
 /** Discharge obligations already fulfilled by renderer v2's durable outcome record. */
 export async function markFinalizedSlackRelaysDelivered(): Promise<number> {
   const now = new Date().toISOString();
-  const result = await getDbClient().run(
-    `UPDATE slack_relay_obligations AS obligation
-       SET delivered_at = ?, updated_at = ?
-       WHERE obligation.delivered_at IS NULL
-       AND EXISTS (
-         SELECT 1 FROM slack_messages message
-         WHERE message.kind = 'outcome'
-         AND message.task_id = obligation.task_id
-         AND message.finalized_at IS NOT NULL
-       )`,
-    [now, now],
+  return await getStorage().repos.messaging.markFinalizedSlackRelaysDelivered(now);
+}
+
+/** Pending Chat SDK relay row: the terminal task plus its obligation bookkeeping. */
+export interface PendingChatRelay {
+  task: AgentTask;
+  createdAt: string;
+  lastError: string | null;
+}
+
+/**
+ * Terminal chat tasks whose relay obligation is pending, out of backoff at
+ * `now`, and whose `task:chat-sdk:<adapter>:` contextKey names one of
+ * `adapters` (the adapters that are running). Rows of other adapters are left
+ * out of the query, so a stopped adapter cannot fill the window and starve the
+ * healthy ones. Returns no rows when `adapters` is empty. Never-attempted rows
+ * sort first, then the oldest attempts. A contextKey that does not parse as a
+ * chat key is not selected here; `giveUpStaleChatRelays` retires such rows once
+ * they age out.
+ */
+export async function getPendingChatRelayTasks(
+  now: number = Date.now(),
+  limit = 200,
+  adapters: readonly string[] = [],
+): Promise<PendingChatRelay[]> {
+  // Backoff: eligible when never attempted, or when `min(3 s * 2^attempt_count,
+  // 10 min)` passed since the last attempt. Adapter names are lowercase letters.
+  const rows = await getStorage().repos.messaging.listPendingChatRelayTasks(
+    new Date(now).toISOString(),
+    limit,
+    adapters,
   );
-  return result.changes;
+  return rows.map((row) => ({
+    task: toTask(row),
+    createdAt: row.relay_created_at,
+    lastError: row.relay_last_error,
+  }));
+}
+
+/**
+ * Relay a task to its Chat SDK thread once it is terminal, for a task type the
+ * relay triggers do not cover (decision D9: no new trigger rules). Idempotent.
+ */
+export async function enqueueChatRelay(taskId: string): Promise<boolean> {
+  return (await getStorage().repos.messaging.enqueueChatRelay(taskId)) > 0;
+}
+
+/**
+ * Give up every pending chat relay obligation created more than `olderThanMs`
+ * before `now`, whatever the adapter state. Returns how many rows were retired.
+ */
+export async function giveUpStaleChatRelays(now: number, olderThanMs: number): Promise<number> {
+  const at = new Date(now).toISOString();
+  const cutoff = new Date(now - olderThanMs).toISOString();
+  return await getStorage().repos.messaging.giveUpChatRelaysCreatedBefore(
+    cutoff,
+    at,
+    "gave up: older than 24h",
+  );
+}
+
+/**
+ * Claim a chat relay row before the send: bump `attempt_count` and set
+ * `last_attempt_at`. Conditional on the row still being pending and out of
+ * backoff, so two concurrent ticks cannot both send. Returns true when claimed.
+ */
+export async function markChatRelayAttempted(
+  taskId: string,
+  now: number = Date.now(),
+): Promise<boolean> {
+  const at = new Date(now).toISOString();
+  return (await getStorage().repos.messaging.markChatRelayAttempted(taskId, at)) > 0;
+}
+
+/** Record why the last chat relay attempt failed. The text is scrubbed before it is stored. */
+export async function recordChatRelayError(
+  taskId: string,
+  error: string,
+  now: number = Date.now(),
+): Promise<boolean> {
+  const at = new Date(now).toISOString();
+  return (
+    (await getStorage().repos.messaging.recordChatRelayError(taskId, scrubSecrets(error), at)) > 0
+  );
+}
+
+/** Mark a chat relay obligation delivered after the platform accepted every chunk. Idempotent. */
+export async function markChatRelayDelivered(
+  taskId: string,
+  now: number = Date.now(),
+): Promise<boolean> {
+  const at = new Date(now).toISOString();
+  return (await getStorage().repos.messaging.markChatRelayDelivered(taskId, at)) > 0;
+}
+
+/** Stop retrying a chat relay obligation. The reason is scrubbed before it is stored. */
+export async function markChatRelayGivenUp(
+  taskId: string,
+  error: string,
+  now: number = Date.now(),
+): Promise<boolean> {
+  const at = new Date(now).toISOString();
+  return (
+    (await getStorage().repos.messaging.markChatRelayGivenUp(taskId, scrubSecrets(error), at)) > 0
+  );
 }
 
 /**
@@ -815,17 +1052,8 @@ export async function markFinalizedSlackRelaysDelivered(): Promise<number> {
  * Used by leads to know when workers complete tasks.
  */
 export async function getRecentlyFinishedWorkerTasks(): Promise<AgentTask[]> {
-  // Query for finished tasks that haven't been notified yet
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT t.* FROM agent_tasks t
-       LEFT JOIN agents a ON t.agentId = a.id
-       WHERE t.status IN ('completed', 'failed')
-       AND t.finishedAt IS NOT NULL
-       AND t.notifiedAt IS NULL
-       AND (a.isLead = 0 OR a.isLead IS NULL)
-       ORDER BY t.finishedAt DESC LIMIT 50`,
-  );
-  return rows.map(rowToAgentTask);
+  // Finished tasks that haven't been notified yet
+  return (await tasksRepo().listUnnotifiedFinishedWorkerTasks()).map(toTask);
 }
 
 /**
@@ -834,17 +1062,7 @@ export async function getRecentlyFinishedWorkerTasks(): Promise<AgentTask[]> {
  */
 export async function markTasksNotified(taskIds: string[]): Promise<number> {
   if (taskIds.length === 0) return 0;
-
-  const now = new Date().toISOString();
-  const placeholders = taskIds.map(() => "?").join(",");
-
-  const result = await getDbClient().run(
-    `UPDATE agent_tasks SET notifiedAt = ?
-     WHERE id IN (${placeholders}) AND notifiedAt IS NULL`,
-    [now, ...taskIds],
-  );
-
-  return result.changes;
+  return tasksRepo().markTasksNotified(taskIds, new Date().toISOString());
 }
 
 /**
@@ -854,55 +1072,42 @@ export async function markTasksNotified(taskIds: string[]): Promise<number> {
  */
 export async function resetTasksNotified(taskIds: string[]): Promise<number> {
   if (taskIds.length === 0) return 0;
-
-  const placeholders = taskIds.map(() => "?").join(",");
-
-  const result = await getDbClient().run(
-    `UPDATE agent_tasks SET notifiedAt = NULL
-     WHERE id IN (${placeholders}) AND notifiedAt IS NOT NULL`,
-    taskIds,
-  );
-
-  return result.changes;
+  return tasksRepo().resetTasksNotified(taskIds);
 }
 
 export async function getInProgressSlackTasks(): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE slackChannelId IS NOT NULL
-       AND status = 'in_progress'
-       ORDER BY lastUpdatedAt DESC
-       LIMIT 200`,
-  );
-  return rows.map(rowToAgentTask);
+  return (await tasksRepo().listInProgressSlackTasks()).map(toTask);
 }
 
-export async function getSlackTasksMissingTree(): Promise<AgentTask[]> {
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT task.* FROM agent_tasks task
-       JOIN slack_render_v2_state state ON state.id = 1
-       WHERE task.source = 'slack'
-       AND task.slackChannelId IS NOT NULL
-       AND task.slackThreadTs IS NOT NULL
-       AND task.createdAt >= state.activated_at
-       AND task.status NOT IN ('backlog', 'unassigned', 'superseded')
-       AND NOT EXISTS (
-         SELECT 1 FROM agent_tasks earlier
-         WHERE earlier.source = 'slack'
-         AND earlier.slackChannelId = task.slackChannelId
-         AND earlier.slackThreadTs = task.slackThreadTs
-         AND earlier.createdAt < state.activated_at
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM slack_messages tree
-         WHERE tree.kind = 'tree'
-         AND tree.channel_id = task.slackChannelId
-         AND tree.thread_ts = task.slackThreadTs
-       )
-       ORDER BY task.lastUpdatedAt DESC
-       LIMIT 200`,
+/** How far back the missing-tree sweep looks for Slack tasks without a tree. */
+const SLACK_MISSING_TREE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Slack tasks (created since render-v2 activation) whose thread has no tree
+ * row yet.
+ *
+ * The full sweep reads only tasks updated in the last 24 h. The bound is on
+ * lastUpdatedAt, not createdAt: a task that waits in backlog/unassigned for
+ * days gets a fresh lastUpdatedAt when it leaves that status, so it re-enters
+ * the window exactly when it starts to need a tree. idx_agent_tasks_slack_last_updated
+ * makes the bound a range seek and also serves the ORDER BY. INDEXED BY:
+ * without ANALYZE statistics the planner otherwise picks a wider index.
+ *
+ * `thread` scopes the query to one thread (event-driven render). It seeks the
+ * thread through idx_agent_tasks_slack_thread_cover and has no time window,
+ * so an old task in that thread is never skipped.
+ */
+export async function getSlackTasksMissingTree(
+  options: { now?: Date; thread?: { channelId: string; threadTs: string } } = {},
+): Promise<AgentTask[]> {
+  const thread = options.thread;
+  const since = new Date(
+    (options.now ?? new Date()).getTime() - SLACK_MISSING_TREE_WINDOW_MS,
+  ).toISOString();
+  const rows = await getStorage().repos.slack.listSlackTasksMissingTree(
+    thread ? { thread } : { since },
   );
-  return rows.map(rowToAgentTask);
+  return rows.map(toTask);
 }
 
 /**
@@ -917,16 +1122,7 @@ export async function getInProgressTasksByContextKey(
   statuses: AgentTaskStatus[] = ["pending", "in_progress", "offered", "paused"],
 ): Promise<AgentTask[]> {
   if (!contextKey || statuses.length === 0) return [];
-  const placeholders = statuses.map(() => "?").join(",");
-  const rows = await getDbClient().query<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE contextKey = ?
-       AND status IN (${placeholders})
-       ORDER BY lastUpdatedAt DESC
-       LIMIT 200`,
-    [contextKey, ...statuses],
-  );
-  return rows.map(rowToAgentTask);
+  return (await tasksRepo().listTasksByContextKey(contextKey, statuses)).map(toTask);
 }
 
 export type ExistingTrackerContextWorkReason = "active_task" | "linked_open_pr";
@@ -938,7 +1134,9 @@ export type ExistingTrackerContextWork = {
 
 const LINEAR_TRACKER_CONTEXT_KEY_PREFIX = "task:trackers:linear:";
 
-function isLinearTrackerContextKey(contextKey: string | null | undefined): contextKey is string {
+export function isLinearTrackerContextKey(
+  contextKey: string | null | undefined,
+): contextKey is string {
   return !!contextKey && contextKey.startsWith(LINEAR_TRACKER_CONTEXT_KEY_PREFIX);
 }
 
@@ -947,69 +1145,56 @@ function isLinearTrackerContextKey(contextKey: string | null | undefined): conte
  *
  * Active means any non-terminal task. A completed task with persisted VCS PR/MR
  * metadata is also treated as existing work because the task can be complete
- * while the PR is still awaiting review/merge.
+ * while the PR is still awaiting review/merge. Delegation excludes the tracker
+ * root and all its descendants from both lookups. `followUpOfTaskId` (a new
+ * task continuing that finished task) excludes its lineage from the linked-PR
+ * lookup only: any live task, a descendant of it included, still counts.
  */
 export async function findExistingLinearTrackerContextWork(
   contextKey: string | null | undefined,
+  delegatingParentTaskId?: string,
+  followUpOfTaskId?: string,
 ): Promise<ExistingTrackerContextWork | null> {
   if (!isLinearTrackerContextKey(contextKey)) return null;
+  const parent = delegatingParentTaskId ?? null;
 
-  const activeRow = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE contextKey = ?
-       AND status NOT IN ('completed', 'failed', 'cancelled', 'superseded')
-       ORDER BY lastUpdatedAt DESC
-       LIMIT 1`,
-    [contextKey],
-  );
+  const activeRow = await tasksRepo().findTrackerContextTask(contextKey, parent, "active");
   if (activeRow) {
-    return { task: rowToAgentTask(activeRow), reason: "active_task" };
+    return { task: toTask(activeRow), reason: "active_task" };
   }
 
-  const linkedPrRow = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE contextKey = ?
-       AND status = 'completed'
-       AND vcsProvider IS NOT NULL
-       AND vcsRepo IS NOT NULL
-       AND vcsNumber IS NOT NULL
-       AND vcsUrl IS NOT NULL
-       ORDER BY lastUpdatedAt DESC
-       LIMIT 1`,
-    [contextKey],
+  const linkedPrRow = await tasksRepo().findTrackerContextTask(
+    contextKey,
+    delegatingParentTaskId ?? followUpOfTaskId ?? null,
+    "linkedPr",
   );
   if (linkedPrRow) {
-    return { task: rowToAgentTask(linkedPrRow), reason: "linked_open_pr" };
+    return { task: toTask(linkedPrRow), reason: "linked_open_pr" };
   }
 
   return null;
 }
 
-export async function getLatestTaskByContextKey(contextKey: string): Promise<AgentTask | null> {
+/**
+ * Latest task on a contextKey. `requestedByUserId` keeps only that user's
+ * tasks; `notRequestedByUserId` keeps only tasks of anyone else, including
+ * tasks with no requester.
+ */
+export async function getLatestTaskByContextKey(
+  contextKey: string,
+  options: { requestedByUserId?: string; notRequestedByUserId?: string } = {},
+): Promise<AgentTask | null> {
   if (!contextKey) return null;
-  const row = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE contextKey = ?
-       ORDER BY createdAt DESC
-       LIMIT 1`,
-    [contextKey],
-  );
-  return row ? rowToAgentTask(row) : null;
+  const row = await tasksRepo().findLatestTaskByContextKey(contextKey, options);
+  return row ? toTask(row) : null;
 }
 
 export async function getLatestScriptRunStepTaskByContextKey(
   contextKey: string,
 ): Promise<AgentTask | null> {
   if (!contextKey) return null;
-  const row = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE contextKey = ?
-       AND taskType = 'script-run-step'
-       ORDER BY createdAt DESC, rowid DESC
-       LIMIT 1`,
-    [contextKey],
-  );
-  return row ? rowToAgentTask(row) : null;
+  const row = await tasksRepo().findLatestScriptRunStepTask(contextKey);
+  return row ? toTask(row) : null;
 }
 
 /**
@@ -1022,15 +1207,7 @@ export async function getAgentWorkingOnThread(
   channelId: string,
   threadTs: string,
 ): Promise<Agent | null> {
-  const taskRow = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE source = 'slack'
-       AND slackChannelId = ?
-       AND slackThreadTs = ?
-       ORDER BY createdAt DESC
-       LIMIT 1`,
-    [channelId, threadTs],
-  );
+  const taskRow = await tasksRepo().findLatestSlackIngressTaskInThread(channelId, threadTs);
 
   if (taskRow?.agentId) return getAgentById(taskRow.agentId);
 
@@ -1045,18 +1222,8 @@ export async function getLatestActiveTaskInThread(
   channelId: string,
   threadTs: string,
 ): Promise<AgentTask | null> {
-  const row = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE source = 'slack'
-       AND slackChannelId = ?
-       AND slackThreadTs = ?
-       AND status IN ('in_progress', 'pending')
-       ORDER BY createdAt DESC, rowid DESC
-       LIMIT 1`,
-    [channelId, threadTs],
-  );
-
-  return row ? rowToAgentTask(row) : null;
+  const row = await tasksRepo().findLatestActiveSlackTaskInThread(channelId, threadTs);
+  return row ? toTask(row) : null;
 }
 
 /**
@@ -1068,20 +1235,86 @@ export async function getLatestLeadTaskInThread(
   channelId: string,
   threadTs: string,
 ): Promise<AgentTask | null> {
-  const row = await getDbClient().get<AgentTaskRow>(
-    `SELECT t.*
-       FROM agent_tasks t
-       JOIN agents a ON a.id = t.agentId
-       WHERE t.source = 'slack'
-         AND t.slackChannelId = ?
-         AND t.slackThreadTs = ?
-         AND a.isLead = 1
-       ORDER BY t.createdAt DESC, t.rowid DESC
-       LIMIT 1`,
-    [channelId, threadTs],
+  const row = await tasksRepo().findLatestLeadSlackTaskInThread(channelId, threadTs);
+  return row ? toTask(row) : null;
+}
+
+/*
+ * `source` filter of the contextKey lookups below (the repository's
+ * `contextKeySource`). `'chat'` also matches a defer-task wake-up of a chat
+ * task: it keeps the chat contextKey with `source = 'schedule'`
+ * (src/scheduler/schedule-task.ts) and continues the same ask, so `/cancel`,
+ * steering and routing treat it as the chat task.
+ */
+
+/**
+ * ContextKey twins of the Slack thread lookups above, for channels that key a
+ * conversation by `contextKey` only (Chat SDK). `source` narrows to the
+ * channel's ingress tasks, as the Slack twins do with `source = 'slack'`:
+ * follow-ups and delegated worker tasks inherit the parent's contextKey.
+ * All three use `idx_agent_tasks_context_key_status`.
+ */
+export async function getAgentWorkingOnContextKey(
+  contextKey: string,
+  source?: string,
+  /** ISO time: when set, only tasks still open or finished at or after it count. */
+  endedSince?: string,
+): Promise<Agent | null> {
+  const agentId = await tasksRepo().findLatestAgentIdOnContextKey(
+    contextKey,
+    source ?? null,
+    endedSince ?? null,
+    TERMINAL_TASK_STATUSES,
   );
 
-  return row ? rowToAgentTask(row) : null;
+  if (agentId) return getAgentById(agentId);
+
+  return null;
+}
+
+/**
+ * Latest task whose contextKey starts with `prefix` (a half-open key range, so
+ * the contextKey index serves it). The Chat SDK keys a Slack or Discord task by
+ * `<channel>:<thread>`, while a slash command only knows the channel: the
+ * prefix finds the tasks of every thread in it. `activeOnly` narrows to
+ * `in_progress` and `pending`; `source` narrows as in the exact-key twins;
+ * `requestedByUserId` keeps only that user's tasks.
+ */
+export async function getLatestTaskByContextKeyPrefix(
+  prefix: string,
+  options: { activeOnly?: boolean; source?: string; requestedByUserId?: string } = {},
+): Promise<AgentTask | null> {
+  if (!prefix) return null;
+  const upper = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+  const row = await tasksRepo().findLatestTaskInContextKeyRange(prefix, upper, {
+    source: options.source ?? null,
+    activeOnly: options.activeOnly ?? false,
+    requestedByUserId: options.requestedByUserId,
+  });
+  return row ? toTask(row) : null;
+}
+
+/** Latest `in_progress` or `pending` task on a contextKey (dependency chaining). */
+export async function getLatestActiveTaskByContextKey(
+  contextKey: string,
+  source?: string,
+  requestedByUserId?: string,
+): Promise<AgentTask | null> {
+  const row = await tasksRepo().findLatestActiveTaskByContextKey(
+    contextKey,
+    source ?? null,
+    requestedByUserId,
+  );
+  return row ? toTask(row) : null;
+}
+
+/** Latest task assigned to a lead agent on a contextKey (the steering target). */
+export async function getLatestLeadTaskByContextKey(
+  contextKey: string,
+  source?: string,
+): Promise<AgentTask | null> {
+  const row = await tasksRepo().findLatestLeadTaskByContextKey(contextKey, source ?? null);
+  return row ? toTask(row) : null;
 }
 
 /**
@@ -1089,38 +1322,80 @@ export async function getLatestLeadTaskInThread(
  * Unlike getAgentWorkingOnThread (which filters source='slack'), this finds ALL tasks
  * including worker tasks that inherited Slack metadata via parentTaskId.
  */
+/** The oldest task in a Slack thread: who started the swarm's work there. */
+export async function getFirstTaskInThread(
+  channelId: string,
+  threadTs: string,
+): Promise<AgentTask | null> {
+  const row = await tasksRepo().findFirstTaskInThread(channelId, threadTs);
+  return row ? toTask(row) : null;
+}
+
 export async function getMostRecentTaskInThread(
   channelId: string,
   threadTs: string,
 ): Promise<AgentTask | null> {
-  const row = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE slackChannelId = ?
-       AND slackThreadTs = ?
-       ORDER BY createdAt DESC
-       LIMIT 1`,
-    [channelId, threadTs],
-  );
-  return row ? rowToAgentTask(row) : null;
+  const row = await tasksRepo().findMostRecentTaskInThread(channelId, threadTs);
+  return row ? toTask(row) : null;
 }
 
-export async function findCompletedTaskInThread(
+/**
+ * One page of completed tasks in a Slack thread, most recent first. Lead
+ * `follow-up` sessions are excluded: they coordinate the work, they are not the
+ * work, so they never count as "the request was already handled". The caller
+ * matches descriptions in JS, so it pages through the whole window with the
+ * `before` keyset cursor (the last row of the previous page) instead of
+ * loading every row in one query.
+ */
+export async function findCompletedTasksInThread(
+  channelId: string,
+  threadTs: string,
+  windowMinutes: number,
+  limit = 200,
+  before?: { lastUpdatedAt: string; id: string },
+): Promise<AgentTask[]> {
+  const since = new Date(Date.now() - windowMinutes * 60 * 1000).toISOString();
+  const rows = await tasksRepo().listCompletedTasksInThread(
+    channelId,
+    threadTs,
+    since,
+    limit,
+    before,
+  );
+  return rows.map(toTask);
+}
+
+/**
+ * Most recent FAILED task in a Slack thread. A failure more recent than a
+ * completion means the follow-up re-delegation guard must let a retry through.
+ */
+export async function findRecentFailedTaskInThread(
   channelId: string,
   threadTs: string,
   windowMinutes: number,
 ): Promise<AgentTask | null> {
   const since = new Date(Date.now() - windowMinutes * 60 * 1000).toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE slackChannelId = ?
-       AND slackThreadTs = ?
-       AND status = 'completed'
-       AND lastUpdatedAt > ?
-       ORDER BY lastUpdatedAt DESC
-       LIMIT 1`,
-    [channelId, threadTs, since],
-  );
-  return row ? rowToAgentTask(row) : null;
+  const row = await tasksRepo().findRecentFailedTaskInThread(channelId, threadTs, since);
+  return row ? toTask(row) : null;
+}
+
+/**
+ * Count the dispatches one agent made into a Slack thread since the window
+ * start: each `send-task` task counts once, and each durable script run counts
+ * once however many `ctx.step.agentTask` steps it created (step tasks share the
+ * `script-run:<runId>:` contextKey prefix). A run is dated by its first step,
+ * the dispatch the guard checked, so a run that started before the window does
+ * not count again for steps it adds later. The follow-up re-delegation loop cap
+ * reads this.
+ */
+export async function countAgentDispatchesInThread(
+  channelId: string,
+  threadTs: string,
+  creatorAgentId: string,
+  windowMinutes: number,
+): Promise<number> {
+  const since = new Date(Date.now() - windowMinutes * 60 * 1000).toISOString();
+  return tasksRepo().countAgentDispatchesInThread(channelId, threadTs, creatorAgentId, since);
 }
 
 /**
@@ -1142,26 +1417,6 @@ export async function findRecentCancelledTaskInThread(
   windowMinutes: number,
 ): Promise<AgentTask | null> {
   const since = new Date(Date.now() - windowMinutes * 60 * 1000).toISOString();
-  const row = await getDbClient().get<AgentTaskRow>(
-    `SELECT * FROM agent_tasks
-       WHERE slackChannelId = ?
-       AND slackThreadTs = ?
-       AND lastUpdatedAt > ?
-       AND (
-         status = 'cancelled'
-         OR (
-           status = 'failed'
-           AND failureReason IS NOT NULL
-           AND (
-             failureReason LIKE 'cancelled%'
-             OR failureReason LIKE 'exit 130%'
-             OR failureReason LIKE '%cancelled%'
-           )
-         )
-       )
-       ORDER BY lastUpdatedAt DESC
-       LIMIT 1`,
-    [channelId, threadTs, since],
-  );
-  return row ? rowToAgentTask(row) : null;
+  const row = await tasksRepo().findRecentCancelledTaskInThread(channelId, threadTs, since);
+  return row ? toTask(row) : null;
 }

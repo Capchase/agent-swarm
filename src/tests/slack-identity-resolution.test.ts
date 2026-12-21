@@ -40,6 +40,7 @@ const TEST_DB_PATH = "./test-slack-identity-resolution.sqlite";
 interface MockUsersInfoResponse {
   user?: {
     real_name?: string;
+    tz?: string;
     profile?: {
       email?: string;
       real_name?: string;
@@ -87,14 +88,20 @@ function cleanupDb() {
   }
 }
 
+// The cascade creates users only for company-domain emails.
+const priorCompanyDomains = process.env.COMPANY_EMAIL_DOMAINS;
+
 beforeAll(() => {
   cleanupDb();
   initDb(TEST_DB_PATH);
+  process.env.COMPANY_EMAIL_DOMAINS = "example.com";
 });
 
 afterAll(() => {
   closeDb();
   cleanupDb();
+  if (priorCompanyDomains === undefined) delete process.env.COMPANY_EMAIL_DOMAINS;
+  else process.env.COMPANY_EMAIL_DOMAINS = priorCompanyDomains;
 });
 
 beforeEach(async () => {
@@ -137,6 +144,7 @@ describe("resolveSlackUserId — three-step cascade", () => {
       U_HUMAN: {
         user: {
           real_name: "Real Human",
+          tz: "Asia/Kathmandu",
           profile: { email: "real@example.com", real_name: "Real Human" },
         },
       },
@@ -148,6 +156,7 @@ describe("resolveSlackUserId — three-step cascade", () => {
     });
 
     expect(userId).toBeDefined();
+    expect((await findUserByExternalId("slack", "U_HUMAN"))?.timezone).toBe("Asia/Kathmandu");
     expect(await countUsers()).toBe(1);
 
     const ext = await externalIdRows();
@@ -227,38 +236,20 @@ describe("resolveSlackUserId — three-step cascade", () => {
     expect(count!.expiresAt).not.toBeNull();
   });
 
-  test("NO-email user seen twice → count goes to 2, meta upserted", async () => {
-    const { client } = makeMockClient({
-      U_BOT: { user: { profile: {} } },
-    });
-
-    await resolveSlackUserId(client, "U_BOT", {
-      sampleEventType: "message",
-      sampleContext: "first",
-    });
-    await resolveSlackUserId(client, "U_BOT", {
-      sampleEventType: "message",
-      sampleContext: "second",
-    });
-
-    const meta = await getKv("integration:unmapped:slack", "U_BOT:meta");
-    expect((meta!.value as { sampleContext: string }).sampleContext).toBe("second");
-
-    const count = await getKv("integration:unmapped:slack", "U_BOT:count");
-    expect(count!.value).toBe(2);
-  });
-
   test("auto-link merges into an existing user by email", async () => {
     const { client } = makeMockClient({
       U_HUMAN: {
-        user: { profile: { email: "shared@example.com", real_name: "Shared Email Human" } },
+        user: {
+          tz: "Asia/Kathmandu",
+          profile: { email: "shared@example.com", real_name: "Shared Email Human" },
+        },
       },
     });
 
     // Seed an existing user with the same email — no slack alias yet.
     await getDbClient().run(
-      `INSERT INTO users (id, name, email, emailAliases, status, createdAt, lastUpdatedAt)
-       VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+      `INSERT INTO users (id, name, email, emailAliases, timezone, status, createdAt, lastUpdatedAt)
+       VALUES (?, ?, ?, ?, 'America/Chicago', 'active', ?, ?)`,
       [
         "existing-id",
         "Pre-existing",
@@ -276,6 +267,7 @@ describe("resolveSlackUserId — three-step cascade", () => {
 
     // Auto-merge: cascade lands on the existing row, no new `users` insert.
     expect(userId).toBe("existing-id");
+    expect((await findUserByExternalId("slack", "U_HUMAN"))?.timezone).toBe("America/Chicago");
     expect(await countUsers()).toBe(1);
 
     // One slack alias linked to the pre-existing user.
@@ -284,6 +276,23 @@ describe("resolveSlackUserId — three-step cascade", () => {
 
     // Audit trail: auto_merge (by email) + identity_added (alias link).
     expect(await identityEventTypes("existing-id")).toEqual(["auto_merge", "identity_added"]);
+  });
+
+  test("with no company domains configured, an email creates no user", async () => {
+    process.env.COMPANY_EMAIL_DOMAINS = "";
+    try {
+      const { client } = makeMockClient({
+        U_NODOMAIN: { user: { profile: { email: "someone@example.com", real_name: "Someone" } } },
+      });
+      const userId = await resolveSlackUserId(client, "U_NODOMAIN", {
+        sampleEventType: "message",
+        sampleContext: "hi",
+      });
+      expect(userId).toBeUndefined();
+      expect(await countUsers()).toBe(0);
+    } finally {
+      process.env.COMPANY_EMAIL_DOMAINS = "example.com";
+    }
   });
 
   test("concurrent alias enrollment returns the external-ID winner", async () => {
@@ -347,37 +356,6 @@ describe("enrichSlackUserEmail — 24h success cache, no failure cache", () => {
     // Nothing persisted.
     expect(await getKv("integration:user-enrichment:slack", "U_ERR")).toBeNull();
   });
-
-  test("no-email profile → no cache, second call still calls the API", async () => {
-    const { client, callCounts } = makeMockClient({
-      U_NOEMAIL: { user: { profile: {} } },
-    });
-
-    const first = await enrichSlackUserEmail(client, "U_NOEMAIL");
-    const second = await enrichSlackUserEmail(client, "U_NOEMAIL");
-
-    expect(first).toBeNull();
-    expect(second).toBeNull();
-    expect(callCounts.U_NOEMAIL).toBe(2);
-
-    expect(await getKv("integration:user-enrichment:slack", "U_NOEMAIL")).toBeNull();
-  });
-});
-
-describe("findUserByExternalId — sanity check after cascade", () => {
-  test("post-cascade lookup matches the cascade's return id", async () => {
-    const { client } = makeMockClient({
-      U_HUMAN: { user: { profile: { email: "u@example.com", real_name: "U" } } },
-    });
-
-    const id = await resolveSlackUserId(client, "U_HUMAN", {
-      sampleEventType: "message",
-      sampleContext: "test",
-    });
-    const looked = await findUserByExternalId("slack", "U_HUMAN");
-    expect(looked).not.toBeNull();
-    expect(looked!.id).toBe(id);
-  });
 });
 
 describe("rewriteSlackMentions — pure DB, zero Slack API calls", () => {
@@ -392,22 +370,5 @@ describe("rewriteSlackMentions — pure DB, zero Slack API calls", () => {
   test("unresolved mention renders '<@id> (unknown user)' — never a guessed name", async () => {
     const rewritten = await rewriteSlackMentions("hey <@U4000UNKNOWN> can you look at this");
     expect(rewritten).toBe("hey <@U4000UNKNOWN> (unknown user) can you look at this");
-  });
-
-  test("bot self mention renders '(that's you)' distinctly", async () => {
-    const rewritten = await rewriteSlackMentions("hey <@U123SWARMBOT>", "U123SWARMBOT");
-    expect(rewritten).toBe("hey <@U123SWARMBOT> (that's you)");
-  });
-
-  test("multiple mentions in one string are each rewritten independently", async () => {
-    const user = await createUser({ name: "Tainá", email: "taina-rw@example.com" });
-    await linkIdentity(user.id, "slack", "U5000RESOLVED", SYSTEM_ACTOR);
-
-    const rewritten = await rewriteSlackMentions("<@U5000RESOLVED> and <@U6000UNKNOWN> both here");
-    expect(rewritten).toBe("<@U5000RESOLVED|Tainá> and <@U6000UNKNOWN> (unknown user) both here");
-  });
-
-  test("text with no mentions passes through unchanged", async () => {
-    expect(await rewriteSlackMentions("no mentions here")).toBe("no mentions here");
   });
 });

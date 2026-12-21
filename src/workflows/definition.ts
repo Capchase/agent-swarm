@@ -1,17 +1,34 @@
-import type {
-  PatchResult,
-  WorkflowDefinition,
-  WorkflowEdge,
-  WorkflowNode,
-  WorkflowPatch,
+import {
+  isOntologyEventName,
+  type PatchResult,
+  type WorkflowDefinition,
+  type WorkflowEdge,
+  type WorkflowNode,
+  type WorkflowPatch,
 } from "../types";
 import type { ExecutorRegistry } from "./executors/registry";
+import {
+  systemOneRetryViolations,
+  systemOneStaticShapeViolations,
+} from "./executors/system-one-decision";
+import { systemOneExtractionStaticShapeViolations } from "./executors/system-one-extraction";
+import {
+  FOREACH_FAILURE_POLICIES,
+  type ForeachFailurePolicy,
+  foreachBodyTypeError,
+  isForeachBodyType,
+} from "./foreach-body";
 
-/** Extract all target node IDs from a node's `next` field */
-export function getNextTargets(next: string | string[] | Record<string, string>): string[] {
+/** Resolve a selected port, or all possible targets before a port is chosen. */
+export function getNextTargets(
+  next: string | string[] | Record<string, string>,
+  port?: string,
+): string[] {
   if (typeof next === "string") return [next];
   if (Array.isArray(next)) return next;
-  return Object.values(next);
+  if (port === undefined) return Object.values(next);
+  const target = next[port];
+  return target ? [target] : [];
 }
 
 /**
@@ -66,6 +83,27 @@ export function findEntryNodes(def: WorkflowDefinition): WorkflowNode[] {
 }
 
 /**
+ * Pick the port a node routes on once validation has produced pass/fail.
+ *
+ * Validation decides when the node uses record-based `next` and the executor
+ * either chose no port or chose one that `next` does not declare. `script` and
+ * `swarm-script` always emit "success", so a `next: { pass, fail }` record would
+ * otherwise match nothing and the branch would end silently. An executor port
+ * that IS a key of `next` (property-match "true"/"false", a script node wired
+ * as `next: { success }`) stays authoritative.
+ */
+export function resolveValidationPort(
+  next: WorkflowNode["next"],
+  executorPort: string | undefined,
+  validationPassed: boolean | undefined,
+): string | undefined {
+  if (validationPassed === undefined) return executorPort;
+  if (!next || typeof next !== "object" || Array.isArray(next)) return executorPort;
+  if (executorPort !== undefined && Object.hasOwn(next, executorPort)) return executorPort;
+  return validationPassed ? "pass" : "fail";
+}
+
+/**
  * Get successor node IDs for a given node and port.
  */
 export function getSuccessors(
@@ -76,25 +114,7 @@ export function getSuccessors(
   const node = def.nodes.find((n) => n.id === nodeId);
   if (!node?.next) return [];
 
-  const targetIds: string[] = [];
-  if (typeof node.next === "string") {
-    // Single next — any port matches
-    targetIds.push(node.next);
-  } else if (Array.isArray(node.next)) {
-    // Fan-out — all targets are parallel successors (port is ignored)
-    targetIds.push(...node.next);
-  } else {
-    if (port) {
-      // Port-based — look up the specific port
-      const targetId = node.next[port];
-      if (targetId) targetIds.push(targetId);
-    } else {
-      // No port specified — return all targets
-      targetIds.push(...Object.values(node.next));
-    }
-  }
-
-  return targetIds
+  return getNextTargets(node.next, port)
     .map((id) => def.nodes.find((n) => n.id === id))
     .filter((n): n is WorkflowNode => n != null);
 }
@@ -174,8 +194,38 @@ export function validateDefinition(
     if (node.id.includes("#") && !options.legacyNodeIds?.has(node.id)) {
       errors.push(`Node "${node.id}" contains reserved character "#"`);
     }
+    if (
+      node.type === "human-in-the-loop" &&
+      typeof node.config.questions === "string" &&
+      !/^\{\{[^}]+\}\}$/.test(node.config.questions.trim())
+    ) {
+      // Dynamic questions must be ONE exact token so the engine injects the raw
+      // array. Surrounding text would JSON-stringify it into an unusable string.
+      errors.push(
+        `Node "${node.id}" human-in-the-loop config.questions must be an array or one exact {{interpolation}} token`,
+      );
+    }
+    // A system-one-decision node's question ids and return types are static, and it never carries
+    // an engine retry policy (it retries transient transport errors itself).
+    // A system-one-extraction node's field ids and types are static in the same way.
+    errors.push(
+      ...systemOneStaticShapeViolations(node),
+      ...systemOneExtractionStaticShapeViolations(node),
+      ...systemOneRetryViolations(node),
+    );
+    const body = node.type === "foreach" ? (node.config.body as WorkflowNode | undefined) : node;
+    if (
+      body?.type === "wait" &&
+      typeof body.config?.eventName === "string" &&
+      isOntologyEventName(body.config.eventName)
+    ) {
+      // Row and task events never reach the bus, and a wait would see data its run may not read.
+      errors.push(
+        `Node "${node.id}" cannot wait on "${body.config.eventName}": row and task events only start workflows`,
+      );
+    }
     if (node.type === "foreach") {
-      validateForeachNode(node, errors);
+      validateForeachNode(node, errors, registry);
       // A legacy `#` id may stay editable as a NORMAL node, but never as a foreach
       // parent: its children would be `a#b#item`, and parseSyntheticNodeId splits on
       // the FIRST `#`, so the join would resolve them to parent "a" and never close.
@@ -267,20 +317,25 @@ export function validateDefinition(
 
       reportStaticConfigIssues(node, registry.get(node.type).configSchema, node.config, errors);
 
-      // A foreach body is executed by the agent-task executor per item — hold its
-      // static config to the same schema a top-level agent-task node gets, so an
-      // invalid field (priority: 101, tags: "x") fails at authoring instead of
+      // A foreach body is executed by its own executor per item — hold its
+      // static config to the same schema a top-level node of that type gets, so
+      // an invalid field (priority: 101, tags: "x") fails at authoring instead of
       // after the fan-out materialized. Interpolated fields defer as usual.
-      if (node.type === "foreach" && registry.has("agent-task")) {
-        const body = node.config.body;
-        const bodyConfig =
-          typeof body === "object" && body !== null && !Array.isArray(body)
-            ? (body as Record<string, unknown>).config
-            : undefined;
+      const body = node.type === "foreach" ? node.config.body : undefined;
+      const bodyRecord =
+        typeof body === "object" && body !== null && !Array.isArray(body)
+          ? (body as Record<string, unknown>)
+          : undefined;
+      if (
+        bodyRecord &&
+        typeof bodyRecord.type === "string" &&
+        isForeachBodyType(bodyRecord.type, registry)
+      ) {
+        const bodyConfig = bodyRecord.config;
         if (typeof bodyConfig === "object" && bodyConfig !== null && !Array.isArray(bodyConfig)) {
           reportStaticConfigIssues(
             node,
-            registry.get("agent-task").configSchema,
+            registry.get(bodyRecord.type).configSchema,
             bodyConfig,
             errors,
             "config.body.config",
@@ -337,7 +392,7 @@ function reportStaticConfigIssues(
   const result = schema.safeParse(config);
   if (result.success) return;
   for (const rawIssue of result.error?.issues ?? []) {
-    const issue = rawIssue as { path: PropertyKey[]; message: string };
+    const issue = rawIssue as { path: PropertyKey[]; message: string; code?: string };
     const issuePath = issue.path.map(String);
     const path = [pathPrefix, ...issuePath].join(".");
     let value: unknown = config;
@@ -348,7 +403,10 @@ function reportStaticConfigIssues(
       }
       value = (value as Record<PropertyKey, unknown>)[segment];
     }
-    if (containsInterpolationToken(value)) continue;
+    // Record keys are static config structure, not interpolated values. In
+    // particular, ScriptConfigSchema's reserved env names must fail at
+    // authoring time even when the value at that key is a deferred template.
+    if (containsInterpolationToken(value) && issue.code !== "invalid_key") continue;
     const renderedValue = value === undefined ? "undefined" : JSON.stringify(value);
     errors.push(
       `Node "${node.id}" (${node.type}) ${path} has invalid value ${renderedValue}: ${issue.message}`,
@@ -356,10 +414,27 @@ function reportStaticConfigIssues(
   }
 }
 
-function validateForeachNode(node: WorkflowNode, errors: string[]): void {
+function validateForeachNode(
+  node: WorkflowNode,
+  errors: string[],
+  registry?: ExecutorRegistry,
+): void {
   const config = node.config;
-  if (Object.hasOwn(config, "concurrency")) {
-    errors.push(`Node "${node.id}" foreach concurrency is not supported in v1`);
+  if (
+    config.concurrency !== undefined &&
+    !(Number.isInteger(config.concurrency) && (config.concurrency as number) >= 1)
+  ) {
+    errors.push(
+      `Node "${node.id}" foreach config.concurrency must be an integer of 1 or more, got ${JSON.stringify(config.concurrency)}`,
+    );
+  }
+  if (
+    config.failurePolicy !== undefined &&
+    !FOREACH_FAILURE_POLICIES.includes(config.failurePolicy as ForeachFailurePolicy)
+  ) {
+    errors.push(
+      `Node "${node.id}" foreach config.failurePolicy must be one of ${FOREACH_FAILURE_POLICIES.map((p) => `"${p}"`).join(", ")}, got ${JSON.stringify(config.failurePolicy)}`,
+    );
   }
 
   // The asynchronous join (joinForeach) checkpoints the aggregate and routes
@@ -391,8 +466,11 @@ function validateForeachNode(node: WorkflowNode, errors: string[]): void {
     return;
   }
   const bodyRecord = body as Record<string, unknown>;
-  if (bodyRecord.type !== "agent-task") {
-    errors.push(`Node "${node.id}" foreach config.body.type must be "agent-task" in v1`);
+  if (typeof bodyRecord.type !== "string" || bodyRecord.type.length === 0) {
+    errors.push(`Node "${node.id}" foreach config.body.type must be a non-empty string`);
+  } else {
+    const typeError = foreachBodyTypeError(node.id, bodyRecord.type, registry);
+    if (typeError) errors.push(typeError);
   }
   if (
     typeof bodyRecord.config !== "object" ||
@@ -403,7 +481,7 @@ function validateForeachNode(node: WorkflowNode, errors: string[]): void {
     return;
   }
   const bodyConfig = bodyRecord.config as Record<string, unknown>;
-  if (typeof bodyConfig.template !== "string") {
+  if (bodyRecord.type === "agent-task" && typeof bodyConfig.template !== "string") {
     errors.push(`Node "${node.id}" foreach agent-task body.config.template must be a string`);
   }
 }

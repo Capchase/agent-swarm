@@ -8,16 +8,17 @@ set -euo pipefail
 # Mocks Slack/GitHub/AgentMail by firing events through the REST API.
 #
 # Usage:
-#   ./scripts/e2e-workflow-test.sh                    # Uses defaults from .env
-#   PORT=3014 API_KEY=123123 ./scripts/e2e-workflow-test.sh  # Explicit config
+#   export AGENT_SWARM_API_KEY  # Set to the running server's key first
+#   PORT=3014 ./scripts/e2e-workflow-test.sh
 #
 # Prerequisites:
-#   - API server running: bun run start:http
+#   - API server running: DESPLEGA_TELEMETRY_ENV=test bun run start:http
 #   - curl and jq installed
 # ===========================================================================
 
 PORT="${PORT:-3014}"
-API_KEY="${API_KEY:-123123}"
+API_KEY="${AGENT_SWARM_API_KEY:-${API_KEY:-}}"
+: "${API_KEY:?Set AGENT_SWARM_API_KEY or API_KEY to the running server key}"
 BASE_URL="http://localhost:${PORT}"
 AGENT_ID="e2e-test-$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null || echo test-agent)"
 
@@ -75,7 +76,7 @@ assert_json() {
 log "Checking API server at ${BASE_URL}..."
 if ! curl -sf -o /dev/null "${BASE_URL}/api/agents" -H "Authorization: Bearer ${API_KEY}" 2>/dev/null; then
   echo -e "\033[1;31mERROR: API server not reachable at ${BASE_URL}\033[0m"
-  echo "Start it first: PORT=${PORT} bun run start:http"
+  echo "Start it first: DESPLEGA_TELEMETRY_ENV=test PORT=${PORT} bun run start:http"
   exit 1
 fi
 log "Server is up."
@@ -160,7 +161,7 @@ fi
 
 # List runs
 RUNS_JSON=$(api GET "/api/workflows/${WF_ID}/runs")
-RUN_IN_LIST=$(echo "$RUNS_JSON" | jq "[.[] | select(.id == \"$RUN_ID\")] | length")
+RUN_IN_LIST=$(echo "$RUNS_JSON" | jq "[.runs[] | select(.id == \"$RUN_ID\")] | length")
 if [ "$RUN_IN_LIST" = "1" ]; then pass "List runs contains our run"; else fail "List runs" "run not found"; fi
 
 # ===========================================================================

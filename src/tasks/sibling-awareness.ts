@@ -17,7 +17,11 @@ import {
   getAgentById,
   getInProgressTasksByContextKey,
 } from "../be/db";
+import { applyPreTaskCreate } from "../extensions/apply-task-create";
+import type { TaskCreateEvent, TaskCreateOrigin } from "../extensions/contract";
+import { type RequestInfo, requestExtension } from "../tools/utils";
 import type { AgentTask } from "../types";
+import { TaskCreationBlockedError } from "./errors";
 import {
   pickResumeParent,
   prependSiblingBlock,
@@ -49,6 +53,18 @@ export type ApplySiblingAwarenessResult = {
   siblings: SiblingTaskInfo[];
 };
 
+/**
+ * A Slack task opens with the thread's history, which the new task carries
+ * itself: preview the sibling's ask instead. The template closes the block at
+ * column 0, where no quoted message line can start.
+ */
+function withoutThreadContext(description: string): string {
+  if (!description.startsWith("<thread_context>")) return description;
+  const close = "\n</thread_context>";
+  const end = description.indexOf(close);
+  return end === -1 ? description : description.slice(end + close.length).trimStart();
+}
+
 async function toSiblingTaskInfo(task: AgentTask): Promise<SiblingTaskInfo> {
   const agent = task.agentId ? await getAgentById(task.agentId) : null;
   return {
@@ -56,7 +72,7 @@ async function toSiblingTaskInfo(task: AgentTask): Promise<SiblingTaskInfo> {
     status: task.status,
     agentId: task.agentId,
     agentName: agent?.name ?? null,
-    description: stripSiblingBlock(task.task),
+    description: withoutThreadContext(stripSiblingBlock(task.task)),
     updatedAt: task.lastUpdatedAt,
     createdAt: task.createdAt,
   };
@@ -136,10 +152,66 @@ export async function withSiblingAwareness(
  * first. Use this from every ingress that has a `contextKey` so cross-ingress
  * sibling coordination is uniform without duplicating the wrapper boilerplate.
  */
+/**
+ * Final description and options after extension pre-hooks and sibling wiring.
+ * `creatorExtensionId`: the principal-mode extension that creates the task (its
+ * `requestInfo`), for `createTaskExtended`.
+ */
+export type PreparedTaskCreate = {
+  description: string;
+  options: CreateTaskOptions;
+  creatorExtensionId?: string;
+};
+
+/**
+ * Run the `pre.task.create` extension hooks and sibling-awareness wiring without
+ * inserting the task. Callers that must create the task inside a transaction call
+ * this first, outside the transaction, so extension hooks are not skipped by the
+ * dispatcher's `isInTransaction()` guard.
+ */
+export async function prepareTaskWithSiblingAwareness(
+  description: string,
+  options: CreateTaskOptions,
+  args: {
+    origin?: TaskCreateOrigin;
+    allowCustomModel?: boolean;
+    slack?: TaskCreateEvent["slack"];
+    /** The caller, when the server creates the task for a principal-mode extension. */
+    requestInfo?: RequestInfo;
+  } = {},
+): Promise<PreparedTaskCreate> {
+  const preCreate = await applyPreTaskCreate({
+    description,
+    options,
+    // Preserve the plan's REST default for callers without an explicit ingress origin.
+    origin: args.origin ?? "rest",
+    allowCustomModel: args.allowCustomModel,
+    slack: args.slack,
+    requestInfo: args.requestInfo,
+  });
+  if (preCreate.kind === "blocked") {
+    throw new TaskCreationBlockedError(preCreate.reason, preCreate.extension);
+  }
+  const prepared = await withSiblingAwareness(preCreate.description, preCreate.options);
+  const creatorExtensionId = args.requestInfo && requestExtension(args.requestInfo)?.extensionId;
+  return creatorExtensionId ? { ...prepared, creatorExtensionId } : prepared;
+}
+
 export async function createTaskWithSiblingAwareness(
   description: string,
   options: CreateTaskOptions,
+  args: {
+    origin?: TaskCreateOrigin;
+    allowCustomModel?: boolean;
+    slack?: TaskCreateEvent["slack"];
+    /** Ontology origin chain, server-set (an action's task). */
+    originChain?: string[];
+  } = {},
 ): Promise<AgentTask> {
-  const { description: d, options: o } = await withSiblingAwareness(description, options);
-  return await createTaskExtended(d, o);
+  const { description: d, options: o } = await prepareTaskWithSiblingAwareness(
+    description,
+    options,
+    args,
+  );
+  return await createTaskExtended(d, o, { originChain: args.originChain });
 }

@@ -76,6 +76,7 @@ export type BuildImageTemplateOptions = {
   noCache: boolean;
   e2bEnv: EnvMap;
   dryRun?: boolean;
+  signal?: AbortSignal;
 };
 
 export type CreateSandboxOptions = {
@@ -205,6 +206,15 @@ async function readResponseBody(response: Response): Promise<string> {
   return text.trim();
 }
 
+export class E2BApiError extends Error {
+  constructor(
+    readonly statusCode: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
 export async function e2bFetchJson<T>(
   path: string,
   apiKey: string,
@@ -221,7 +231,10 @@ export async function e2bFetchJson<T>(
 
   if (!response.ok) {
     const body = await readResponseBody(response);
-    throw new Error(`E2B API ${response.status} ${response.statusText}: ${body}`);
+    throw new E2BApiError(
+      response.status,
+      `E2B API ${response.status} ${response.statusText}: ${body}`,
+    );
   }
 
   if (response.status === 204) {
@@ -515,7 +528,7 @@ export async function waitForHttpOk(url: string, timeoutMs: number): Promise<voi
   throw new Error(`Timed out waiting for ${url}${lastError ? ` (${lastError})` : ""}`);
 }
 
-export function buildTemplateArgs(opts: BuildTemplateOptions): string[] {
+function buildTemplateArgs(opts: BuildTemplateOptions): string[] {
   const args = [
     "template",
     "create",
@@ -597,6 +610,7 @@ export async function buildImageTemplate(
     cpuCount: opts.cpuCount,
     memoryMB: opts.memoryMb,
     skipCache: opts.noCache,
+    signal: opts.signal,
   });
 
   return {

@@ -4,22 +4,28 @@ import {
   getInProgressSlackTasks,
   getPendingSlackRelayTasks,
   getSteeringMessagesForTask,
-  getTaskAttachments,
   getTaskById,
   markFinalizedSlackRelaysDelivered,
   markSlackRelayAttempted,
   markSlackRelayDelivered,
   setSlackMessageTracking,
 } from "../be/db";
+import { bindLoopPath } from "../be/event-loop-lag";
+import { runDetached } from "../otel";
 import type { AgentTask } from "../types";
 import { finalizeTerminalSlackReactions } from "./ack";
 import { getSlackApp } from "./app";
 import type { TreeNode } from "./blocks";
 import { buildTreeBlocks, formatDuration } from "./blocks";
-import { isSlackRenderV2Enabled, processSlackRenderV2 } from "./render-v2";
+import {
+  isSlackRenderV2Enabled,
+  processSlackRenderV2,
+  startSlackRenderV2Events,
+  stopSlackRenderV2Events,
+} from "./render-v2";
 import {
   getAgentDisplayName,
-  getAgentEmoji,
+  getAgentSlackIcon,
   sendInlineTaskOutput,
   sendProgressUpdate,
   sendTaskResponse,
@@ -28,9 +34,16 @@ import {
   updateToFinal,
   updateTreeMessage,
 } from "./responses";
+import { startSessionReplyMirror, stopSessionReplyMirror } from "./session-mirror";
+import { getSlackOutputAttachments } from "./task-attachments";
+import { slackTaskOutput } from "./task-output";
 
 let watcherInterval: ReturnType<typeof setInterval> | null = null;
 let isProcessing = false;
+// Bumped by stopTaskWatcher(). A start that sees a new epoch after its
+// hydration awaits was abandoned (watchdog restart timeout or shutdown) and
+// must not install a timer.
+let watcherEpoch = 0;
 
 // Track notified completion tasks (taskId -> timestamp)
 const notifiedCompletions = new Map<string, number>();
@@ -159,7 +172,7 @@ export async function buildTreeNodes(tree: TreeMessageState): Promise<TreeNode[]
         // completed task per tree render. Skipping non-completed avoids
         // hot-path queries for every in-progress poll tick.
         const childAttachments =
-          child.status === "completed" ? await getTaskAttachments(child.id) : undefined;
+          child.status === "completed" ? await getSlackOutputAttachments(child.id) : undefined;
         const childSteered = (await getSteeringMessagesForTask(child.id)).length > 0;
 
         childNodes.push({
@@ -169,7 +182,7 @@ export async function buildTreeNodes(tree: TreeMessageState): Promise<TreeNode[]
           progress: child.progress ?? undefined,
           duration: childDuration,
           slackReplySent: child.slackReplySent,
-          output: child.output ?? undefined,
+          output: await slackTaskOutput(child),
           failureReason: child.failureReason ?? undefined,
           attachments: childAttachments,
           steered: childSteered,
@@ -182,7 +195,7 @@ export async function buildTreeNodes(tree: TreeMessageState): Promise<TreeNode[]
     }
 
     const rootAttachments =
-      task.status === "completed" ? await getTaskAttachments(task.id) : undefined;
+      task.status === "completed" ? await getSlackOutputAttachments(task.id) : undefined;
     const rootSteered = (await getSteeringMessagesForTask(task.id)).length > 0;
 
     nodes.push({
@@ -192,7 +205,7 @@ export async function buildTreeNodes(tree: TreeMessageState): Promise<TreeNode[]
       progress: task.progress ?? undefined,
       duration,
       slackReplySent: task.slackReplySent,
-      output: task.output ?? undefined,
+      output: await slackTaskOutput(task),
       failureReason: task.failureReason ?? undefined,
       attachments: rootAttachments,
       steered: rootSteered,
@@ -229,6 +242,9 @@ export function _getLastRenderedTree(): Map<string, string> {
 }
 export function _getTreeLastUpdateTime(): Map<string, number> {
   return treeLastUpdateTime;
+}
+export function _isTaskWatcherRunning(): boolean {
+  return watcherInterval !== null;
 }
 
 // Expose DM helpers for testing
@@ -327,7 +343,7 @@ export async function processTreeMessages(): Promise<void> {
     let outputDeliverySucceeded = true;
     for (const node of nodes.flatMap((root) => [root, ...root.children])) {
       const task = await getTaskById(node.taskId);
-      if (!task || !shouldPostInlineCompletionOutput(task)) continue;
+      if (!task || !(await shouldPostInlineCompletionOutput(task))) continue;
 
       const sent = await sendInlineTaskOutput(task);
       if (sent) {
@@ -490,7 +506,7 @@ async function postInitialDMTreeMessage(task: AgentTask): Promise<string | undef
       unfurl_links: false,
       unfurl_media: false,
       username: getAgentDisplayName(agent),
-      icon_emoji: getAgentEmoji(agent),
+      ...getAgentSlackIcon(agent),
       // biome-ignore lint/suspicious/noExplicitAny: Block Kit objects
       blocks: blocks as any,
     });
@@ -552,7 +568,7 @@ export async function processPendingSlackRelays(now = Date.now()): Promise<void>
     // separately; cleanupCompletedTree acknowledges the durable obligation
     // after the final tree update succeeds.
     if (taskToTree.has(task.id)) {
-      if (!shouldPostInlineCompletionOutput(task)) {
+      if (!(await shouldPostInlineCompletionOutput(task))) {
         notifiedCompletions.set(task.id, now);
         continue;
       }
@@ -615,22 +631,51 @@ export async function processPendingSlackRelays(now = Date.now()): Promise<void>
   }
 }
 
+const DEFAULT_SLACK_TASK_WATCHER_INTERVAL_MS = 10_000;
+
+/**
+ * Under render v2 the full reconcile runs on every Nth tick. Task events render
+ * their own thread, so the reconcile is only the safety net; running it every
+ * 10 s cost about 20 statements per pass, about a third of the background DB load.
+ * shortcut: fixed multiple, not configurable; add a knob if a deployment needs
+ * faster recovery of missed events.
+ */
+const SLACK_RENDER_RECONCILE_EVERY_TICKS = 3;
+
+/** True on the first tick and then once per SLACK_RENDER_RECONCILE_EVERY_TICKS ticks. */
+function shouldReconcileSlackRender(tickCount: number): boolean {
+  return tickCount % SLACK_RENDER_RECONCILE_EVERY_TICKS === 0;
+}
+
+/**
+ * Watcher tick from SLACK_TASK_WATCHER_INTERVAL_MS (milliseconds), else 10 s.
+ * Under render v2 every third tick is the full reconcile; task events render
+ * their own thread in between, so the reconcile is the safety net, not the cadence.
+ */
+function slackTaskWatcherIntervalMs(): number {
+  const raw = process.env.SLACK_TASK_WATCHER_INTERVAL_MS?.trim();
+  const parsed = raw ? Number(raw) : Number.NaN;
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_SLACK_TASK_WATCHER_INTERVAL_MS;
+}
+
 /**
  * Start watching for Slack task updates and sending responses.
  */
-export async function startTaskWatcher(intervalMs = 3000): Promise<void> {
+export async function startTaskWatcher(intervalMs = slackTaskWatcherIntervalMs()): Promise<void> {
   if (watcherInterval) {
     console.log("[Slack] Task watcher already running");
     return;
   }
 
+  const epoch = watcherEpoch;
   let hydratedTrees = 0;
   let hydratedFlat = 0;
   const hydrationTasks = new Map<string, AgentTask>();
-  for (const task of [
-    ...(await getInProgressSlackTasks()),
-    ...(await getPendingSlackRelayTasks()),
-  ]) {
+  const inProgress = await getInProgressSlackTasks();
+  const pendingRelays = await getPendingSlackRelayTasks();
+  // Abandoned while it hydrated (stopped, or overtaken by another start).
+  if (epoch !== watcherEpoch || watcherInterval) return;
+  for (const task of [...inProgress, ...pendingRelays]) {
     hydrationTasks.set(task.id, task);
   }
   for (const task of hydrationTasks.values()) {
@@ -675,14 +720,17 @@ export async function startTaskWatcher(intervalMs = 3000): Promise<void> {
     );
   }
 
-  watcherInterval = setInterval(async () => {
+  startSlackRenderV2Events();
+  startSessionReplyMirror();
+  let tickCount = 0;
+  const watcherTick = async () => {
     // Prevent overlapping processing cycles
     if (isProcessing || !getSlackApp()) return;
     isProcessing = true;
 
     try {
       if (isSlackRenderV2Enabled()) {
-        await processSlackRenderV2();
+        if (shouldReconcileSlackRender(tickCount++)) await processSlackRenderV2();
         await markFinalizedSlackRelaysDelivered();
         return;
       }
@@ -847,16 +895,25 @@ export async function startTaskWatcher(intervalMs = 3000): Promise<void> {
     } finally {
       isProcessing = false;
     }
-  }, intervalMs);
+  };
+  // Name the entry point for the event-loop stall line.
+  // Detached: the watcher can be started from a request (an integrations reload).
+  watcherInterval = runDetached(() =>
+    setInterval(bindLoopPath("slack.watcher.tick", watcherTick), intervalMs),
+  );
 
   console.log(`[Slack] Task watcher started (interval: ${intervalMs}ms)`);
 }
 
 export function stopTaskWatcher(): void {
+  // Fence any start still hydrating, even when no timer is installed yet.
+  watcherEpoch += 1;
   if (watcherInterval) {
     clearInterval(watcherInterval);
     watcherInterval = null;
     isProcessing = false;
+    stopSlackRenderV2Events();
+    stopSessionReplyMirror();
     console.log("[Slack] Task watcher stopped");
   }
 }

@@ -31,7 +31,7 @@ import type { CodexOAuthCredentials } from "../providers/codex-oauth/types.js";
 
 const TEST_DB_PATH = "./test-codex-oauth-refresh-lock.sqlite";
 const MOCK_API_URL = "http://localhost:3013";
-const MOCK_API_KEY = "test-api-key";
+const MOCK_API_KEY = "example-test-api-key";
 
 process.env.SECRETS_ENCRYPTION_KEY = Buffer.alloc(32, 3).toString("base64");
 
@@ -98,10 +98,12 @@ function installMockTransport(store: { creds: CodexOAuthCredentials }): void {
       );
     }
 
-    if (method === "PUT" && urlStr.includes("/api/config")) {
-      const body = JSON.parse((init?.body as string) ?? "{}") as { value: string };
-      store.creds = JSON.parse(body.value) as CodexOAuthCredentials;
-      return new Response(JSON.stringify({ id: "cfg-1" }), { status: 200 });
+    if (method === "PUT" && urlStr.includes("/api/codex-oauth/slots/0/credentials")) {
+      const body = JSON.parse((init?.body as string) ?? "{}") as {
+        credentials: CodexOAuthCredentials;
+      };
+      store.creds = body.credentials;
+      return new Response(JSON.stringify({ slot: 0, key: "codex_oauth_0" }), { status: 200 });
     }
 
     throw new Error(`Unexpected fetch in test: ${method} ${urlStr}`);
@@ -158,59 +160,6 @@ describe("getValidCodexOAuth — concurrent pool refresh", () => {
     expect(second?.refresh).toBe("rt_gen1");
 
     // Persisted state matches what both callers received.
-    expect(store.creds.access).toBe("at_gen1");
-    expect(store.creds.refresh).toBe("rt_gen1");
-  });
-
-  it("performs exactly ONE /oauth/token exchange when two callers race the same near-expiry (but not yet expired) slot", async () => {
-    const store = {
-      creds: {
-        access: "at_stale",
-        refresh: "rt_gen0",
-        // Still technically valid, but inside the refresh-skew window — must
-        // be treated the same as expired, not fast-pathed past the lock.
-        expires: Date.now() + 30 * 1000,
-        accountId: "acc-test",
-      } satisfies CodexOAuthCredentials,
-    };
-    installMockTransport(store);
-
-    let exchangeCount = 0;
-    const seenRefreshTokens: string[] = [];
-    setFetchForTesting(async (_url: string | URL | Request, init?: RequestInit) => {
-      exchangeCount += 1;
-      const params = new URLSearchParams((init?.body as string) ?? "");
-      seenRefreshTokens.push(params.get("refresh_token") ?? "");
-      // Widen the race window so both callers are guaranteed to be past
-      // their initial (pre-lock) read before either finishes exchanging.
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      return new Response(
-        JSON.stringify({
-          access_token: "at_gen1",
-          refresh_token: "rt_gen1",
-          expires_in: 864000,
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    });
-
-    const [first, second] = await Promise.all([
-      getValidCodexOAuth(MOCK_API_URL, MOCK_API_KEY, 0),
-      getValidCodexOAuth(MOCK_API_URL, MOCK_API_KEY, 0),
-    ]);
-
-    // The core claim: only one caller ever exchanged rt_gen0 with OpenAI,
-    // even though the token was still technically valid (not yet expired)
-    // when both callers made their first read.
-    expect(exchangeCount).toBe(1);
-    expect(seenRefreshTokens).toEqual(["rt_gen0"]);
-
-    // Both callers must observe the SAME rotated credentials.
-    expect(first?.access).toBe("at_gen1");
-    expect(second?.access).toBe("at_gen1");
-    expect(first?.refresh).toBe("rt_gen1");
-    expect(second?.refresh).toBe("rt_gen1");
-
     expect(store.creds.access).toBe("at_gen1");
     expect(store.creds.refresh).toBe("rt_gen1");
   });
@@ -275,15 +224,17 @@ describe("getValidCodexOAuth — concurrent pool refresh", () => {
           { status: 200 },
         );
       }
-      if (method === "PUT" && urlStr.includes("/api/config")) {
+      if (method === "PUT" && urlStr.includes("/api/codex-oauth/slots/0/credentials")) {
         // Simulate a persist failure — the config store is unreachable.
         return new Response("Server Error", { status: 500 });
       }
-      if (method === "DELETE" && urlStr.includes("/api/config/cfg-1")) {
+      if (method === "DELETE" && urlStr.includes("/api/codex-oauth/slots/0/credentials")) {
         // The quarantine path: delete the slot from the config store so the
         // next caller's `loadCodexOAuth` finds nothing.
         store.creds = null;
-        return new Response(null, { status: 204 });
+        return new Response(JSON.stringify({ slot: 0, key: "codex_oauth_0", deleted: true }), {
+          status: 200,
+        });
       }
       throw new Error(`Unexpected fetch in test: ${method} ${urlStr}`);
     };

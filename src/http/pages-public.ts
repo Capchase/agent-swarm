@@ -7,13 +7,13 @@
  *
  * Scope of THIS module (step-3):
  *   - `auth_mode === 'public'`: ungated. HTML responses inline-inject the
- *     `BROWSER_SDK_JS` constant from `src/artifact-sdk/browser-sdk.ts` (reused
+ *     `BROWSER_SDK_JS` constant from `src/pages/browser-sdk.ts` (reused
  *     verbatim — no token-injection hook on the client). SVG responses serve
  *     raw bytes with a restrictive CSP and no injected scripts. JSON responses
  *     302-redirect to the SPA `/pages/:id` route (the JSON renderer lives
  *     in the SPA, not the API — step-6/7).
  *   - `auth_mode === 'authed'`: returns 401. step-4 narrows this to also
- *     accept a valid `page_session` cookie.
+ *     accept a valid `page_session_<id>` cookie.
  *   - `auth_mode === 'password'`: returns 401. step-5 narrows this to also
  *     accept `?key=` query param + HTTP Basic.
  *
@@ -23,11 +23,33 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { BROWSER_SDK_JS, SWARM_UI_JS } from "../artifact-sdk/browser-sdk";
 import { getPage, incrementPageViewCount } from "../be/db";
+import { getActiveDesignSystem } from "../be/design-system";
+import { BROWSER_SDK_JS, SWARM_UI_JS } from "../pages/browser-sdk";
+import { COLOR_LITERAL_THRESHOLD, countColorLiterals } from "../pages/color-literals";
+import {
+  feedbackKeyGuardScript,
+  feedbackOverlayScripts,
+  isPageFeedbackRequested,
+} from "../pages/feedback-overlay";
+import {
+  buildPageHeadV2,
+  PAGE_HEAD_V1,
+  PAGE_MODE_PARAM,
+  PAGE_THEME_PARAM,
+} from "../pages/page-head";
+import { resolvePageTheme } from "../themes/page-theme";
+import { getThemePreset } from "../themes/presets";
 import { type Page, PageSchema } from "../types";
-import { getAppUrl, getConfiguredAppUrls } from "../utils/constants";
-import { extractAndVerifyCookie, issuePageSessionCookie } from "../utils/page-session";
+import { getAppUrl, getConfiguredAppUrls, getLocalDevAppOrigins } from "../utils/constants";
+import {
+  extractAndVerifyCookie,
+  isLocalDevPageRequest,
+  LEGACY_PAGE_SESSION_COOKIE,
+  type PageSessionPayload,
+  pageSessionSetCookies,
+  verifyPageSession,
+} from "../utils/page-session";
 import { scrubSecrets } from "../utils/secret-scrubber";
 import { route } from "./route-def";
 
@@ -89,96 +111,89 @@ const publicPageJsonRoute = route({
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 /**
- * Inject the BROWSER_SDK script tag into an HTML body. Insert immediately
- * after `<head>` if present; otherwise prepend so partial fragments still get
- * the SDK. The script is wrapped in `<script>...</script>` with no token
- * injection (the SDK relies on server-side header injection at the
- * `/@swarm/api/*` proxy boundary).
- *
- * Also injects `<base target="_blank">` so links inside the iframed page
- * open in the parent window — avoids the user being trapped inside an
- * iframe by a misbehaving page.
+ * The `<head>` defaults for a page's design version (`src/pages/page-head.ts`).
+ * Version 1 is the frozen original head and ignores the viewer params. Version
+ * 2 resolves the theme: the page `theme`, else the org design system, else the
+ * viewer's `__swarm-theme` preset, else Hive, plus the page `themeTokens` on
+ * top. The org design system (its tokens, fonts and mode lock) applies only to
+ * a page without its own `theme`. The page is dark for `__swarm-mode=dark`, or
+ * always when the design system locks `mode: "dark"`; `mode: "light"` keeps it
+ * light. A `?print=1` export is always light. A body with
+ * `COLOR_LITERAL_THRESHOLD` or more hardcoded colors also stays light: its
+ * hardcoded light surfaces would get the dark-mode text color.
  */
-/**
- * Default `<head>` injection: `<base>` so links escape the iframe, Tailwind
- * Play CDN so agent pages can use utility classes out of the box, Space
- * Grotesk / Space Mono fonts to match the swarm SPA, a small reset that
- * makes pages theme-aware (light by default) so an agent who writes zero CSS
- * still gets a presentable page, and finally the Browser SDK so
- * `window.swarmSdk` works.
- *
- * Agent-provided styles can override these defaults. Tailwind utilities stay
- * available, but its Preflight reset is disabled to preserve browser heading,
- * margin, and list styles.
- */
-const PAGE_HEAD_DEFAULTS = `<base target="_blank">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
-<script src="https://cdn.tailwindcss.com"></script>
-<script>
-  if (window.tailwind) {
-    window.tailwind.config = { corePlugins: { preflight: false } };
-  }
-</script>
-<style>
-  *, ::before, ::after { box-sizing: border-box; border: 0 solid #e5e7eb; }
-  hr { border-top-width: 1px; }
-  img, video { display: block; max-width: 100%; height: auto; }
-  button, input, optgroup, select, textarea, ::file-selector-button { font: inherit; }
-  :root {
-    color-scheme: light;
-    --swarm-bg: #fbfbfa;
-    --swarm-card: #ffffff;
-    --swarm-border: #e5e7eb;
-    --swarm-text: #111827;
-    --swarm-muted: #6b7280;
-    --swarm-primary: #3b82f6;
-  }
-  html, body { background: var(--swarm-bg); color: var(--swarm-text); }
-  body {
-    font-family: "Space Grotesk", system-ui, sans-serif;
-    margin: 0;
-    padding: 24px;
-    line-height: 1.5;
-  }
-  code, pre, kbd, samp { font-family: "Space Mono", ui-monospace, monospace; }
-  a { color: var(--swarm-primary); }
-  ::selection { background: var(--swarm-primary); color: #fff; }
-  @media print {
-    /* Override theme variables so built-in primitives (swarm-diff, swarm-card)
-       that read var(--swarm-card) / var(--swarm-border) etc. inline-styled
-       backgrounds also flip to light. Without this, diff cards stay dark navy
-       on print. */
-    :root {
-      --swarm-bg: #ffffff;
-      --swarm-card: #ffffff;
-      --swarm-border: #cccccc;
-      --swarm-text: #000000;
-      --swarm-muted: #555555;
-    }
-    html, body { background: white !important; color: black !important; }
-    a { color: black !important; text-decoration: underline; }
-    /* Hide any swarm chrome the agent (or built-in primitives) tagged with
-       .no-print. Use this class on annotation badges, jump-list nav, anything
-       that shouldn't appear in the PDF export. */
-    .no-print { display: none !important; }
-    /* Avoid page-break inside cards / diff blocks. */
-    .swarm-card, swarm-diff { break-inside: avoid; }
-  }
-</style>`;
+async function pageHead(
+  page: Page,
+  queryParams: URLSearchParams,
+  wantsPrint: boolean,
+): Promise<string> {
+  if (page.designVersion === 1) return PAGE_HEAD_V1;
+  const designSystem = getThemePreset(page.theme) ? null : await getActiveDesignSystem();
+  const theme = resolvePageTheme({
+    pageTheme: page.theme,
+    viewerTheme: queryParams.get(PAGE_THEME_PARAM),
+    overrides: page.themeTokens,
+    designSystem,
+  });
+  const mode = designSystem?.mode ?? "viewer";
+  const wantsDark =
+    mode === "dark" || (mode === "viewer" && queryParams.get(PAGE_MODE_PARAM) === "dark");
+  const dark = !wantsPrint && wantsDark && countColorLiterals(page.body) < COLOR_LITERAL_THRESHOLD;
+  return buildPageHeadV2({
+    theme,
+    mode: dark ? "dark" : "light",
+    fontsHref: designSystem?.fontsHref,
+  });
+}
 
-function injectBrowserSdk(html: string): string {
-  const injection = `${PAGE_HEAD_DEFAULTS}<script>${BROWSER_SDK_JS}</script><script>${SWARM_UI_JS}</script>`;
-  // Use the first occurrence of `<head>` (case-insensitive). A page that
-  // doesn't have a `<head>` element (raw fragment) still gets the SDK at the
-  // front of the document.
-  const headOpenMatch = html.match(/<head\b[^>]*>/i);
-  if (headOpenMatch) {
-    const idx = headOpenMatch.index! + headOpenMatch[0].length;
-    return html.slice(0, idx) + injection + html.slice(idx);
-  }
-  return injection + html;
+/** A doctype at the start of a body (`\s` also matches a BOM). */
+const LEADING_DOCTYPE_RE = /^\s*<!doctype\b[^>]*>/i;
+/** The `<html ...>` start tag right after a leading doctype. */
+const LEADING_HTML_TAG_RE = /^\s*<!doctype\b[^>]*>\s*<html\b[^>]*>/i;
+
+/**
+ * Inject the head defaults and the BROWSER_SDK script tag into an HTML body,
+ * right after the first `<head ...>` tag. The script is wrapped in
+ * `<script>...</script>` with no token injection (the SDK relies on
+ * server-side header injection at the `/@swarm/api/*` proxy boundary).
+ *
+ * A body without `<head>` (a raw fragment) still gets the SDK:
+ * - Design version 1 prepends it, as it always did.
+ * - Design version 2 (`standardsMode`) keeps the browser in standards mode,
+ *   because its defaults are written for it. It prepends `<!doctype html>`
+ *   when the body has no doctype, then injects after `<html ...>`, else after
+ *   the doctype. Content before the doctype puts the page in quirks mode.
+ *
+ * Both head versions start with `<base target="_blank">`, so links inside the
+ * iframed page open in a new tab: a misbehaving page cannot trap the user
+ * inside the iframe.
+ */
+function injectBrowserSdk(
+  html: string,
+  { head, headFirst, standardsMode }: { head: string; headFirst: string; standardsMode: boolean },
+): string {
+  const injection = `${headFirst}${head}<script>${BROWSER_SDK_JS}</script><script>${SWARM_UI_JS}</script>`;
+  const doc = standardsMode && !LEADING_DOCTYPE_RE.test(html) ? `<!doctype html>${html}` : html;
+  // The first `<head>` (case-insensitive) wins.
+  const leading = standardsMode
+    ? (LEADING_HTML_TAG_RE.exec(doc) ?? LEADING_DOCTYPE_RE.exec(doc))
+    : null;
+  const idx = headTagEnd(doc) ?? (leading ? leading.index + leading[0].length : null);
+  if (idx === null) return injection + doc;
+  return doc.slice(0, idx) + injection + doc.slice(idx);
+}
+
+/**
+ * End offset of the first `<head ...>` start tag, or null. It finds the same
+ * tag as `/<head\b[^>]*>/i` in linear time. That regex rescans the rest of the
+ * body for every `<head` that has no `>` after it, so a planted body could
+ * block the API on each view.
+ */
+function headTagEnd(doc: string): number | null {
+  const start = doc.search(/<head\b/i);
+  if (start === -1) return null;
+  const close = doc.indexOf(">", start);
+  return close === -1 ? null : close + 1;
 }
 
 /**
@@ -302,33 +317,92 @@ function getAppBaseUrl(): string {
   return getAppUrl(LOCAL_PAGE_APP_URL);
 }
 
+// CSP host-source without a path: optional http(s) scheme, a host that may
+// start with a `*.` wildcard label, and an optional port (digits or `*`).
+// Bare `*`, keywords (`'none'`, `'self'`) and anything carrying `;` or a path
+// are rejected so a bad env value cannot widen or break the policy.
+const FRAME_ANCESTOR_SOURCE_RE =
+  /^(?:https?:\/\/)?(?:\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*(?::(?:\d{1,5}|\*))?$/i;
+
+let cachedFrameAncestors: { raw: string; origins: string[] } | null = null;
+
+/**
+ * Parse `PAGES_FRAME_ANCESTORS`: extra origins allowed to iframe PUBLIC pages
+ * (for example a marketing site embedding a chart). Comma or space separated.
+ * Invalid entries are dropped with one warning per distinct env value; the
+ * parse is cached on the raw string so a config reload picks up changes
+ * without re-warning on every request.
+ */
+export function getPageFrameAncestors(): string[] {
+  const raw = process.env.PAGES_FRAME_ANCESTORS ?? "";
+  if (cachedFrameAncestors?.raw === raw) return cachedFrameAncestors.origins;
+  const origins: string[] = [];
+  for (const entry of raw.split(/[\s,]+/)) {
+    const value = entry.replace(/\/+$/, "");
+    if (!value) continue;
+    if (FRAME_ANCESTOR_SOURCE_RE.test(value)) origins.push(value);
+    else console.warn(`[pages] ignoring invalid PAGES_FRAME_ANCESTORS entry: ${entry}`);
+  }
+  cachedFrameAncestors = { raw, origins };
+  return origins;
+}
+
+/**
+ * The configured app URLs as CSP origins, each with a leading space. An entry
+ * that does not parse as an http(s) URL is dropped, so a stray value cannot add
+ * a source or a directive to the policy.
+ */
+function embedOrigins(appUrls: string[]): string {
+  const origins = new Set<string>();
+  for (const value of appUrls) {
+    try {
+      const url = new URL(value);
+      if (url.protocol === "https:" || url.protocol === "http:") origins.add(url.origin);
+    } catch {
+      // not a URL: skip it
+    }
+  }
+  return Array.from(origins, (origin) => ` ${origin}`).join("");
+}
+
+/**
+ * Who is viewing, for `<meta name="swarm-viewer">`: `user` for a signed-in
+ * viewer, `operator` for a launch with the shared swarm key, else `guest`. The
+ * `<swarm-object>` embed reads it so a guest gets a sign-in placeholder and
+ * sends no object request. It is a UI hint only: `/@swarm/api` still decides.
+ */
+function pageViewer(payload: PageSessionPayload | null): "user" | "operator" | "guest" {
+  if (payload?.uid) return "user";
+  if (payload?.op) return "operator";
+  return "guest";
+}
+
 /**
  * Build the `Content-Security-Policy` for the served HTML. Allows inline
  * scripts (required for `BROWSER_SDK_JS`) but locks down everything else to
  * `'self'`. The SPA iframes the page in step-6 with `sandbox="allow-scripts
- * allow-forms"`; the CSP is a defence-in-depth layer.
+ * allow-forms"`; the CSP is a defence-in-depth layer. `PAGES_FRAME_ANCESTORS`
+ * applies only to public pages: authed and password pages stay embeddable by
+ * the app origins alone.
  */
-function buildCsp(): string {
+function buildCsp(page: Page): string {
   // `frame-ancestors` lists every origin allowed to iframe `/p/:id`. We must
   // include the SPA origin(s). Configured app URLs may be comma-separated so
   // portless dev (`https://ui.swarm.localhost`), a Vite port (`http://localhost:5274`),
-  // and a tunnel/staging origin can all coexist. Additionally, in non-production
-  // we always allow `http://localhost:*` and `https://*.localhost` so swapping
-  // between Vite ports / portless dev doesn't require restarting the API.
+  // and a tunnel/staging origin can all coexist. Under an explicit
+  // development/test NODE_ENV we also allow the local Vite ports and
+  // `*.localhost` so swapping between them doesn't require restarting the API.
+  // Unset NODE_ENV (every deployed image) gets no localhost ancestors.
   const configured = getConfiguredAppUrls();
-  const devFallbacks =
-    process.env.NODE_ENV === "production"
-      ? []
-      : [
-          "http://localhost:5274",
-          "http://localhost:5175",
-          "http://127.0.0.1:5274",
-          "http://127.0.0.1:5175",
-          "https://*.localhost",
-          "http://*.localhost",
-        ];
-  const ancestors = Array.from(new Set([...configured, ...devFallbacks]));
-  // Allow Tailwind Play CDN (`cdn.tailwindcss.com`) for scripts, Google
+  const devFallbacks = getLocalDevAppOrigins();
+  const embedders = page.authMode === "public" ? getPageFrameAncestors() : [];
+  const ancestors = Array.from(new Set([...configured, ...devFallbacks, ...embedders]));
+  // The dashboard origins also serve the `<swarm-object>` embed bundle
+  // (`/embed/v1/*`: module scripts, its shadow-root stylesheet and fonts).
+  // connect-src stays 'self': the embed talks to `/@swarm/api` only.
+  const appOrigins = embedOrigins(configured);
+  // Allow Tailwind Play CDN (`cdn.tailwindcss.com`, design version 1; the
+  // pinned v4 build of design version 2 comes from jsdelivr) for scripts, Google
   // Fonts (`fonts.googleapis.com` stylesheets + `fonts.gstatic.com` font
   // files) for the swarm default typography, and same-origin /@swarm/api/*
   // for the Browser SDK. Inline scripts/styles remain allowed so
@@ -338,9 +412,9 @@ function buildCsp(): string {
   // a multi-hundred-KB bundle.
   return [
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com",
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com",
-    "font-src 'self' https://fonts.gstatic.com data:",
+    `script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com${appOrigins}`,
+    `style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.tailwindcss.com https://cdn.jsdelivr.net https://unpkg.com${appOrigins}`,
+    `font-src 'self' https://fonts.gstatic.com data:${appOrigins}`,
     "img-src 'self' data: https:",
     "media-src 'self' data: https: blob:",
     "connect-src 'self'",
@@ -351,16 +425,17 @@ function buildCsp(): string {
 /**
  * Decide whether a page is reachable based on cookie alone. Public pages are
  * always reachable; authed AND password pages can ALSO pass via a valid
- * `page_session` cookie scoped to the same page id (the cookie is the proof
- * once the user has successfully unlocked once). For password pages, when
- * the cookie is absent/invalid the caller falls through to the `?key=` +
- * Basic-auth resolution path; for authed pages the caller surfaces 401.
+ * `page_session_<id>` cookie (or the legacy `page_session`) whose signed
+ * payload names this page (the cookie is the proof once the user has
+ * successfully unlocked once). For password pages, when the cookie is
+ * absent/invalid the caller falls through to the `?key=` + Basic-auth
+ * resolution path; for authed pages the caller surfaces 401 (403 when the
+ * request carries a valid session for a different page, see
+ * `hasSessionForOtherPage`).
  *
  * The caller passes the cookie payload (already verified by
- * `extractAndVerifyCookie`) — `null` when no cookie was sent or it failed
- * verification. Cross-page reuse (cookie for page A presented for page B)
- * surfaces as a distinct `403` so misconfigurations are debuggable, NOT a
- * generic 401.
+ * `extractAndVerifyCookie`, which ignores sessions for other pages) — `null`
+ * when no session for this page was sent or it failed verification.
  *
  * For password pages with no/bad cookie, returns `{ ok: false, status: 401,
  * needsPassword: true }` so the handler knows to try the password flow before
@@ -368,7 +443,7 @@ function buildCsp(): string {
  */
 type AccessResult =
   | { ok: true }
-  | { ok: false; status: 401 | 403; reason: string; needsPassword?: boolean };
+  | { ok: false; status: 401; reason: string; needsPassword?: boolean };
 
 function isAccessible(
   page: Page,
@@ -376,27 +451,9 @@ function isAccessible(
 ): AccessResult {
   if (page.authMode === "public") return { ok: true };
 
-  // Cookie-first path. A cookie scoped to a DIFFERENT page id is "stale" —
-  // for password mode we silently ignore it and fall through to the password
-  // flow so the user can recover via `?key=` / Basic without manual cookie
-  // clearing. For authed mode we surface 403 (the SPA's launch-retry path
-  // handles recovery; direct browser access to authed pages is rare).
-  if (cookiePayload) {
-    if (cookiePayload.pageId === page.id) return { ok: true };
-    if (page.authMode === "password") {
-      return {
-        ok: false,
-        status: 401,
-        reason: "password required",
-        needsPassword: true,
-      };
-    }
-    return {
-      ok: false,
-      status: 403,
-      reason: "page-session cookie scoped to a different page id",
-    };
-  }
+  // Cookie-first path. Sessions for other pages never reach here, so an open
+  // tab of page A no longer fails once page B is launched in the same browser.
+  if (cookiePayload?.pageId === page.id) return { ok: true };
 
   if (page.authMode === "authed") {
     return {
@@ -412,6 +469,29 @@ function isAccessible(
     reason: "password required",
     needsPassword: true,
   };
+}
+
+/**
+ * True when the request carries a verified page-session cookie (per-page or
+ * legacy name) whose signed payload names a page other than `pageId`. Lets an
+ * authed page tell "your session is for another page" (403) from "no usable
+ * session" (401). Missing, tampered, or expired cookies never count.
+ */
+async function hasSessionForOtherPage(req: IncomingMessage, pageId: string): Promise<boolean> {
+  const header = req.headers.cookie;
+  if (!header) return false;
+  const pairs = (Array.isArray(header) ? header.join("; ") : header).split(";");
+  for (const pair of pairs) {
+    const eq = pair.indexOf("=");
+    if (eq === -1) continue;
+    const name = pair.slice(0, eq).trim();
+    if (name !== LEGACY_PAGE_SESSION_COOKIE && !name.startsWith(`${LEGACY_PAGE_SESSION_COOKIE}_`)) {
+      continue;
+    }
+    const payload = await verifyPageSession(pair.slice(eq + 1).trim());
+    if (payload && payload.pageId !== pageId) return true;
+  }
+  return false;
 }
 
 /**
@@ -449,29 +529,6 @@ function extractPasswordCandidate(
   const colonIdx = decoded.indexOf(":");
   if (colonIdx === -1) return null;
   return decoded.slice(colonIdx + 1);
-}
-
-/**
- * Detect whether the originating request is from a "dev" / localhost context,
- * mirroring the same logic used by the bearer-launch endpoint in
- * `src/http/pages.ts`. Used to decide whether to issue cookies with
- * `SameSite=Lax` (dev) vs `SameSite=None; Secure` (prod).
- */
-function isLocalhostRequest(req: IncomingMessage): boolean {
-  if (process.env.NODE_ENV === "production") return false;
-  // Only emit `SameSite=Lax` (no Secure) when the request comes from the
-  // SAME http://localhost origin as the API — Lax cookies don't travel on
-  // cross-site fetches, so portless `*.localhost` setups (SPA on https
-  // talking to the API on http) must use `SameSite=None; Secure`. Chrome
-  // treats localhost as a secure origin so Secure is honored on HTTP.
-  const origin = (req.headers.origin as string | undefined) ?? "";
-  if (origin === "") {
-    const rawHost = req.headers.host;
-    const host = Array.isArray(rawHost) ? rawHost[0] : rawHost;
-    if (!host) return true; // best-effort dev default
-    return host.startsWith("localhost") || host.startsWith("127.0.0.1");
-  }
-  return origin.startsWith("http://localhost") || origin.startsWith("http://127.0.0.1");
 }
 
 // ─── Handler ────────────────────────────────────────────────────────────────
@@ -517,7 +574,7 @@ export async function handlePagesPublic(
   // Pull + verify the page-session cookie ONCE — `null` covers "no cookie",
   // "tampered signature", "expired", "malformed". The access decision below
   // discriminates per-authMode.
-  const cookiePayload = await extractAndVerifyCookie(req);
+  const cookiePayload = await extractAndVerifyCookie(req, page.id);
 
   const access = isAccessible(page, cookiePayload);
 
@@ -525,7 +582,7 @@ export async function handlePagesPublic(
   // password flow mints a fresh cookie inline. Empty string = no cookie to
   // attach. We thread this through the handler so the existing 200-response
   // paths below can opt-in without duplicating their branch logic.
-  let inlineSetCookie = "";
+  let inlineSetCookie: string[] = [];
 
   if (!access.ok) {
     // Password flow: cookie missing/invalid, try `?key=` then Basic.
@@ -541,8 +598,8 @@ export async function handlePagesPublic(
           matched = false;
         }
         if (matched) {
-          inlineSetCookie = await issuePageSessionCookie(page.id, {
-            dev: isLocalhostRequest(req),
+          inlineSetCookie = await pageSessionSetCookies(req, page.id, {
+            dev: isLocalDevPageRequest(req),
           });
           // fall through to the regular 200 path below.
         } else {
@@ -565,6 +622,16 @@ export async function handlePagesPublic(
         return true;
       }
     } else {
+      // A valid session for ANOTHER page is a mismatch (403), not a missing session (401).
+      if (await hasSessionForOtherPage(req, page.id)) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: "page-session cookie does not match this page id; POST /api/pages/:id/launch",
+          }),
+        );
+        return true;
+      }
       res.writeHead(access.status, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: scrubSecrets(access.reason) }));
       return true;
@@ -580,7 +647,7 @@ export async function handlePagesPublic(
     // that `respond()` writes via `res.writeHead()` — Node gives the latter
     // precedence, which is the value we want here anyway.
     res.setHeader("Cache-Control", "no-store");
-    if (inlineSetCookie) res.setHeader("Set-Cookie", inlineSetCookie);
+    if (inlineSetCookie.length > 0) res.setHeader("Set-Cookie", inlineSetCookie);
     publicPageJsonRoute.respond(res, 200, {
       id: page.id,
       version: 1, // edit-counter is API-internal; SPA reads via /api/pages/:id/versions
@@ -596,13 +663,13 @@ export async function handlePagesPublic(
 
   // SVG stays byte-for-byte intact, including when ?print=1 is supplied.
   if (page.contentType === "image/svg+xml") {
-    const headers: Record<string, string> = {
+    const headers: Record<string, string | string[]> = {
       "Content-Type": "image/svg+xml",
       "Cache-Control": page.authMode === "public" ? "public, max-age=1800" : "private, no-store",
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
     };
-    if (inlineSetCookie) headers["Set-Cookie"] = inlineSetCookie;
+    if (inlineSetCookie.length > 0) headers["Set-Cookie"] = inlineSetCookie;
     res.writeHead(200, headers);
     res.end(page.body);
     await bumpViewCount(page.id);
@@ -619,20 +686,22 @@ export async function handlePagesPublic(
   // `/p/:id` — render either HTML directly or 302→SPA for JSON.
   if (page.contentType === "application/json") {
     if (wantsPrint) {
-      const headers: Record<string, string> = {
+      const headers: Record<string, string | string[]> = {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
-        "Content-Security-Policy": buildCsp(),
+        "Content-Security-Policy": buildCsp(page),
         "X-Content-Type-Options": "nosniff",
       };
-      if (inlineSetCookie) headers["Set-Cookie"] = inlineSetCookie;
+      if (inlineSetCookie.length > 0) headers["Set-Cookie"] = inlineSetCookie;
       res.writeHead(200, headers);
       res.end(printableJsonPageHtml(page));
       await bumpViewCount(page.id);
       return true;
     }
-    const headers: Record<string, string> = { Location: `${getAppBaseUrl()}/pages/${page.id}` };
-    if (inlineSetCookie) headers["Set-Cookie"] = inlineSetCookie;
+    const headers: Record<string, string | string[]> = {
+      Location: `${getAppBaseUrl()}/pages/${page.id}`,
+    };
+    if (inlineSetCookie.length > 0) headers["Set-Cookie"] = inlineSetCookie;
     res.writeHead(302, headers);
     res.end();
     // 302 redirects are intentionally NOT counted — they're a stop-over for
@@ -642,16 +711,27 @@ export async function handlePagesPublic(
   }
 
   // text/html — inject SDK + serve. Append the self-print snippet when the
-  // export button requested it.
-  const html = injectBrowserSdk(page.body) + (wantsPrint ? PRINT_AUTOTRIGGER_SCRIPT : "");
-  const headers: Record<string, string> = {
+  // export button requested it, and the feedback overlay when
+  // `?__swarm-feedback` is on (the overlay hides itself in print).
+  // The feedback key guard goes first in <head> so it runs before page scripts.
+  const feedback = isPageFeedbackRequested(queryParams);
+  const html =
+    injectBrowserSdk(page.body, {
+      // The viewer meta goes after the head defaults, which start with <base target>.
+      head: `${await pageHead(page, queryParams, wantsPrint)}<meta name="swarm-viewer" content="${pageViewer(cookiePayload)}">`,
+      headFirst: feedback ? feedbackKeyGuardScript() : "",
+      standardsMode: page.designVersion !== 1,
+    }) +
+    (wantsPrint ? PRINT_AUTOTRIGGER_SCRIPT : "") +
+    (feedback ? feedbackOverlayScripts(page.id) : "");
+  const headers: Record<string, string | string[]> = {
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store",
-    "Content-Security-Policy": buildCsp(),
+    "Content-Security-Policy": buildCsp(page),
     // Defence-in-depth: prevent MIME sniffing and clickjacking outside the SPA.
     "X-Content-Type-Options": "nosniff",
   };
-  if (inlineSetCookie) headers["Set-Cookie"] = inlineSetCookie;
+  if (inlineSetCookie.length > 0) headers["Set-Cookie"] = inlineSetCookie;
   res.writeHead(200, headers);
   res.end(html);
   await bumpViewCount(page.id);

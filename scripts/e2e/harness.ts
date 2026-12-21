@@ -1,3 +1,12 @@
+import { resolve } from "node:path";
+import {
+  fxModelRoute,
+  openAICompatibleBaseUrlVars,
+  openAICompatibleKeyVars,
+  providerForModel,
+  providerKeyVars,
+} from "@desplega/model-catalog";
+import { loadCodexAuthChain, persistCodexAuthChain } from "./codex-auth-chain";
 import type { ApiClient } from "./http";
 import { asRecord, expect, expectStatus, pollUntil } from "./http";
 import { knownSecrets, redactSecrets } from "./redact";
@@ -10,16 +19,57 @@ const DEFAULT_MODELS: Record<string, string> = {
   codex: "gpt-5.6-luna",
   pi: "openrouter/deepseek/deepseek-v4-flash",
   opencode: "openrouter/deepseek/deepseek-v4-flash",
+  dsh: "openrouter/deepseek/deepseek-v4.1-flash",
+  // Amp's cheapest mode (GLM-5.3 Flash when verified live).
+  amp: "low",
+  // The cheapest model Cursor.models.list() offers our account.
+  cursor: "gpt-5.4-nano",
+  // xAI's cheapest model (`grok models` with an API key).
+  grok: "grok-build-0.1",
+  // The cheapest OpenRouter model verified live under fx 0.0.15.
+  fx: "openrouter/openai/gpt-5-mini",
+  // The generic ACP provider on its opencode target (`opencode acp`).
+  acp: "openrouter/deepseek/deepseek-v4-flash",
 };
+// OpenAI-compatible registry providers: keys (canonical and alias) and their
+// `<ID>_BASE_URL` overrides, forwarded to pi/opencode workers.
+const OPENAI_COMPATIBLE_KEYS = [...openAICompatibleKeyVars(), ...openAICompatibleBaseUrlVars()];
+
+/** Key requirement for a registry `<id>/*` model on pi/opencode, else null. */
+function openAICompatibleKeyRequirement(model: string): { ok: boolean; message: string } | null {
+  const provider = providerForModel(model);
+  if (!provider) return null;
+  const names = providerKeyVars(provider);
+  return {
+    ok: names.some((name) => !!process.env[name]),
+    message: `${provider.id}/* models require ${names.join(" or ")}`,
+  };
+}
+
 const PROVIDER_CREDENTIAL_KEYS = {
   claude: { keys: ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"], fallbackKeys: [] },
   codex: { keys: ["CODEX_OAUTH", "OPENAI_API_KEY"], fallbackKeys: [] },
   pi: {
-    keys: ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL"],
+    keys: ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", ...OPENAI_COMPATIBLE_KEYS],
     fallbackKeys: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
   },
   opencode: {
-    keys: ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL"],
+    keys: ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", ...OPENAI_COMPATIBLE_KEYS],
+    fallbackKeys: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+  },
+  dsh: {
+    keys: ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "DEEPSEEK_API_KEY", "DSH_BINARY"],
+    fallbackKeys: [],
+  },
+  amp: { keys: ["AMP_API_KEY", "AMP_BINARY"], fallbackKeys: [] },
+  cursor: { keys: ["CURSOR_API_KEY"], fallbackKeys: [] },
+  grok: {
+    keys: ["XAI_API_KEY", "GROK_BINARY", "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL"],
+    fallbackKeys: [],
+  },
+  fx: { keys: ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "AI_GATEWAY_API_KEY"], fallbackKeys: [] },
+  acp: {
+    keys: ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", ...OPENAI_COMPATIBLE_KEYS],
     fallbackKeys: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
   },
 } as const;
@@ -27,7 +77,7 @@ type HarnessChild = Bun.Subprocess<"ignore", "pipe", "pipe">;
 
 export type ClaudeTransport = "cli" | "sdk";
 
-export function claudeTransportFromEnv(
+function claudeTransportFromEnv(
   env: Record<string, string | undefined> = process.env,
 ): ClaudeTransport {
   const raw = env.E2E_CLAUDE_TRANSPORT?.trim();
@@ -80,6 +130,7 @@ function workerEnv(
   const env: Record<string, string> = {
     ...minimalEnv(),
     HOME: homeDir,
+    SWARM_WORKSPACE_DIR: `${homeDir}/workspace`,
     LOG_DIR: `${homeDir}/logs`,
     AGENT_ID: agentId,
     MCP_BASE_URL: baseUrl,
@@ -87,12 +138,10 @@ function workerEnv(
     AGENT_SWARM_API_KEY: apiKey,
     HARNESS_PROVIDER: provider,
     AGENT_ROLE: "worker",
-    YOLO: "true",
     MODEL_OVERRIDE: model,
     MAX_CONCURRENT_TASKS: "1",
     SLACK_DISABLE: "true",
     GITHUB_DISABLE: "true",
-    CONTEXT_MODE_DISABLED: "true",
     DISABLE_AUTOUPDATER: "1",
     STARTUP_SCRIPT_STRICT: "false",
   };
@@ -109,11 +158,18 @@ function workerEnv(
   if (provider === "claude" && process.env.E2E_CLAUDE_BINARY) {
     env.CLAUDE_BINARY = process.env.E2E_CLAUDE_BINARY;
   }
+  if (provider === "acp") env.ACP_TARGET = "opencode";
   return env;
 }
 
 function requireCredential(provider: string): void {
-  if (provider === "claude") {
+  const directKey =
+    provider === "pi" || provider === "opencode" || provider === "acp"
+      ? openAICompatibleKeyRequirement(modelFor(provider))
+      : null;
+  if (directKey) {
+    expect(directKey.ok, directKey.message);
+  } else if (provider === "claude") {
     expect(
       process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY,
       "Claude requires CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY",
@@ -128,18 +184,61 @@ function requireCredential(provider: string): void {
       process.env.OPENROUTER_API_KEY || process.env.ANTHROPIC_API_KEY,
       "Pi requires OPENROUTER_API_KEY or ANTHROPIC_API_KEY",
     );
-  } else if (provider === "opencode") {
+  } else if (provider === "dsh") {
+    const key = modelFor(provider).startsWith("openrouter/")
+      ? "OPENROUTER_API_KEY"
+      : "DEEPSEEK_API_KEY";
+    expect(process.env[key], `Dsh requires ${key} for the selected model`);
+    expect(
+      Bun.which(process.env.DSH_BINARY || "dsh"),
+      "Dsh requires a preinstalled dsh executable",
+    );
+  } else if (provider === "cursor") {
+    expect(process.env.CURSOR_API_KEY, "Cursor requires CURSOR_API_KEY");
+  } else if (provider === "grok") {
+    const key = modelFor(provider).startsWith("openrouter/") ? "OPENROUTER_API_KEY" : "XAI_API_KEY";
+    expect(process.env[key], `Grok requires ${key} for the selected model`);
+    expect(
+      Bun.which(process.env.GROK_BINARY || "grok"),
+      "Grok requires a preinstalled grok executable",
+    );
+  } else if (provider === "fx") {
+    const route = fxModelRoute(modelFor(provider));
+    if ("error" in route) throw new Error(route.error);
+    expect(process.env[route.keyVar], `fx requires ${route.keyVar} for the selected model`);
+    expect(Bun.which("fx"), "fx requires a preinstalled fx executable");
+  } else if (provider === "amp") {
+    expect(process.env.AMP_API_KEY, "Amp requires AMP_API_KEY");
+    expect(
+      Bun.which(process.env.AMP_BINARY || "amp"),
+      "Amp requires a preinstalled amp executable",
+    );
+  } else if (provider === "antigravity") {
+    expect(
+      process.env.ANTIGRAVITY_OAUTH ||
+        process.env.GEMINI_API_KEY ||
+        process.env.AGY_ADC_AUTH === "true",
+      "Antigravity requires ANTIGRAVITY_OAUTH, GEMINI_API_KEY, or AGY_ADC_AUTH=true",
+    );
+    expect(
+      Bun.which(process.env.AGY_BINARY || process.env.ANTIGRAVITY_BINARY || "agy"),
+      "Antigravity requires a preinstalled agy executable",
+    );
+  } else if (provider === "opencode" || provider === "acp") {
     expect(
       process.env.OPENROUTER_API_KEY || process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY,
-      "Opencode requires OPENROUTER_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY",
+      `${provider} requires OPENROUTER_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY`,
     );
+  }
+  if (provider === "acp") {
+    expect(Bun.which("opencode"), "acp requires a preinstalled opencode executable");
   }
 }
 
-function codexOAuthAuthJson(): string {
+function codexOAuthAuthJson(raw = process.env.CODEX_OAUTH!): string {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(process.env.CODEX_OAUTH!);
+    parsed = JSON.parse(raw);
   } catch {
     throw new Error("CODEX_OAUTH must be valid JSON");
   }
@@ -172,7 +271,10 @@ function codexOAuthAuthJson(): string {
       refresh_token: credentials.refresh,
       account_id: credentials.accountId,
     },
-    last_refresh: new Date(credentials.expires).toISOString(),
+    // Deliberately mirrors credentialsToAuthJson: the black-box runner
+    // cannot import src/. Keep refresh time distinct from token expiry.
+    last_refresh: new Date().toISOString(),
+    expires: credentials.expires,
   });
 }
 
@@ -192,8 +294,9 @@ async function prepareHarnessHome(homeDir: string, provider: string): Promise<st
   const piDir = `${homeDir}/.pi/agent/skills/work-on-task`;
   const codexDir = `${homeDir}/.codex/skills/work-on-task`;
   const opencodeDir = `${homeDir}/.opencode/skills/work-on-task`;
+  const agentsDir = `${homeDir}/.agents/skills/work-on-task`;
   const workspaceDir = `${homeDir}/workspace`;
-  await Bun.$`mkdir -p ${homeDir}/logs ${workspaceDir} ${claudeDir} ${piDir} ${codexDir} ${opencodeDir}`.quiet();
+  await Bun.$`mkdir -p ${homeDir}/logs ${workspaceDir} ${claudeDir} ${piDir} ${codexDir} ${opencodeDir} ${agentsDir}`.quiet();
   const skillTemplateDir = `${repoRoot}/templates/skills/work-on-task`;
   const config = (await Bun.file(`${skillTemplateDir}/config.json`).json()) as {
     name: string;
@@ -206,12 +309,13 @@ async function prepareHarnessHome(homeDir: string, provider: string): Promise<st
     Bun.write(`${piDir}/SKILL.md`, skill),
     Bun.write(`${codexDir}/SKILL.md`, skill),
     Bun.write(`${opencodeDir}/SKILL.md`, skill),
+    Bun.write(`${agentsDir}/SKILL.md`, skill),
   ]);
   if (provider === "codex" && process.env.CODEX_OAUTH) {
     const authPath = `${homeDir}/.codex/auth.json`;
-    // The CLI rotates its refresh token after access expiry. The rotated token stays in this temp HOME.
-    // A static CODEX_OAUTH therefore goes stale after its first refresh, about ten days after issue.
-    await Bun.write(authPath, codexOAuthAuthJson());
+    // The CLI rotates its refresh token after access expiry, and the seeded one is then dead.
+    // Start from the chain an earlier attempt or night persisted; the seed only starts a chain.
+    await Bun.write(authPath, await codexStartingAuth(console.warn));
     await Bun.$`chmod 600 ${authPath}`.quiet();
   } else if (provider === "codex" && process.env.OPENAI_API_KEY) {
     const login = Bun.spawn(["codex", "login", "--with-api-key"], {
@@ -238,17 +342,32 @@ async function prepareHarnessHome(homeDir: string, provider: string): Promise<st
  * after the user switch so file-based credentials such as the chatgpt-mode
  * codex auth.json are found.
  */
-function workerCommand(homeDir: string): string[] {
+export function workerCommand(homeDir: string): string[] {
   const command = process.env.E2E_WORKER_BINARY
-    ? [process.env.E2E_WORKER_BINARY, "worker", "--yolo"]
-    : ["bun", "run", "src/cli.tsx", "worker", "--yolo"];
+    ? [process.env.E2E_WORKER_BINARY, "worker"]
+    : ["bun", "run", "src/cli.tsx", "worker"];
   return process.getuid?.() === 0 && Bun.which("gosu")
     ? ["gosu", "worker", "env", `HOME=${homeDir}`, ...command]
     : command;
 }
 
-function codexCredentialExpiry(): string | undefined {
+/** E2E_CODEX_AUTH_STATE names the sealed chain file the nightly carries in the Actions cache. */
+function codexAuthStatePath(): string | undefined {
+  const path = process.env.E2E_CODEX_AUTH_STATE;
+  return path ? resolve(repoRoot, path) : undefined;
+}
+
+async function codexStartingAuth(warn?: (message: string) => void): Promise<string> {
+  return (
+    (await loadCodexAuthChain(codexAuthStatePath(), process.env.CODEX_OAUTH, warn)) ??
+    codexOAuthAuthJson()
+  );
+}
+
+async function codexCredentialExpiry(): Promise<string | undefined> {
   if (!process.env.CODEX_OAUTH) return undefined;
+  // A carried chain refreshes itself, so only an unstarted seed has an expiry worth a warning.
+  if (await loadCodexAuthChain(codexAuthStatePath(), process.env.CODEX_OAUTH)) return undefined;
   try {
     const expires = (JSON.parse(process.env.CODEX_OAUTH) as { expires?: unknown }).expires;
     if (typeof expires === "number" && Number.isFinite(expires)) {
@@ -319,7 +438,7 @@ async function runHarnessAttempt(
   claudeTransport: ClaudeTransport,
 ): Promise<HarnessAttempt> {
   const started = Date.now();
-  const stamp = `${Date.now()}-${provider}`;
+  const stamp = `${Date.now()}-${provider}-${nonce}`;
   const logPath = `/tmp/e2e-harness-${provider}-${stamp}.log`;
   const homeDir = `/tmp/e2e-harness-home-${stamp}`;
   let child: HarnessChild | undefined;
@@ -327,9 +446,22 @@ async function runHarnessAttempt(
   let drains: Promise<unknown> | undefined;
   let phase: "setup" | "run" = "setup";
   let cost: HarnessCost | undefined;
+  let result: HarnessAttempt;
   try {
     expect(
-      ["claude", "codex", "pi", "opencode"].includes(provider),
+      [
+        "claude",
+        "codex",
+        "pi",
+        "opencode",
+        "dsh",
+        "cursor",
+        "amp",
+        "grok",
+        "fx",
+        "antigravity",
+        "acp",
+      ].includes(provider),
       `Unsupported harness provider: ${provider}`,
     );
     requireCredential(provider);
@@ -362,6 +494,7 @@ async function runHarnessAttempt(
     const create = await api("POST", "/api/tasks", {
       body: {
         task: `Reply with exactly the text ${marker} and nothing else. Do not use any tools.`,
+        routingReason: "human_pinned",
         agentId,
         source: "api",
         dir: workspaceDir,
@@ -431,7 +564,13 @@ async function runHarnessAttempt(
       expect(cost.inputTokens > 0, "Claude persisted cost has no input tokens");
       expect(cost.outputTokens > 0, "Claude persisted cost has no output tokens");
     }
-    return { status: "pass", durationMs: Date.now() - started, cost };
+    if (provider === "acp") {
+      // ACP turn usage arrives only through the SDK's unstable schema types.
+      expect(cost.records > 0, "acp task has no persisted cost record");
+      expect(cost.inputTokens > 0, "acp persisted cost has no input tokens");
+      expect(cost.outputTokens > 0, "acp persisted cost has no output tokens");
+    }
+    result = { status: "pass", durationMs: Date.now() - started, cost };
   } catch (error) {
     writer?.flush();
     // The tail and the message reach the job log, the step summary, the sticky
@@ -440,7 +579,7 @@ async function runHarnessAttempt(
     const tail = redactSecrets(await tailLog(logPath, 60), secrets);
     if (tail) console.error(`Last 60 lines of ${logPath}:\n${tail}`);
     const message = redactSecrets(errorMessage(error), secrets);
-    return {
+    result = {
       status: "fail",
       durationMs: Date.now() - started,
       error: message,
@@ -452,8 +591,27 @@ async function runHarnessAttempt(
     if (child) await stopChild(child);
     await drains?.catch(() => {});
     writer?.end();
-    await Bun.$`rm -rf ${homeDir}`.quiet().catch(() => {});
   }
+  // Only a CLI that ran can have rotated the token. A chain it rotated but we failed to keep
+  // fails the attempt, or the next night would refresh from a spent token behind a green run.
+  if (provider === "codex" && child) {
+    const lost = await persistCodexAuthChain(
+      codexAuthStatePath(),
+      process.env.CODEX_OAUTH,
+      `${homeDir}/.codex/auth.json`,
+      () => codexStartingAuth(),
+    );
+    if (lost) {
+      result = {
+        ...result,
+        status: "fail",
+        error: result.error ? `${result.error}; ${lost}` : lost,
+        failureKind: "auth-chain",
+      };
+    }
+  }
+  await Bun.$`rm -rf ${homeDir}`.quiet().catch(() => {});
+  return result;
 }
 
 export async function runHarnessLeg(
@@ -479,7 +637,8 @@ export async function runHarnessLeg(
       claudeTransport,
     );
     attempts.push(result);
-    if (result.status === "pass") break;
+    // A retry after a lost chain would refresh from a token the failed attempt already spent.
+    if (result.status === "pass" || result.failureKind === "auth-chain") break;
     if (attempt < maxAttempts) {
       console.log(
         `WARN harness ${provider}: attempt ${attempt} of ${maxAttempts} failed, retrying`,
@@ -498,7 +657,7 @@ export async function runHarnessLeg(
     attempts,
     cost: last.cost,
     totalCostUsd: attempts.reduce((total, attempt) => total + (attempt.cost?.totalUsd ?? 0), 0),
-    credentialExpiresAt: provider === "codex" ? codexCredentialExpiry() : undefined,
+    credentialExpiresAt: provider === "codex" ? await codexCredentialExpiry() : undefined,
     logTail: last.logTail,
   };
 }

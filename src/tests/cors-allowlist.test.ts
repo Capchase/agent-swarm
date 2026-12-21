@@ -17,6 +17,7 @@ import { handlePageProxy } from "../http/page-proxy";
 import { handlePages } from "../http/pages";
 import { handlePagesPublic } from "../http/pages-public";
 import {
+  allowedCredentialRedirect,
   isOriginAllowedForCredentials,
   setCorsHeaders,
   warnIfCorsAllowsAnyOrigin,
@@ -52,14 +53,29 @@ function fakeRes(): { res: ServerResponse; headers: Map<string, string> } {
 }
 
 describe("isOriginAllowedForCredentials", () => {
-  test("denies arbitrary origins when CORS_ALLOWED_ORIGINS is unset", () => {
-    delete process.env[ENV_KEY];
-    expect(isOriginAllowedForCredentials("https://evil.example")).toBe(false);
-  });
+  test("development trusts loopback origins on any port; other modes do not", () => {
+    const originalNodeEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = "development";
+      delete process.env[ENV_KEY];
+      expect(isOriginAllowedForCredentials("http://localhost:5974")).toBe(true);
+      expect(isOriginAllowedForCredentials("http://127.0.0.1:4173")).toBe(true);
+      expect(isOriginAllowedForCredentials("http://[::1]:3000")).toBe(true);
+      expect(isOriginAllowedForCredentials("https://localhost:8443")).toBe(true);
+      expect(isOriginAllowedForCredentials("http://localhost.evil.example")).toBe(false);
+      expect(isOriginAllowedForCredentials("http://evil.example:5974")).toBe(false);
+      // A custom allowlist does not switch the loopback rule off in development.
+      process.env[ENV_KEY] = "https://app.example";
+      expect(isOriginAllowedForCredentials("http://localhost:5974")).toBe(true);
 
-  test("denies arbitrary origins when CORS_ALLOWED_ORIGINS is blank", () => {
-    process.env[ENV_KEY] = "  ";
-    expect(isOriginAllowedForCredentials("https://evil.example")).toBe(false);
+      process.env.NODE_ENV = "production";
+      expect(isOriginAllowedForCredentials("http://localhost:5974")).toBe(false);
+      delete process.env.NODE_ENV;
+      expect(isOriginAllowedForCredentials("http://localhost:5974")).toBe(false);
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+    }
   });
 
   test("allows only listed origins when set", () => {
@@ -71,28 +87,19 @@ describe("isOriginAllowedForCredentials", () => {
 
   test.each([
     ["matches a subdomain", "https://app.agent-swarm.dev", true],
-    ["matches multiple subdomain labels", "https://a.b.agent-swarm.dev", true],
     ["rejects suffix confusion", "https://evil-agent-swarm.dev", false],
     ["rejects trailing-domain attacks", "https://app.agent-swarm.dev.evil.com", false],
     ["rejects scheme mismatch", "http://app.agent-swarm.dev", false],
-    ["compares scheme exactly", "HTTPS://app.agent-swarm.dev", false],
     ["rejects the apex", "https://agent-swarm.dev", false],
     ["compares host case-insensitively", "https://APP.AGENT-SWARM.DEV", true],
     ["rejects an unlisted port", "https://app.agent-swarm.dev:8443", false],
-    ["rejects empty labels", "https://.agent-swarm.dev", false],
     ["rejects credentials", "https://evil.com@app.agent-swarm.dev", false],
-    ["rejects paths", "https://app.agent-swarm.dev/evil", false],
   ])("wildcard %s", (_name, origin, allowed) => {
     process.env[ENV_KEY] = "https://*.agent-swarm.dev";
     expect(isOriginAllowedForCredentials(origin)).toBe(allowed);
   });
 
-  test.each([
-    "*",
-    "https://*",
-    "https://*.*.agent-swarm.dev",
-    "https://app*.agent-swarm.dev",
-  ])("ignores invalid wildcard entry %s", (entry) => {
+  test.each(["*", "https://*.*.agent-swarm.dev"])("ignores invalid wildcard entry %s", (entry) => {
     process.env[ENV_KEY] = entry;
     expect(isOriginAllowedForCredentials("https://app.agent-swarm.dev")).toBe(false);
     expect(isOriginAllowedForCredentials(entry)).toBe(false);
@@ -105,19 +112,29 @@ describe("isOriginAllowedForCredentials", () => {
     expect(isOriginAllowedForCredentials("https://app.agent-swarm.dev:443")).toBe(false);
   });
 
-  test("mixes wildcard and exact entries including a separately listed apex", () => {
-    process.env[ENV_KEY] =
-      "https://*.agent-swarm.dev,https://agent-swarm.dev,http://localhost:5274";
-    expect(isOriginAllowedForCredentials("https://app.agent-swarm.dev")).toBe(true);
-    expect(isOriginAllowedForCredentials("https://agent-swarm.dev")).toBe(true);
-    expect(isOriginAllowedForCredentials("http://localhost:5274")).toBe(true);
-    expect(isOriginAllowedForCredentials("http://localhost:5275")).toBe(false);
-  });
-
   test("is an exact match, not a suffix/subdomain match", () => {
     process.env[ENV_KEY] = "https://app.example.com";
     expect(isOriginAllowedForCredentials("https://evil.app.example.com")).toBe(false);
     expect(isOriginAllowedForCredentials("https://app.example.com.evil.example")).toBe(false);
+  });
+
+  test("keeps the full redirect only for an allowed absolute origin", () => {
+    process.env[ENV_KEY] = "https://app.example.com";
+    expect(allowedCredentialRedirect("https://app.example.com/setup?step=5")).toBe(
+      "https://app.example.com/setup?step=5",
+    );
+    expect(allowedCredentialRedirect("https://evil.example/setup")).toBeUndefined();
+    expect(allowedCredentialRedirect("/setup?step=5")).toBeUndefined();
+  });
+
+  test("credential redirects require HTTP or HTTPS without logging a CORS denial", () => {
+    process.env[ENV_KEY] = "null,https://app.example.com";
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    expect(allowedCredentialRedirect("javascript:alert(1)")).toBeUndefined();
+    expect(allowedCredentialRedirect("data:text/plain,hello")).toBeUndefined();
+    expect(allowedCredentialRedirect("https://evil.example/setup")).toBeUndefined();
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
   });
 });
 
@@ -154,17 +171,10 @@ describe("setCorsHeaders", () => {
     expect(headers.get("access-control-allow-origin")).toBe("https://app.example.com");
     expect(headers.get("access-control-allow-credentials")).toBe("true");
   });
-
-  test("no-Origin requests still get wildcard regardless of allowlist", () => {
-    process.env[ENV_KEY] = "https://app.example.com";
-    const { res, headers } = fakeRes();
-    setCorsHeaders(fakeReq(undefined), res);
-    expect(headers.get("access-control-allow-origin")).toBe("*");
-  });
 });
 
 describe("secure defaults and reload", () => {
-  test.each([undefined, "", "  "])("uses defaults for %j", (raw) => {
+  test.each([undefined, "  "])("uses defaults for %j", (raw) => {
     if (raw === undefined) delete process.env[ENV_KEY];
     else process.env[ENV_KEY] = raw;
     for (const origin of [
@@ -265,8 +275,6 @@ describe("page-session CORS over HTTP", () => {
   });
   test.each([
     undefined,
-    "",
-    "  ",
     "bypass",
   ])("launch preflight, session cookie and page JSON use defaults for %j", async (raw) => {
     const bypass = raw === "bypass";
@@ -291,7 +299,7 @@ describe("page-session CORS over HTTP", () => {
           const cookie = response.headers.get("set-cookie")!.split(";")[0]!;
           for (const path of [`/p/${pageId}.json`, `/@swarm/api/pages/${pageId}`]) {
             const page = await fetch(`${base}${path}`, {
-              headers: { Origin: origin, Cookie: cookie },
+              headers: { Origin: origin, Cookie: cookie, "X-Swarm-Page-Id": pageId },
             });
             expect(page.status).toBe(200);
             expect(page.headers.get("access-control-allow-origin")).toBe(

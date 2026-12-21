@@ -1,7 +1,10 @@
 import { existsSync, statSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { ensure, initialize } from "@desplega.ai/business-use";
-import type { TemplateResponse } from "../../templates/schema.ts";
+import { chatgptSubscriptionModel, chatgptSubscriptionTrait } from "@desplega/model-catalog";
+import { deriveDefaultRoute } from "@desplega/model-routing";
+import * as z from "zod";
+import { isGroupKey } from "../assets/key.ts";
+import { sourceOfKey } from "../assets/source-key.ts";
 import {
   type Attributes,
   initOtel,
@@ -12,77 +15,183 @@ import {
   withSpan,
   withSpanContext,
 } from "../otel.ts";
-import { type BasePromptArgs, getBasePrompt } from "../prompts/base-prompt.ts";
+import {
+  type BasePromptArgs,
+  getBasePrompt,
+  getBasePromptWithParts,
+  getTaskContextPrompt,
+  type RepoContext,
+  type SlackTaskContext,
+  type TaskContextPromptArgs,
+} from "../prompts/base-prompt.ts";
 import {
   generateDefaultClaudeMd,
   generateDefaultIdentityMd,
   generateDefaultSoulMd,
   generateDefaultToolsMd,
 } from "../prompts/defaults.ts";
-import { renderMemoriesPrompt } from "../prompts/memories.ts";
+import { type RelevantMemory, renderMemoriesPrompt } from "../prompts/memories.ts";
 import { configureHttpResolver, resolveTemplateAsync } from "../prompts/resolver.ts";
 import { renderSteeringDelivery } from "../prompts/steering-delivery.ts";
-import { authJsonToCredentialSelection } from "../providers/codex-oauth/auth-json.js";
+import {
+  ANTIGRAVITY_OAUTH_POOL_SLOTS_ENV,
+  countAntigravityOAuthPoolSlots,
+  isAntigravityOAuthConfigKey,
+} from "../providers/antigravity-oauth/env-keys.js";
+import { loadAllAntigravityOAuthSlots } from "../providers/antigravity-oauth/storage.js";
+import {
+  deriveAntigravityKeySuffix,
+  readAntigravityTokenFile,
+  registerAntigravityCredentialSecrets,
+} from "../providers/antigravity-oauth/token-file.js";
+import {
+  readClaudeRequestSettings,
+  removeClaudeSessionTranscript,
+} from "../providers/claude-request-settings";
+import {
+  authJsonToCredentialSelection,
+  credentialsToAuthJson,
+} from "../providers/codex-oauth/auth-json.js";
 import { materializeCodexAuthJson } from "../providers/codex-oauth/auth-json-fs.js";
+import {
+  CODEX_OAUTH_POOL_SLOTS_ENV,
+  countCodexOAuthPoolSlots,
+  isCodexOAuthConfigKey,
+} from "../providers/codex-oauth/env-keys.js";
 import { loadAllCodexOAuthSlots } from "../providers/codex-oauth/storage.js";
 import {
   type CostData,
   createProviderAdapter,
+  type ProviderAdapter,
   type ProviderEvent,
   type ProviderResult,
   type ProviderSession,
   type ProviderSessionConfig,
 } from "../providers/index.ts";
-import type { SteerDeliveryResult } from "../providers/types.ts";
-import { initTelemetry, telemetry } from "../telemetry.ts";
+import { effectiveReasoningEffort } from "../providers/reasoning-effort.ts";
+import { validateProviderDependencies } from "../providers/runtime-dependencies.ts";
 import {
+  createSkillInvokeTracker,
+  isSkillLoaderCall,
+  type SkillInvoke,
+  skillFromToolArgs,
+} from "../providers/skill-invoke.ts";
+import type { SteerDeliveryResult } from "../providers/types.ts";
+import { rankingUsageProps } from "../ranking/usage.ts";
+import { WorkerRealtimeClient } from "../realtime/worker-client";
+import { resumedTaskModelSelection, type TaskModelPinFields } from "../tasks/model-pin.ts";
+import { initTelemetry, telemetry } from "../telemetry.ts";
+import { mapTriggerSurface } from "../telemetry-context.ts";
+import {
+  type DeliveryMode,
+  isTerminalTaskStatus,
+  type ModelTierOverrides,
+  type ProviderErrorClass,
   type ProviderName,
+  parseWorkerModelTierOverrides,
   type ReasoningEffort,
   type RepoGuidelines,
+  type RequestCompositionPartInput,
+  type RequestCompositionToolLoading,
   resolveTaskModelSelection,
   type SteeringMessage,
 } from "../types.ts";
+import { isApiDrainingResponse } from "../utils/api-drain.ts";
 import { getApiKey } from "../utils/api-key.ts";
 import { computeBudgetBackoffMs } from "../utils/budget-backoff.ts";
+import { ensure, initialize } from "../utils/business-use";
+import { isCodexAuthFailureReason } from "../utils/codex-auth-failure.ts";
+import { isEnvExportRestrictedKey } from "../utils/config-env-export.ts";
+import { MASKED_SECRET_VALUE } from "../utils/config-secrets.ts";
 import { getMcpBaseUrl } from "../utils/constants.ts";
 import { getContextWindowSize } from "../utils/context-window.ts";
-import { type CredentialSelection, resolveCredentialPools } from "../utils/credentials.ts";
 import {
-  isCodexCreditsExhaustedMessage,
-  isRateLimitMessage,
-  MAX_RATE_LIMIT_RESET_MS,
-  parseRateLimitResetTime,
+  CredentialAllowlistError,
+  type CredentialSelection,
+  KeySpendCapError,
+  ModelWindowExhaustedError,
+  normalizeProviderKeyAliases,
+  resolveCredentialPools,
+} from "../utils/credentials.ts";
+import {
+  RATE_LIMIT_WINDOWS_EVENT,
   type RateLimitWindowTelemetry,
   resolveCodexCreditsExhaustedCooldownMs,
 } from "../utils/error-tracker.ts";
+import { scopeGitHubTokenToEnterprise } from "../utils/github-host";
+import { probeHarnessCliVersion, reportHarnessModelOutcome } from "../utils/harness-cli-version.ts";
 import { resolveHarnessProvider } from "../utils/harness-provider.ts";
+import {
+  isEffectiveOutputSchema,
+  matchOutputSchema,
+  normalizeOutputSchema,
+} from "../utils/output-schema.ts";
 import { prettyPrintLine, prettyPrintStderr } from "../utils/pretty-print.ts";
 import { terminateRegisteredProcessGroups } from "../utils/process-group.ts";
+import { refreshRuntimeModelCatalog } from "../utils/runtime-model-catalog.ts";
 import { resolveScriptsOnlyMode } from "../utils/scripts-only-mode.ts";
-import { scrubSecrets } from "../utils/secret-scrubber.ts";
+import {
+  registerEnvSecrets,
+  registerSensitiveKeyName,
+  scrubSecrets,
+} from "../utils/secret-scrubber.ts";
 import { refreshSkillsIfChanged } from "../utils/skills-refresh.ts";
+import { guardSpawnModel } from "../utils/spawn-model-guard.ts";
 import { isSteeringEnabled } from "../utils/steering-enabled.ts";
 import { interpolate } from "../utils/template.ts";
+import { resolveTestModePollIntervalMs } from "../utils/test-mode.ts";
+import {
+  TELEMETRY_OMITTED,
+  telemetryOmitsToolResult,
+  telemetryToolArgs,
+} from "../utils/tool-telemetry-redaction.ts";
+import { vcsRepoName, vcsRepoUrlMatches } from "../utils/vcs-repo-match.ts";
+import { canonicalAzureDevOpsRepoUrl, parseAzureDevOpsRepoUrl } from "../vcs/azure-devops.ts";
+import { bitbucketFullName, parseBitbucketRepoUrl } from "../vcs/bitbucket.ts";
 import { detectVcsProvider } from "../vcs/index.ts";
-import { validateJsonSchema } from "../workflows/json-schema-validator.ts";
 import { buildAttachmentsSection } from "./attachments-section.ts";
 import {
   buildContextPreamble,
   buildResumeContextPreamble,
+  buildSessionFollowUpPreamble,
   prependContextPreamble,
 } from "./context-preamble.ts";
+import {
+  createWindowStreamReporter,
+  reportCredentialOutcomeThenFinish,
+  reportKeyRateLimitWindows,
+  reportTerminalSessionWindows,
+} from "./credential-outcome-report.ts";
+import {
+  type CredentialRefreshState,
+  credentialFingerprint,
+  recheckableFailures,
+  refreshCredentialStatus,
+  reportKeyValidation,
+} from "./credential-refresh.ts";
 import {
   awaitCredentials,
   BootMaxWaitExceededError,
   EX_CONFIG,
   retryBootStep,
 } from "./credential-wait.ts";
-import { refreshIdentityIfChanged } from "./identity-refresh.ts";
 import {
-  contentSha256,
+  type IdentityProfileFields,
+  refreshIdentityIfChanged,
+  stageSessionInstructions,
+} from "./identity-refresh.ts";
+import {
+  bootIdentityBaselines,
+  fetchProfileSyncRejectionBanner,
+  HEARTBEAT_MD_PATH,
+  IDENTITY_MD_PATH,
   prependProfileSyncRejectionBanner,
   resolveClaudeMdPath,
+  SETUP_SCRIPT_PATH,
+  SOUL_MD_PATH,
   syncProfileFilesToServer,
+  TOOLS_MD_PATH,
+  WORKSPACE_CLAUDE_MD_PATH,
   writeIdentityBaselines,
   writeProfileFileFromDb,
 } from "./profile-sync.ts";
@@ -91,11 +200,18 @@ import {
   buildLatestModelReport,
   isCredCheckDisabled,
   reportAcpStatus,
-  reportCredStatus,
   reportLatestModel,
   sendCredStatusReport,
-  shouldRefreshBedrockStatus,
+  taskSelectedModelForReport,
 } from "./provider-credentials.ts";
+import { classifyProviderErrorOf } from "./provider-error-class.ts";
+import {
+  RunnerPushDelivery,
+  shouldRunDeliveryLoop,
+  taskReconciliation,
+  updateWorkerDeliveryMode,
+  type WorkerRegistration,
+} from "./push-delivery";
 import {
   type ResumeSessionCandidate,
   type ResumeSessionResolution,
@@ -103,8 +219,25 @@ import {
 } from "./resume-session.ts";
 // Side-effect import: registers runner trigger/resumption templates
 import "./templates.ts";
+import {
+  createKeyedQueue,
+  dispatchPrep,
+  type KeyedQueue,
+  pruneTaskClaimEpochIfIdle,
+  recordTaskClaimEpoch,
+  resolvePrepConcurrency,
+  type SerializeStart,
+  UNTRACKED_PREP_KEY,
+} from "./runner-prep";
+import {
+  type ActiveTaskRef,
+  latestUnsavedChangeAt,
+  resolveWorktreeReaperConfig,
+  WorktreeReaper,
+} from "./worktree-reaper";
 
 export { buildAttachmentsSection } from "./attachments-section.ts";
+export { reportKeyRateLimitWindows } from "./credential-outcome-report.ts";
 
 /** Throttle interval for progress updates (3 seconds). */
 const PROGRESS_THROTTLE_MS = 3000;
@@ -144,24 +277,7 @@ function scheduleRunnerGc(reason: string): boolean {
   return true;
 }
 
-/** Save PM2 process list for persistence across container restarts */
-async function savePm2State(role: string): Promise<void> {
-  try {
-    console.log(`[${role}] Saving PM2 process list...`);
-    await Bun.$`pm2 save`.quiet();
-    console.log(`[${role}] PM2 state saved`);
-  } catch {
-    // PM2 not available or no processes - silently ignore
-  }
-}
-
-/** Fetch repo config for a task's vcsRepo (e.g., "desplega-ai/agent-swarm") */
-export async function fetchRepoConfig(
-  apiUrl: string,
-  apiKey: string,
-  vcsRepo: string,
-  requireExactMatch = false,
-): Promise<{
+type RegisteredRepo = {
   id: string;
   url: string;
   name: string;
@@ -169,43 +285,35 @@ export async function fetchRepoConfig(
   defaultBranch: string;
   hooks?: { enabled: boolean } | null;
   guidelines?: RepoGuidelines | null;
-} | null> {
-  try {
-    const requested = vcsRepo
-      .trim()
-      .replace(/\/+$/, "")
-      .replace(/\.git$/, "");
-    const repoName = requested.split("/").pop() || requested;
-    const resp = await fetch(`${apiUrl}/api/repos?name=${encodeURIComponent(repoName)}`, {
+};
+
+/** Fetch repo config for a task's vcsRepo (e.g., "desplega-ai/agent-swarm") */
+export async function fetchRepoConfig(
+  apiUrl: string,
+  apiKey: string,
+  vcsRepo: string,
+  requireExactMatch = false,
+): Promise<RegisteredRepo | null> {
+  const listRepos = async (name?: string): Promise<RegisteredRepo[] | null> => {
+    const query = name ? `?name=${encodeURIComponent(name)}` : "";
+    const resp = await fetch(`${apiUrl}/api/repos${query}`, {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
     if (!resp.ok) return null;
-    const data = (await resp.json()) as {
-      repos: Array<{
-        id: string;
-        url: string;
-        name: string;
-        clonePath: string;
-        defaultBranch: string;
-        hooks?: { enabled: boolean } | null;
-        guidelines?: RepoGuidelines | null;
-      }>;
-    };
-    if (requireExactMatch) {
-      return (
-        data.repos.find((r) => {
-          const normalized = r.url
-            .trim()
-            .replace(/\/+$/, "")
-            .replace(/\.git$/, "");
-          if (normalized === requested) return true;
-          // Qualified URLs must retain their host. Only shorthand references use suffix matching.
-          if (requested.includes(":")) return false;
-          return normalized.endsWith(`/${requested}`) || normalized.endsWith(`:${requested}`);
-        }) ?? null
-      );
-    }
-    return data.repos.find((r) => r.url.includes(vcsRepo)) ?? data.repos[0] ?? null;
+    return ((await resp.json()) as { repos: RegisteredRepo[] }).repos;
+  };
+  try {
+    const named = await listRepos(vcsRepoName(vcsRepo));
+    if (!named) return null;
+    // An exact URL match wins, by name first, then across all registered repos (a repo
+    // registered under a display name, `frontend` for acme/web), as the API's vcsRepoId
+    // does. Only then does the loose legacy match run, so a same-named unrelated repo
+    // never shadows the task's repo.
+    const exact =
+      named.find((r) => vcsRepoUrlMatches(r.url, vcsRepo)) ??
+      (await listRepos())?.find((r) => vcsRepoUrlMatches(r.url, vcsRepo));
+    if (exact || requireExactMatch) return exact ?? null;
+    return named.find((r) => r.url.includes(vcsRepo)) ?? named[0] ?? null;
   } catch {
     return null;
   }
@@ -263,7 +371,8 @@ async function listSwarmAutostashes(clonePath: string, role: string): Promise<Sw
  *    (src/agentmail/handlers.ts) — always carries `parentTaskId` pointing at
  *    the task it's continuing (as opposed to "agentmail-message", which fires
  *    only when no existing task was found for the thread).
- *  - "github-comment" / "github-review" / "gitlab-comment" / "gitlab-ci":
+ *  - "github-comment" / "github-review" / "gitlab-comment" / "gitlab-ci" /
+ *    "azure-devops-comment":
  *    tracker feedback on an ALREADY-OPEN PR/MR (review comments, review
  *    verdicts, CI failures) — the point is to keep working on the existing
  *    feature branch, not reset back to the default branch.
@@ -281,6 +390,8 @@ const CONTINUATION_TASK_TYPES = new Set([
   "github-review",
   "gitlab-comment",
   "gitlab-ci",
+  "azure-devops-comment",
+  "bitbucket-comment",
 ]);
 
 /**
@@ -468,6 +579,7 @@ export async function ensureRepoForTask(
    * reused task-to-task and may hold another task's in-progress branch.
    */
   isFirstKickoff = false,
+  { skipRepositoryInstructions = false }: { skipRepositoryInstructions?: boolean } = {},
 ): Promise<{
   clonePath: string;
   claudeMd: string | null;
@@ -481,6 +593,14 @@ export async function ensureRepoForTask(
 
     let warning: string | null = null;
 
+    // git, gh and glab would read a leading "-" as an option (clone, and the fetch of an
+    // existing clone), not as the repo, the target or the branch.
+    if (url.startsWith("-") || clonePath.startsWith("-") || defaultBranch.startsWith("-")) {
+      throw new Error(
+        `Refusing to use repo ${name}: its url, clonePath and defaultBranch must not start with "-"`,
+      );
+    }
+
     if (!gitHeadExists) {
       console.log(`[${role}] Cloning ${name} to ${clonePath}...`);
       const provider = detectVcsProvider(url);
@@ -489,7 +609,7 @@ export async function ensureRepoForTask(
       } else if (provider === "gitlab") {
         await Bun.$`glab repo clone ${url} ${clonePath} -- --branch ${defaultBranch} --single-branch`.quiet();
       } else {
-        await Bun.$`git clone --branch ${defaultBranch} --single-branch ${url} ${clonePath}`.quiet();
+        await Bun.$`git clone --branch ${defaultBranch} --single-branch -- ${url} ${clonePath}`.quiet();
       }
       // Validate the clone actually created the directory
       if (!existsSync(clonePath)) {
@@ -507,8 +627,12 @@ export async function ensureRepoForTask(
 
     await installRepoHooksForTask(repoConfig, role);
 
-    const claudeMd = await readClaudeMd(clonePath, role);
-    const autoStashes = await listSwarmAutostashes(clonePath, role);
+    // Independent: a file read and a `git stash list` subprocess. The stash
+    // lister never rejects, so a failed CLAUDE.md read still reaches the catch.
+    const [claudeMd, autoStashes] = await Promise.all([
+      skipRepositoryInstructions ? null : readClaudeMd(clonePath, role),
+      listSwarmAutostashes(clonePath, role),
+    ]);
     return { clonePath, claudeMd, warning, autoStashes };
   } catch (err) {
     const errorMsg = scrubSecrets((err as Error).message);
@@ -535,11 +659,21 @@ export interface ApiConfig {
   runtimeInstanceId?: string;
 }
 
+/**
+ * One per runner process, shared by every task session it runs. Delivery
+ * entries are keyed by `steeringDispatchKey(taskId, messageId)`, not the bare
+ * message id: a row handed to a successor task keeps its id, and the
+ * successor's session must still receive it.
+ */
 export interface SteeringDispatchState {
   dispatchedIds: Set<string>;
   outcomes: Map<string, SteerDeliveryResult>;
   pollingTaskIds: Set<string>;
   inFlightMessageIds: Set<string>;
+}
+
+function steeringDispatchKey(taskId: string, messageId: string): string {
+  return `${taskId}:${messageId}`;
 }
 
 export function createSteeringDispatchState(): SteeringDispatchState {
@@ -573,12 +707,39 @@ export async function pollAndDispatchSteering(
   await Promise.all(dispatches);
 }
 
+/** Start `read` on the first call; every later call shares that promise. Exported for tests. */
+function sharedRead<T>(read: () => Promise<T>): () => Promise<T> {
+  let pending: Promise<T> | undefined;
+  return () => {
+    pending ??= read();
+    return pending;
+  };
+}
+
+/**
+ * Pending steering for every task this worker holds, in one call. The runner
+ * loop shares one read across its active tasks instead of one call per task.
+ */
+export async function fetchAgentPendingSteering(
+  config: ApiConfig,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SteeringMessage[]> {
+  const response = await fetchImpl(`${config.apiUrl}/api/steering-messages`, {
+    headers: { Authorization: `Bearer ${config.apiKey}`, "X-Agent-ID": config.agentId },
+  });
+  if (!response.ok) {
+    throw new Error(`Steering poll failed (HTTP ${response.status})`);
+  }
+  return ((await response.json()) as { messages?: SteeringMessage[] }).messages ?? [];
+}
+
 async function pollAndStartSteeringDispatches(
   config: ApiConfig,
   taskId: string,
   session: ProviderSession,
   state: SteeringDispatchState,
   fetchImpl: typeof fetch,
+  pendingForTask?: (taskId: string) => Promise<SteeringMessage[]>,
 ): Promise<Array<Promise<void>>> {
   if (!isSteeringEnabled()) return [];
   // Harness-side delivery (codex hooks): the hook polls pending rows and
@@ -588,54 +749,63 @@ async function pollAndStartSteeringDispatches(
   // promotes anything the hook never delivered.
   if (session.steeringDeliveredExternally) return [];
 
-  const headers = {
-    Authorization: `Bearer ${config.apiKey}`,
-    "X-Agent-ID": config.agentId,
-  };
-  const response = await fetchImpl(
-    `${config.apiUrl}/api/steering-messages?taskId=${encodeURIComponent(taskId)}`,
-    { headers },
-  );
-  if (!response.ok) {
-    throw new Error(`Steering poll failed (HTTP ${response.status})`);
+  let messages: SteeringMessage[];
+  if (pendingForTask) {
+    messages = await pendingForTask(taskId);
+  } else {
+    const response = await fetchImpl(
+      `${config.apiUrl}/api/steering-messages?taskId=${encodeURIComponent(taskId)}`,
+      { headers: { Authorization: `Bearer ${config.apiKey}`, "X-Agent-ID": config.agentId } },
+    );
+    if (!response.ok) {
+      throw new Error(`Steering poll failed (HTTP ${response.status})`);
+    }
+    messages = ((await response.json()) as { messages?: SteeringMessage[] }).messages ?? [];
   }
 
-  const data = (await response.json()) as { messages?: SteeringMessage[] };
-  const prepared: Array<{ message: SteeringMessage; text?: string }> = [];
+  const prepared: Array<{ message: SteeringMessage; key: string; text?: string }> = [];
   try {
-    for (const message of data.messages ?? []) {
+    for (const message of messages) {
       if (message.status !== "pending") continue;
-      if (state.inFlightMessageIds.has(message.id)) continue;
-      state.inFlightMessageIds.add(message.id);
-      const item: { message: SteeringMessage; text?: string } = { message };
+      const key = steeringDispatchKey(taskId, message.id);
+      if (state.inFlightMessageIds.has(key)) continue;
+      state.inFlightMessageIds.add(key);
+      const item: { message: SteeringMessage; key: string; text?: string } = { message, key };
       prepared.push(item);
       item.text =
-        session.deliverSteering && !state.outcomes.has(message.id)
-          ? await renderSteeringDelivery(message.id, message.body)
+        session.deliverSteering && !state.outcomes.has(key)
+          ? await renderSteeringDelivery(
+              message.id,
+              message.body,
+              message.senderLabel ?? message.createdByKind,
+              message.attachments,
+            )
           : undefined;
     }
   } catch (error) {
-    for (const { message } of prepared) state.inFlightMessageIds.delete(message.id);
+    for (const { key } of prepared) state.inFlightMessageIds.delete(key);
     throw error;
   }
-  return prepared.map(({ message, text }) =>
-    dispatchSteeringMessage(config, message, text, session, state, fetchImpl).finally(() =>
-      state.inFlightMessageIds.delete(message.id),
+  return prepared.map(({ message, key, text }) =>
+    dispatchSteeringMessage(config, taskId, message, text, session, state, fetchImpl).finally(() =>
+      state.inFlightMessageIds.delete(key),
     ),
   );
 }
 
 async function dispatchSteeringMessage(
   config: ApiConfig,
+  taskId: string,
   message: SteeringMessage,
   text: string | undefined,
   session: ProviderSession,
   state: SteeringDispatchState,
   fetchImpl: typeof fetch,
 ): Promise<void> {
-  let outcome = state.dispatchedIds.has(message.id) ? state.outcomes.get(message.id) : undefined;
+  const key = steeringDispatchKey(taskId, message.id);
+  let outcome = state.dispatchedIds.has(key) ? state.outcomes.get(key) : undefined;
   if (!outcome) {
-    state.dispatchedIds.add(message.id);
+    state.dispatchedIds.add(key);
     try {
       outcome = session.deliverSteering
         ? await session.deliverSteering({
@@ -659,11 +829,15 @@ async function dispatchSteeringMessage(
           scrubSecrets(outcome.reason).trim() || "Provider rejected steering without a reason",
       };
     }
-    state.outcomes.set(message.id, outcome);
+    state.outcomes.set(key, outcome);
   }
 
   const endpoint = outcome.delivered ? "delivered" : "undeliverable";
-  const body = outcome.delivered ? { mode: outcome.mode } : { reason: outcome.reason };
+  // `taskId` fences the callback: a row handed to a successor while this
+  // session held it answers 409 and stays pending for the successor.
+  const body = outcome.delivered
+    ? { mode: outcome.mode, taskId }
+    : { reason: outcome.reason, taskId };
   const reportResponse = await fetchImpl(
     `${config.apiUrl}/api/steering-messages/${encodeURIComponent(message.id)}/${endpoint}`,
     {
@@ -676,6 +850,7 @@ async function dispatchSteeringMessage(
       body: JSON.stringify(body),
     },
   );
+  if (reportResponse.status === 409) return;
   if (!reportResponse.ok) {
     throw new Error(`Steering ${endpoint} report failed (HTTP ${reportResponse.status})`);
   }
@@ -688,10 +863,11 @@ export function scheduleSteeringDispatch(
   state: SteeringDispatchState,
   onError: (error: unknown) => void,
   fetchImpl: typeof fetch = fetch,
+  pendingForTask?: (taskId: string) => Promise<SteeringMessage[]>,
 ): boolean {
   if (state.pollingTaskIds.has(taskId)) return false;
   state.pollingTaskIds.add(taskId);
-  void pollAndStartSteeringDispatches(config, taskId, session, state, fetchImpl)
+  void pollAndStartSteeringDispatches(config, taskId, session, state, fetchImpl, pendingForTask)
     .then((dispatches) => {
       for (const dispatch of dispatches) void dispatch.catch(onError);
     })
@@ -700,8 +876,12 @@ export function scheduleSteeringDispatch(
   return true;
 }
 
-/** Ping the server to indicate activity and update status */
-async function pingServer(config: ApiConfig, _role: string): Promise<void> {
+/**
+ * Ping the server to indicate activity and update status. Resolves to whether
+ * the API is draining, or undefined when it did not answer (down, or a 5xx
+ * from a proxy), so a gap in service never reads as "stopped draining".
+ */
+export async function pingServer(config: ApiConfig, _role: string): Promise<boolean | undefined> {
   const headers: Record<string, string> = {
     "X-Agent-ID": config.agentId,
   };
@@ -713,12 +893,15 @@ async function pingServer(config: ApiConfig, _role: string): Promise<void> {
   }
 
   try {
-    await fetch(`${config.apiUrl}/ping`, {
+    const response = await fetch(`${config.apiUrl}/ping`, {
       method: "POST",
       headers,
     });
+    if (response.status >= 500) return undefined;
+    return isApiDrainingResponse(response);
   } catch {
     // Silently fail - server might not be running
+    return undefined;
   }
 }
 
@@ -738,12 +921,34 @@ async function closeAgent(config: ApiConfig, role: string): Promise<void> {
     console.log(`[${role}] Marking agent as offline...`);
     await fetch(`${config.apiUrl}/close`, {
       method: "POST",
-      headers,
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ runtimeShutdown: true }),
     });
     console.log(`[${role}] Agent marked as offline`);
   } catch {
     // Silently fail - server might not be running
   }
+}
+
+export function resolveExitAfterTasks(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env.SWARM_EXIT_AFTER_TASKS?.trim();
+  const value = Number(raw);
+  return raw && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+export async function exitAfterTasksIfFinished(
+  state: RunnerState,
+  limit: number | null,
+  shutdown: (signal: string) => Promise<void>,
+): Promise<boolean> {
+  if (limit === null || state.tasksProcessed < limit || heldTaskCount(state) > 0) return false;
+  await shutdown("SWARM_EXIT_AFTER_TASKS");
+  return true;
+}
+
+/** Tasks the runner holds: running sessions plus claimed tasks still in prep. */
+export function heldTaskCount(state: RunnerState): number {
+  return state.activeTasks.size + (state.preparingTasks?.size ?? 0);
 }
 
 /**
@@ -753,6 +958,8 @@ async function closeAgent(config: ApiConfig, role: string): Promise<void> {
  */
 export interface ResolvedEnvResult {
   env: Record<string, string | undefined>;
+  /** Full credential pools for live validation. Keep this environment in process only. */
+  credentialEnv: Record<string, string | undefined>;
   credentialSelections: CredentialSelection[];
   /** Raw config-row value, kept separate from the merged environment so an
    * actual worker environment variable retains precedence. */
@@ -766,15 +973,94 @@ export interface ResolvedEnvResult {
   resolvedProvider: ProviderName;
 }
 
+// Preserve the deployment value before config reloads mutate process.env.
+const deploymentMemoryRaters = process.env.MEMORY_RATERS;
+
+/**
+ * Container value (undefined when unset) of each RELOADABLE_ENV_KEYS entry a
+ * swarm_config row has overwritten in process.env, recorded before the first
+ * overwrite. A reload starts from process.env, so without this a deleted row
+ * would leave its value in place until the container restarts. Keys no row
+ * ever overwrote are absent and keep the container value. MEMORY_RATERS keeps
+ * its own deployment snapshot above.
+ */
+const rowOverriddenBootEnv = new Map<string, string | undefined>();
+
+let deploymentEnv: Record<string, string | undefined> = {};
+
+/**
+ * The entrypoint's deployment values (`swarm_save_deployment_env`), moved out
+ * of process.env into this module, so no child process inherits them, not
+ * even under their SWARM_DEPLOYMENT_* names. Only fetchAgentFsDrive reads them.
+ */
+export function takeDeploymentEnv(): Record<string, string | undefined> {
+  const keys = process.env.SWARM_DEPLOYMENT_KEYS;
+  if (keys === undefined) return deploymentEnv;
+  deploymentEnv = {};
+  for (const key of keys.split(/\s+/).filter(Boolean)) {
+    deploymentEnv[key] = process.env[`SWARM_DEPLOYMENT_${key}`];
+    delete process.env[`SWARM_DEPLOYMENT_${key}`];
+  }
+  delete process.env.SWARM_DEPLOYMENT_KEYS;
+  return deploymentEnv;
+}
+takeDeploymentEnv();
+
+let lastWithheldEnvKeys = "";
+
+/** Names only, and only when the set changes, so per-spawn reloads stay quiet. */
+function logWithheldEnvKeys(keys: string[]): void {
+  const summary = [...keys].sort().join(", ");
+  if (summary === lastWithheldEnvKeys) return;
+  lastWithheldEnvKeys = summary;
+  if (!summary) return;
+  console.log(
+    `[env-reload] Kept ${keys.length} config entries with exportToEnv=false out of the harness env: ${summary}`,
+  );
+}
+
 export async function fetchResolvedEnv(
   apiUrl: string,
   apiKey: string,
   agentId: string,
   baseEnv: Record<string, string | undefined> = process.env,
   taskModel?: string,
-  sessionContext?: { repoId?: string; provider?: ProviderName },
+  sessionContext?: {
+    repoId?: string;
+    taskId?: string;
+    provider?: ProviderName;
+    modelTier?: string;
+    /**
+     * In-process guard (`RunnerState.modelWindowBlocks`) against re-drawing a
+     * key whose model-scoped window was just reported exhausted, before the
+     * server's write is visible to this worker's next poll. Forwarded to
+     * `resolveCredentialPools`.
+     */
+    localBlocks?: Map<string, number>;
+    /**
+     * Task admission only (`spawnProviderProcess`): fail fast with
+     * `ModelWindowExhaustedError` when the task's model has no capacity.
+     * Taskless calls (boot, credential recovery, reconciliation) leave it
+     * unset so an exhausted default model never blocks configuration loading.
+     */
+    enforceModelCapacity?: boolean;
+    /**
+     * The claimed profile's pooled-key allowlist (trigger `credentialAllowlist`).
+     * Forwarded to `resolveCredentialPools`, which throws
+     * `CredentialAllowlistError` when it matches no key.
+     */
+    credentialAllowlist?: Record<string, string[]>;
+    /** The profile that carries `credentialAllowlist`, for the error message. */
+    resolvedProfile?: string;
+  },
 ): Promise<ResolvedEnvResult> {
+  if (baseEnv === process.env) takeDeploymentEnv();
   const env: Record<string, string | undefined> = { ...baseEnv };
+  // Codex OAuth rows carry refresh tokens; keep them out of every env this
+  // loader builds, even when an older entrypoint exported them at boot.
+  for (const key of Object.keys(env)) {
+    if (isCodexOAuthConfigKey(key) || isAntigravityOAuthConfigKey(key)) delete env[key];
+  }
   const repoId = sessionContext?.repoId;
   let scriptsOnlyConfigValue: string | undefined;
 
@@ -782,6 +1068,7 @@ export async function fetchResolvedEnv(
     try {
       const headers: Record<string, string> = { "X-Agent-ID": agentId };
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      if (sessionContext?.taskId) headers["X-Source-Task-Id"] = sessionContext.taskId;
 
       const url = `${apiUrl}/api/config/resolved?agentId=${encodeURIComponent(agentId)}&includeSecrets=true${repoId ? `&repoId=${encodeURIComponent(repoId)}` : ""}`;
       const response = await fetch(url, { headers });
@@ -790,14 +1077,60 @@ export async function fetchResolvedEnv(
         console.warn(`[env-reload] Failed to fetch config: ${response.status}`);
       } else {
         const data = (await response.json()) as {
-          configs: Array<{ key: string; value: string }>;
+          configs: Array<{
+            key: string;
+            value: string;
+            isSecret?: boolean;
+            exportToEnv?: boolean;
+          }>;
         };
 
+        // A deleted row restores the deployment value (including unset), while
+        // an explicit empty row below remains the disable-all-raters override.
+        // Only reset after a successful fetch so outages retain the current value.
+        env.MEMORY_RATERS =
+          baseEnv === process.env ? deploymentMemoryRaters : baseEnv.MEMORY_RATERS;
+        // Same for every other key a row overwrote: start from the container
+        // value, so a row that is gone no longer applies.
+        if (baseEnv === process.env) {
+          for (const [key, bootValue] of rowOverriddenBootEnv) env[key] = bootValue;
+        }
+
         if (data.configs?.length) {
+          const skippedSecretKeys: string[] = [];
           scriptsOnlyConfigValue = data.configs.find(
             (config) => config.key === "SCRIPTS_ONLY_MCP",
           )?.value;
+          const withheldEnvKeys: string[] = [];
           for (const config of data.configs) {
+            // Every harness and its shell tool inherit this env. A row with
+            // exportToEnv=false stays out of it, and so does a copy of it in
+            // the base env (container env, or an older entrypoint's export).
+            // Checked before the masked-value fallback so a masked response
+            // can never keep a withheld boot value alive. An API without the
+            // field (pre-215) leaves it undefined, which keeps exporting.
+            if (config.exportToEnv === false || isEnvExportRestrictedKey(config.key)) {
+              if (config.isSecret) registerSensitiveKeyName(config.key);
+              delete env[config.key];
+              // Several adapters build the child env as
+              // `{ ...process.env, ...config.env }`, so a boot-time export
+              // revoked later must leave process.env too. It stays out until
+              // the worker restarts, even if the row is deleted afterwards.
+              if (baseEnv === process.env) delete process.env[config.key];
+              withheldEnvKeys.push(config.key);
+              continue;
+            }
+            if (config.isSecret && config.value === MASKED_SECRET_VALUE) {
+              skippedSecretKeys.push(config.key);
+              continue;
+            }
+            // Read on demand via codex-oauth/storage.ts and antigravity-oauth/storage.ts.
+            if (isCodexOAuthConfigKey(config.key) || isAntigravityOAuthConfigKey(config.key)) {
+              continue;
+            }
+            // Lets the scrubber redact `KEY=value` dumps of secret rows whose
+            // name matches no sensitive-suffix rule.
+            if (config.isSecret) registerSensitiveKeyName(config.key);
             // A blank swarm_config value for a BLANK_ROW_IS_STRAY_KEYS entry
             // (the model-control keys) must not silently blank out a
             // genuinely-set container/boot env value — that key exists
@@ -826,25 +1159,62 @@ export async function fetchResolvedEnv(
             }
             env[config.key] = config.value;
           }
+          if (skippedSecretKeys.length) {
+            console.warn(
+              scrubSecrets(`[env-reload] Skipped masked secrets: ${skippedSecretKeys.join(", ")}`),
+            );
+          }
+          logWithheldEnvKeys(withheldEnvKeys);
           console.log(`[env-reload] Loaded ${data.configs.length} config entries from API`);
         }
+        // Non-secret stand-in for the pool rows skipped above, so credential
+        // readiness checks can still see that a pool exists.
+        const codexPoolSlots = countCodexOAuthPoolSlots(data.configs ?? []);
+        env[CODEX_OAUTH_POOL_SLOTS_ENV] = codexPoolSlots > 0 ? String(codexPoolSlots) : undefined;
+        const antigravityPoolSlots = countAntigravityOAuthPoolSlots(data.configs ?? []);
+        env[ANTIGRAVITY_OAUTH_POOL_SLOTS_ENV] =
+          antigravityPoolSlots > 0 ? String(antigravityPoolSlots) : undefined;
       }
     } catch (error) {
       console.warn(`[env-reload] Could not fetch config, using current env: ${error}`);
     }
   }
 
+  // Registry key aliases (`HELMCODE_API_NAN` for `NAN_API_KEY`) are copied
+  // into their canonical var once here, so pooling, credential checks, pi's
+  // runtime key and the opencode key splice only ever read the canonical
+  // name. An explicit canonical value wins.
+  normalizeProviderKeyAliases(env);
+  // GHES: a GITHUB_TOKEN row must not reach gh as a github.com token.
+  scopeGitHubTokenToEnterprise(env);
+  // Rows admitted after boot and pool members live only in this env, never in
+  // process.env, so the scrubber's env pass cannot see them. Register them
+  // before any adapter can echo one into a log or failure reason.
+  registerEnvSecrets(env);
+
   // A task already has an adapter. Repository configuration must not select
   // credentials or configure hooks for a different harness.
   const resolvedProvider = sessionContext?.provider ?? resolveHarnessProvider(env, baseEnv);
   if (sessionContext?.provider) env.HARNESS_PROVIDER = sessionContext.provider;
 
-  // Effective model: per-task model takes priority over the agent-level
-  // MODEL_OVERRIDE from swarm_config. Passed to resolveCredentialPools so
-  // the harness × model matrix can exclude incompatible credential vars
-  // (e.g. OPENAI_API_KEY when an OpenRouter model is selected on opencode).
-  const effectiveModel = taskModel || (env.MODEL_OVERRIDE as string | undefined) || "";
+  // Effective model: per-task model takes priority over modelTier, which
+  // takes priority over the agent-level MODEL_OVERRIDE from swarm_config.
+  // Resolved the same way spawnProviderProcess resolves the model it
+  // actually runs with (same inputs: model, modelTier, resolvedProvider,
+  // env) so the model used to pick a key never drifts from the model the
+  // CLI ends up using. Passed to resolveCredentialPools so both the
+  // harness × model matrix (exclude incompatible credential vars) and the
+  // model-scoped window filter (GET /api/keys/available?model=<family>)
+  // see the right model.
+  const modelSelection = resolveTaskModelSelection({
+    model: taskModel,
+    modelTier: sessionContext?.modelTier,
+    harnessProvider: resolvedProvider,
+    env,
+  });
+  const effectiveModel = modelSelection.model || (env.MODEL_OVERRIDE as string | undefined) || "";
 
+  const credentialEnv = { ...env };
   const credentialSelections = await resolveCredentialPools(env, {
     apiUrl,
     apiKey,
@@ -857,9 +1227,67 @@ export async function fetchResolvedEnv(
     // the worker's harness from the dashboard without restarting the container.
     provider: resolvedProvider,
     model: effectiveModel,
+    localBlocks: sessionContext?.localBlocks,
+    enforceModelCapacity: sessionContext?.enforceModelCapacity,
+    allowedKeySuffixes: sessionContext?.credentialAllowlist,
+    allowlistProfile: sessionContext?.resolvedProfile,
+    agentId,
+    taskId: sessionContext?.taskId,
   });
 
-  return { env, credentialSelections, resolvedProvider, scriptsOnlyConfigValue };
+  return { env, credentialEnv, credentialSelections, resolvedProvider, scriptsOnlyConfigValue };
+}
+
+/**
+ * The agent-fs org and drive ids a task's prompt renders into its file-link
+ * line: the resolved config rows (agent > repo > global) over the container
+ * env, as `spawnProviderProcess` resolves them. Read per task before the
+ * system prompt is built, which happens before that spawn-time resolution. A
+ * cleared row falls back to the deployment env, never to an earlier task's id
+ * or to the entrypoint's boot copy of a row (`swarm_save_deployment_env`). A
+ * row with exportToEnv=false keeps the id out, deployment value included, as
+ * the spawn keeps it out of the harness env.
+ */
+export async function fetchAgentFsDrive(
+  apiUrl: string,
+  apiKey: string,
+  agentId: string,
+  repoId?: string,
+): Promise<{ orgId?: string; driveId?: string }> {
+  const keys = ["AGENT_FS_DEFAULT_ORG_ID", "AGENT_FS_DEFAULT_DRIVE_ID"];
+  // No answer from the API keeps the current env, boot copy included.
+  const values: Record<string, string | undefined> = Object.fromEntries(
+    keys.map((key) => [key, process.env[key]]),
+  );
+  const deployment = takeDeploymentEnv();
+  try {
+    const headers: Record<string, string> = { "X-Agent-ID": agentId };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const url = `${apiUrl}/api/config/resolved?agentId=${encodeURIComponent(agentId)}${repoId ? `&repoId=${encodeURIComponent(repoId)}` : ""}`;
+    const response = apiUrl ? await fetch(url, { headers }) : null;
+    if (response?.ok) {
+      const data = (await response.json()) as {
+        configs?: { key: string; value: string; exportToEnv?: boolean }[];
+      };
+      for (const key of keys) {
+        if (key in deployment) values[key] = deployment[key];
+      }
+      for (const config of data.configs ?? []) {
+        if (!keys.includes(config.key)) continue;
+        if (config.exportToEnv === false) values[config.key] = undefined;
+        // A secret row reads masked here; its boot copy is the best value left.
+        else
+          values[config.key] =
+            config.value === MASKED_SECRET_VALUE ? process.env[config.key] : config.value;
+      }
+    }
+  } catch (error) {
+    console.warn(`[agent-fs] Could not fetch the drive ids, using the current env: ${error}`);
+  }
+  return {
+    orgId: values.AGENT_FS_DEFAULT_ORG_ID?.trim() || undefined,
+    driveId: values.AGENT_FS_DEFAULT_DRIVE_ID?.trim() || undefined,
+  };
 }
 
 /**
@@ -1001,11 +1429,14 @@ export async function provisionAgentFsAfterRegistration(opts: {
  *
  * - STEERING_ENABLED — read per-poll by `isSteeringEnabled()` and by the
  *   system-prompt builder; flipping it mid-run just gates a feature.
- * - ANONYMIZED_TELEMETRY — read per-event by `telemetry.isEnabled()`.
+ * - ANONYMIZED_TELEMETRY — read per-event by `isTelemetryEnabled()`.
  * - MEMORY_RATERS — read per hook/prompt invocation.
  * - TEMPLATE_REGISTRY_URL — read per registry fetch.
  * - SLACK_DISABLE — read by the prompt builder to gate the Slack tool section.
  * - SWARM_ORG_NAME — read per telemetry event for org identity.
+ * - AGENT_FS_LINK_TARGET — read by the prompt builder for the file-link base.
+ * - APP_URL: read by the prompt builder for the file-link base (the dashboard
+ *   by default when set).
  *
  * CLAUDE_TRANSPORT stays in the per-session environment. Caching a scoped
  * value here would prevent deletion from restoring the configured default.
@@ -1025,6 +1456,30 @@ export const RELOADABLE_ENV_KEYS: ReadonlySet<string> = new Set([
   "TEMPLATE_REGISTRY_URL",
   "SLACK_DISABLE",
   "SWARM_ORG_NAME",
+  "AGENT_FS_LINK_TARGET",
+  "APP_URL",
+  // An explicit false keeps prompt file links on the live app (resolveAgentFsLinkBase).
+  "COMB_ENABLED",
+  // Gate the public-ranking `ranking.usage` emit, so clearing the website or
+  // turning the setting off stops it on running workers.
+  "SWARM_ORG_WEBSITE",
+  "PUBLIC_RANKING_ENABLED",
+  "SWARM_ORG_TEAM_SIZE",
+  "SWARM_ORG_USE_CASE",
+  "SWARM_ORG_ACQUISITION_SOURCE",
+  // pi reads these from process.env for its traits and its session.
+  "PI_TOOL_DEFERRAL",
+  "PI_CODEMODE",
+  "PI_CODEMODE_MODELS",
+  // Non-secret pool-slot counts; `checkCodexCredentials` and
+  // `checkAntigravityCredentials` read them from process.env at boot.
+  CODEX_OAUTH_POOL_SLOTS_ENV,
+  ANTIGRAVITY_OAUTH_POOL_SLOTS_ENV,
+  // The worktree reaper reads these on every call (resolveWorktreeReaperConfig).
+  "WORKTREE_REAPER_MODE",
+  "WORKTREE_TTL_HOURS",
+  "WORKTREE_SWEEP_INTERVAL_MINUTES",
+  "WORKTREE_REAPER_EXTRA_ROOTS",
 ]);
 
 /**
@@ -1061,8 +1516,20 @@ export function applyResolvedEnvToProcessEnv(
   const changed: string[] = [];
   for (const key of RELOADABLE_ENV_KEYS) {
     const next = freshEnv[key];
-    if (next !== undefined && next !== process.env[key]) {
+    if (
+      next === undefined &&
+      process.env[key] !== undefined &&
+      (key === "MEMORY_RATERS" || rowOverriddenBootEnv.has(key))
+    ) {
+      // A deleted row for a key the container never set. Keys no row
+      // overwrote stay as the container set them.
+      delete process.env[key];
+      changed.push(key);
+    } else if (next !== undefined && next !== process.env[key]) {
       const previous = process.env[key];
+      if (key !== "MEMORY_RATERS" && !rowOverriddenBootEnv.has(key)) {
+        rowOverriddenBootEnv.set(key, previous);
+      }
       process.env[key] = next;
       changed.push(key);
       // Make a reload that blanks a previously-set value loud — silently
@@ -1085,9 +1552,9 @@ function resolveMaxConcurrent(
   defaultMaxTasks: number,
 ): number {
   const raw = env.MAX_CONCURRENT_TASKS;
-  if (raw) {
-    const parsed = parseInt(raw, 10);
-    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  if (raw && /^\d+$/.test(raw)) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
   }
   return templateMax ?? defaultMaxTasks;
 }
@@ -1102,6 +1569,7 @@ const SWARM_TOOL_LABELS: Record<string, string | null> = {
   "get-tasks": "📋 Checking task list",
   "poll-task": "📡 Polling for tasks",
   "send-task": "📤 Delegating task",
+  "create-task-plan": "📋 Creating task plan",
   "task-action": "⚡ Performing task action",
   "join-swarm": "🔗 Joining swarm",
   "my-agent-info": "🪪 Checking agent info",
@@ -1109,6 +1577,8 @@ const SWARM_TOOL_LABELS: Record<string, string | null> = {
   "post-message": "💬 Sending message",
   "read-messages": "💬 Reading messages",
   "request-human-input": "🙋 Requesting human input",
+  "cancel-approval-request": "🚫 Cancelling approval request",
+  "submit-improvement": "💡 Drafting improvement",
   "cancel-task": "🚫 Cancelling task",
   "db-query": "🗃️ Querying database",
   "inject-learning": "🧠 Storing learning",
@@ -1136,6 +1606,7 @@ const SWARM_TOOL_LABELS: Record<string, string | null> = {
   "slack-list-channels": "💬 Listing Slack channels",
   "slack-download-file": "📥 Downloading from Slack",
   "slack-upload-file": "📤 Uploading to Slack",
+  "slack-leave-thread": "💬 Leaving Slack thread",
   // Tracker
   "tracker-status": "📊 Checking tracker status",
   "tracker-sync-status": "📊 Syncing tracker status",
@@ -1172,6 +1643,8 @@ const SWARM_TOOL_LABELS: Record<string, string | null> = {
   "set-config": "⚙️ Setting config",
   "list-config": "⚙️ Listing config",
   "delete-config": "⚙️ Deleting config",
+  "model-catalog-refresh": "🧠 Refreshing model catalog",
+  "model-catalog-overlay-upsert": "🧠 Updating model catalog overlay",
   // Schedules
   "create-schedule": "📅 Creating schedule",
   "list-schedules": "📅 Listing schedules",
@@ -1185,11 +1658,6 @@ const SWARM_TOOL_LABELS: Record<string, string | null> = {
   "create-channel": "📢 Creating channel",
   "list-channels": "📢 Listing channels",
   "delete-channel": "📢 Deleting channel",
-  // Services
-  "register-service": "🔌 Registering service",
-  "list-services": "🔌 Listing services",
-  "unregister-service": "🔌 Unregistering service",
-  "update-service-status": "🔌 Updating service status",
   // Reusable scripts
   "script-search": "📜 Searching scripts",
   "script-run": "📜 Running script",
@@ -1211,7 +1679,7 @@ const TOOL_NAME_ACRONYMS: Record<string, string> = {
  * Convert kebab/snake-case to sentence case, preserving known acronyms.
  * "get-task-details" → "Get task details"; "mcp-server-create" → "MCP server create".
  */
-export function humanizeToolName(name: string): string {
+function humanizeToolName(name: string): string {
   if (!name) return name;
   const words = name
     .replaceAll("_", " ")
@@ -1232,7 +1700,7 @@ export function humanizeToolName(name: string): string {
  * Convert a tool call into a human-readable progress description.
  * Returns null for noisy/meta tools that should be skipped.
  */
-export function toolCallToProgress(toolName: string, args: unknown): string | null {
+function toolCallToProgress(toolName: string, args: unknown): string | null {
   if (SKIP_PROGRESS_TOOLS.has(toolName)) return null;
 
   const a = args as Record<string, unknown>;
@@ -1342,6 +1810,7 @@ async function updateProgressViaAPI(
   apiKey: string,
   taskId: string,
   progress: string,
+  claimEpoch?: number,
 ): Promise<void> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
@@ -1350,7 +1819,10 @@ async function updateProgressViaAPI(
     await fetch(`${apiUrl}/api/tasks/${taskId}/progress`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ progress }),
+      body: JSON.stringify({
+        progress,
+        ...(claimEpoch !== undefined ? { claimEpoch } : {}),
+      }),
     });
   } catch {
     // Non-blocking — progress update failure is not critical
@@ -1415,7 +1887,7 @@ export async function handleStructuredOutputFallback(
       logs?: Array<{ eventType: string; newValue?: string; createdAt?: string }>;
     };
 
-    if (!taskData.outputSchema) {
+    if (!isEffectiveOutputSchema(taskData.outputSchema)) {
       // No structured output required — extract last progress as context
       const lastProgressLog = (taskData.logs ?? [])
         .filter((l) => l.eventType === "task_progress")
@@ -1487,7 +1959,7 @@ async function validateProviderOutputIfNeeded(
   config: ApiConfig,
   taskId: string,
   providerOutput: string,
-): Promise<{ ok: true } | { ok: false; failReason: string }> {
+): Promise<{ ok: true; output?: string } | { ok: false; failReason: string }> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
@@ -1504,33 +1976,65 @@ async function validateProviderOutputIfNeeded(
     const taskData = (await taskRes.json()) as {
       outputSchema?: Record<string, unknown>;
     };
-    if (!taskData.outputSchema || typeof taskData.outputSchema !== "object") {
+    if (!isEffectiveOutputSchema(taskData.outputSchema)) {
       return { ok: true };
     }
 
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(providerOutput);
-    } catch {
+    // The first candidate is the raw text, so a final message that is already
+    // bare JSON keeps its exact bytes.
+    const match = matchOutputSchema(taskData.outputSchema, providerOutput);
+    if (match.ok) return match;
+    if (match.errors) {
       return {
         ok: false,
-        failReason:
-          "Structured output required by outputSchema but provider output was not valid JSON",
+        failReason: `Structured output did not match outputSchema: ${match.errors.join("; ")}`,
       };
     }
-
-    const validationErrors = validateJsonSchema(taskData.outputSchema, parsed);
-    if (validationErrors.length > 0) {
-      return {
-        ok: false,
-        failReason: `Structured output did not match outputSchema: ${validationErrors.join("; ")}`,
-      };
-    }
+    return {
+      ok: false,
+      failReason:
+        "Structured output required by outputSchema but provider output was not valid JSON",
+    };
   } catch {
     return { ok: true };
   }
+}
 
-  return { ok: true };
+function finalUpdateDeadline(): number {
+  const maxSec = Number(process.env.RUNNER_FINISH_RETRY_MAX_SEC);
+  return Date.now() + (Number.isFinite(maxSec) && maxSec > 0 ? maxSec : 300) * 1000;
+}
+
+async function postWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  body: Record<string, string | number> | CostData,
+  deadline: number,
+  label: string,
+): Promise<Response> {
+  let delay = 1000;
+  for (;;) {
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(Math.max(1, Math.min(30_000, deadline - Date.now()))),
+      });
+      if (response.status < 500) return response;
+      throw new Error(
+        `HTTP ${response.status}: ${scrubSecrets(await response.text()).slice(0, 300)}`,
+      );
+    } catch (error) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw error;
+      const wait = Math.min(delay, remaining);
+      console.warn(scrubSecrets(`[runner] ${label} failed. Retry in ${wait}ms: ${error}`));
+      await Bun.sleep(wait);
+      if (Date.now() >= deadline) throw error;
+      delay = Math.min(30_000, delay * 2);
+    }
+  }
 }
 
 export async function ensureTaskFinished(
@@ -1547,6 +2051,9 @@ export async function ensureTaskFinished(
    */
   provider?: ProviderName,
   failureDiagnostics?: string,
+  finalProgress?: string,
+  retryDeadline?: number,
+  claimEpoch?: number,
 ): Promise<void> {
   const headers: Record<string, string> = {
     "X-Agent-ID": config.agentId,
@@ -1559,13 +2066,17 @@ export async function ensureTaskFinished(
   // Determine status and reason based on exit code
   // Exit code 0 = success, non-zero = failure
   let status = exitCode === 0 ? "completed" : "failed";
-  const body: Record<string, string> = { status };
+  const body: Record<string, string | number> = { status };
+  // The server records it only when no session did, so a spawn failure is
+  // attributed to its harness instead of leaving `provider` NULL.
+  if (provider) body.provider = provider;
+  if (claimEpoch !== undefined) body.claimEpoch = claimEpoch;
 
   // Applies a structured-output fallback result to `body`/`status`. Shared by
   // the no-providerOutput path and the providerOutput-failed-schema-validation
   // path below, so a schema'd task ending in free-form prose falls through to
   // the same extraction fallback instead of hard-failing.
-  const applyFallback = (fallback: FallbackResult) => {
+  const applyFallback = (fallback: FallbackResult, rejectedOutputReason?: string) => {
     console.log(`[${role}] Task ${taskId.slice(0, 8)} fallback result: ${fallback.kind}`);
     switch (fallback.kind) {
       case "extracted":
@@ -1584,7 +2095,11 @@ export async function ensureTaskFinished(
       case "schema-fail":
         status = "failed";
         body.status = "failed";
-        body.failureReason = fallback.failReason;
+        // Keep why the provider's final message was rejected; the fallback's
+        // own reason alone ("not provided via store-progress") hides it.
+        body.failureReason = rejectedOutputReason
+          ? `${fallback.failReason}. Final message rejected: ${rejectedOutputReason}`
+          : fallback.failReason;
         break;
       case "fetch-error":
         body.output = `Process completed (could not verify task state: ${fallback.error})`;
@@ -1600,7 +2115,7 @@ export async function ensureTaskFinished(
   } else if (providerOutput) {
     const validation = await validateProviderOutputIfNeeded(config, taskId, providerOutput);
     if (validation.ok) {
-      body.output = providerOutput;
+      body.output = validation.output ?? providerOutput;
     } else {
       // The task declared an outputSchema but the provider's final message
       // is free-form prose that doesn't satisfy it. Don't convert this into
@@ -1614,7 +2129,7 @@ export async function ensureTaskFinished(
         adapterType,
         providerOutput,
       );
-      applyFallback(fallback);
+      applyFallback(fallback, validation.failReason);
     }
   } else {
     // Try structured output fallback if the task has an outputSchema
@@ -1624,11 +2139,30 @@ export async function ensureTaskFinished(
   }
 
   try {
-    const response = await fetch(`${config.apiUrl}/api/tasks/${taskId}/finish`, {
-      method: "POST",
+    const deadline = retryDeadline ?? finalUpdateDeadline();
+    if (finalProgress) {
+      const progress = await postWithRetry(
+        `${config.apiUrl}/api/tasks/${taskId}/progress`,
+        headers,
+        {
+          progress: scrubSecrets(finalProgress),
+          ...(claimEpoch !== undefined ? { claimEpoch } : {}),
+        },
+        deadline,
+        "Final task progress POST",
+      );
+      if (progress.status === 401) {
+        console.warn(`[${role}] Final task update rejected: HTTP 401`);
+        return;
+      }
+    }
+    const response = await postWithRetry(
+      `${config.apiUrl}/api/tasks/${taskId}/finish`,
       headers,
-      body: JSON.stringify(body),
-    });
+      body,
+      deadline,
+      "Final task finish POST",
+    );
 
     if (response.ok) {
       const result = (await response.json()) as {
@@ -1644,24 +2178,34 @@ export async function ensureTaskFinished(
           `[${role}] Runner marked task ${taskId.slice(0, 8)} as ${status} (exit code: ${exitCode})`,
         );
       }
+    } else if (response.status === 401) {
+      console.warn(
+        scrubSecrets(
+          `[${role}] Task ${taskId.slice(0, 8)}: runtime token revoked or expired; giving up on finish`,
+        ),
+      );
     } else if (response.status === 409) {
       const error = await response.text();
       // The agent may have completed through store-progress before the runner
       // wrapper posts its fallback result. Preserve the first terminal write,
       // surface the discarded wrapper result, and let session teardown finish.
       console.warn(
-        `[${role}] Runner result for task ${taskId.slice(0, 8)} was discarded because the task is already terminal; continuing: ${error}`,
+        scrubSecrets(
+          `[${role}] Runner result for task ${taskId.slice(0, 8)} was discarded because the task is already terminal; continuing: ${error}`,
+        ),
       );
     } else if (response.status === 404) {
       console.log(`[${role}] Task ${taskId.slice(0, 8)} already finalized (not found), skipping`);
     } else {
       const error = await response.text();
       console.warn(
-        `[${role}] Failed to finish task ${taskId.slice(0, 8)}: ${response.status} ${error}`,
+        scrubSecrets(
+          `[${role}] Failed to finish task ${taskId.slice(0, 8)}: ${response.status} ${error}`,
+        ),
       );
     }
   } catch (err) {
-    console.warn(`[${role}] Error finishing task ${taskId.slice(0, 8)}: ${err}`);
+    console.warn(scrubSecrets(`[${role}] Error finishing task ${taskId.slice(0, 8)}: ${err}`));
   }
 }
 
@@ -1685,6 +2229,8 @@ async function reportKeyUsage(
         keySuffix: selection.keySuffix,
         keyIndex: selection.index,
         taskId,
+        ...(selection.plan ? { plan: selection.plan } : {}),
+        ...(selection.planRaw ? { planRaw: selection.planRaw } : {}),
       }),
     });
   } catch {
@@ -1716,6 +2262,7 @@ export interface CodexOAuthCredentialInfo {
 export async function resolveCodexOAuthCredentialInfo(
   apiUrl?: string,
   apiKey?: string,
+  opts: { poolOnly?: boolean } = {},
 ): Promise<CodexOAuthCredentialInfo | null> {
   // Pool path: enumerate slots from the config store, pick one with rate-limit
   // awareness, materialise auth.json for the selected slot.
@@ -1723,18 +2270,29 @@ export async function resolveCodexOAuthCredentialInfo(
     try {
       const slots = await loadAllCodexOAuthSlots(apiUrl, apiKey);
       if (slots.length > 0) {
+        const allSlotIndices = slots.map((s) => s.slot);
+        // The index-based API needs the slot-id range, including gaps.
+        const totalKeys = Math.max(...allSlotIndices) + 1;
         let availableIndices: number[] | undefined;
+        let authFailureFence: number | undefined;
         try {
           const resp = await fetch(
-            `${apiUrl}/api/keys/available?keyType=CODEX_OAUTH&totalKeys=${slots.length}`,
+            `${apiUrl}/api/keys/available?keyType=CODEX_OAUTH&totalKeys=${totalKeys}`,
             { headers: { Authorization: `Bearer ${apiKey}` } },
           );
           if (resp.ok) {
-            const data = (await resp.json()) as { availableIndices: number[] };
+            const data = (await resp.json()) as {
+              availableIndices: number[];
+              authFailureFence?: number;
+            };
             availableIndices = data.availableIndices;
-            if (availableIndices.length < slots.length) {
+            authFailureFence = data.authFailureFence;
+            const availableSlots = allSlotIndices.filter((i) =>
+              availableIndices!.includes(i),
+            ).length;
+            if (availableSlots < slots.length) {
               console.log(
-                `[credentials] CODEX_OAUTH: ${availableIndices.length}/${slots.length} slots available (${slots.length - availableIndices.length} rate-limited)`,
+                `[credentials] CODEX_OAUTH: ${availableSlots}/${slots.length} slots available (${slots.length - availableSlots} rate-limited)`,
               );
             }
           }
@@ -1742,7 +2300,6 @@ export async function resolveCodexOAuthCredentialInfo(
           // Non-critical — fall through to random selection
         }
 
-        const allSlotIndices = slots.map((s) => s.slot);
         let selectedSlot: number;
         if (availableIndices && availableIndices.length > 0) {
           const eligible = allSlotIndices.filter((i) => availableIndices!.includes(i));
@@ -1758,21 +2315,19 @@ export async function resolveCodexOAuthCredentialInfo(
           // Pool slots are shared across concurrent tasks: never hand the
           // spawned Codex CLI a refresh token it could rotate outside the
           // `/api/oauth/refresh-locks` lock (see `credentialsToAuthJson`).
-          await materializeCodexAuthJson(selectedSlot, slotEntry.creds, {
+          // pi gets its credential from the adapter instead.
+          if (!opts.poolOnly) {
+            await materializeCodexAuthJson(selectedSlot, slotEntry.creds, {
+              includeRefreshToken: false,
+            });
+          }
+          const authJson = credentialsToAuthJson(slotEntry.creds, {
             includeRefreshToken: false,
           });
-          const authJson = {
-            auth_mode: "chatgpt" as const,
-            OPENAI_API_KEY: null,
-            tokens: {
-              id_token: slotEntry.creds.access,
-              access_token: slotEntry.creds.access,
-              refresh_token: slotEntry.creds.refresh,
-              account_id: slotEntry.creds.accountId,
-            },
-            last_refresh: new Date(slotEntry.creds.expires).toISOString(),
+          const sel = {
+            ...authJsonToCredentialSelection(authJson, selectedSlot, slots.length),
+            authFailureFence,
           };
-          const sel = authJsonToCredentialSelection(authJson, selectedSlot, slots.length);
           console.log(
             `[credentials] Selected CODEX_OAUTH slot ${selectedSlot + 1}/${slots.length} [...${sel.keySuffix}]`,
           );
@@ -1783,6 +2338,9 @@ export async function resolveCodexOAuthCredentialInfo(
       console.warn(`[credentials] Codex OAuth pool selection failed (non-fatal): ${err}`);
     }
   }
+
+  // pi subscription sessions run on a pool slot or not at all.
+  if (opts.poolOnly) return null;
 
   // Fallback: read existing auth.json (single-credential or pre-pool deploy).
   // NOT pool-backed — `authJsonToCredentialSelection`'s default `slot = 0` is
@@ -1815,72 +2373,195 @@ export async function resolveCodexOAuthCredentialInfo(
   }
 }
 
-/** Report a rate-limited key to the API (fire-and-forget) */
-async function reportKeyRateLimit(
+export interface AntigravityOAuthCredentialInfo {
+  selection: CredentialSelection;
+  isPoolBacked: boolean;
+}
+
+/**
+ * Resolve an Antigravity OAuth credential slot from `antigravity_oauth_<n>`
+ * in the config store (with rate-limit awareness via `/api/keys/available`),
+ * falling back to a standalone `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+ */
+export async function resolveAntigravityOAuthCredentialInfo(
+  apiUrl?: string,
+  apiKey?: string,
+): Promise<AntigravityOAuthCredentialInfo | null> {
+  if (apiUrl && apiKey) {
+    try {
+      const slots = await loadAllAntigravityOAuthSlots(apiUrl, apiKey);
+      if (slots.length > 0) {
+        const allSlotIndices = slots.map((s) => s.slot);
+        const totalKeys = Math.max(...allSlotIndices) + 1;
+        const slotByIndex = new Map(slots.map((s) => [s.slot, s]));
+        const keySuffixes = Array.from({ length: totalKeys }, (_, idx) => {
+          const entry = slotByIndex.get(idx);
+          return entry ? deriveAntigravityKeySuffix(entry.creds, idx) : "";
+        });
+        let availableIndices: number[] | undefined;
+        let spendCappedIndices: number[] | undefined;
+        let authFailureFence: number | undefined;
+        try {
+          const params = new URLSearchParams({
+            keyType: "ANTIGRAVITY_OAUTH",
+            totalKeys: String(totalKeys),
+            keySuffixes: keySuffixes.join(","),
+          });
+          const resp = await fetch(`${apiUrl}/api/keys/available?${params.toString()}`, {
+            headers: { Authorization: `Bearer ${apiKey}` },
+          });
+          if (resp.ok) {
+            const data = (await resp.json()) as {
+              availableIndices: number[];
+              spendCappedIndices?: number[];
+              authFailureFence?: number;
+            };
+            availableIndices = data.availableIndices;
+            spendCappedIndices = data.spendCappedIndices;
+            authFailureFence = data.authFailureFence;
+          }
+        } catch {
+          // Non-critical: fall through to random selection.
+        }
+
+        const spendCappedSet = new Set(spendCappedIndices ?? []);
+        const uncappedSlots = allSlotIndices.filter((i) => !spendCappedSet.has(i));
+        if (spendCappedSet.size > 0 && uncappedSlots.length === 0) {
+          throw new KeySpendCapError("ANTIGRAVITY_OAUTH");
+        }
+
+        let selectedSlot: number;
+        if (availableIndices && availableIndices.length > 0) {
+          const eligible = uncappedSlots.filter((i) => availableIndices!.includes(i));
+          const pool = eligible.length > 0 ? eligible : uncappedSlots;
+          selectedSlot = pool[Math.floor(Math.random() * pool.length)]!;
+        } else {
+          selectedSlot = uncappedSlots[Math.floor(Math.random() * uncappedSlots.length)]!;
+        }
+
+        const slotEntry = slots.find((s) => s.slot === selectedSlot);
+        if (slotEntry) {
+          registerAntigravityCredentialSecrets(slotEntry.creds);
+          // Do not write the slot token into shared worker $HOME: AntigravityAdapter
+          // materializes config.antigravitySlot into an isolated per-session $HOME.
+          const keySuffix = deriveAntigravityKeySuffix(slotEntry.creds, selectedSlot);
+          const sel: CredentialSelection = {
+            selected: slotEntry.creds.token.access_token || slotEntry.creds.token.refresh_token,
+            index: selectedSlot,
+            total: slots.length,
+            isRateLimitFallback: Boolean(
+              availableIndices && !availableIndices.includes(selectedSlot),
+            ),
+            keyType: "ANTIGRAVITY_OAUTH",
+            keySuffix,
+            authFailureFence,
+          };
+          console.log(
+            `[credentials] Selected ANTIGRAVITY_OAUTH slot ${selectedSlot + 1}/${slots.length} [...${sel.keySuffix}]`,
+          );
+          return { selection: sel, isPoolBacked: true };
+        }
+      }
+    } catch (err) {
+      if (err instanceof KeySpendCapError) throw err;
+      console.warn(
+        scrubSecrets(
+          `[credentials] Antigravity OAuth pool selection failed (non-fatal): ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
+    }
+  }
+
+  try {
+    const home = process.env.HOME;
+    if (!home) return null;
+    const creds = await readAntigravityTokenFile(home);
+    if (!creds) return null;
+    registerAntigravityCredentialSecrets(creds);
+    const keySuffix = deriveAntigravityKeySuffix(creds, 0);
+    return {
+      selection: {
+        selected: creds.token.access_token || creds.token.refresh_token,
+        index: 0,
+        total: 1,
+        isRateLimitFallback: false,
+        keyType: "ANTIGRAVITY_OAUTH",
+        keySuffix,
+      },
+      isPoolBacked: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The one subscription-first resolver for every harness. When the harness's
+ * trait serves `model` on the ChatGPT subscription and the pool has a slot,
+ * the session runs that model on the slot; otherwise the model is unchanged
+ * and keeps its API key. An `openai-codex/<id>` model without a slot stays as
+ * is, so the adapter fails it instead of billing a key. `poolOnly`: only codex
+ * may fall back to a standalone `~/.codex/auth.json`.
+ */
+export async function resolveSubscriptionFirst(
+  harness: string,
+  model: string,
+  resolvePoolSlot: (poolOnly: boolean) => Promise<CodexOAuthCredentialInfo | null>,
+): Promise<{ model: string; oauthInfo: CodexOAuthCredentialInfo | null }> {
+  const subscriptionModel = chatgptSubscriptionModel(harness, model);
+  if (subscriptionModel === null) return { model, oauthInfo: null };
+  const oauthInfo = await resolvePoolSlot(chatgptSubscriptionTrait(harness).kind !== "native");
+  return oauthInfo ? { model: subscriptionModel, oauthInfo } : { model, oauthInfo: null };
+}
+
+/** Upper bound on each awaited credential-outcome report, so a slow API never stalls completions. */
+const KEY_OUTCOME_REPORT_TIMEOUT_MS = 5000;
+
+/** Report a Codex pool auth failure; the API benches after 2 in a row. Awaited, never throws. */
+async function reportKeyAuthFailure(
   apiUrl: string,
   apiKey: string,
   keyType: string,
   keySuffix: string,
   keyIndex: number,
-  rateLimitedUntil: string,
+  taskId: string,
+  timeoutMs = KEY_OUTCOME_REPORT_TIMEOUT_MS,
 ): Promise<void> {
   try {
-    await fetch(`${apiUrl}/api/keys/report-rate-limit`, {
+    const resp = await fetch(`${apiUrl}/api/keys/report-auth-failure`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify({
-        keyType,
-        keySuffix,
-        keyIndex,
-        rateLimitedUntil,
-      }),
+      body: JSON.stringify({ keyType, keySuffix, keyIndex, taskId }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = (await resp.json()) as {
+      consecutiveAuthFailures: number;
+      benched: boolean;
+      rateLimitedUntil: string | null;
+    };
     console.log(
-      `[credentials] Reported key ...${keySuffix} as rate-limited until ${rateLimitedUntil}`,
+      `[credentials] Auth failure on ...${keySuffix}: ${data.consecutiveAuthFailures} in a row${
+        data.benched ? `; benched until ${data.rateLimitedUntil}` : ""
+      }`,
     );
-  } catch {
-    // Non-blocking
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(scrubSecrets(`[credentials] Failed to report auth failure: ${message}`));
   }
 }
 
-async function reportKeyRateLimitWindows(
-  apiUrl: string,
-  apiKey: string,
-  keyType: string,
-  keySuffix: string,
-  keyIndex: number,
-  windows: RateLimitWindowTelemetry,
-): Promise<void> {
-  if (Object.keys(windows).length === 0) return;
-  try {
-    await fetch(`${apiUrl}/api/keys/report-rate-limit-windows`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        keyType,
-        keySuffix,
-        keyIndex,
-        windows,
-      }),
-    });
-    console.log(`[credentials] Reported rate-limit windows for key ...${keySuffix}`);
-  } catch {
-    // Non-blocking
-  }
-}
-
-/** Clear a stale rate-limit record after a successful task (fire-and-forget) */
+/** Clear a stale rate-limit record after a successful task. Bounded, never throws. */
 async function reportKeyClearRateLimit(
   apiUrl: string,
   apiKey: string,
   keyType: string,
   keySuffix: string,
+  authFence: number | undefined,
+  timeoutMs = KEY_OUTCOME_REPORT_TIMEOUT_MS,
 ): Promise<void> {
   try {
     const resp = await fetch(`${apiUrl}/api/keys/clear-rate-limit`, {
@@ -1889,7 +2570,11 @@ async function reportKeyClearRateLimit(
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify({ keyType, keySuffix }),
+      // A task that exited 0 proves the login works, so it may lift an auth bench.
+      // `authFence` (read before the task started) stops a late (timed-out) report,
+      // from this or any other worker, from clearing failures recorded after it.
+      body: JSON.stringify({ keyType, keySuffix, clearAuthBench: true, authFence }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (resp.ok) {
       const data = (await resp.json()) as { cleared?: boolean };
@@ -1905,18 +2590,190 @@ async function reportKeyClearRateLimit(
 }
 
 /**
+ * Report a finished task's credential outcome: a success resets the auth-failure
+ * count (and lifts an auth bench); a counted Codex auth failure adds to it.
+ * Awaited by the caller before it processes the next completion, so the API sees
+ * success and failure reports in completion order. A success carries the
+ * `authFence` the task read before it started: when its report times out and
+ * lands late, the API keeps every auth failure recorded after that fence.
+ * Without a fence, a success clears only an ordinary rate limit. Bounded, never throws.
+ */
+export async function reportKeyCompletionOutcome(opts: {
+  apiUrl: string;
+  apiKey: string;
+  credential: { keyType: string; keySuffix: string; keyIndex: number; authFence?: number };
+  taskId: string;
+  exitCode: number;
+  failureReason: string | undefined;
+  timeoutMs?: number;
+}): Promise<void> {
+  const { apiUrl, apiKey, credential, taskId, exitCode, failureReason, timeoutMs } = opts;
+  if (exitCode === 0) {
+    await reportKeyClearRateLimit(
+      apiUrl,
+      apiKey,
+      credential.keyType,
+      credential.keySuffix,
+      credential.authFence,
+      timeoutMs,
+    );
+    return;
+  }
+  const isAntigravityAuthFailure =
+    credential.keyType === "ANTIGRAVITY_OAUTH" &&
+    Boolean(
+      failureReason &&
+        /\[auth-error\]|antigravity authentication failed|not logged into antigravity|invalid_grant/i.test(
+          failureReason,
+        ),
+    );
+  if (
+    (credential.keyType === "CODEX_OAUTH" && isCodexAuthFailureReason(failureReason)) ||
+    isAntigravityAuthFailure
+  ) {
+    await reportKeyAuthFailure(
+      apiUrl,
+      apiKey,
+      credential.keyType,
+      credential.keySuffix,
+      credential.keyIndex,
+      taskId,
+      timeoutMs,
+    );
+  }
+}
+
+/**
+ * `adapter.createSession`, counting a Codex pool auth failure toward the bench
+ * before rethrowing. A session that fails to start never reaches the
+ * completion-time report, so without this a slot whose refresh is rejected at
+ * startup (pi on the ChatGPT subscription, codex's in-process revalidation)
+ * keeps being picked. Transient reasons are not counted
+ * (`isCodexAuthFailureReason`).
+ */
+export async function createSessionReportingAuthFailure(
+  adapter: { createSession(config: ProviderSessionConfig): Promise<ProviderSession> },
+  config: ProviderSessionConfig,
+  report:
+    | {
+        apiUrl: string;
+        apiKey: string;
+        credential: { keyType: string; keySuffix: string; keyIndex: number };
+        taskId: string;
+      }
+    | undefined,
+): Promise<ProviderSession> {
+  try {
+    return await adapter.createSession(config);
+  } catch (err) {
+    if (report) {
+      await reportKeyCompletionOutcome({
+        ...report,
+        exitCode: 1,
+        failureReason: err instanceof Error ? err.message : String(err),
+      });
+    }
+    throw err;
+  }
+}
+
+/**
  * Supersede a task via the API (for graceful shutdown / context-limit /
  * operator-triggered). Returns `{ ok: true, resumeTaskId }` on success.
  * On 5xx / network failure returns `{ ok: false }` so the caller can fall
  * back to the legacy `pauseTaskViaAPI` (handles partial-deploy windows where
  * the API is older than the worker).
  */
+/**
+ * Ask the API to move a task that hit a provider error to another key of its
+ * profile's pool, or to its next fallback profile
+ * (runbooks/model-tiers.md § Fallbacks on provider errors). Only a
+ * task claim gave a profile (`resolvedProfile`) can hop. `superseded`: the
+ * task is terminal and its resume runs the fallback, so the caller must not
+ * finish it. Otherwise the caller fails it as usual, led by `failureReason`
+ * when the API says why the chain ended. An older API rejects the reason
+ * (4xx) and the task fails as before.
+ */
+async function requestProviderFallback(
+  config: ApiConfig,
+  role: string,
+  taskId: string,
+  input: {
+    resolvedProfile?: string;
+    errorClass: ProviderErrorClass | null;
+    failureReason?: string;
+    /** The adapter's `hasLocalEnvironment`: only then can the worker see the task's git work. */
+    hasLocalEnvironment: boolean;
+    workingDir?: string;
+  },
+): Promise<{ superseded: boolean; failureReason?: string }> {
+  if (!input.resolvedProfile || !input.errorClass) return { superseded: false };
+  const outcome = await supersedeTaskViaAPI(config, role, taskId, "provider_fallback", {
+    errorClass: input.errorClass,
+    workspace: await workspaceReport(role, input.hasLocalEnvironment, input.workingDir),
+  });
+  if (!outcome.ok) return { superseded: false };
+  if (outcome.kind === "resumed") {
+    console.log(
+      `[${role}] Task ${taskId.slice(0, 8)} hit ${input.errorClass} on ${input.resolvedProfile}; resuming on another key or the next fallback profile`,
+    );
+    return { superseded: true };
+  }
+  if (outcome.kind === "noFallback" && outcome.failureReason) {
+    return {
+      superseded: false,
+      failureReason: input.failureReason
+        ? `${outcome.failureReason}\n\n${input.failureReason}`
+        : outcome.failureReason,
+    };
+  }
+  return { superseded: false };
+}
+
+/**
+ * The newest unsaved git change on this container, which lets the API move a
+ * provider-error resume to another harness's agent only when no unsaved work
+ * would stay behind. Undefined (the API then keeps the work on this agent)
+ * when the worker cannot see the workspace, the scan fails, or it takes over
+ * a minute.
+ */
+async function workspaceReport(
+  role: string,
+  hasLocalEnvironment: boolean,
+  workingDir: string | undefined,
+): Promise<{ latestChangeAt: string | null } | undefined> {
+  // Agents keep their repos under /workspace/personal; elsewhere (local dev) the scan would miss work.
+  if (!hasLocalEnvironment || !existsSync("/workspace/personal")) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const at = await Promise.race([
+      latestUnsavedChangeAt(["/workspace/personal"], workingDir ? [workingDir] : []),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timed out after 60s")), 60_000);
+      }),
+    ]);
+    return { latestChangeAt: at === null ? null : new Date(at).toISOString() };
+  } catch (err) {
+    console.warn(`[${role}] Workspace scan failed, keeping the work on this agent: ${err}`);
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function supersedeTaskViaAPI(
   config: ApiConfig,
   role: string,
   taskId: string,
-  reason: "graceful_shutdown" | "context_limits" | "manual_supersede",
-): Promise<{ ok: true; resumeTaskId: string | null; kind: string } | { ok: false }> {
+  reason: "graceful_shutdown" | "context_limits" | "manual_supersede" | "provider_fallback",
+  extra: {
+    errorClass?: ProviderErrorClass;
+    workspace?: { latestChangeAt: string | null };
+  } = {},
+): Promise<
+  | { ok: true; resumeTaskId: string | null; kind: string; failureReason?: string | null }
+  | { ok: false }
+> {
   const headers: Record<string, string> = {
     "X-Agent-ID": config.agentId,
     "Content-Type": "application/json",
@@ -1929,13 +2786,14 @@ async function supersedeTaskViaAPI(
     const response = await fetch(`${config.apiUrl}/api/tasks/${taskId}/supersede`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ reason }),
+      body: JSON.stringify({ reason, ...extra }),
     });
 
     if (response.ok) {
       const body = (await response.json().catch(() => null)) as {
         resumeTaskId?: string | null;
         kind?: string;
+        failureReason?: string | null;
       } | null;
       const resumeTaskId = body?.resumeTaskId ?? null;
       const kind = body?.kind ?? "resumed";
@@ -1944,7 +2802,7 @@ async function supersedeTaskViaAPI(
           resumeTaskId ? resumeTaskId.slice(0, 8) : "none"
         })`,
       );
-      return { ok: true, resumeTaskId, kind };
+      return { ok: true, resumeTaskId, kind, failureReason: body?.failureReason ?? null };
     }
 
     // 404 / 405 — the route doesn't exist on this API server. Happens during
@@ -2025,6 +2883,7 @@ export async function getPausedTasksFromAPI(config: ApiConfig): Promise<
     progress?: string;
     attachments?: unknown[];
     outputSchema?: Record<string, unknown>;
+    metadata?: Record<string, unknown>;
     claudeSessionId?: string;
     provider?: ProviderName;
     providerMeta?: Record<string, unknown>;
@@ -2035,6 +2894,14 @@ export async function getPausedTasksFromAPI(config: ApiConfig): Promise<
     output?: string;
     status?: string;
     contextKey?: string;
+    /** Asset key; the lead's use-case note reads it. */
+    key?: string;
+    requestedBy?: Trigger["requestedBy"];
+    threadParticipants?: Trigger["threadParticipants"];
+    /** The profile claim applied, and its pooled-key allowlist read again at fetch. */
+    resolvedProfile?: string;
+    credentialAllowlist?: Record<string, string[]>;
+    claimEpoch?: number;
   }>
 > {
   const headers: Record<string, string> = {
@@ -2062,6 +2929,7 @@ export async function getPausedTasksFromAPI(config: ApiConfig): Promise<
         progress?: string;
         attachments?: unknown[];
         outputSchema?: Record<string, unknown>;
+        metadata?: Record<string, unknown>;
         claudeSessionId?: string;
         provider?: ProviderName;
         providerMeta?: Record<string, unknown>;
@@ -2071,6 +2939,12 @@ export async function getPausedTasksFromAPI(config: ApiConfig): Promise<
         finishedAt?: string;
         output?: string;
         status?: string;
+        key?: string;
+        requestedBy?: Trigger["requestedBy"];
+        threadParticipants?: Trigger["threadParticipants"];
+        resolvedProfile?: string;
+        credentialAllowlist?: Record<string, string[]>;
+        claimEpoch?: number;
       }>;
     };
     return data.tasks || [];
@@ -2080,8 +2954,11 @@ export async function getPausedTasksFromAPI(config: ApiConfig): Promise<
   }
 }
 
-/** Resume a task via API (marks as in_progress) */
-async function resumeTaskViaAPI(config: ApiConfig, taskId: string): Promise<boolean> {
+/** Resume a task via API (marks as in_progress). Returns the resumed row's claim epoch, or null on failure. */
+async function resumeTaskViaAPI(
+  config: ApiConfig,
+  taskId: string,
+): Promise<{ claimEpoch?: number } | null> {
   const headers: Record<string, string> = {
     "X-Agent-ID": config.agentId,
     "Content-Type": "application/json",
@@ -2095,10 +2972,11 @@ async function resumeTaskViaAPI(config: ApiConfig, taskId: string): Promise<bool
       method: "POST",
       headers,
     });
-
-    return response.ok;
+    if (!response.ok) return null;
+    const data = (await response.json().catch(() => ({}))) as { task?: { claimEpoch?: number } };
+    return { claimEpoch: data.task?.claimEpoch };
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -2126,7 +3004,7 @@ export async function buildResumePrompt(
       progress: task.progress,
       completion_instructions: completionInstructions,
     });
-    return result.text;
+    return `${result.text}${await resumeGuidanceSection()}`;
   }
 
   const result = await resolveTemplateAsync("task.resumption.no_progress", {
@@ -2136,35 +3014,40 @@ export async function buildResumePrompt(
     attachments_section: attachmentsSection,
     completion_instructions: completionInstructions,
   });
-  return result.text;
+  return `${result.text}${await resumeGuidanceSection()}`;
 }
 
 /** Setup signal handlers for graceful shutdown */
-function setupShutdownHandlers(
+export function setupShutdownHandlers(
   role: string,
   apiConfig?: ApiConfig,
   getRunnerState?: () => RunnerState | undefined,
-): void {
+  onShutdown?: () => void,
+): (signal: string, exitCode?: number) => Promise<void> {
   let shutdownInProgress = false;
   const shutdown = async (signal: string, exitCode = 0) => {
     if (shutdownInProgress) return;
     shutdownInProgress = true;
+    onShutdown?.();
     console.log(`\n[${role}] Received ${signal}, shutting down...`);
 
     // Wait for active tasks with timeout
     const state = getRunnerState?.();
-    if (state && state.activeTasks.size > 0) {
-      const shutdownTimeout = parseInt(process.env.SHUTDOWN_TIMEOUT || "30000", 10);
+    const shutdownTimeout = parseInt(process.env.SHUTDOWN_TIMEOUT || "30000", 10);
+    const deadline = Date.now() + shutdownTimeout;
+    // One deadline for running sessions and claimed tasks in background prep
+    // (they join activeTasks when they spawn). The check runs after the last
+    // sleep, so a session that ended in time reports its result.
+    if (state && heldTaskCount(state) > 0) {
       console.log(
-        `[${role}] Waiting for ${state.activeTasks.size} active tasks to complete (${shutdownTimeout / 1000}s timeout)...`,
+        `[${role}] Waiting for ${heldTaskCount(state)} active tasks to complete (${shutdownTimeout / 1000}s timeout)...`,
       );
-      const deadline = Date.now() + shutdownTimeout;
 
-      while (state.activeTasks.size > 0 && Date.now() < deadline) {
+      while (true) {
         await checkCompletedProcesses(state, role, apiConfig);
-        if (state.activeTasks.size > 0) {
-          await Bun.sleep(500);
-        }
+        const remainingMs = deadline - Date.now();
+        if (heldTaskCount(state) === 0 || remainingMs <= 0) break;
+        await Bun.sleep(Math.min(500, remainingMs));
       }
 
       // Force kill remaining tasks and supersede them so a fresh "resume"
@@ -2174,13 +3057,24 @@ function setupShutdownHandlers(
       //      partial-deploy windows where the API server is older than the
       //      worker)
       //   3. ensureTaskFinished (mark as failed — last resort)
-      if (state.activeTasks.size > 0) {
+      // Claimed tasks still in prep hand off too: their session row keeps
+      // orphan recovery off them. A trigger with no task has nothing to hand off.
+      const preparing = [...(state.preparingTasks?.keys() ?? [])].filter(
+        (key) => !key.startsWith(UNTRACKED_PREP_KEY),
+      );
+      if (state.activeTasks.size > 0 || preparing.length > 0) {
         console.log(
-          `[${role}] Superseding ${state.activeTasks.size} remaining task(s) for resume after restart...`,
+          `[${role}] Superseding ${state.activeTasks.size + preparing.length} remaining task(s) for resume after restart...`,
         );
+        const handoff: string[] = [];
         for (const [taskId, task] of state.activeTasks) {
-          console.log(`[${role}] Superseding task ${taskId.slice(0, 8)}`);
+          // Already superseded (or terminal) server-side, e.g. by the API-drain handoff.
+          if (task.serverTerminalStatus) continue;
           task.session.abort("graceful_shutdown").catch(() => {});
+          handoff.push(taskId);
+        }
+        for (const taskId of [...handoff, ...preparing]) {
+          console.log(`[${role}] Superseding task ${taskId.slice(0, 8)}`);
           if (apiConfig) {
             const supersede = await supersedeTaskViaAPI(
               apiConfig,
@@ -2205,6 +3099,10 @@ function setupShutdownHandlers(
                 undefined,
                 undefined,
                 state.harnessProvider,
+                undefined,
+                undefined,
+                undefined,
+                state.activeTasks.get(taskId)?.claimEpoch ?? state.preparingTaskEpochs?.get(taskId),
               );
             }
           }
@@ -2217,25 +3115,26 @@ function setupShutdownHandlers(
     if (apiConfig) {
       telemetry.session("ended", {
         agentId: apiConfig.agentId,
+        // A runner session spans many tasks, so it belongs to none.
+        taskId: null,
+        trigger_surface: null,
         durationMs: state ? Date.now() - state.startedAt : undefined,
         tasksProcessed: state?.tasksProcessed ?? 0,
       });
       await closeAgent(apiConfig, role);
     }
-    await savePm2State(role);
     process.exit(exitCode);
   };
 
-  const beginShutdown = (signal: string, exitCode = 0) => {
-    void shutdown(signal, exitCode).catch(async (error) => {
+  const beginShutdown = (signal: string, exitCode = 0) =>
+    shutdown(signal, exitCode).catch(async (error) => {
       console.error(`[${role}] Shutdown failed after ${signal}:`, error);
       await terminateRegisteredProcessGroups();
       process.exit(1);
     });
-  };
 
-  process.on("SIGINT", () => beginShutdown("SIGINT"));
-  process.on("SIGTERM", () => beginShutdown("SIGTERM"));
+  process.on("SIGINT", () => void beginShutdown("SIGINT"));
+  process.on("SIGTERM", () => void beginShutdown("SIGTERM"));
   let fatalShutdownInProgress = false;
   const fatalShutdown = (kind: string, error: unknown) => {
     if (fatalShutdownInProgress) return;
@@ -2249,6 +3148,7 @@ function setupShutdownHandlers(
   process.on("unhandledRejection", (reason) => {
     fatalShutdown("Unhandled rejection", reason);
   });
+  return beginShutdown;
 }
 
 /** Configuration for a runner role (worker or lead) */
@@ -2265,7 +3165,6 @@ export interface RunnerConfig {
 
 export interface RunnerOptions {
   prompt?: string;
-  yolo?: boolean;
   systemPrompt?: string;
   systemPromptFile?: string;
   logsDir?: string;
@@ -2273,14 +3172,24 @@ export interface RunnerOptions {
 }
 
 /** Running task state for parallel execution */
-interface RunningTask {
+export interface RunningTask {
   taskId: string;
+  /** Claim epoch stamped by the server when this attempt was claimed or started. */
+  claimEpoch?: number;
+  /** Per-attempt runner session ID used to scope active_sessions deletion. */
+  runnerSessionId?: string;
+  /** Internal latch ensuring `checkCompletedProcesses` finalizes and saves cost at most once. */
+  finalizing?: boolean;
   session: ProviderSession;
   logFile: string;
   startTime: Date;
   promise: Promise<ProviderResult>;
   /** The trigger type that caused this task to be spawned */
   triggerType?: string;
+  /** Surface that started the task's whole chain (root task source); tags session telemetry */
+  triggerSurface?: string | null;
+  /** `users.id` of the requester; hashed into `user_ref` on session telemetry */
+  requestedByUserId?: string;
   /** Set when the promise resolves, enabling non-blocking completion checks */
   result: ProviderResult | null;
   /** Deferred cursor updates for channel_activity triggers — committed after success */
@@ -2292,6 +3201,8 @@ interface RunningTask {
     keyType: string;
     keySuffix: string;
     keyIndex: number;
+    /** `authFailureFence` read before the task started (Codex pool only). */
+    authFence?: number;
   };
   /**
    * Harness provider this session was actually spawned/resumed on, snapshotted
@@ -2308,6 +3219,8 @@ interface RunningTask {
    * provider before it completed, and vice versa).
    */
   hasLocalEnvironment: boolean;
+  /** This session used private copies rather than the shared instruction mirrors. */
+  hasSessionInstructionFiles?: boolean;
   /** Harness variant captured on session_init (e.g. "bridge" or "stock") */
   harnessVariant?: string;
   /** Harness metadata captured on session_init (currently includes provider package version) */
@@ -2315,16 +3228,52 @@ interface RunningTask {
   /** Resolved model used for the provider session, when configured */
   model?: string;
   /**
+   * The profile claim applied (`task.resolvedProfile`). A provider error on a
+   * task with one asks the API for the next fallback profile.
+   */
+  resolvedProfile?: string;
+  /**
    * Last non-empty assistant text captured from `message` events, shared by
    * reference with the `onEvent` closure. Fallback `providerOutput` when the
    * adapter's `ProviderResult.output` is empty (see `trackAssistantText`).
    */
   assistantText?: { value?: string };
+  /** Last progress value, retained until the final API writes settle. */
+  finalProgress?: { value?: string };
+  /** Latest cost snapshot captured from `result` events before completion settles. */
+  lastCost?: { value?: CostData };
+  /** Last time `reconcileActiveTasks` read this task's server-side status. */
+  lastReconcileAt?: number;
+  /** When the runner asked the session to abort (cancel or reconcile). */
+  abortRequestedAt?: number;
+  /**
+   * When reconcile found the task terminal and ended the session's input
+   * instead of aborting it, so its final cost report can still arrive.
+   */
+  terminalGraceStartedAt?: number;
+  /**
+   * Terminal status the server already holds for this task, found by
+   * `reconcileActiveTasks` or set by an API-drain handoff. Completion then only
+   * frees the slot and leaves the server's output and failureReason alone.
+   */
+  serverTerminalStatus?: string;
+  /** API-drain handoff calls made for this task (see `handOffTasksForApiDrain`). */
+  drainHandoffAttempts?: number;
+  /** The API answered the drain handoff for this task, so it is not retried. */
+  drainHandoffSettled?: boolean;
 }
 
 /** Runner state for tracking concurrent tasks */
-interface RunnerState {
+export interface RunnerState {
+  /** Older callers without a mode retain poll delivery. */
+  deliveryMode?: DeliveryMode;
   activeTasks: Map<string, RunningTask>;
+  /**
+   * Older attempts displaced by a newer reopened claim for the same `taskId`.
+   * Tracked through settlement so `checkCompletedProcesses` still saves their
+   * cost once and cleans up their scoped active_sessions row.
+   */
+  displacedTasks?: Set<RunningTask>;
   maxConcurrent: number;
   startedAt: number;
   tasksProcessed: number;
@@ -2343,6 +3292,48 @@ interface RunnerState {
    * application site so a fresh value applies to the next credits-exhausted failure.
    */
   codexCreditsExhaustedCooldownMs: number;
+  /**
+   * In-process guard against re-drawing a key whose model-scoped window
+   * (Fable/Opus/Sonnet) was just reported as exhausted, before the server's
+   * `report-rate-limit-windows` write is visible to this worker's next
+   * `GET /api/keys/available` poll. Keyed by `${keyType}:${keyIndex}:${window}`,
+   * value is the reset time in ms. Read by `selectCredential` (T5).
+   */
+  modelWindowBlocks: Map<string, number>;
+  /**
+   * The API is draining (it sent `X-Swarm-Draining`): in-flight tasks are handed
+   * off and no new work is taken until a response arrives without the header.
+   * Unset against an API that never drains.
+   */
+  apiDraining?: boolean;
+  /** Removes worktrees agents leave behind; unset in callers that never reap. */
+  worktreeReaper?: WorktreeReaper;
+  /** Claimed tasks prepared at once (`RUNNER_PREP_CONCURRENCY`); unset means 1. */
+  prepConcurrency?: number;
+  /** Claimed tasks still in background prep, by task id. They count toward `maxConcurrent`. */
+  preparingTasks?: Map<string, Promise<void>>;
+  /** Claim epoch for each task currently in background prep, by task id. */
+  preparingTaskEpochs?: Map<string, number>;
+  /** Number of in-flight preps per task id, pinning `latestTaskEpochs[taskId]` until all preps exit. */
+  preparingTaskCounts?: Map<string, number>;
+  /**
+   * Highest claim epoch observed per task id. Lifecycle-pinned while any prep
+   * or active attempt for that task id exists and pruned once the task is idle,
+   * so an older paused prep stays invalid even after a newer retry completes.
+   */
+  latestTaskEpochs?: Map<string, number>;
+}
+
+/** The active tasks (plus displaced attempts still winding down) as the worktree reaper sees them. */
+export function activeTaskRefs(state: RunnerState): ActiveTaskRef[] {
+  const tasks: RunningTask[] = [...state.activeTasks.values()];
+  if (state.displacedTasks) {
+    for (const displaced of state.displacedTasks) tasks.push(displaced);
+  }
+  return tasks.map((t) => ({
+    taskId: t.taskId,
+    workingDir: t.workingDir,
+  }));
 }
 
 /** Buffer for session logs */
@@ -2407,7 +3398,12 @@ async function flushLogBuffer(
 }
 
 /** Save session cost data to the API */
-async function saveCostData(cost: CostData, apiUrl: string, apiKey: string): Promise<void> {
+async function saveCostData(
+  cost: CostData,
+  apiUrl: string,
+  apiKey: string,
+  deadline: number,
+): Promise<void> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "X-Agent-ID": cost.agentId,
@@ -2417,17 +3413,22 @@ async function saveCostData(cost: CostData, apiUrl: string, apiKey: string): Pro
   }
 
   try {
-    const response = await fetch(`${apiUrl}/api/session-costs`, {
-      method: "POST",
+    const body = { ...cost, id: cost.id ?? crypto.randomUUID() };
+    const response = await postWithRetry(
+      `${apiUrl}/api/session-costs`,
       headers,
-      body: JSON.stringify(cost),
-    });
+      body,
+      deadline,
+      "Session cost POST",
+    );
 
-    if (!response.ok) {
+    if (response.status === 401) {
+      console.warn("[runner] Cost data: runtime token revoked or expired. Cost saving stopped.");
+    } else if (!response.ok) {
       console.warn(`[runner] Failed to save cost data: ${response.status}`);
     }
   } catch (error) {
-    console.warn(`[runner] Error saving cost data: ${error}`);
+    console.warn(scrubSecrets(`[runner] Error saving cost data: ${error}`));
   }
 }
 
@@ -2442,20 +3443,25 @@ async function saveProviderSessionId(
   model?: string,
   harnessVariant?: string,
   harnessVariantMeta?: Record<string, unknown>,
+  effort?: ReasoningEffort | null,
 ): Promise<void> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
   const body: Record<string, unknown> = { claudeSessionId };
+  // Devin's body variant has no effort field.
+  if (effort !== undefined && provider !== "devin") body.effort = effort;
   if (provider !== undefined) body.provider = provider;
   if (providerMeta !== undefined) body.providerMeta = providerMeta;
   if (model !== undefined && model !== "") body.model = model;
   if (harnessVariant !== undefined) body.harnessVariant = harnessVariant;
   if (harnessVariantMeta !== undefined) body.harnessVariantMeta = harnessVariantMeta;
-  await fetch(`${apiUrl}/api/tasks/${taskId}/session`, {
+  const response = await fetch(`${apiUrl}/api/tasks/${taskId}/session`, {
     method: "PUT",
     headers,
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000),
   });
+  if (!response.ok) throw new Error(`Session update returned HTTP ${response.status}`);
 }
 
 async function findBridgeFailureArtifact(cwd: string): Promise<string | undefined> {
@@ -2487,7 +3493,7 @@ async function readBridgeFailureTail(
   }
 }
 
-export async function getBridgeFailureDiagnostics(
+async function getBridgeFailureDiagnostics(
   cwd: string,
 ): Promise<{ artifactPath: string; paneTail?: string } | undefined> {
   const artifactPath = await findBridgeFailureArtifact(cwd);
@@ -2507,11 +3513,13 @@ async function updateHarnessVariantMeta(
 ): Promise<void> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-  await fetch(`${apiUrl}/api/tasks/${taskId}/session`, {
+  const response = await fetch(`${apiUrl}/api/tasks/${taskId}/session`, {
     method: "PUT",
     headers,
     body: JSON.stringify({ claudeSessionId, harnessVariantMeta: meta }),
+    signal: AbortSignal.timeout(5000),
   });
+  if (!response.ok) throw new Error(`Session update returned HTTP ${response.status}`);
 }
 
 /** Cache of tasks that already have VCS linked — prevents repeated gh pr list calls */
@@ -2522,10 +3530,50 @@ const vcsCheckTimestamps = new Map<string, number>();
 const VCS_CHECK_INTERVAL = 60_000; // 60 seconds
 
 /**
+ * Find the open Bitbucket Cloud pull request whose source branch is `branch`.
+ * There is no Bitbucket CLI in the worker image, so this calls the REST API
+ * with `BITBUCKET_TOKEN` as a Bearer token. Returns null when the token is
+ * unset, the remote is not a Bitbucket Cloud repo, the API answers non-2xx,
+ * no PR matches, or the request fails. Never throws.
+ */
+export async function findBitbucketOpenPullRequest(
+  remoteUrl: string,
+  branch: string,
+  opts: { token?: string; fetchImpl?: typeof fetch } = {},
+): Promise<{ number: number; url: string } | null> {
+  const token = opts.token ?? process.env.BITBUCKET_TOKEN;
+  if (!token) return null;
+  const repo = parseBitbucketRepoUrl(remoteUrl);
+  if (!repo) return null;
+  const query = `source.branch.name="${branch.replace(/["\\]/g, "\\$&")}" AND state="OPEN"`;
+  const url =
+    `https://api.bitbucket.org/2.0/repositories/${encodeURIComponent(repo.workspace)}` +
+    `/${encodeURIComponent(repo.repoSlug)}/pullrequests?q=${encodeURIComponent(query)}&pagelen=1`;
+  try {
+    const res = await (opts.fetchImpl ?? fetch)(url, {
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as {
+      values?: Array<{ id?: unknown; links?: { html?: { href?: unknown } } }>;
+    };
+    const pr = body.values?.[0];
+    const href = pr?.links?.html?.href;
+    if (typeof pr?.id !== "number" || pr.id <= 0 || typeof href !== "string" || !href) {
+      return null;
+    }
+    return { number: pr.id, url: href };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Detect if the task's working directory has an open PR for the current branch.
  * If found, report VCS info to the API so webhook events can link back to this task.
  */
-async function detectVcsForTask(
+export async function detectVcsForTask(
   apiUrl: string,
   apiKey: string,
   taskId: string,
@@ -2546,16 +3594,36 @@ async function detectVcsForTask(
     ).trim();
 
     // 4. Detect provider and check for PR/MR
-    let vcsProvider: "github" | "gitlab";
+    const vcsProvider = detectVcsProvider(remoteUrl);
     let prJson: string;
+    let azureRepo: string | null = null;
+    let bitbucketRepo: string | null = null;
 
-    if (remoteUrl.includes("github.com") || remoteUrl.includes("github")) {
-      vcsProvider = "github";
+    if (vcsProvider === "azure-devops") {
+      const parsed = parseAzureDevOpsRepoUrl(remoteUrl);
+      if (!parsed) return;
+      azureRepo = canonicalAzureDevOpsRepoUrl(remoteUrl);
+      const prs = JSON.parse(
+        await Bun.$`az repos pr list --organization ${parsed.orgUrl} --project ${parsed.project} --repository ${parsed.repository} --source-branch ${branch} --status active --top 1 --output json`
+          .quiet()
+          .text(),
+      ) as Array<{ pullRequestId: number }>;
+      prJson = JSON.stringify(
+        prs.map((pr) => ({
+          number: pr.pullRequestId,
+          url: `${azureRepo}/pullrequest/${pr.pullRequestId}`,
+        })),
+      );
+    } else if (vcsProvider === "bitbucket") {
+      bitbucketRepo = bitbucketFullName(remoteUrl);
+      if (!bitbucketRepo) return;
+      const pr = await findBitbucketOpenPullRequest(remoteUrl, branch);
+      prJson = JSON.stringify(pr ? [pr] : []);
+    } else if (vcsProvider === "github") {
       prJson = (
         await Bun.$`gh pr list --head ${branch} --json number,url --limit 1`.quiet().text()
       ).trim();
-    } else if (remoteUrl.includes("gitlab")) {
-      vcsProvider = "gitlab";
+    } else if (vcsProvider === "gitlab") {
       prJson = (
         await Bun.$`glab mr list --source-branch ${branch} --json iid,web_url --per-page 1`
           .quiet()
@@ -2574,10 +3642,12 @@ async function detectVcsForTask(
     const vcsUrl = pr.url ?? pr.web_url;
     if (!vcsNumber || !vcsUrl) return;
 
-    // 6. Extract repo from remote URL
+    // 6. Extract repo from remote URL (Azure Repos keep the canonical clone URL,
+    // matching the vcsRepo their webhook tasks carry; Bitbucket uses the
+    // `workspace/repo_slug` full name its webhook tasks carry)
     const repoMatch = remoteUrl.match(/[:/]([^/]+\/[^/.]+?)(?:\.git)?$/);
-    if (!repoMatch) return;
-    const vcsRepo = repoMatch[1];
+    const vcsRepo = azureRepo ?? bitbucketRepo ?? repoMatch?.[1];
+    if (!vcsRepo) return;
 
     // 7. Report to API
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -2692,17 +3762,295 @@ async function registerActiveSession(
   }
 }
 
-/** Remove an active session by taskId (fire-and-forget) */
-async function removeActiveSession(config: ApiConfig, taskId: string): Promise<void> {
+/**
+ * Registers a claimed task's active session and resolves true only once the API
+ * confirms the row is this runner's. Orphan recovery requeues an in_progress task
+ * with no row and another poll can then claim it, so a runner that cannot confirm
+ * its row must not start the task. A 2xx confirms. A failed or lost
+ * acknowledgement reads the row back: ours (the write landed) confirms, another
+ * runner's refuses, none retries. `active_sessions.taskId` is unique, so a retry
+ * never adds a second row. Unknown after `attempts`: "unconfirmed". The row may
+ * still exist (a lost acknowledgement), and orphan recovery skips a task with a
+ * row, so the caller hands it to `releaseUnconfirmedSessions`.
+ */
+export async function claimActiveSession(
+  config: ApiConfig,
+  session: {
+    taskId: string;
+    triggerType: string;
+    taskDescription?: string;
+    runnerSessionId: string;
+  },
+  { attempts = 3, retryDelayMs = 250 }: { attempts?: number; retryDelayMs?: number } = {},
+): Promise<"confirmed" | "refused" | "unconfirmed"> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Agent-ID": config.agentId,
+  };
+  if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let status: number | undefined;
+    try {
+      const response = await fetch(`${config.apiUrl}/api/active-sessions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          agentId: config.agentId,
+          taskId: session.taskId,
+          triggerType: session.triggerType,
+          taskDescription: session.taskDescription,
+          runnerSessionId: session.runnerSessionId,
+          runtimeInstanceId: config.runtimeInstanceId,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (response.ok) return "confirmed";
+      status = response.status;
+    } catch {
+      // No acknowledgement: the row may or may not exist. Read it back.
+    }
+    try {
+      const response = await fetch(
+        `${config.apiUrl}/api/active-sessions?agentId=${encodeURIComponent(config.agentId)}`,
+        { headers, signal: AbortSignal.timeout(10_000) },
+      );
+      if (response.ok) {
+        const { sessions } = (await response.json()) as {
+          sessions?: Array<{ taskId?: string | null; runnerSessionId?: string | null }>;
+        };
+        const row = sessions?.find((s) => s.taskId === session.taskId);
+        if (row) return row.runnerSessionId === session.runnerSessionId ? "confirmed" : "refused";
+      }
+    } catch {
+      // Unknown owner: retry the registration.
+    }
+    // 4xx other than timeout/throttle is a refusal (the task is no longer ours).
+    if (status && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      return "refused";
+    }
+    if (attempt < attempts) await Bun.sleep(retryDelayMs * attempt);
+  }
+  return "unconfirmed";
+}
+
+/**
+ * How long an unconfirmed claim with no row yet waits for a late commit of its
+ * registration POST. shortcut: a commit later than this window strands its task
+ * again; upgrade to an atomic server-side claim if that shows up in logs.
+ */
+export const LATE_REGISTRATION_WINDOW_MS = 10 * 60_000;
+
+/**
+ * Deletes the rows this runner may have left behind for claims it never started
+ * (`pending`: runnerSessionId -> { taskId, since }), so orphan recovery can
+ * requeue those tasks. Deletes by row id, only where the row is still ours. An
+ * entry leaves `pending` once its row is deleted or owned by another session.
+ * No row yet is not an outcome: the server may still commit the timed-out POST,
+ * so the entry waits `windowMs` for it. An unreachable API keeps every entry.
+ */
+export async function releaseUnconfirmedSessions(
+  config: ApiConfig,
+  pending: Map<string, { taskId: string; since: number }>,
+  windowMs = LATE_REGISTRATION_WINDOW_MS,
+): Promise<void> {
   const headers: Record<string, string> = { "X-Agent-ID": config.agentId };
   if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
   try {
-    await fetch(`${config.apiUrl}/api/active-sessions/by-task/${taskId}`, {
-      method: "DELETE",
-      headers,
-    });
+    const response = await fetch(
+      `${config.apiUrl}/api/active-sessions?agentId=${encodeURIComponent(config.agentId)}`,
+      { headers, signal: AbortSignal.timeout(10_000) },
+    );
+    if (!response.ok) return;
+    const { sessions } = (await response.json()) as {
+      sessions?: Array<{ id: string; taskId?: string | null; runnerSessionId?: string | null }>;
+    };
+    for (const [runnerSessionId, { taskId, since }] of pending) {
+      const row = sessions?.find((s) => s.taskId === taskId);
+      if (!row) {
+        if (Date.now() - since > windowMs) pending.delete(runnerSessionId);
+        continue;
+      }
+      if (row.runnerSessionId === runnerSessionId) {
+        const deleted = await fetch(`${config.apiUrl}/api/active-sessions/${row.id}`, {
+          method: "DELETE",
+          headers,
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!deleted.ok) continue;
+        console.log(
+          `[runner] Released the unconfirmed session row of task ${taskId.slice(0, 8)}; orphan recovery requeues it`,
+        );
+      }
+      pending.delete(runnerSessionId);
+    }
   } catch {
-    // Non-blocking
+    // API still unreachable: retry on the next loop pass.
+  }
+}
+
+/**
+ * Returns true when `state` has already observed a live, preparing, or
+ * completed attempt for `taskId` whose `claimEpoch` supersedes `claimEpoch`.
+ */
+export function isStaleTaskAttempt(
+  state: Pick<RunnerState, "activeTasks" | "preparingTaskEpochs" | "latestTaskEpochs">,
+  taskId: string,
+  claimEpoch: number | undefined,
+): boolean {
+  const activeEpoch = state.activeTasks.get(taskId)?.claimEpoch;
+  if (activeEpoch !== undefined && (claimEpoch === undefined || claimEpoch <= activeEpoch)) {
+    return true;
+  }
+  const prepEpoch = state.preparingTaskEpochs?.get(taskId);
+  if (prepEpoch !== undefined && (claimEpoch === undefined || claimEpoch < prepEpoch)) {
+    return true;
+  }
+  const latestEpoch = state.latestTaskEpochs?.get(taskId);
+  if (latestEpoch !== undefined && (claimEpoch === undefined || claimEpoch < latestEpoch)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Register a newly spawned attempt in `state.activeTasks`.
+ * - Rejects a stale attempt whose `claimEpoch` is superseded by an active,
+ *   preparing, or already-completed higher-epoch retry, aborting the stale
+ *   attempt and tracking it in `state.displacedTasks` so its cost and scoped
+ *   cleanup still run once.
+ * - When a newer retry supersedes an older attempt in `state.activeTasks`,
+ *   aborts the older attempt and moves it to `state.displacedTasks` so its
+ *   cost is saved once upon settlement.
+ * Returns `true` when `runningTask` was installed as the active attempt.
+ */
+export function registerActiveTask(
+  state: Pick<
+    RunnerState,
+    "activeTasks" | "preparingTaskEpochs" | "latestTaskEpochs" | "displacedTasks"
+  >,
+  runningTask: RunningTask,
+  role: string,
+): boolean {
+  const existing = state.activeTasks.get(runningTask.taskId);
+  if (existing === runningTask) return true;
+
+  const activeEpoch = existing?.claimEpoch;
+  const prepEpoch = state.preparingTaskEpochs?.get(runningTask.taskId);
+  const latestEpoch = state.latestTaskEpochs?.get(runningTask.taskId);
+  let highestKnown: number | undefined;
+  for (const candidate of [activeEpoch, prepEpoch, latestEpoch]) {
+    if (candidate !== undefined && (highestKnown === undefined || candidate > highestKnown)) {
+      highestKnown = candidate;
+    }
+  }
+
+  const staleAgainstActive =
+    activeEpoch !== undefined &&
+    (runningTask.claimEpoch === undefined || runningTask.claimEpoch <= activeEpoch);
+  const staleAgainstHigherClaim =
+    highestKnown !== undefined &&
+    (runningTask.claimEpoch === undefined || runningTask.claimEpoch < highestKnown);
+
+  if (staleAgainstActive || staleAgainstHigherClaim) {
+    console.warn(
+      `[${role}] Rejecting stale active session for task ${runningTask.taskId.slice(0, 8)} (epoch ${runningTask.claimEpoch ?? "?"} superseded by epoch ${highestKnown ?? activeEpoch})`,
+    );
+    runningTask.serverTerminalStatus ??= "reopened";
+    runningTask.session.abort("task_reopened").catch(() => {});
+    if (!runningTask.finalizing) {
+      state.displacedTasks ??= new Set();
+      state.displacedTasks.add(runningTask);
+    }
+    return false;
+  }
+
+  if (existing) {
+    console.warn(
+      `[${role}] Replacing stale active session for reopened task ${runningTask.taskId.slice(0, 8)} (epoch ${existing.claimEpoch ?? "?"} -> ${runningTask.claimEpoch ?? "?"})`,
+    );
+    existing.serverTerminalStatus ??= "reopened";
+    existing.session.abort("task_reopened").catch(() => {});
+    if (!existing.finalizing) {
+      state.displacedTasks ??= new Set();
+      state.displacedTasks.add(existing);
+    }
+  }
+
+  recordTaskClaimEpoch(state, runningTask.taskId, runningTask.claimEpoch);
+  state.activeTasks.set(runningTask.taskId, runningTask);
+  return true;
+}
+
+/**
+ * Guarded task startup path shared by `prepareAndStart` and runner tests:
+ * checks staleness before acquiring `serializeStart`, re-checks inside
+ * `serializeStart` before invoking `spawn()`, and installs the spawned task via
+ * `registerActiveTask`. Returns `{ kind: "stale" }` when a newer claim epoch
+ * superseded this attempt at any point before registration.
+ */
+export async function spawnAndRegisterTaskAttempt(opts: {
+  state: Pick<
+    RunnerState,
+    "activeTasks" | "preparingTaskEpochs" | "latestTaskEpochs" | "displacedTasks"
+  >;
+  serializeStart: SerializeStart;
+  taskId: string | undefined;
+  claimEpoch: number | undefined;
+  role: string;
+  spawn: () => Promise<RunningTask>;
+}): Promise<{ kind: "started"; runningTask: RunningTask } | { kind: "stale" }> {
+  const { state, serializeStart, taskId, claimEpoch, role, spawn } = opts;
+  if (taskId && isStaleTaskAttempt(state, taskId, claimEpoch)) {
+    return { kind: "stale" };
+  }
+  const runningTask = await serializeStart(async () => {
+    if (taskId && isStaleTaskAttempt(state, taskId, claimEpoch)) {
+      return null;
+    }
+    const spawned = await spawn();
+    if (!registerActiveTask(state, spawned, role)) {
+      return null;
+    }
+    return spawned;
+  });
+  if (!runningTask) {
+    return { kind: "stale" };
+  }
+  return { kind: "started", runningTask };
+}
+
+/** Remove an active session by taskId (scoped to runnerSessionId when provided) with a bounded retry. */
+async function removeActiveSession(
+  config: ApiConfig,
+  taskId: string,
+  runnerSessionId?: string,
+): Promise<void> {
+  const headers: Record<string, string> = { "X-Agent-ID": config.agentId };
+  if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
+  const query = runnerSessionId ? `?runnerSessionId=${encodeURIComponent(runnerSessionId)}` : "";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await fetch(
+        `${config.apiUrl}/api/active-sessions/by-task/${taskId}${query}`,
+        {
+          method: "DELETE",
+          headers,
+          signal: AbortSignal.timeout(1_000),
+        },
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return;
+    } catch (error) {
+      if (attempt === 3) {
+        console.warn(
+          scrubSecrets(
+            `[runner] Active-session removal failed for task ${taskId} after 3 attempts: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+        );
+      } else {
+        await Bun.sleep(attempt * 100);
+      }
+    }
   }
 }
 
@@ -2768,6 +4116,15 @@ async function triggerHeartbeatSweep(config: ApiConfig): Promise<boolean> {
   }
 }
 
+/**
+ * `trigger_surface` for a worker event: the server-resolved root surface of the
+ * task, or null when the server did not send one (an older server, or a
+ * session with no task).
+ */
+function workerTriggerSurface(raw: string | null | undefined) {
+  return raw ? mapTriggerSurface(raw) : null;
+}
+
 /** Trigger types returned by the poll API */
 interface Trigger {
   type:
@@ -2778,6 +4135,8 @@ interface Trigger {
     | "channel_activity"
     | "budget_refused";
   taskId?: string;
+  /** Surface that started the task's whole chain (server-resolved); tags session telemetry. */
+  triggerSurface?: string;
   task?: unknown;
   mentionsCount?: number;
   count?: number;
@@ -2805,10 +4164,45 @@ interface Trigger {
     id?: string;
     name: string;
     email?: string;
+    title?: string;
     role?: string;
     notes?: string;
     /** Structured communication preferences from `users.metadata.comms`. */
     comms?: { tone?: string; language?: string; verbosity?: string };
+    /** RBAC role names. Absent when RBAC is off; empty when the person holds none. */
+    accessRoles?: string[];
+    /** The roles are assigned, but the person cannot sign in. */
+    accessInactive?: boolean;
+  };
+  /** One-shot setup nudge for the lead (server-picked open checklist item). */
+  checklistNudge?: ChecklistNudge;
+  /** The lead task is a person's ask: point at the `workflow-suggestion` skill. */
+  workflowSuggest?: boolean;
+  /** People in a multi-person Slack thread or a shared session (server: `buildTaskThreadParticipants`). */
+  threadParticipants?: {
+    source?: "slack" | "session";
+    total: number;
+    more: number;
+    people: Array<{
+      label: string;
+      trust: "internal" | "external" | "unknown";
+      starter?: boolean;
+      newest?: boolean;
+      asked?: boolean;
+      language?: string;
+      verbosity?: string;
+      /** RBAC role names. Absent when RBAC is off; empty for an untrusted person. */
+      roles?: string[];
+      /** The roles are assigned, but the person cannot sign in. */
+      inactive?: boolean;
+      /** What the person may do in a shared session. `none`: a sender with no access now. */
+      access?: "owner" | "write" | "read" | "none";
+    }>;
+    /** A shared session open to every user, past the listed people. */
+    everyone?: "read" | "write";
+    /** The text after `Common access: `. Absent when RBAC is off. */
+    commonAccess?: string;
+    starterProfile?: NonNullable<Trigger["requestedBy"]>;
   };
   // Phase 4 — budget_refused fields. The server emits this envelope from
   // /api/poll and MCP task-action accept when an admission gate refuses to
@@ -2823,7 +4217,7 @@ interface Trigger {
 }
 
 /** Options for polling */
-interface PollOptions {
+export interface PollOptions {
   apiUrl: string;
   apiKey: string;
   agentId: string;
@@ -2831,36 +4225,451 @@ interface PollOptions {
   runtimeInstanceId?: string;
   pollInterval: number;
   pollTimeout: number;
+  /** Push scheduling fetches once, then returns control to the runner. */
+  singlePoll?: boolean;
+  /** Stop an open poll window before its next claim request. */
+  shouldStop?: () => boolean;
+  /** Distinguishes a failed fetch from an empty successful response. */
+  onPollFailure?: () => void;
   since?: string; // Optional: for filtering finished tasks
+  /** Live harness provider; keys the MODEL_TIER_* overrides sent with the poll. */
+  harnessProvider?: ProviderName;
+  /** Told, on every answered poll, whether the API is draining. */
+  onApiDrainSignal?: (draining: boolean) => void;
+  /** Told, on every answered poll, the agent's current harnessProvider in the DB. */
+  onHarnessProviderSignal?: (provider: string) => void;
+}
+
+/**
+ * The worker's own MODEL_TIER_* overrides, parsed from its process env (not
+ * the swarm_config-merged env: global config is already visible server-side).
+ */
+function workerModelTierOverrides(provider: ProviderName): ModelTierOverrides {
+  return parseWorkerModelTierOverrides(process.env, provider);
 }
 
 type RequesterProfile = NonNullable<Trigger["requestedBy"]>;
+type ThreadParticipants = NonNullable<Trigger["threadParticipants"]>;
 
-export async function buildRequesterProfilePrompt(
-  requestedBy: RequesterProfile | undefined,
+/** `href` is absent when the API has no APP_URL: the nudge then carries no link. */
+export type ChecklistNudge = { itemId: string; kind: string; label: string; href?: string };
+
+/** The lead's one-shot setup suggestion, rendered into the task prompt only. */
+export async function buildChecklistNudgePrompt(
+  nudge: ChecklistNudge | undefined,
 ): Promise<string> {
-  const comms = requestedBy?.comms;
+  if (!nudge) return "";
+  const result = await resolveTemplateAsync("task.checklist.nudge", {
+    label: nudge.label,
+    href: nudge.href ?? "",
+    link_clause: nudge.href ? `, with the link ${nudge.href}` : "",
+  });
+  return result.skipped ? "" : result.text.trim();
+}
+
+/** The lead's pointer to the `workflow-suggestion` skill on a person's ask. Task prompt only. */
+async function buildWorkflowSuggestPrompt(workflowSuggest: boolean | undefined): Promise<string> {
+  if (!workflowSuggest) return "";
+  const result = await resolveTemplateAsync("task.workflow_suggest", {});
+  return result.skipped ? "" : result.text.trim();
+}
+
+/**
+ * The lead's use-case note: the task's key when it is a use-case group (the
+ * rule `create-schedule` and `create-page` use to inherit it). Task prompt only.
+ */
+async function buildUseCasePrompt(role: string, key: string | undefined): Promise<string> {
+  if (role !== "lead" || !key || !isGroupKey(key) || sourceOfKey(key)) return "";
+  const result = await resolveTemplateAsync("task.use_case", { key });
+  return result.skipped ? "" : result.text.trim();
+}
+
+/** Access, comms and notes lines of a profile block, or undefined when it has nothing to say. */
+function profileSections(
+  profile: RequesterProfile | undefined,
+): { role: string; access: string; comms: string; notes: string } | undefined {
+  const comms = profile?.comms;
   const commsParts = [
     comms?.tone ? `tone: ${comms.tone}` : undefined,
     comms?.language ? `language: ${comms.language}` : undefined,
     comms?.verbosity ? `verbosity: ${comms.verbosity}` : undefined,
   ].filter((part): part is string => Boolean(part));
-  if (!requestedBy?.role && !requestedBy?.notes && commsParts.length === 0) return "";
+  const title = profile?.title ?? profile?.role;
+  const accessRoles = profile?.accessRoles;
+  if (!title && !profile?.notes && commsParts.length === 0 && !accessRoles) return undefined;
+  const notes = profile?.notes?.trim();
+  return {
+    role: title ? ` (${title})` : "",
+    access: accessRoles
+      ? `\nAccess roles: ${accessRoles.join(", ") || "none"}${profile?.accessInactive ? " (cannot sign in)" : ""}.`
+      : "",
+    comms:
+      commsParts.length > 0 ? `\nTheir communication preferences: ${commsParts.join(", ")}.` : "",
+    notes: notes ? `\nTheir stated notes for how you should respond and act:\n${notes}` : "",
+  };
+}
 
-  const commsSection =
-    commsParts.length > 0 ? `\nTheir communication preferences: ${commsParts.join(", ")}.` : "";
-  const notes = requestedBy?.notes?.trim();
-  const notesSection = notes
-    ? `\nTheir stated notes for how you should respond and act:\n${notes}`
-    : "";
+export async function buildRequesterProfilePrompt(
+  requestedBy: RequesterProfile | undefined,
+  inThread = false,
+): Promise<string> {
+  const sections = profileSections(requestedBy);
+  if (!sections) return "";
   const result = await resolveTemplateAsync("task.requester.profile", {
     requester_name: requestedBy?.name ?? "",
-    requester_role_suffix: requestedBy?.role ? ` (${requestedBy.role})` : "",
-    requester_comms_section: commsSection,
-    requester_notes_section: notesSection,
+    requester_role_suffix: sections.role,
+    requester_thread_suffix: inThread ? ", who sent the newest message in this thread" : "",
+    requester_access_section: sections.access,
+    requester_comms_section: sections.comms,
+    requester_notes_section: sections.notes,
   });
 
   return result.skipped ? "" : result.text.trim();
+}
+
+export async function buildThreadStarterProfilePrompt(
+  starter: RequesterProfile | undefined,
+): Promise<string> {
+  const sections = profileSections(starter);
+  if (!starter || !sections) return "";
+  const result = await resolveTemplateAsync("task.thread.starter_profile", {
+    starter_name: starter.name,
+    starter_role_suffix: sections.role,
+    starter_access_section: sections.access,
+    starter_comms_section: sections.comms,
+    starter_notes_section: sections.notes,
+  });
+  return result.skipped ? "" : result.text.trim();
+}
+
+export async function buildUntrustedRequesterPrompt(requesterLabel: string): Promise<string> {
+  const result = await resolveTemplateAsync("task.thread.untrusted_requester", {
+    requester_label: requesterLabel,
+  });
+  return result.skipped ? "" : result.text.trim();
+}
+
+/** One line per listed person; a primary sender points at their profile block by name. */
+export async function buildThreadParticipantsPrompt(
+  thread: ThreadParticipants,
+  rendered: { requesterProfile: boolean; starterProfile: boolean },
+): Promise<string> {
+  const lines = thread.people.map((person) => {
+    const untrusted = person.trust !== "internal";
+    const roles = [
+      person.newest ? "newest sender" : undefined,
+      person.starter ? "started this work" : undefined,
+      !person.newest && !person.starter && person.asked ? "asked in this batch" : undefined,
+      person.access === "owner"
+        ? "owner"
+        : person.access === "none"
+          ? "no access to this session now"
+          : person.access
+            ? `can ${person.access}`
+            : undefined,
+    ].filter(Boolean);
+    const notes = [
+      person.language ? `language: ${person.language}` : undefined,
+      person.verbosity ? `verbosity: ${person.verbosity}` : undefined,
+    ].filter(Boolean);
+    const profile =
+      !untrusted && person.newest && rendered.requesterProfile
+        ? "Profile: Requester Profile above."
+        : !untrusted && person.starter && rendered.starterProfile
+          ? "Profile: Thread starter profile above."
+          : !untrusted && notes.length > 0
+            ? `${notes.join("; ")}.`
+            : "no saved preferences.";
+    // The first sentence keeps its case; each later one starts with a capital.
+    const sentences = [
+      roles.length > 0 ? `${roles.join(", ")}.` : undefined,
+      !person.roles
+        ? undefined
+        : person.roles.length > 0
+          ? `roles: ${person.roles.join(", ")}${person.inactive ? " (cannot sign in)" : ""}.`
+          : "no roles.",
+      profile,
+    ].filter((sentence): sentence is string => Boolean(sentence));
+    const text = sentences
+      .map((sentence, index) =>
+        index === 0 ? sentence : `${sentence[0]!.toUpperCase()}${sentence.slice(1)}`,
+      )
+      .join(" ");
+    return `- ${person.label}: ${text}`;
+  });
+  if (thread.everyone) lines.push(`- Every user: can ${thread.everyone}.`);
+  if (thread.more > 0) lines.push(`- <${thread.more} more...>`);
+  const result = await resolveTemplateAsync("task.thread.participants", {
+    conversation_label: thread.source === "session" ? "This shared session" : "This Slack thread",
+    participant_count: String(thread.total),
+    participant_lines: lines.join("\n"),
+    common_access_line: thread.commonAccess ? `\nCommon access: ${thread.commonAccess}.` : "",
+  });
+  if (result.skipped) return "";
+  if (!thread.people.some((person) => person.trust !== "internal")) return result.text.trim();
+  const untrusted = await resolveTemplateAsync("task.thread.untrusted_participants", {});
+  return untrusted.skipped ? result.text.trim() : `${result.text.trim()}\n${untrusted.text.trim()}`;
+}
+
+/** One note on how to read access roles; the lead also gets a pointer to `user-roles`. */
+async function buildAccessNotePrompt(role: string | undefined): Promise<string> {
+  const result = await resolveTemplateAsync("task.access.note", {
+    access_detail_clause:
+      role === "lead"
+        ? ' For what the roles of these people permit, call `user-roles` with `action: "task"`.'
+        : "",
+  });
+  return result.skipped ? "" : result.text.trim();
+}
+
+/**
+ * Requester-side blocks of the task prompt: the Requester Profile (or the
+ * untrusted-requester block), the thread starter's profile, the participants
+ * list, and the access note when any block lists access roles. Without thread
+ * participants and with RBAC off this is the Requester Profile alone,
+ * unchanged.
+ */
+export async function buildRequesterPrompts(
+  requestedBy: RequesterProfile | undefined,
+  thread: ThreadParticipants | undefined,
+  role?: string,
+): Promise<string[]> {
+  const newest = thread?.people.find((person) => person.newest);
+  const untrustedRequester = !!newest && newest.trust !== "internal";
+  const head =
+    newest && untrustedRequester
+      ? await buildUntrustedRequesterPrompt(newest.label)
+      : await buildRequesterProfilePrompt(requestedBy, !!thread);
+  const starterProfile = await buildThreadStarterProfilePrompt(thread?.starterProfile);
+  const participants = thread
+    ? await buildThreadParticipantsPrompt(thread, {
+        requesterProfile: !untrustedRequester && !!head,
+        starterProfile: !!starterProfile,
+      })
+    : "";
+  const listsAccess =
+    (!untrustedRequester && !!head && !!requestedBy?.accessRoles) ||
+    (!!starterProfile && !!thread?.starterProfile?.accessRoles) ||
+    (!!participants && !!thread?.people.some((person) => person.roles));
+  const accessNote = listsAccess ? await buildAccessNotePrompt(role) : "";
+  return [head, starterProfile, participants, accessNote];
+}
+
+/**
+ * Warning appended to the task prompt when the task's `dir` was requested but
+ * the session could not start there. Shared by the fresh and resume paths so
+ * both send the model the same text.
+ */
+export function missingTaskDirWarning(
+  taskDir: string | undefined,
+  effectiveCwd: string | undefined,
+): string | undefined {
+  return taskDir && !effectiveCwd
+    ? `Note: The task requested working directory "${taskDir}" but it does not exist. Falling back to default directory.`
+    : undefined;
+}
+
+/** Per-task context that rides in the task prompt, never the system prompt. */
+export type TaskSessionContext = Omit<TaskContextPromptArgs, keyof BasePromptArgs> & {
+  requestedBy?: RequesterProfile;
+  checklistNudge?: ChecklistNudge;
+  workflowSuggest?: boolean;
+  /** The task's asset key; the lead gets a use-case note when it is a group key. */
+  taskKey?: string;
+  threadParticipants?: ThreadParticipants;
+  /** Set when the task's `dir` does not exist and the session falls back. */
+  cwdWarning?: string;
+};
+
+/**
+ * The two prompts of one task session. The system prompt depends only on the
+ * agent (profile, harness, deployment) and, for OpenCode, the private
+ * instruction paths. Other task context (repository block, scripts-only Slack
+ * note, use-case key, requester profile, checklist nudge, cwd warning) is appended to the task prompt.
+ */
+export async function buildTaskSessionPrompts(input: {
+  basePromptArgs: BasePromptArgs;
+  additionalSystemPrompt?: string;
+  taskPrompt: string;
+  context: TaskSessionContext;
+  /** Chars of the recalled-memories block inside `taskPrompt`, for the manifest. */
+  memoryChars?: number;
+}): Promise<{ systemPrompt: string; prompt: string; parts: RequestCompositionPartInput[] }> {
+  const { basePromptArgs, additionalSystemPrompt, context } = input;
+  const { prompt: basePrompt, parts: baseParts } = await getBasePromptWithParts(basePromptArgs);
+  const systemPrompt = additionalSystemPrompt
+    ? `${basePrompt}\n\n${additionalSystemPrompt}`
+    : basePrompt;
+
+  const taskContext = [
+    await getTaskContextPrompt({
+      ...basePromptArgs,
+      repoContext: context.repoContext,
+      skipRepositoryInstructions: context.skipRepositoryInstructions,
+      slackContext: context.slackContext,
+      taskType: context.taskType,
+    }),
+    await buildUseCasePrompt(basePromptArgs.role, context.taskKey),
+    ...(await buildRequesterPrompts(
+      context.requestedBy,
+      context.threadParticipants,
+      basePromptArgs.role,
+    )),
+    await buildChecklistNudgePrompt(context.checklistNudge),
+    await buildWorkflowSuggestPrompt(context.workflowSuggest),
+    context.cwdWarning?.trim(),
+  ]
+    .filter((part): part is string => Boolean(part))
+    .join("\n\n");
+
+  const prompt = taskContext ? `${input.taskPrompt}\n\n${taskContext}` : input.taskPrompt;
+  const parts = [...baseParts];
+  if (additionalSystemPrompt) {
+    parts.push({
+      kind: "operator_prompt",
+      id: "operator_prompt",
+      label: "operator SYSTEM_PROMPT",
+      chars: systemPrompt.length - basePrompt.length,
+    });
+  }
+  const memoryChars = Math.min(input.memoryChars ?? 0, prompt.length);
+  if (memoryChars > 0) {
+    parts.push({
+      kind: "memories",
+      id: "memories",
+      label: "recalled memories",
+      chars: memoryChars,
+    });
+  }
+  parts.push({
+    kind: "task_prompt",
+    id: "task_prompt",
+    label: "task prompt",
+    chars: prompt.length - memoryChars,
+  });
+
+  return { systemPrompt, prompt, parts };
+}
+
+function usesSessionInstructions(adapter: Awaited<ReturnType<typeof createProviderAdapter>>) {
+  return adapter.name === "opencode" && adapter.traits.hasLocalEnvironment;
+}
+
+/** Prepare both forms of the same snapshot before the provider can start. */
+async function prepareTaskSession(
+  input: Parameters<typeof buildTaskSessionPrompts>[0],
+  profile?: IdentityProfileFields,
+) {
+  // A boot/refresh outage leaves unknown fields, not explicit clears. Pin the
+  // surviving mirrors until /me supplies them; missing fallback files fail prep.
+  const instructionProfile = profile
+    ? {
+        ...profile,
+        claudeMd: profile.claudeMd ?? (await Bun.file(WORKSPACE_CLAUDE_MD_PATH).text()),
+        toolsMd: profile.toolsMd ?? (await Bun.file(TOOLS_MD_PATH).text()),
+      }
+    : undefined;
+  const instructions = instructionProfile
+    ? await stageSessionInstructions(instructionProfile)
+    : undefined;
+  try {
+    const prompts = await buildTaskSessionPrompts({
+      ...input,
+      basePromptArgs: {
+        ...input.basePromptArgs,
+        claudeMd: instructionProfile?.claudeMd ?? input.basePromptArgs.claudeMd,
+        instructionFiles: instructions?.files,
+      },
+    });
+    return {
+      ...prompts,
+      instructionFiles: instructions?.files,
+      cleanupInstructions: instructions?.cleanup,
+    };
+  } catch (error) {
+    await instructions?.cleanup();
+    throw error;
+  }
+}
+
+/** A non-2xx answer from `POST /api/agents`; carries the status for retry triage. */
+export class AgentRegistrationHttpError extends Error {
+  readonly status: number;
+  readonly body: string;
+  constructor(status: number, body: string) {
+    super(`Failed to register agent: ${status} ${body}`);
+    this.name = "AgentRegistrationHttpError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+/**
+ * Whether a boot registration failure is worth retrying. A freshly deployed
+ * API can answer `500 {"error":"database is locked"}` for minutes while boot
+ * work holds the SQLite write lock, and is unreachable while it restarts;
+ * both clear on their own. A 4xx (bad key, bad payload) never will.
+ */
+export function isRetryableRegistrationError(err: unknown): boolean {
+  if (err instanceof AgentRegistrationHttpError) {
+    return (
+      err.status >= 500 ||
+      err.status === 408 ||
+      err.status === 429 ||
+      /database is locked/i.test(err.body)
+    );
+  }
+  // Anything else escaped fetch itself: connection refused, reset, DNS, timeout.
+  return true;
+}
+
+export const REGISTRATION_RETRY_BUDGET_MS = 5 * 60_000;
+const REGISTRATION_RETRY_BASE_DELAY_MS = 2_000;
+const REGISTRATION_RETRY_MAX_DELAY_MS = 30_000;
+
+/**
+ * Boot registration with bounded exponential backoff (2s doubling to 30s,
+ * with jitter) inside a total wall-clock budget. Throws the last error on a
+ * non-retryable failure or once the next wait would overrun the budget, so
+ * the caller still exits and a restart policy can take over.
+ */
+export async function registerAgentWithRetry(
+  register: () => Promise<WorkerRegistration>,
+  opts: {
+    label: string;
+    budgetMs?: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  },
+): Promise<WorkerRegistration> {
+  const budgetMs = opts.budgetMs ?? REGISTRATION_RETRY_BUDGET_MS;
+  const baseDelayMs = opts.baseDelayMs ?? REGISTRATION_RETRY_BASE_DELAY_MS;
+  const maxDelayMs = opts.maxDelayMs ?? REGISTRATION_RETRY_MAX_DELAY_MS;
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const now = opts.now ?? Date.now;
+  const startedAt = now();
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await register();
+    } catch (err) {
+      if (!isRetryableRegistrationError(err)) throw err;
+      const backoff = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      const delay = Math.round(backoff * (0.8 + Math.random() * 0.4));
+      const elapsed = now() - startedAt;
+      if (elapsed + delay > budgetMs) {
+        console.error(
+          `[${opts.label}] Registration still failing after ${attempt} attempts in ${Math.round(elapsed / 1000)}s; giving up`,
+        );
+        throw err;
+      }
+      console.warn(
+        `[${opts.label}] Registration attempt ${attempt} failed (${err}); retrying in ${Math.round(delay / 1000)}s`,
+      );
+      await sleep(delay);
+    }
+  }
 }
 
 /** Register agent via HTTP API. Exported so tests can exercise the real boot ordering. */
@@ -2881,7 +4690,7 @@ export async function registerAgent(opts: {
    */
   harnessProvider?: ProviderName;
   runtimeInstanceId?: string;
-}): Promise<{ serverCapabilities?: string[] }> {
+}): Promise<WorkerRegistration> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "X-Agent-ID": opts.agentId,
@@ -2913,31 +4722,44 @@ export async function registerAgent(opts: {
       provider,
       harness_provider: harnessProvider,
       runtimeInstanceId: opts.runtimeInstanceId,
+      modelTierOverrides: workerModelTierOverrides(harnessProvider),
+      harnessCliVersion: (await probeHarnessCliVersion(harnessProvider)) ?? undefined,
     }),
   });
 
   if (!response.ok) {
     const error = await response.text();
-    throw new Error(`Failed to register agent: ${response.status} ${error}`);
+    throw new AgentRegistrationHttpError(response.status, error);
   }
 
   // The register response carries the SERVER's enabled capability flags (which
   // MCP tool groups it registers). Older servers omit the field — callers must
   // treat `undefined` as "unknown" and fall back to legacy prompt behavior.
   try {
-    const body = (await response.json()) as { enabledCapabilities?: unknown };
+    const body = (await response.json()) as {
+      enabledCapabilities?: unknown;
+      deliveryMode?: unknown;
+      pollRequired?: unknown;
+    };
+    const deliveryMode =
+      body.deliveryMode === "push" || body.deliveryMode === "poll" ? body.deliveryMode : undefined;
+    const mode: WorkerRegistration = {
+      ...(deliveryMode ? { deliveryMode } : {}),
+      ...(typeof body.pollRequired === "boolean" ? { pollRequired: body.pollRequired } : {}),
+    };
     const caps = body.enabledCapabilities;
     if (Array.isArray(caps) && caps.every((c) => typeof c === "string")) {
-      return { serverCapabilities: caps };
+      return { serverCapabilities: caps, ...mode };
     }
+    return mode;
   } catch {
     // Non-JSON / unexpected body — ignore, registration itself succeeded.
   }
   return {};
 }
 
-/** Poll for triggers via HTTP API */
-async function pollForTrigger(opts: PollOptions): Promise<Trigger | null> {
+/** Poll for triggers via HTTP API. Exported for tests. */
+export async function pollForTrigger(opts: PollOptions): Promise<Trigger | null> {
   if (!isPollTracingEnabled()) {
     return pollForTriggerOnce(opts);
   }
@@ -2958,6 +4780,14 @@ async function pollForTrigger(opts: PollOptions): Promise<Trigger | null> {
 
 async function pollForTriggerOnce(opts: PollOptions): Promise<Trigger | null> {
   const startTime = Date.now();
+  // Keep the process-wide model catalog fresh (TTL-cached, never throws) so
+  // context windows, pricing and reasoning levels cover models added to the
+  // API's catalog after this worker booted.
+  void refreshRuntimeModelCatalog({
+    apiUrl: opts.apiUrl,
+    apiKey: opts.apiKey,
+    agentId: opts.agentId,
+  });
   const headers: Record<string, string> = {
     "X-Agent-ID": opts.agentId,
   };
@@ -2968,8 +4798,14 @@ async function pollForTriggerOnce(opts: PollOptions): Promise<Trigger | null> {
     headers.Authorization = `Bearer ${opts.apiKey}`;
   }
   injectTraceContext(headers);
+  if (opts.harnessProvider) {
+    headers["X-Model-Tier-Overrides"] = encodeURIComponent(
+      JSON.stringify(workerModelTierOverrides(opts.harnessProvider)),
+    );
+  }
 
   while (Date.now() - startTime < opts.pollTimeout) {
+    if (opts.shouldStop?.()) return null;
     try {
       // Build URL with optional since parameter
       let url = `${opts.apiUrl}/api/poll`;
@@ -2984,18 +4820,32 @@ async function pollForTriggerOnce(opts: PollOptions): Promise<Trigger | null> {
 
       if (!response.ok) {
         console.warn(`[runner] Poll request failed: ${response.status}`);
+        opts.onPollFailure?.();
+        if (opts.singlePoll) return null;
         await Bun.sleep(opts.pollInterval);
         continue;
       }
+
+      const draining = isApiDrainingResponse(response);
+      opts.onApiDrainSignal?.(draining);
+      const serverHarness = response.headers.get("X-Agent-Harness-Provider")?.trim();
+      if (serverHarness) opts.onHarnessProviderSignal?.(serverHarness);
 
       const data = (await response.json()) as { trigger: Trigger | null };
       if (data.trigger) {
         return data.trigger;
       }
+      // A draining API or a server-side harness flip ends the poll window so the loop acts now.
+      if (draining) return null;
+      if (serverHarness && opts.harnessProvider && serverHarness !== opts.harnessProvider) {
+        return null;
+      }
     } catch (error) {
-      console.warn(`[runner] Poll request error: ${error}`);
+      console.warn(scrubSecrets(`[runner] Poll request error: ${error}`));
+      opts.onPollFailure?.();
     }
 
+    if (opts.singlePoll) return null;
     await Bun.sleep(opts.pollInterval);
   }
 
@@ -3008,17 +4858,23 @@ async function buildTaskOutputInstructions(
   hasMcp: boolean,
 ): Promise<string> {
   if (!hasMcp) return "";
-  const result =
-    outputSchema && typeof outputSchema === "object"
-      ? await resolveTemplateAsync("task.output.schema", {
-          schema: JSON.stringify(outputSchema, null, 2),
-        })
-      : await resolveTemplateAsync("task.output.generic", {});
+  // An empty `{}` schema means no schema; rendering it as a contract makes the
+  // worker complete with the literal output "{}".
+  const result = isEffectiveOutputSchema(outputSchema)
+    ? await resolveTemplateAsync("task.output.schema", {
+        schema: JSON.stringify(outputSchema, null, 2),
+      })
+    : await resolveTemplateAsync("task.output.generic", {});
   return result.text;
 }
 
-/** Build prompt based on trigger type */
-async function buildPromptForTrigger(
+/** The resume rules, for the prompt of a resume task only. */
+async function resumeGuidanceSection(): Promise<string> {
+  return `\n\n${(await resolveTemplateAsync("task.resumption.guidance", {})).text}`;
+}
+
+/** Build prompt based on trigger type. Exported for unit testing. */
+export async function buildPromptForTrigger(
   trigger: Trigger,
   defaultPrompt: string,
   fmt: (cmd: string) => string = (cmd) => `/${cmd}`,
@@ -3058,7 +4914,9 @@ async function buildPromptForTrigger(
         attachments_section: attachmentsSection,
         output_instructions: outputInstructions,
       });
-      return result.text;
+      return taskObj?.taskType === "resume"
+        ? `${result.text}${await resumeGuidanceSection()}`
+        : result.text;
     }
 
     case "task_offered": {
@@ -3176,15 +5034,68 @@ async function fetchRelevantMemories(
 
     if (!response.ok) return null;
 
-    const data = (await response.json()) as {
-      results: Array<{ id: string; name: string; content: string; similarity: number }>;
-    };
+    const data = (await response.json()) as { results: RelevantMemory[] };
 
     return renderMemoriesPrompt(data.results || []);
   } catch {
     // Non-blocking — don't fail task start because of memory search
     return null;
   }
+}
+
+/**
+ * Which swarm tool schemas the harness sends with every call. Claude runs
+ * ToolSearch over every MCP tool, so only server-preloaded tools ride up front.
+ * Pi with PI_TOOL_DEFERRAL keeps the core set plus preloaded tools. The server
+ * cannot see either fact, so the worker reports it.
+ */
+function requestToolLoading(
+  provider: string,
+  traits: { hasMcp?: boolean; hasToolSearch?: boolean },
+): RequestCompositionToolLoading {
+  if (traits.hasMcp === false) return "none";
+  if (provider === "claude" && traits.hasToolSearch) return "preloaded";
+  if (provider === "pi" && traits.hasToolSearch) return "core";
+  return "all";
+}
+
+/**
+ * Post the session's request composition manifest. Fire and forget: a lost
+ * manifest only blanks a dashboard panel, so it never delays or fails a task.
+ */
+export function postRequestComposition(
+  apiUrl: string,
+  apiKey: string,
+  agentId: string,
+  taskId: string,
+  body: {
+    sessionId: string;
+    provider: string;
+    model?: string;
+    toolLoading: RequestCompositionToolLoading;
+    parts: RequestCompositionPartInput[];
+  },
+): void {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Agent-ID": agentId,
+  };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  fetch(`${apiUrl}/api/tasks/${taskId}/request-composition`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  })
+    .then((response) => {
+      if (!response.ok) {
+        console.warn(`[runner] Request composition POST returned ${response.status}`);
+      }
+    })
+    .catch((err) => {
+      console.warn(
+        `[runner] Failed to post request composition: ${err instanceof Error ? err.message : err}`,
+      );
+    });
 }
 
 /** Spawn a provider session without blocking - returns immediately with tracking info */
@@ -3205,12 +5116,10 @@ function extractToolKey(toolName: string, args: unknown): Record<string, string 
       return { pattern: a.pattern as string | undefined };
     case "Glob":
       return { pattern: a.pattern as string | undefined };
-    case "Skill":
-      return { skillName: a.skill as string | undefined };
     case "Agent":
       return { description: a.description as string | undefined };
     default:
-      return {};
+      return isSkillLoaderCall(toolName, args) ? skillFromToolArgs(args) : {};
   }
 }
 
@@ -3228,6 +5137,25 @@ function telemetryPreview(value: unknown): string | undefined {
   } catch {
     return "[unserializable]";
   }
+}
+
+/** Tool span args preview; a `data-query` call keeps its SQL out of telemetry. */
+export function workerToolArgsPreview(mcpTool: string | undefined, args: unknown) {
+  return telemetryPreview(telemetryToolArgs(mcpTool, args));
+}
+
+/** Tool span result preview; a `data-query` result (file rows) never reaches telemetry. */
+export function workerToolResultPreview(mcpTool: string | undefined, result: unknown) {
+  return telemetryOmitsToolResult(mcpTool) ? TELEMETRY_OMITTED : telemetryPreview(result);
+}
+
+/**
+ * The tool id the telemetry redaction policy keys on: the MCP tool name when the
+ * harness reports one, else the raw tool name (an OpenCode `swarm_<tool>` id, or
+ * a bare name on a tool_end with no recorded start).
+ */
+export function telemetryToolId(toolName: string, args: unknown): string {
+  return classifyTool(toolName, args).mcpTool ?? toolName;
 }
 
 type ToolTelemetry = {
@@ -3355,6 +5283,10 @@ function providerEventAttributes(event: ProviderEvent): Attributes {
         "agentswarm.context.total_tokens": event.contextTotalTokens,
       };
     case "custom":
+      // A window snapshot can carry seat billing fields: keep it off the span.
+      if (event.name === RATE_LIMIT_WINDOWS_EVENT) {
+        return { "agentswarm.provider.event_name": event.name };
+      }
       return {
         "agentswarm.provider.event_name": event.name,
         "agentswarm.provider.event_data_preview": telemetryPreview(event.data),
@@ -3379,7 +5311,7 @@ function normalizeSessionErrorCategory(category: string | undefined): string {
   }
 }
 
-export function resolveSessionTelemetryEvent(
+function resolveSessionTelemetryEvent(
   result: Pick<ProviderResult, "exitCode" | "isError" | "errorCategory">,
 ): "cancelled" | "failure" | undefined {
   if (result.errorCategory === "cancelled") return "cancelled";
@@ -3388,12 +5320,29 @@ export function resolveSessionTelemetryEvent(
 }
 
 /**
+ * Env handed to a harness session. An API an agent boots from its own shell
+ * (`bun run start:http`, `bun src/http.ts`) is a throwaway QA boot, so the
+ * session defaults DESPLEGA_TELEMETRY_ENV to `test` and those boots stop
+ * reporting as production installs. A non-blank value already in the env
+ * wins. Returns a copy: the runner's own env, and with it the runner's own
+ * telemetry, keeps its environment.
+ */
+function withHarnessTelemetryEnv(
+  env: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  if (env.DESPLEGA_TELEMETRY_ENV?.trim()) return { ...env };
+  return { ...env, DESPLEGA_TELEMETRY_ENV: "test" };
+}
+
+/**
  * Entry shape for the `activeToolSpans` map maintained by `runWithSession`.
  * Exported for unit tests that exercise `implicitCloseActiveToolSpans`.
  */
-export type ActiveToolSpanEntry = {
+type ActiveToolSpanEntry = {
   span: SwarmSpan;
   startedAt: number;
+  /** Redaction tool id from tool_start (`telemetryToolId`), so tool_end can redact its result. */
+  mcpTool?: string;
 };
 
 /**
@@ -3409,7 +5358,7 @@ export type ActiveToolSpanEntry = {
  *
  * Returns the number of spans closed (handy for tests / metrics).
  */
-export function implicitCloseActiveToolSpans(
+function implicitCloseActiveToolSpans(
   activeToolSpans: Map<string, ActiveToolSpanEntry>,
   now: number = Date.now(),
 ): number {
@@ -3428,12 +5377,44 @@ export function implicitCloseActiveToolSpans(
   return closed;
 }
 
-async function spawnProviderProcess(
+/**
+ * Start a provider session for a task. The new-task and resumed-task paths of
+ * the poll loop both start here; exported so tests can drive that boundary.
+ */
+/**
+ * Invoke an adapter's optional `resolveTaskMetadata` hook before session
+ * creation. Harnesses without the hook fail safe and log an error when known
+ * harness hints (such as `metadata.nativeAgent`) are set.
+ */
+export async function applyAdapterTaskMetadata(
+  adapter: Pick<ProviderAdapter, "name" | "resolveTaskMetadata">,
+  config: ProviderSessionConfig,
+  role: string,
+): Promise<void> {
+  const metadata = config.taskMetadata;
+  if (!metadata || Object.keys(metadata).length === 0) return;
+  if (adapter.resolveTaskMetadata) {
+    const result = await adapter.resolveTaskMetadata(metadata, config);
+    for (const warning of result?.warnings ?? []) {
+      console.error(`[${role}] [${adapter.name}] ${warning}`);
+    }
+    return;
+  }
+  if (metadata.nativeAgent !== undefined) {
+    console.error(
+      `[${role}] Task ${config.taskId.slice(0, 8)} requested metadata.nativeAgent=${JSON.stringify(metadata.nativeAgent)}, but harness "${adapter.name}" does not support native agent selection. Continuing with default persona.`,
+    );
+  }
+}
+
+export async function spawnProviderProcess(
   adapter: Awaited<ReturnType<typeof createProviderAdapter>>,
   opts: {
     prompt: string;
     logFile: string;
     systemPrompt?: string;
+    instructionFiles?: ProviderSessionConfig["instructionFiles"];
+    cleanupInstructions?: () => Promise<void>;
     additionalArgs?: string[];
     role: string;
     apiUrl: string;
@@ -3442,17 +5423,36 @@ async function spawnProviderProcess(
     runnerSessionId: string;
     iteration: number;
     taskId?: string;
+    /** Surface that started the task chain, for session telemetry. */
+    triggerSurface?: string | null;
+    /** `users.id` of the requester; hashed into `user_ref` on session telemetry. */
+    requestedByUserId?: string;
     model?: string;
     modelTier?: string;
+    /** Server claim-time resolution (task.resolvedModel); wins over the local one. */
+    resolvedModel?: string;
+    modelSource?: string;
     effort?: ReasoningEffort;
     resumeSessionId?: string;
     harnessProvider: ProviderName;
     cwd?: string;
     vcsRepo?: string;
     contextKey?: string;
+    /** Forwarded to fetchResolvedEnv → resolveCredentialPools — see RunnerState.modelWindowBlocks. */
+    localBlocks?: Map<string, number>;
+    /** Prompt part sizes from buildTaskSessionPrompts, posted as the session's manifest. */
+    compositionParts?: RequestCompositionPartInput[];
+    /** Claim-time profile (task.resolvedProfile) and its pooled-key allowlist. */
+    resolvedProfile?: string;
+    credentialAllowlist?: Record<string, string[]>;
+    /** The task's effective outputSchema; codex enforces it natively. */
+    outputSchema?: Record<string, unknown>;
+    /** Caller-supplied, harness-agnostic task metadata. */
+    taskMetadata?: Record<string, unknown>;
+    /** Claim epoch from the server's poll/claim response for stale-attempt rejection. */
+    claimEpoch?: number;
   },
   logDir: string,
-  isYolo: boolean,
 ): Promise<RunningTask> {
   // Real task ID from DB (may be undefined for pool_tasks_available triggers)
   const realTaskId = opts.taskId;
@@ -3464,16 +5464,67 @@ async function spawnProviderProcess(
     : null;
 
   // Resolve env first so we can use MODEL_OVERRIDE from config.
-  // Pass opts.model (per-task model) so the credential picker can apply
-  // the harness × model matrix (e.g. exclude OPENAI_API_KEY for OpenRouter models).
-  const { env: freshEnv, credentialSelections } = await fetchResolvedEnv(
-    opts.apiUrl,
-    opts.apiKey,
-    opts.agentId,
-    process.env,
-    opts.model,
-    { repoId: sessionRepo?.id, provider: adapter.name as ProviderName },
-  );
+  // Pass opts.model/opts.modelTier so the credential picker resolves the
+  // same effective model spawnProviderProcess resolves below (see
+  // fetchResolvedEnv's own resolveTaskModelSelection call) and can apply
+  // both the harness × model matrix (e.g. exclude OPENAI_API_KEY for
+  // OpenRouter models) and the model-scoped window filter.
+  let freshEnv: Record<string, string | undefined>;
+  let credentialSelections: CredentialSelection[];
+  try {
+    ({ env: freshEnv, credentialSelections } = await fetchResolvedEnv(
+      opts.apiUrl,
+      opts.apiKey,
+      opts.agentId,
+      process.env,
+      opts.resolvedModel || opts.model,
+      {
+        repoId: sessionRepo?.id,
+        taskId: realTaskId,
+        provider: adapter.name as ProviderName,
+        modelTier: opts.modelTier,
+        localBlocks: opts.localBlocks,
+        enforceModelCapacity: true,
+        credentialAllowlist: opts.credentialAllowlist,
+        resolvedProfile: opts.resolvedProfile,
+      },
+    ));
+  } catch (err) {
+    if (
+      (err instanceof ModelWindowExhaustedError ||
+        err instanceof CredentialAllowlistError ||
+        err instanceof KeySpendCapError) &&
+      realTaskId
+    ) {
+      const reason = err.message;
+      console.warn(`[${opts.role}] ${reason}`);
+      const apiConfig = { apiUrl: opts.apiUrl, apiKey: opts.apiKey, agentId: opts.agentId };
+      // No usable key for this profile right now: its fallback may have one.
+      const fallback = await requestProviderFallback(apiConfig, opts.role, realTaskId, {
+        resolvedProfile: opts.resolvedProfile,
+        errorClass: "pool_empty",
+        failureReason: reason,
+        hasLocalEnvironment: adapter.traits.hasLocalEnvironment,
+        workingDir: opts.cwd,
+      });
+      if (!fallback.superseded) {
+        await ensureTaskFinished(
+          apiConfig,
+          opts.role,
+          realTaskId,
+          1,
+          fallback.failureReason ?? reason,
+          undefined,
+          opts.harnessProvider,
+          undefined,
+          undefined,
+          undefined,
+          opts.claimEpoch,
+        );
+      }
+    }
+    throw err;
+  }
 
   // Report which key was selected for this task (fire-and-forget)
   if (credentialSelections.length > 0 && realTaskId) {
@@ -3505,61 +5556,153 @@ async function spawnProviderProcess(
     harnessProvider: opts.harnessProvider,
     env: freshEnv,
   });
-  const taskModel = taskModelSelection.model || "";
-  const model = taskModel || configModel || "";
-
-  // Resolve Codex OAuth pool slot BEFORE building ProviderSessionConfig so we
-  // can pass codexSlot through and the adapter writes token refreshes back to
-  // the correct slot key (codex_oauth_<slot>) instead of defaulting to slot 0.
-  //
-  // Always resolve for codex (not just when credentialSelections is empty) so
-  // that if the OPENAI_API_KEY credential is rate-limited we can fail over to
-  // a CODEX_OAUTH slot — even though the keyType differs.
-  let oauthSelection: CredentialSelection | undefined;
+  // The server resolves the model at claim time (worker-env > tier-config >
+  // tier-default, `latest:` aliases, guardrails) and records it on the task.
+  // The local resolution stays as a check: a difference usually means the
+  // server saw a stale MODEL_TIER_* override or a swarm_config tier value.
+  if (
+    opts.resolvedModel &&
+    taskModelSelection.model &&
+    taskModelSelection.model !== opts.resolvedModel
+  ) {
+    console.log(
+      `[${opts.role}] model resolution mismatch for task ${opts.taskId ?? "?"}: server=${opts.resolvedModel} (${opts.modelSource ?? "?"}) local=${taskModelSelection.model}; using server value`,
+    );
+  }
+  const taskModel = opts.resolvedModel || taskModelSelection.model || "";
+  // What the task itself selected, for the latest-model reports: the same value in the initial,
+  // result and final reports, so a tier or profile run keeps source "task" until it ends.
+  const reportTaskModel = taskSelectedModelForReport({
+    resolvedModel: opts.resolvedModel,
+    modelSource: opts.modelSource,
+    localModel: taskModelSelection.model,
+  });
+  // Never start a CLI with a model from another harness family (runbooks/model-tiers.md).
+  const spawnModel = guardSpawnModel({
+    taskModel,
+    configModel,
+    harness: opts.harnessProvider,
+    role: opts.role,
+  });
+  if (spawnModel.kind === "mismatch") {
+    console.warn(`[${opts.role}] ${spawnModel.reason}`);
+    if (realTaskId) {
+      await ensureTaskFinished(
+        { apiUrl: opts.apiUrl, apiKey: opts.apiKey, agentId: opts.agentId },
+        opts.role,
+        realTaskId,
+        1,
+        spawnModel.reason,
+        undefined,
+        opts.harnessProvider,
+        undefined,
+        undefined,
+        undefined,
+        opts.claimEpoch,
+      );
+    }
+    throw new Error(spawnModel.reason);
+  }
+  if (spawnModel.warning) console.warn(spawnModel.warning);
+  // Subscription first (the harness's `chatgptSubscriptionTrait`): a
+  // codex_oauth pool slot serves OpenAI models before OPENAI_API_KEY does. It
+  // is resolved BEFORE ProviderSessionConfig so `codexSlot` reaches the adapter,
+  // which refreshes back to that slot key (codex_oauth_<slot>). A gateway route
+  // uses no OAuth: no slot is picked and no auth.json is materialised.
+  const subscription = deriveDefaultRoute(adapter.name, freshEnv)
+    ? { model: spawnModel.model, oauthInfo: null }
+    : await resolveSubscriptionFirst(adapter.name, spawnModel.model, (poolOnly) =>
+        resolveCodexOAuthCredentialInfo(opts.apiUrl, opts.apiKey, { poolOnly }),
+      );
+  const model = subscription.model;
+  if (model !== spawnModel.model) {
+    console.log(`[${opts.role}] ${spawnModel.model} runs on the ChatGPT subscription as ${model}`);
+  }
+  const oauthSelection: CredentialSelection | undefined = subscription.oauthInfo?.selection;
   // True only when `oauthSelection` came from an actual `codex_oauth_<n>`
   // config-store slot — gates whether `codexSlot` is set below (see
   // `CodexOAuthCredentialInfo`).
-  let oauthIsPoolBacked = false;
-  if (adapter.name === "codex") {
-    const oauthInfo = await resolveCodexOAuthCredentialInfo(opts.apiUrl, opts.apiKey);
-    oauthSelection = oauthInfo?.selection;
-    oauthIsPoolBacked = oauthInfo?.isPoolBacked ?? false;
-    // A resolved config-store pool slot always wins over OPENAI_API_KEY at
-    // runtime — `resolveCodexAuthMode` in codex-adapter.ts revalidates and
-    // writes chatgpt-mode auth.json whenever `codexSlot` is set, and OPENAI_API_KEY
-    // is only forwarded to the spawned CLI when auth.json is NOT in chatgpt
-    // mode. Gating this on `credentialSelections[0]`'s rate-limit status
-    // (the old behavior) reported OPENAI_API_KEY as the credential used on
-    // every task as long as OPENAI_API_KEY itself wasn't rate-limited — even
-    // when a healthy CODEX_OAUTH pool slot was the credential actually
-    // authenticating the session (issue: credentialKeyType mislabeled
-    // OPENAI_API_KEY, and CODEX_OAUTH usage never reported to
-    // /api/keys/report-usage so no api_key_status row was ever created for
-    // the pool slot).
-    const oauthIsPrimary =
-      oauthIsPoolBacked ||
-      credentialSelections.length === 0 ||
-      (credentialSelections[0]?.isRateLimitFallback &&
-        oauthSelection &&
-        !oauthSelection.isRateLimitFallback);
-    if (oauthSelection && realTaskId && oauthIsPrimary) {
-      reportKeyUsage(
-        opts.apiUrl,
-        opts.apiKey,
-        oauthSelection.keyType,
-        oauthSelection,
-        realTaskId,
-      ).catch(() => {});
+  const oauthIsPoolBacked = subscription.oauthInfo?.isPoolBacked ?? false;
+  let antigravityOAuth: AntigravityOAuthCredentialInfo | null = null;
+  if (adapter.name === "antigravity") {
+    try {
+      antigravityOAuth = await resolveAntigravityOAuthCredentialInfo(opts.apiUrl, opts.apiKey);
+    } catch (err) {
+      if (err instanceof KeySpendCapError && realTaskId) {
+        const reason = err.message;
+        console.warn(`[${opts.role}] ${reason}`);
+        const apiConfig = { apiUrl: opts.apiUrl, apiKey: opts.apiKey, agentId: opts.agentId };
+        const fallback = await requestProviderFallback(apiConfig, opts.role, realTaskId, {
+          resolvedProfile: opts.resolvedProfile,
+          errorClass: "pool_empty",
+          failureReason: reason,
+          hasLocalEnvironment: adapter.traits.hasLocalEnvironment,
+          workingDir: opts.cwd,
+        });
+        if (!fallback.superseded) {
+          await ensureTaskFinished(
+            apiConfig,
+            opts.role,
+            realTaskId,
+            1,
+            fallback.failureReason ?? reason,
+            undefined,
+            opts.harnessProvider,
+          );
+        }
+      }
+      throw err;
     }
   }
+  const effectiveOAuthSelection = oauthSelection ?? antigravityOAuth?.selection;
+  // The subscription credential suppresses API key billing in the adapter.
+  // Report the same credential that authenticates the session.
+  if (effectiveOAuthSelection && realTaskId) {
+    reportKeyUsage(
+      opts.apiUrl,
+      opts.apiKey,
+      effectiveOAuthSelection.keyType,
+      effectiveOAuthSelection,
+      realTaskId,
+    ).catch(() => {});
+  }
+  // Recorded on the task at session start, like the model: what the adapter
+  // applies, not just what was asked for.
+  const sessionEffort = effectiveReasoningEffort(adapter.name, model, reasoningEffortOverride);
+
+  // Match harness authentication for both cost attribution and failure reports.
+  // isPoolBacked controls slot revalidation, not whether ChatGPT auth wins.
+  const primarySelection = effectiveOAuthSelection ?? credentialSelections[0];
+  const credentialInfo = primarySelection
+    ? {
+        keyType: primarySelection.keyType,
+        keySuffix: primarySelection.keySuffix,
+        keyIndex: primarySelection.index,
+        authFence: primarySelection.authFailureFence,
+      }
+    : undefined;
+
+  // Capture attribution before the harness starts. Each resume gets a new execution.
+  const costAttribution = {
+    id: crypto.randomUUID(),
+    credentialKeyType: credentialInfo?.keyType ?? null,
+    credentialKeySuffix: credentialInfo?.keySuffix ?? null,
+    harness: opts.harnessProvider,
+  };
+
+  // Prompt-path skills can resolve inside createSession, before the event
+  // buffer below exists; the tracker holds them until `attach`.
+  const skillInvokes = createSkillInvokeTracker();
 
   const config: ProviderSessionConfig = {
     prompt: opts.prompt,
     systemPrompt: opts.systemPrompt || "",
+    instructionFiles: opts.instructionFiles,
     model,
     role: opts.role,
     agentId: opts.agentId,
     taskId: effectiveTaskId,
+    claimEpoch: opts.claimEpoch,
     apiUrl: opts.apiUrl,
     apiKey: opts.apiKey,
     cwd: opts.cwd || process.cwd(),
@@ -3568,16 +5711,30 @@ async function spawnProviderProcess(
     additionalArgs: opts.additionalArgs,
     resumeSessionId: opts.resumeSessionId,
     iteration: opts.iteration,
-    env: freshEnv as Record<string, string>,
+    runnerSessionId: opts.runnerSessionId,
+    env: withHarnessTelemetryEnv(freshEnv) as Record<string, string>,
     // Propagate the selected OAuth slot so the adapter refreshes back to the
     // correct pool key. Undefined for non-codex providers and single-cred
     // deploys — only a real pool slot (isPoolBacked) may set this, otherwise
     // the adapter's strict pool-revalidation path throws against a
     // nonexistent config-store entry for a standalone auth.json (#1102).
     codexSlot: oauthIsPoolBacked ? oauthSelection?.index : undefined,
+    antigravitySlot: antigravityOAuth?.isPoolBacked ? antigravityOAuth.selection.index : undefined,
+    antigravityKeySuffix: antigravityOAuth?.isPoolBacked
+      ? antigravityOAuth.selection.keySuffix
+      : undefined,
     contextKey: opts.contextKey,
     reasoningEffort: reasoningEffortOverride,
+    onPromptSkill: skillInvokes.promptSkill,
+    outputSchema: opts.outputSchema,
+    taskMetadata: opts.taskMetadata,
   };
+
+  // Both new and resumed tasks reach this boundary with the current harness
+  // and resolved env. The caller fails the task and removes its active session
+  // if a dependency is missing, before any provider session starts.
+  await validateProviderDependencies(opts.harnessProvider, config);
+  await applyAdapterTaskMetadata(adapter, config, opts.role);
 
   // Create the long-lived `worker.session` span up front so the provider
   // session — and the harness subprocess it spawns — is created within its
@@ -3597,12 +5754,36 @@ async function spawnProviderProcess(
     "agentswarm.session.vcs_repo": opts.vcsRepo,
     "gen_ai.request.model": model || undefined,
   });
+  // The harness sends its swarm MCP calls itself, with headers fixed at spawn,
+  // so `worker.session` is the closest span a `POST /mcp` can name as parent.
+  config.traceHeaders = withSpanContext(sessionSpan, () => injectTraceContext({}));
 
   const session = await withSpanContext(sessionSpan, () =>
     withSpan(
       "worker.session.create",
       async (span) => {
-        const createdSession = await adapter.createSession(config);
+        const poolBackedOAuth =
+          oauthSelection && oauthIsPoolBacked
+            ? oauthSelection
+            : antigravityOAuth?.isPoolBacked
+              ? antigravityOAuth.selection
+              : undefined;
+        const createdSession = await createSessionReportingAuthFailure(
+          adapter,
+          config,
+          poolBackedOAuth && realTaskId
+            ? {
+                apiUrl: opts.apiUrl,
+                apiKey: opts.apiKey,
+                credential: {
+                  keyType: poolBackedOAuth.keyType,
+                  keySuffix: poolBackedOAuth.keySuffix,
+                  keyIndex: poolBackedOAuth.index,
+                },
+                taskId: realTaskId,
+              }
+            : undefined,
+        );
         span.setAttribute("agentswarm.provider.session_id", createdSession.sessionId || "pending");
         return createdSession;
       },
@@ -3621,7 +5802,7 @@ async function spawnProviderProcess(
   );
   const initialModelReport = buildLatestModelReport({
     model,
-    taskModel,
+    taskModel: reportTaskModel,
     configModel,
     taskId: realTaskId,
     harnessProvider: opts.harnessProvider,
@@ -3631,10 +5812,20 @@ async function spawnProviderProcess(
     // runner-resolved value.
     reasoningEffort: reasoningEffortOverride,
   });
-  if (initialModelReport) {
+  // Pi updates the last-used model when a result reports which model ran.
+  if (initialModelReport && adapter.name !== "pi") {
     reportLatestModel(opts.apiUrl, opts.apiKey, opts.agentId, initialModelReport).catch((err) =>
       console.warn(`[runner] Failed to report latest model: ${err}`),
     );
+  }
+  if (realTaskId && opts.compositionParts) {
+    postRequestComposition(opts.apiUrl, opts.apiKey, opts.agentId, realTaskId, {
+      sessionId: opts.runnerSessionId,
+      provider: adapter.name,
+      model: model || undefined,
+      toolLoading: requestToolLoading(adapter.name, adapter.traits),
+      parts: opts.compositionParts,
+    });
   }
 
   // Set up log streaming
@@ -3672,6 +5863,26 @@ async function spawnProviderProcess(
     }
   }
 
+  function recordSkillInvoke({ via, skillName, skillId }: SkillInvoke) {
+    bufferEvent({
+      category: "skill",
+      event: "skill.invoke",
+      source: "worker",
+      agentId: opts.agentId,
+      taskId: effectiveTaskId,
+      sessionId: opts.runnerSessionId,
+      data: {
+        skillName,
+        ...(skillId ? { skillId } : {}),
+        via,
+        harness: opts.harnessProvider,
+        clientTimestamp: new Date().toISOString(),
+      },
+    });
+  }
+
+  skillInvokes.attach(recordSkillInvoke);
+
   async function flushEvents() {
     if (eventBuffer.length === 0) return;
     const batch = eventBuffer.splice(0);
@@ -3695,15 +5906,10 @@ async function spawnProviderProcess(
   let providerSessionId = session.sessionId;
   let pendingHarnessVariant: string | undefined;
   let pendingHarnessVariantMeta: Record<string, unknown> | undefined;
+  let sessionIdReport = Promise.resolve();
   let acpStatusReport: Promise<void> | undefined;
   let runningTaskForSessionInit: RunningTask | undefined;
-  const activeToolSpans = new Map<
-    string,
-    {
-      span: SwarmSpan;
-      startedAt: number;
-    }
-  >();
+  const activeToolSpans = new Map<string, ActiveToolSpanEntry>();
   // sessionSpan was created above (before provider-session creation). Stamp the
   // provider session ID now that it exists; it's refreshed on `session_init`.
   if (providerSessionId) {
@@ -3716,10 +5922,13 @@ async function spawnProviderProcess(
   // Shared holder mutated by `onEvent`'s "message" case, read back after the
   // session promise resolves (see `trackAssistantText`).
   const assistantTextHolder: { value?: string } = {};
+  const finalProgressHolder: { value?: string } = {};
+  const lastCostHolder: { value?: CostData } = {};
 
   // Context usage throttle: max 1 snapshot per 30 seconds
   let lastContextPostTime = 0;
   const CONTEXT_THROTTLE_MS = 30_000;
+  let latestContextWindow: number | undefined;
 
   // Phase 10: accumulate per-turn output tokens across the session so progress
   // snapshots carry a real `cumulativeOutputTokens` (was 0 until completion).
@@ -3744,10 +5953,33 @@ async function spawnProviderProcess(
     }
   }
 
+  // Mid-session window snapshots, throttled: the pool view stays fresh while a
+  // long session runs, and a crash loses less than the whole session.
+  const streamWindows =
+    credentialInfo && opts.apiUrl
+      ? createWindowStreamReporter({
+          post: (windows) =>
+            reportKeyRateLimitWindows(
+              opts.apiUrl,
+              opts.apiKey,
+              credentialInfo.keyType,
+              credentialInfo.keySuffix,
+              credentialInfo.keyIndex,
+              windows,
+              false,
+            ),
+        })
+      : undefined;
+
   session.onEvent((event) =>
     withSpanContext(sessionSpan, () => {
       sessionSpan.addEvent(`provider.${event.type}`, providerEventAttributes(event));
       switch (event.type) {
+        case "custom":
+          if (event.name === RATE_LIMIT_WINDOWS_EVENT && streamWindows) {
+            streamWindows(event.data as RateLimitWindowTelemetry);
+          }
+          break;
         case "session_init":
           providerSessionId = event.sessionId;
           pendingHarnessVariant = event.harnessVariant;
@@ -3774,17 +6006,22 @@ async function spawnProviderProcess(
             }).catch((err) => console.warn(`[runner] Failed to report ACP options: ${err}`));
           }
           if (realTaskId) {
-            saveProviderSessionId(
-              opts.apiUrl,
-              opts.apiKey,
-              realTaskId,
-              event.sessionId,
-              event.provider,
-              event.providerMeta,
-              model,
-              event.harnessVariant,
-              event.harnessVariantMeta,
-            ).catch((err) => console.warn(`[runner] Failed to save session ID: ${err}`));
+            sessionIdReport = sessionIdReport
+              .then(() =>
+                saveProviderSessionId(
+                  opts.apiUrl,
+                  opts.apiKey,
+                  realTaskId,
+                  event.sessionId,
+                  event.provider,
+                  event.providerMeta,
+                  model,
+                  event.harnessVariant,
+                  event.harnessVariantMeta,
+                  sessionEffort,
+                ),
+              )
+              .catch((err) => console.warn(`[runner] Failed to save session ID: ${err}`));
           } else {
             // Pool task: save provider session ID on active session so it can be
             // propagated to the real task when the agent claims one
@@ -3834,6 +6071,7 @@ async function spawnProviderProcess(
         }
         case "tool_start": {
           const tool = classifyTool(event.toolName, event.args);
+          const redactionId = telemetryToolId(event.toolName, event.args);
           const toolSpan = startSpan(tool.kind === "mcp" ? "worker.mcp.tool" : "worker.tool", {
             "agent.id": opts.agentId,
             "agentswarm.task.id": effectiveTaskId,
@@ -3847,22 +6085,28 @@ async function spawnProviderProcess(
             "agentswarm.tool.call_id": event.toolCallId,
             "mcp.server.name": tool.mcpServer,
             "mcp.tool.name": tool.mcpTool,
-            "agentswarm.tool.args_preview": telemetryPreview(event.args),
+            "agentswarm.tool.args_preview": workerToolArgsPreview(redactionId, event.args),
           });
           activeToolSpans.set(event.toolCallId, {
             span: toolSpan,
             startedAt: Date.now(),
+            mcpTool: redactionId,
           });
 
           // Auto-progress: report tool activity as task progress (throttled)
           const now = Date.now();
+          const progress = toolCallToProgress(event.toolName, event.args);
+          if (progress) finalProgressHolder.value = scrubSecrets(progress);
           if (effectiveTaskId && opts.apiUrl && now - lastProgressTime >= PROGRESS_THROTTLE_MS) {
-            const progress = toolCallToProgress(event.toolName, event.args);
             if (progress) {
               lastProgressTime = now;
-              updateProgressViaAPI(opts.apiUrl, opts.apiKey, effectiveTaskId, progress).catch(
-                () => {},
-              );
+              updateProgressViaAPI(
+                opts.apiUrl,
+                opts.apiKey,
+                effectiveTaskId,
+                progress,
+                opts.claimEpoch,
+              ).catch(() => {});
             }
           }
 
@@ -3882,31 +6126,22 @@ async function spawnProviderProcess(
             },
           });
 
-          // Also emit skill event when tool is Skill
-          if (event.toolName === "Skill") {
-            const args = event.args as Record<string, unknown>;
-            bufferEvent({
-              category: "skill",
-              event: "skill.invoke",
-              source: "worker",
-              agentId: opts.agentId,
-              taskId: effectiveTaskId,
-              sessionId: opts.runnerSessionId,
-              data: {
-                skillName: args.skill as string,
-                clientTimestamp: new Date().toISOString(),
-              },
-            });
-          }
+          // Also emit a skill event when the tool loads a skill
+          skillInvokes.onEvent(event);
           break;
         }
         case "tool_end": {
+          // A SKILL.md read counts as a skill load only once it succeeds
+          skillInvokes.onEvent(event);
           const active = activeToolSpans.get(event.toolCallId);
           const now = Date.now();
           if (active) {
             active.span.setAttributes({
               "agentswarm.tool.duration_ms": now - active.startedAt,
-              "agentswarm.tool.result_preview": telemetryPreview(event.result),
+              "agentswarm.tool.result_preview": workerToolResultPreview(
+                active.mcpTool,
+                event.result,
+              ),
             });
             active.span.setStatus({ code: 1 });
             active.span.end();
@@ -3926,7 +6161,10 @@ async function spawnProviderProcess(
               "agentswarm.tool.call_id": event.toolCallId,
               "mcp.server.name": tool.mcpServer,
               "mcp.tool.name": tool.mcpTool,
-              "agentswarm.tool.result_preview": telemetryPreview(event.result),
+              "agentswarm.tool.result_preview": workerToolResultPreview(
+                telemetryToolId(event.toolName, undefined),
+                event.result,
+              ),
               "agentswarm.tool.missing_start": true,
             });
             span.end();
@@ -3934,6 +6172,13 @@ async function spawnProviderProcess(
           break;
         }
         case "result":
+          lastCostHolder.value = {
+            ...event.cost,
+            ...costAttribution,
+            agentId: opts.agentId,
+            taskId: realTaskId,
+            sessionId: opts.runnerSessionId,
+          };
           {
             // Mid-session snapshot — fires on each streamed "result" event,
             // necessarily before `ProviderResult.appliedReasoningEffort` exists
@@ -3942,7 +6187,7 @@ async function spawnProviderProcess(
             // final adapter-confirmed report below once the session completes.
             const latestModel = buildLatestModelReport({
               model: event.cost.model,
-              taskModel: opts.model,
+              taskModel: reportTaskModel,
               configModel,
               taskId: realTaskId,
               harnessProvider: opts.harnessProvider,
@@ -3983,6 +6228,14 @@ async function spawnProviderProcess(
           });
           break;
         case "context_usage": {
+          // Observe every live window, including events whose HTTP post is throttled.
+          if (
+            event.contextTotalTokens != null &&
+            Number.isFinite(event.contextTotalTokens) &&
+            event.contextTotalTokens > 0
+          ) {
+            latestContextWindow = event.contextTotalTokens;
+          }
           const now2 = Date.now();
           if (now2 - lastContextPostTime >= CONTEXT_THROTTLE_MS) {
             lastContextPostTime = now2;
@@ -4019,6 +6272,9 @@ async function spawnProviderProcess(
           break;
         }
         case "compaction": {
+          if (Number.isFinite(event.contextTotalTokens) && event.contextTotalTokens > 0) {
+            latestContextWindow = event.contextTotalTokens;
+          }
           // Always record compaction events (no throttle)
           telemetry.compaction("triggered", {
             compactTrigger: event.compactTrigger,
@@ -4058,13 +6314,18 @@ async function spawnProviderProcess(
           break;
 
         case "progress": {
+          finalProgressHolder.value = scrubSecrets(event.message);
           if (effectiveTaskId && opts.apiUrl) {
             const now = Date.now();
             if (now - lastProgressTime >= PROGRESS_THROTTLE_MS) {
               lastProgressTime = now;
-              updateProgressViaAPI(opts.apiUrl, opts.apiKey, effectiveTaskId, event.message).catch(
-                () => {},
-              );
+              updateProgressViaAPI(
+                opts.apiUrl,
+                opts.apiKey,
+                effectiveTaskId,
+                event.message,
+                opts.claimEpoch,
+              ).catch(() => {});
             }
           }
           break;
@@ -4089,8 +6350,20 @@ async function spawnProviderProcess(
   }
 
   // Create promise that handles completion
-  const promise: Promise<ProviderResult> = session
-    .waitForCompletion()
+  let completion: Promise<ProviderResult>;
+  try {
+    completion = session.waitForCompletion();
+  } catch (error) {
+    clearInterval(eventFlushTimer);
+    closeActiveToolSpans("error");
+    sessionSpan.end();
+    Promise.resolve()
+      .then(() => session.abort())
+      .catch(() => {});
+    throw error;
+  }
+  const promise: Promise<ProviderResult> = completion
+    .finally(opts.cleanupInstructions)
     .then((result) =>
       withSpanContext(sessionSpan, async () => {
         // Stop event flush timer and do a final flush
@@ -4099,6 +6372,32 @@ async function spawnProviderProcess(
         // Keep the agent-level ACP option snapshot ordered before the poll
         // loop can publish a post-task credential snapshot for a harness swap.
         await acpStatusReport;
+
+        if (adapter.name === "claude" && realTaskId && result.sessionId) {
+          const settings = await readClaudeRequestSettings(
+            result.sessionId,
+            config.env ?? process.env,
+          );
+          if (settings) {
+            await sessionIdReport;
+            pendingHarnessVariantMeta = { ...pendingHarnessVariantMeta, ...settings };
+            if (runningTaskForSessionInit)
+              runningTaskForSessionInit.harnessVariantMeta = pendingHarnessVariantMeta;
+            await updateHarnessVariantMeta(
+              opts.apiUrl,
+              opts.apiKey,
+              realTaskId,
+              result.sessionId,
+              pendingHarnessVariantMeta,
+            ).catch((err) =>
+              console.warn(`[runner] Failed to save Claude request settings: ${err}`),
+            );
+          }
+        }
+        // shortcut: a crashed runner leaves the transcript to Claude Code's own
+        // cleanupPeriodDays pruning; add a boot sweep if worker disks fill up.
+        if (adapter.name === "claude" && result.sessionId)
+          await removeClaudeSessionTranscript(result.sessionId, config.env ?? process.env);
 
         // Final log flush
         if (shouldStream && logBuffer.lines.length > 0) {
@@ -4128,49 +6427,55 @@ async function spawnProviderProcess(
           const existingErrors = (await errorsFileRef.exists()) ? await errorsFileRef.text() : "";
           await Bun.write(errorsFile, `${existingErrors}${JSON.stringify(errorLog)}\n`);
 
-          if (!isYolo) {
-            console.error(
-              `[${opts.role}] Task ${effectiveTaskId.slice(0, 8)} exited with code ${result.exitCode}.`,
-            );
-          } else {
-            console.warn(
-              `[${opts.role}] Task ${effectiveTaskId.slice(0, 8)} exited with code ${result.exitCode}. YOLO mode - continuing...`,
-            );
-          }
+          console.error(
+            `[${opts.role}] Task ${effectiveTaskId.slice(0, 8)} exited with code ${result.exitCode}. Continuing to poll for work.`,
+          );
         }
 
-        // Save cost data (awaited to ensure it completes before container exits)
+        // Retain cost data for the concurrent final API writes.
+        result.cost ??= lastCostHolder.value;
         if (result.cost) {
+          result.cost = {
+            ...result.cost,
+            ...costAttribution,
+            agentId: opts.agentId,
+            taskId: realTaskId,
+            sessionId: opts.runnerSessionId,
+          };
           sessionSpan.setAttributes({
             "gen_ai.response.model": result.cost.model,
             "gen_ai.usage.input_tokens": result.cost.inputTokens ?? 0,
             "gen_ai.usage.output_tokens": result.cost.outputTokens ?? 0,
             "agentswarm.cost.total_usd": result.cost.totalCostUsd ?? 0,
           });
-          telemetry.session("cost", {
-            agentId: opts.agentId,
+          telemetry.session(
+            "cost",
+            {
+              agentId: opts.agentId,
+              // Lets cost be split by the surface that started the work.
+              taskId: realTaskId ?? null,
+              trigger_surface: workerTriggerSurface(opts.triggerSurface),
+              model: result.cost.model,
+              provider: result.cost.provider ?? opts.harnessProvider,
+              inputTokens: result.cost.inputTokens ?? 0,
+              outputTokens: result.cost.outputTokens ?? 0,
+              cacheReadTokens: result.cost.cacheReadTokens,
+              cacheWriteTokens: result.cost.cacheWriteTokens,
+              reasoningOutputTokens: result.cost.reasoningOutputTokens,
+              thinkingTokens: result.cost.thinkingTokens,
+              totalCostUsd: result.cost.totalCostUsd,
+              durationMs: result.cost.durationMs,
+              numTurns: result.cost.numTurns,
+              isError: result.cost.isError,
+            },
+            { userId: opts.requestedByUserId ?? null },
+          );
+          // Public ranking: token counts only, while the install is opted in.
+          const rankingUsage = rankingUsageProps(result.cost, {
             model: result.cost.model,
             provider: result.cost.provider ?? opts.harnessProvider,
-            inputTokens: result.cost.inputTokens ?? 0,
-            outputTokens: result.cost.outputTokens ?? 0,
-            cacheReadTokens: result.cost.cacheReadTokens,
-            cacheWriteTokens: result.cost.cacheWriteTokens,
-            reasoningOutputTokens: result.cost.reasoningOutputTokens,
-            thinkingTokens: result.cost.thinkingTokens,
-            totalCostUsd: result.cost.totalCostUsd,
-            durationMs: result.cost.durationMs,
-            numTurns: result.cost.numTurns,
-            isError: result.cost.isError,
           });
-          try {
-            await saveCostData(
-              { ...result.cost, taskId: realTaskId, sessionId: opts.runnerSessionId },
-              opts.apiUrl,
-              opts.apiKey,
-            );
-          } catch (err) {
-            console.warn(`[runner] Failed to save cost: ${err}`);
-          }
+          if (rankingUsage) telemetry.ranking("usage", rankingUsage);
         }
 
         // Post completion context usage snapshot
@@ -4187,7 +6492,10 @@ async function spawnProviderProcess(
               sessionId: opts.runnerSessionId,
               cumulativeInputTokens: result.cost.inputTokens ?? 0,
               cumulativeOutputTokens: result.cost.outputTokens ?? 0,
-              contextTotalTokens: getContextWindowSize(result.cost.model || "default"),
+              contextTotalTokens: getContextWindowSize(
+                result.cost.model || "default",
+                latestContextWindow,
+              ),
             }),
           }).catch(() => {});
         }
@@ -4201,7 +6509,7 @@ async function spawnProviderProcess(
         if (result.cost?.model) {
           const finalModelReport = buildLatestModelReport({
             model: result.cost.model,
-            taskModel: opts.model,
+            taskModel: reportTaskModel,
             configModel,
             taskId: realTaskId,
             harnessProvider: opts.harnessProvider,
@@ -4247,52 +6555,29 @@ async function spawnProviderProcess(
       }),
     );
 
-  // Build credential info for rate limit tracking.
-  // For codex: a resolved CODEX_OAUTH pool slot (oauthIsPoolBacked) is always
-  // the credential actually used at runtime (see resolveCodexAuthMode in
-  // codex-adapter.ts — config store beats OPENAI_API_KEY whenever both
-  // exist), so it must win here too, independent of OPENAI_API_KEY's
-  // rate-limit status. Otherwise fall back to the OPENAI_API_KEY-rate-limited
-  // cross-keyType failover this block already handled.
-  let primarySelection: CredentialSelection | undefined;
-  const firstCred = credentialSelections[0];
-  if (oauthSelection && oauthIsPoolBacked) {
-    primarySelection = oauthSelection;
-  } else if (firstCred && oauthSelection) {
-    if (firstCred.isRateLimitFallback && !oauthSelection.isRateLimitFallback) {
-      primarySelection = oauthSelection;
-      console.log(
-        `[credentials] Cross-keyType failover: ${firstCred.keyType} all rate-limited, using ${oauthSelection.keyType} [...${oauthSelection.keySuffix}]`,
-      );
-    } else {
-      primarySelection = firstCred;
-    }
-  } else {
-    primarySelection = firstCred ?? oauthSelection;
-  }
-  const credentialInfo = primarySelection
-    ? {
-        keyType: primarySelection.keyType,
-        keySuffix: primarySelection.keySuffix,
-        keyIndex: primarySelection.index,
-      }
-    : undefined;
-
   const runningTask: RunningTask = {
     taskId: effectiveTaskId,
+    claimEpoch: opts.claimEpoch,
+    runnerSessionId: opts.runnerSessionId,
     session,
     logFile: opts.logFile,
     startTime: new Date(),
     promise,
     result: null,
+    triggerSurface: opts.triggerSurface,
+    requestedByUserId: opts.requestedByUserId,
     credentialInfo,
     // Snapshot the provider + local-env trait of the adapter this session is
     // spawned on, so the session-end sync decision survives a live provider
     // swap that mutates the global RunnerState (review finding 2).
     harnessProvider: opts.harnessProvider,
     hasLocalEnvironment: adapter.traits.hasLocalEnvironment,
+    hasSessionInstructionFiles: !!config.instructionFiles,
     model: model || undefined,
+    resolvedProfile: opts.resolvedProfile,
     assistantText: assistantTextHolder,
+    finalProgress: finalProgressHolder,
+    lastCost: lastCostHolder,
   };
   runningTaskForSessionInit = runningTask;
   if (pendingHarnessVariant !== undefined) {
@@ -4302,20 +6587,269 @@ async function spawnProviderProcess(
     runningTask.harnessVariantMeta = pendingHarnessVariantMeta;
   }
 
-  // Non-blocking completion tracking
+  // Non-blocking completion tracking. `reconcileActiveTasks` may have settled
+  // the task already when the session never did; keep that result.
   promise
     .then((r) => {
-      runningTask.result = r;
+      runningTask.result ??= r;
     })
     .catch(() => {
-      runningTask.result = { exitCode: 1, isError: true };
+      runningTask.result ??= { exitCode: 1, isError: true, cost: lastCostHolder.value };
     });
 
   return runningTask;
 }
 
-/** Check for completed processes and remove them from active tasks */
-async function checkCompletedProcesses(
+/** Default cadence for checking active tasks against their server-side status. */
+const DEFAULT_TASK_RECONCILE_INTERVAL_MS = 30_000;
+/** How long an aborted session gets to settle before the runner settles it. */
+export const ABORT_SETTLE_GRACE_MS = 10_000;
+/**
+ * How long a session whose task turned terminal server-side may finish its
+ * turn (and emit its cost report) after its input closes, before the abort.
+ */
+export const DEFAULT_TERMINAL_TASK_GRACE_MS = 45_000;
+
+/** `RUNNER_TERMINAL_TASK_GRACE_MS` (0 aborts at once), or the default when unset or invalid. */
+export function resolveTerminalTaskGraceMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.RUNNER_TERMINAL_TASK_GRACE_MS;
+  const value = raw === undefined || raw.trim() === "" ? Number.NaN : Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_TERMINAL_TASK_GRACE_MS;
+}
+
+/** `RUNNER_TASK_RECONCILE_INTERVAL_MS`, or the default when unset or invalid. */
+function resolveTaskReconcileIntervalMs(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = Number(env.RUNNER_TASK_RECONCILE_INTERVAL_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_TASK_RECONCILE_INTERVAL_MS;
+}
+
+export interface ReconcileActiveTasksOptions {
+  /** Tasks already aborted because the server cancelled them. */
+  cancelledSignaled: Set<string>;
+  /** True when the server reports the task cancelled. Checked every call. */
+  isCancelled: (taskId: string) => Promise<boolean>;
+  /** The task's server-side status, or null when it could not be read. */
+  fetchStatus: (taskId: string) => Promise<string | null>;
+  intervalMs: number;
+  abortGraceMs?: number;
+  /** Grace after ending input for a server-terminal task; default `DEFAULT_TERMINAL_TASK_GRACE_MS`. */
+  terminalGraceMs?: number;
+  now?: () => number;
+  /** In push mode, fetch cancellation only for these tasks. Abort settlement still runs. */
+  cancelTaskIds?: ReadonlySet<string>;
+  /** In push mode, fetch terminal status on safety ticks. */
+  checkStatus?: boolean;
+}
+
+function requestSessionAbort(task: RunningTask, reason: string, at: number): void {
+  task.abortRequestedAt = at;
+  Promise.resolve()
+    .then(() => task.session.abort(reason))
+    .catch(() => {});
+}
+
+/** Handoff calls per task while the API drains; a call the API answered is never repeated. */
+export const API_DRAIN_HANDOFF_MAX_ATTEMPTS = 3;
+
+/**
+ * Fold the API's drain signal (the `X-Swarm-Draining` header on a ping or poll
+ * answer) into `state`. `undefined` means the API did not answer: keep the last
+ * known state. Exported for tests.
+ */
+export function applyApiDrainSignal(
+  state: RunnerState,
+  role: string,
+  draining: boolean | undefined,
+): void {
+  if (draining === undefined) return;
+  if (draining && !state.apiDraining) {
+    console.log(`[${role}] API is draining: handing off in-flight tasks, taking no new work`);
+  } else if (!draining && state.apiDraining) {
+    console.log(`[${role}] API stopped draining: resuming normal polling`);
+  }
+  state.apiDraining = draining;
+}
+
+/**
+ * The API is draining, so it still serves but will stop soon: supersede each
+ * in-flight task now, while the call can land, instead of in the SIGTERM
+ * handler, which compose runs after the API is gone. Same API call and reason
+ * as the SIGTERM handoff, so the resume follow-up is identical.
+ *
+ * A task the API superseded is marked server-terminal and its session aborted;
+ * completion then frees the slot without a finish call. A failed call leaves
+ * the task running, up to `API_DRAIN_HANDOFF_MAX_ATTEMPTS`, and the SIGTERM
+ * handler stays the fallback. Exported for tests.
+ */
+export async function handOffTasksForApiDrain(
+  state: RunnerState,
+  role: string,
+  apiConfig: ApiConfig,
+): Promise<void> {
+  for (const [taskId, task] of state.activeTasks) {
+    // A settled session reports its own result through `checkCompletedProcesses`.
+    if (task.result !== null || task.drainHandoffSettled) continue;
+    const attempts = task.drainHandoffAttempts ?? 0;
+    if (attempts >= API_DRAIN_HANDOFF_MAX_ATTEMPTS) continue;
+    task.drainHandoffAttempts = attempts + 1;
+
+    const outcome = await supersedeTaskViaAPI(apiConfig, role, taskId, "graceful_shutdown");
+    if (!outcome.ok) {
+      console.warn(
+        `[${role}] Drain handoff for task ${taskId.slice(0, 8)} failed (attempt ${attempts + 1}/${API_DRAIN_HANDOFF_MAX_ATTEMPTS}); the task keeps running`,
+      );
+      continue;
+    }
+    task.drainHandoffSettled = true;
+    if (outcome.kind === "resumed" || outcome.kind === "workflow-failed") {
+      task.serverTerminalStatus = outcome.kind === "resumed" ? "superseded" : "failed";
+      console.log(`[${role}] Handed off task ${taskId.slice(0, 8)} ahead of the API stopping`);
+      requestSessionAbort(task, "graceful_shutdown", Date.now());
+    }
+    // "alreadyFinished": the task ended on its own. "rejected": the API refused
+    // the supersede on purpose. Either way the session follows its normal path.
+  }
+}
+
+/**
+ * Keep `state.activeTasks` in line with the server, so a session whose promise
+ * never settles cannot hold an execution slot forever:
+ * - a task the server cancelled gets its session aborted (every call);
+ * - every `intervalMs`, a task the server already holds as terminal (for
+ *   example completed by its own agent, or failed by the heartbeat sweep) gets
+ *   its session aborted too. A session with `finishInput` first gets its input
+ *   closed and `terminalGraceMs` to end its turn, so Claude can still emit the
+ *   `result` that carries its cost;
+ * - a session that has not settled `abortGraceMs` after an abort is settled
+ *   here, and `checkCompletedProcesses` frees the slot on its next pass.
+ * Exported for tests.
+ */
+export async function reconcileActiveTasks(
+  state: RunnerState,
+  role: string,
+  opts: ReconcileActiveTasksOptions,
+): Promise<void> {
+  const now = opts.now ?? Date.now;
+  const graceMs = opts.abortGraceMs ?? ABORT_SETTLE_GRACE_MS;
+  const terminalGraceMs = opts.terminalGraceMs ?? DEFAULT_TERMINAL_TASK_GRACE_MS;
+
+  // Each task touches only its own entry (plus an add to the shared
+  // cancelledSignaled set), and both API reads swallow their errors, so the
+  // per-task checks run together. The fan-out is bounded by maxConcurrent.
+  const reconcileOne = async (taskId: string, task: RunningTask): Promise<void> => {
+    if (task.result !== null) return;
+
+    if (
+      !opts.cancelledSignaled.has(taskId) &&
+      (!opts.cancelTaskIds || opts.cancelTaskIds.has(taskId))
+    ) {
+      try {
+        if (await opts.isCancelled(taskId)) {
+          console.log(
+            `[${role}] Task ${taskId.slice(0, 8)} was cancelled — sending SIGTERM to subprocess`,
+          );
+          requestSessionAbort(task, "cancelled", now());
+          opts.cancelledSignaled.add(taskId);
+        }
+      } catch {
+        // Non-blocking — cancellation check is best-effort
+      }
+    }
+
+    if (
+      task.abortRequestedAt === undefined &&
+      task.terminalGraceStartedAt === undefined &&
+      opts.checkStatus !== false
+    ) {
+      const lastCheck = task.lastReconcileAt ?? task.startTime.getTime();
+      if (now() - lastCheck >= opts.intervalMs) {
+        task.lastReconcileAt = now();
+        const status = await opts.fetchStatus(taskId).catch(() => null);
+        if (status && isTerminalTaskStatus(status)) {
+          task.serverTerminalStatus = status;
+          // A cancel means stop now; the other terminal states let the turn end.
+          if (task.session.finishInput && terminalGraceMs > 0 && status !== "cancelled") {
+            console.warn(
+              `[${role}] Task ${taskId.slice(0, 8)} is ${status} server-side but its session is still running — closing its input, abort in ${terminalGraceMs}ms`,
+            );
+            task.terminalGraceStartedAt = now();
+            try {
+              task.session.finishInput();
+            } catch {
+              // The abort below still runs when the grace ends.
+            }
+          } else {
+            console.warn(
+              `[${role}] Task ${taskId.slice(0, 8)} is ${status} server-side but its session is still running — aborting it`,
+            );
+            requestSessionAbort(task, `server task ${status}`, now());
+          }
+        }
+      }
+    }
+
+    if (
+      task.terminalGraceStartedAt !== undefined &&
+      task.abortRequestedAt === undefined &&
+      task.result === null &&
+      now() - task.terminalGraceStartedAt >= terminalGraceMs
+    ) {
+      console.warn(
+        `[${role}] Task ${taskId.slice(0, 8)} session did not end ${terminalGraceMs}ms after its input closed — aborting it`,
+      );
+      requestSessionAbort(task, `server task ${task.serverTerminalStatus}`, now());
+    }
+
+    if (
+      task.abortRequestedAt !== undefined &&
+      task.result === null &&
+      now() - task.abortRequestedAt >= graceMs
+    ) {
+      console.warn(
+        `[${role}] Task ${taskId.slice(0, 8)} session did not settle ${graceMs}ms after abort — releasing its slot`,
+      );
+      task.result = {
+        exitCode: 1,
+        isError: true,
+        sessionId: task.session.sessionId,
+        cost: task.lastCost?.value,
+        failureReason: "runner exited without result: provider session did not settle after abort",
+      };
+    }
+  };
+
+  await Promise.all(Array.from(state.activeTasks, ([taskId, task]) => reconcileOne(taskId, task)));
+}
+
+/**
+ * IDs of this agent's tasks cancelled in the last 5 minutes, in one call for all
+ * active tasks. A task cancelled earlier is still caught by the periodic status
+ * reconcile. Empty on an HTTP error; throws on network failure. Exported for tests.
+ */
+export async function fetchAgentCancelledTaskIds(
+  apiUrl: string,
+  apiKey: string,
+  agentId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Set<string>> {
+  // `fields=id` trims each row to its ID; a server that predates it sends full rows.
+  const resp = await fetchImpl(`${apiUrl}/cancelled-tasks?fields=id`, {
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "X-Agent-ID": agentId,
+    },
+  });
+  if (!resp.ok) return new Set();
+  const data = (await resp.json()) as { cancelled?: Array<{ id: string }> };
+  return new Set(data.cancelled?.map((t) => t.id));
+}
+
+/** Check for completed processes and remove them from active tasks. Exported for tests. */
+export async function checkCompletedProcesses(
   state: RunnerState,
   role: string,
   apiConfig?: ApiConfig,
@@ -4323,261 +6857,357 @@ async function checkCompletedProcesses(
 ): Promise<void> {
   const completedTasks: Array<{
     taskId: string;
+    runningTask: RunningTask;
+    displaced: boolean;
+    claimEpoch?: number;
+    runnerSessionId?: string;
     result: ProviderResult;
     triggerType?: string;
+    triggerSurface?: string | null;
+    requestedByUserId?: string;
     cursorUpdates?: Array<{ channelId: string; ts: string }>;
     workingDir?: string;
     credentialInfo?: RunningTask["credentialInfo"];
     harnessProvider: ProviderName;
     hasLocalEnvironment: boolean;
+    hasSessionInstructionFiles?: boolean;
     harnessVariant?: string;
     harnessVariantMeta?: Record<string, unknown>;
     model?: string;
+    resolvedProfile?: string;
     durationMs: number;
     assistantText?: RunningTask["assistantText"];
+    finalProgress?: RunningTask["finalProgress"];
+    serverTerminalStatus?: string;
   }> = [];
 
-  for (const [taskId, task] of state.activeTasks) {
+  const collectSettled = (taskId: string, task: RunningTask, displaced: boolean): void => {
     // Non-blocking check: result is set by a .then() callback when the promise resolves
-    if (task.result !== null) {
-      console.log(
-        `[${role}] Task ${taskId.slice(0, 8)} completed with exit code ${task.result.exitCode} (trigger: ${task.triggerType || "unknown"})`,
-      );
-      completedTasks.push({
-        taskId,
-        result: task.result,
-        triggerType: task.triggerType,
-        cursorUpdates: task.cursorUpdates,
-        workingDir: task.workingDir,
-        credentialInfo: task.credentialInfo,
-        harnessProvider: task.harnessProvider,
-        hasLocalEnvironment: task.hasLocalEnvironment,
-        harnessVariant: task.harnessVariant,
-        harnessVariantMeta: task.harnessVariantMeta,
-        model: task.model,
-        durationMs: Date.now() - task.startTime.getTime(),
-        assistantText: task.assistantText,
-      });
+    if (task.result === null || task.finalizing) return;
+    task.finalizing = true;
+    if (displaced) {
+      state.displacedTasks?.delete(task);
+    }
+    console.log(
+      `[${role}] Task ${taskId.slice(0, 8)} completed with exit code ${task.result.exitCode} (trigger: ${task.triggerType || "unknown"}${displaced ? ", displaced" : ""})`,
+    );
+    completedTasks.push({
+      taskId,
+      runningTask: task,
+      displaced,
+      claimEpoch: task.claimEpoch,
+      runnerSessionId: task.runnerSessionId,
+      result: task.result,
+      triggerType: task.triggerType,
+      triggerSurface: task.triggerSurface,
+      requestedByUserId: task.requestedByUserId,
+      cursorUpdates: task.cursorUpdates,
+      workingDir: task.workingDir,
+      credentialInfo: task.credentialInfo,
+      harnessProvider: task.harnessProvider,
+      hasLocalEnvironment: task.hasLocalEnvironment,
+      hasSessionInstructionFiles: task.hasSessionInstructionFiles,
+      harnessVariant: task.harnessVariant,
+      harnessVariantMeta: task.harnessVariantMeta,
+      model: task.model,
+      resolvedProfile: task.resolvedProfile,
+      durationMs: Date.now() - task.startTime.getTime(),
+      assistantText: task.assistantText,
+      finalProgress: task.finalProgress,
+      serverTerminalStatus: task.serverTerminalStatus,
+    });
+  };
+
+  for (const [taskId, task] of state.activeTasks) {
+    collectSettled(taskId, task, false);
+  }
+  if (state.displacedTasks) {
+    for (const task of [...state.displacedTasks]) {
+      collectSettled(task.taskId, task, true);
     }
   }
 
   // Remove completed tasks from the map and ensure they're marked as finished
-  for (const {
-    taskId,
-    result,
-    cursorUpdates,
-    workingDir,
-    credentialInfo,
-    harnessProvider,
-    harnessVariant,
-    harnessVariantMeta,
-    model,
-    durationMs,
-    assistantText,
-  } of completedTasks) {
-    state.activeTasks.delete(taskId);
-    vcsDetectedTasks.delete(taskId);
-    vcsCheckTimestamps.delete(taskId);
-    cancelledSignaled?.delete(taskId);
-
-    if (apiConfig) {
-      removeActiveSession(apiConfig, taskId).catch((err) =>
-        console.error(
-          "[runner] active-session removal failed:",
-          scrubSecrets(err instanceof Error ? err.message : String(err)),
-        ),
-      );
-    }
-
-    // Detect VCS before finishing — last chance to link a PR
-    if (apiConfig && workingDir && !vcsDetectedTasks.has(taskId)) {
-      await detectVcsForTask(apiConfig.apiUrl, apiConfig.apiKey, taskId, workingDir);
-    }
-
-    // Call the finish API to ensure task status is updated
-    // This is idempotent - if the agent already marked it, this is a no-op
-    if (apiConfig) {
-      let failureReason: string | undefined;
-      if (result.exitCode !== 0 && result.failureReason) {
-        failureReason = result.failureReason;
-        console.log(`[${role}] Detected error for task ${taskId.slice(0, 8)}: ${failureReason}`);
-      }
-
-      // If rate-limited and we know which key was used, report it.
-      // Codex adapter prefixes failure reasons with `[rate-limit]` /
-      // `[usage-limit]` (see codex-adapter.formatTerminalError); Claude
-      // surfaces "rate limit" / "hit your limit" via SessionErrorTracker.
-      //
-      // The gate must also fire on a bare structured rate_limit_event: a
-      // `status: "rejected"` event sets result.rateLimitResetAt but does NOT
-      // set hasErrors(), so failureReason can be empty even though the key is
-      // exhausted. Gating on rateLimitResetAt != null ensures the structured
-      // event alone still triggers the cooldown.
-      if (
-        credentialInfo &&
-        (result.rateLimitResetAt != null ||
-          (failureReason != null && isRateLimitMessage(failureReason)))
-      ) {
-        // Three-tier reset-time resolver (most to least precise):
-        // Tier 1: structured rate_limit_event from Claude CLI (resetsAt epoch sec)
-        // Tier 2: regex on the error message (e.g. "resets 3pm (UTC)")
-        // Tier 3: 5-min hard fallback — only when both structured and regex fail
-        // Tiers 1 & 2 are clamped to [now+60s, now+7d] (weekly limits reset ~2 days out).
-        const clampResetTime = (isoString: string): string => {
-          const nowMs = Date.now();
-          const minMs = nowMs + 60_000;
-          const maxMs = nowMs + MAX_RATE_LIMIT_RESET_MS;
-          const candidateMs = new Date(isoString).getTime();
-          return new Date(Math.min(Math.max(candidateMs, minMs), maxMs)).toISOString();
-        };
-
-        let rateLimitedUntil: string;
-        if (result.rateLimitResetAt) {
-          rateLimitedUntil = clampResetTime(result.rateLimitResetAt);
-          console.log(`[credentials] Rate limit reset from rate_limit_event: ${rateLimitedUntil}`);
-        } else if (failureReason != null) {
-          const parsedResetTime = parseRateLimitResetTime(failureReason);
-          if (parsedResetTime) {
-            rateLimitedUntil = clampResetTime(parsedResetTime);
-            console.log(
-              `[credentials] Parsed rate limit reset time from error: ${rateLimitedUntil}`,
-            );
-          } else if (isCodexCreditsExhaustedMessage(failureReason)) {
-            const cooldownMs = state.codexCreditsExhaustedCooldownMs;
-            rateLimitedUntil = new Date(Date.now() + cooldownMs).toISOString();
-            console.log(
-              `[credentials] Codex credits exhausted — applying cooldown (${cooldownMs}ms): ${rateLimitedUntil}`,
-            );
-          } else {
-            rateLimitedUntil = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-          }
-        } else {
-          rateLimitedUntil = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-        }
-        reportKeyRateLimit(
-          apiConfig.apiUrl,
-          apiConfig.apiKey,
-          credentialInfo.keyType,
-          credentialInfo.keySuffix,
-          credentialInfo.keyIndex,
-          rateLimitedUntil,
-        ).catch(() => {});
-      }
-
-      if (credentialInfo && result.rateLimitWindows) {
-        reportKeyRateLimitWindows(
-          apiConfig.apiUrl,
-          apiConfig.apiKey,
-          credentialInfo.keyType,
-          credentialInfo.keySuffix,
-          credentialInfo.keyIndex,
-          result.rateLimitWindows,
-        ).catch(() => {});
-      }
-      let bridgeDiagnostics: Awaited<ReturnType<typeof getBridgeFailureDiagnostics>> | undefined;
-      if (result.exitCode !== 0 && harnessProvider === "claude" && workingDir) {
-        bridgeDiagnostics = await getBridgeFailureDiagnostics(workingDir);
-        if (bridgeDiagnostics?.artifactPath && result.sessionId) {
-          console.log(`[${role}] Bridge failure artifact found: ${bridgeDiagnostics.artifactPath}`);
-          updateHarnessVariantMeta(apiConfig.apiUrl, apiConfig.apiKey, taskId, result.sessionId, {
-            failureArtifact: bridgeDiagnostics.artifactPath,
-          }).catch((err) => console.warn(`[runner] Failed to update harness variant meta: ${err}`));
-        }
-      }
-      const bridgeFailureDiagnostics =
-        bridgeDiagnostics?.paneTail != null
-          ? `Claude bridge final tmux pane tail (${bridgeDiagnostics.artifactPath}):\n${bridgeDiagnostics.paneTail}`
-          : undefined;
-      await ensureTaskFinished(
-        apiConfig,
-        role,
+  let credentialReports = Promise.resolve();
+  const completions = await Promise.allSettled(
+    completedTasks.map(
+      async ({
         taskId,
-        result.exitCode,
-        failureReason,
-        // Runner-buffered last assistant text is a harness-agnostic fallback
-        // for adapters that never populate `ProviderResult.output` (Codex
-        // today, any future adapter). Empty buffer -> `undefined`, byte
-        // identical to pre-fix behavior.
-        resolveProviderOutput(result, assistantText),
+        runningTask,
+        displaced,
+        claimEpoch,
+        runnerSessionId,
+        result,
+        triggerType,
+        triggerSurface,
+        requestedByUserId,
+        cursorUpdates,
+        workingDir,
+        credentialInfo,
         harnessProvider,
-        bridgeFailureDiagnostics,
-      );
-
-      telemetry.taskEvent("session_completed", {
-        taskId,
-        agentId: apiConfig.agentId,
-        provider: result.cost?.provider ?? harnessProvider,
-        model: result.cost?.model ?? model,
+        hasLocalEnvironment,
         harnessVariant,
-        harnessVersion:
-          typeof harnessVariantMeta?.version === "string" ||
-          typeof harnessVariantMeta?.version === "number"
-            ? String(harnessVariantMeta.version)
-            : undefined,
-        exitCode: result.exitCode,
-        isError: result.exitCode !== 0,
+        harnessVariantMeta,
+        model,
+        resolvedProfile,
         durationMs,
-      });
-      const sessionTelemetryEvent = resolveSessionTelemetryEvent(result);
-      if (sessionTelemetryEvent) {
-        telemetry.session(sessionTelemetryEvent, {
-          agentId: apiConfig.agentId,
-          errorCategory: normalizeSessionErrorCategory(result.errorCategory),
-          provider: result.cost?.provider ?? harnessProvider,
-          model: result.cost?.model ?? model,
-          durationMs: result.cost?.durationMs ?? durationMs,
-          wasRateLimited: result.rateLimitResetAt != null,
+        assistantText,
+        finalProgress,
+        serverTerminalStatus,
+      }) => {
+        const deadline = finalUpdateDeadline();
+        // Cost and finish share one budget, including sessions aborted after task completion.
+        const costSave =
+          apiConfig && result.cost
+            ? saveCostData(result.cost, apiConfig.apiUrl, apiConfig.apiKey, deadline)
+            : Promise.resolve();
+        const credentialReport = credentialReports.then(async () => {
+          if (apiConfig && credentialInfo && !serverTerminalStatus) {
+            await reportKeyCompletionOutcome({
+              apiUrl: apiConfig.apiUrl,
+              apiKey: apiConfig.apiKey,
+              credential: credentialInfo,
+              taskId,
+              exitCode: result.exitCode,
+              failureReason: result.exitCode !== 0 ? result.failureReason : undefined,
+            });
+          }
         });
-      }
-      state.tasksProcessed += 1;
-
-      if (result.exitCode === 0 && credentialInfo) {
-        reportKeyClearRateLimit(
-          apiConfig.apiUrl,
-          apiConfig.apiKey,
-          credentialInfo.keyType,
-          credentialInfo.keySuffix,
-        ).catch(() => {});
-      }
-
-      ensure({
-        id: "worker_process_finished",
-        flow: "task",
-        runId: taskId,
-        depIds: ["worker_process_spawned"],
-        data: {
-          taskId,
-          agentId: apiConfig.agentId,
-          role,
-          exitCode: result.exitCode,
-          success: result.exitCode === 0,
-          failureReason,
-        },
-        validator: (data) => data.exitCode === 0,
-        // biome-ignore lint/correctness/noEmptyPattern: data unused, ctx needed
-        filter: ({}, ctx) => ctx.deps.length > 0,
-        conditions: [{ timeout_ms: 3_600_000 }], // 1 hour: process runtime
-      });
-
-      // Commit channel activity cursors after successful processing
-      // If the task failed, cursors stay uncommitted so messages are re-seen on next poll
-      if (cursorUpdates && cursorUpdates.length > 0 && result.exitCode === 0) {
+        credentialReports = credentialReport.catch(() => {});
         try {
-          const headers: Record<string, string> = { "Content-Type": "application/json" };
-          if (apiConfig.apiKey) headers.Authorization = `Bearer ${apiConfig.apiKey}`;
-          await fetch(`${apiConfig.apiUrl}/api/channel-activity/commit-cursors`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({ cursorUpdates }),
-          });
-          console.log(
-            `[${role}] Committed ${cursorUpdates.length} channel activity cursor(s) for task ${taskId.slice(0, 8)}`,
-          );
-        } catch (err) {
-          console.warn(`[${role}] Failed to commit channel activity cursors: ${err}`);
+          vcsDetectedTasks.delete(taskId);
+          vcsCheckTimestamps.delete(taskId);
+          cancelledSignaled?.delete(taskId);
+          // The server finished this task without the session (heartbeat sweep,
+          // another writer). Its result stands: no finish call, and no credential
+          // or model outcome built from the abort this runner forced. The usage
+          // windows the session observed are provider facts, so they still go out.
+          if (serverTerminalStatus) {
+            if (apiConfig) {
+              void reportTerminalSessionWindows({
+                apiUrl: apiConfig.apiUrl,
+                apiKey: apiConfig.apiKey,
+                credentialInfo,
+                serverTerminalStatus,
+                rateLimitWindows: result.rateLimitWindows,
+              });
+            }
+            console.log(
+              `[${role}] Task ${taskId.slice(0, 8)} was already ${serverTerminalStatus} server-side — slot released, server result kept`,
+            );
+            return;
+          }
+
+          // Detect VCS before finishing — last chance to link a PR
+          if (apiConfig && workingDir && !vcsDetectedTasks.has(taskId)) {
+            await detectVcsForTask(apiConfig.apiUrl, apiConfig.apiKey, taskId, workingDir);
+          }
+
+          // Call the finish API to ensure task status is updated
+          // This is idempotent - if the agent already marked it, this is a no-op
+          if (apiConfig) {
+            let failureReason: string | undefined;
+            if (result.exitCode !== 0 && result.failureReason) {
+              failureReason = result.failureReason;
+              console.log(
+                `[${role}] Detected error for task ${taskId.slice(0, 8)}: ${failureReason}`,
+              );
+            }
+
+            // Record whether this worker's CLI accepts the model (harness_model_support).
+            void reportHarnessModelOutcome({
+              apiUrl: apiConfig.apiUrl,
+              apiKey: apiConfig.apiKey,
+              agentId: apiConfig.agentId,
+              harness: harnessProvider,
+              model,
+              exitCode: result.exitCode,
+              failureReason,
+            });
+
+            await credentialReport;
+            let bridgeDiagnostics:
+              | Awaited<ReturnType<typeof getBridgeFailureDiagnostics>>
+              | undefined;
+            if (result.exitCode !== 0 && harnessProvider === "claude" && workingDir) {
+              bridgeDiagnostics = await getBridgeFailureDiagnostics(workingDir);
+              if (bridgeDiagnostics?.artifactPath && result.sessionId) {
+                console.log(
+                  `[${role}] Bridge failure artifact found: ${bridgeDiagnostics.artifactPath}`,
+                );
+                updateHarnessVariantMeta(
+                  apiConfig.apiUrl,
+                  apiConfig.apiKey,
+                  taskId,
+                  result.sessionId,
+                  {
+                    ...harnessVariantMeta,
+                    failureArtifact: bridgeDiagnostics.artifactPath,
+                  },
+                ).catch((err) =>
+                  console.warn(`[runner] Failed to update harness variant meta: ${err}`),
+                );
+              }
+            }
+            const bridgeFailureDiagnostics =
+              bridgeDiagnostics?.paneTail != null
+                ? `Claude bridge final tmux pane tail (${bridgeDiagnostics.artifactPath}):\n${bridgeDiagnostics.paneTail}`
+                : undefined;
+            // Reports that gate admission on other workers (a seat mismatch, a
+            // model window rejection) land before the task finishes.
+            await reportCredentialOutcomeThenFinish(
+              {
+                apiUrl: apiConfig.apiUrl,
+                apiKey: apiConfig.apiKey,
+                credentialInfo,
+                result,
+                failureReason,
+                model,
+                codexCreditsExhaustedCooldownMs: state.codexCreditsExhaustedCooldownMs,
+                modelWindowBlocks: state.modelWindowBlocks,
+              },
+              async () => {
+                // A provider error on a profile task: the API resumes it on
+                // the next fallback profile, or says why none is left.
+                const fallback = await requestProviderFallback(apiConfig, role, taskId, {
+                  resolvedProfile,
+                  failureReason,
+                  hasLocalEnvironment,
+                  workingDir,
+                  errorClass: resolvedProfile
+                    ? classifyProviderErrorOf(
+                        result,
+                        failureReason,
+                        model,
+                        state.codexCreditsExhaustedCooldownMs,
+                      )
+                    : null,
+                });
+                if (fallback.superseded) return;
+                await ensureTaskFinished(
+                  apiConfig,
+                  role,
+                  taskId,
+                  result.exitCode,
+                  fallback.failureReason ?? failureReason,
+                  // Runner-buffered last assistant text is a harness-agnostic fallback
+                  // for adapters that never populate `ProviderResult.output` (Codex
+                  // today, any future adapter). Empty buffer -> `undefined`, byte
+                  // identical to pre-fix behavior.
+                  resolveProviderOutput(result, assistantText),
+                  harnessProvider,
+                  bridgeFailureDiagnostics,
+                  finalProgress?.value,
+                  deadline,
+                  claimEpoch,
+                );
+              },
+            );
+
+            const sessionTriggerSurface = workerTriggerSurface(triggerSurface);
+            const sessionActor = { userId: requestedByUserId ?? null };
+            telemetry.taskEvent(
+              "session_completed",
+              {
+                taskId,
+                trigger_surface: sessionTriggerSurface,
+                agentId: apiConfig.agentId,
+                provider: result.cost?.provider ?? harnessProvider,
+                model: result.cost?.model ?? model ?? "unknown",
+                harnessVariant,
+                harnessVersion:
+                  typeof harnessVariantMeta?.version === "string" ||
+                  typeof harnessVariantMeta?.version === "number"
+                    ? String(harnessVariantMeta.version)
+                    : undefined,
+                exitCode: result.exitCode,
+                isError: result.exitCode !== 0,
+                durationMs,
+              },
+              sessionActor,
+            );
+            const sessionTelemetryEvent = resolveSessionTelemetryEvent(result);
+            if (sessionTelemetryEvent) {
+              telemetry.session(
+                sessionTelemetryEvent,
+                {
+                  agentId: apiConfig.agentId,
+                  taskId,
+                  trigger_surface: sessionTriggerSurface,
+                  errorCategory: normalizeSessionErrorCategory(result.errorCategory),
+                  provider: result.cost?.provider ?? harnessProvider,
+                  model: result.cost?.model ?? model ?? "unknown",
+                  durationMs: result.cost?.durationMs ?? durationMs,
+                  wasRateLimited: result.rateLimitResetAt != null,
+                },
+                sessionActor,
+              );
+            }
+            ensure({
+              id: "worker_process_finished",
+              flow: "task",
+              runId: taskId,
+              depIds: ["worker_process_spawned"],
+              data: {
+                taskId,
+                agentId: apiConfig.agentId,
+                role,
+                exitCode: result.exitCode,
+                success: result.exitCode === 0,
+                failureReason,
+              },
+              validator: (data) => data.exitCode === 0,
+              // biome-ignore lint/correctness/noEmptyPattern: data unused, ctx needed
+              filter: ({}, ctx) => ctx.deps.length > 0,
+              conditions: [{ timeout_ms: 3_600_000 }], // 1 hour: process runtime
+            });
+
+            // Commit channel activity cursors after successful processing
+            // If the task failed, cursors stay uncommitted so messages are re-seen on next poll
+            if (cursorUpdates && cursorUpdates.length > 0 && result.exitCode === 0) {
+              try {
+                const headers: Record<string, string> = { "Content-Type": "application/json" };
+                if (apiConfig.apiKey) headers.Authorization = `Bearer ${apiConfig.apiKey}`;
+                await fetch(`${apiConfig.apiUrl}/api/channel-activity/commit-cursors`, {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({ cursorUpdates }),
+                });
+                console.log(
+                  `[${role}] Committed ${cursorUpdates.length} channel activity cursor(s) for task ${taskId.slice(0, 8)}`,
+                );
+              } catch (err) {
+                console.warn(`[${role}] Failed to commit channel activity cursors: ${err}`);
+              }
+            }
+          }
+        } finally {
+          try {
+            await costSave;
+            if (apiConfig) await removeActiveSession(apiConfig, taskId, runnerSessionId);
+          } finally {
+            // Only remove our own RunningTask entry: a fast reopen on the same
+            // worker may have already installed a newer attempt for `taskId`.
+            if (state.activeTasks.get(taskId) === runningTask) {
+              state.activeTasks.delete(taskId);
+            }
+            state.displacedTasks?.delete(runningTask);
+            pruneTaskClaimEpochIfIdle(state, taskId);
+            if (!displaced && (triggerType === "task_assigned" || triggerType === "task_resumed")) {
+              state.tasksProcessed += 1;
+            }
+            // Fire-and-forget: a large removal must never hold the loop or shutdown.
+            state.worktreeReaper
+              ?.onTaskEnded(taskId, activeTaskRefs(state))
+              .catch((err) => console.warn(`[${role}] Worktree reaper failed: ${err}`));
+          }
         }
-      }
-    }
+      },
+    ),
+  );
+  for (const completion of completions) {
+    if (completion.status === "rejected")
+      console.warn(scrubSecrets(`[${role}] Task completion failed: ${completion.reason}`));
   }
 
   // Harness-agnostic FS → DB profile sync at session end.
@@ -4603,12 +7233,14 @@ async function checkCompletedProcesses(
   // CLAUDE.md source from those sessions' providers (review finding 2 + 1).
   const localCompleted = completedTasks.filter((t) => t.hasLocalEnvironment);
   if (apiConfig && localCompleted.length > 0) {
+    const mirrorUsers = localCompleted.filter((t) => !t.hasSessionInstructionFiles);
     await syncProfileFilesToServer({
       agentId: apiConfig.agentId,
       apiUrl: apiConfig.apiUrl,
       apiKey: apiConfig.apiKey,
       changeSource: "session_sync",
-      claudeMdPath: resolveClaudeMdPath(localCompleted.map((t) => t.harnessProvider)),
+      claudeMdPath: resolveClaudeMdPath(mirrorUsers.map((t) => t.harnessProvider)),
+      skipInstructionMirrors: mirrorUsers.length === 0,
     }).catch((err) => {
       console.warn(`[${role}] ${scrubSecrets(`Profile sync failed: ${err}`)}`);
     });
@@ -4617,20 +7249,122 @@ async function checkCompletedProcesses(
 
 const TEMPLATE_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-async function fetchTemplate(
+async function saveGeneratedProfile({
+  apiUrl,
+  apiKey,
+  agentId,
+  role,
+  profileUpdate,
+}: {
+  apiUrl: string;
+  apiKey: string;
+  agentId: string;
+  role: string;
+  profileUpdate: Record<string, string>;
+}): Promise<void> {
+  try {
+    const response = await fetch(`${apiUrl}/api/agents/${agentId}/profile`, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "X-Agent-ID": agentId,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(profileUpdate),
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+    }
+    console.log(`[${role}] Generated and saved default identity templates`);
+  } catch (err) {
+    console.warn(scrubSecrets(`[${role}] Could not save generated templates to server: ${err}`));
+  }
+}
+
+// Runtime shape of a registry template (templates/schema.ts): the fields the
+// runner reads must have the declared types; other metadata passes through.
+const TemplateResponseSchema = z.object({
+  config: z.looseObject({
+    displayName: z.string().optional(),
+    agentDefaults: z.looseObject({
+      role: z.string().optional(),
+      capabilities: z.array(z.string()).optional(),
+      maxTasks: z.number().int().positive().optional(),
+      isLead: z.boolean().optional(),
+    }),
+  }),
+  files: z.looseObject({
+    claudeMd: z.string().default(""),
+    soulMd: z.string().default(""),
+    identityMd: z.string().default(""),
+    toolsMd: z.string().default(""),
+    setupScript: z.string().default(""),
+    heartbeatMd: z.string().default(""),
+  }),
+});
+type TemplateResponse = z.infer<typeof TemplateResponseSchema>;
+
+/**
+ * Parse a registry template body. Returns null when the body does not match
+ * `expectedSha256` (hex digest of the exact body bytes, from TEMPLATE_SHA256)
+ * or does not fit the template schema.
+ */
+function parseTemplate(
+  templateId: string,
+  body: string,
+  expectedSha256: string | undefined,
+): TemplateResponse | null {
+  if (expectedSha256) {
+    const actual = new Bun.CryptoHasher("sha256").update(body).digest("hex");
+    if (actual !== expectedSha256.trim().toLowerCase()) {
+      console.warn(
+        `[template] Ignoring ${templateId}: sha256 ${actual} does not match TEMPLATE_SHA256`,
+      );
+      return null;
+    }
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(body);
+  } catch {
+    console.warn(`[template] Ignoring ${templateId}: body is not JSON`);
+    return null;
+  }
+  const parsed = TemplateResponseSchema.safeParse(json);
+  if (!parsed.success) {
+    console.warn(`[template] Ignoring ${templateId}: ${z.prettifyError(parsed.error)}`);
+    return null;
+  }
+  return parsed.data;
+}
+
+export async function fetchTemplate(
   templateId: string,
   registryUrl: string,
   cacheDir: string,
+  expectedSha256?: string,
 ): Promise<TemplateResponse | null> {
   const safeId = templateId.replace(/[^a-zA-Z0-9_-]/g, "_");
   const cachePath = `${cacheDir}/${safeId}.json`;
+  const readCache = async (): Promise<TemplateResponse | null> => {
+    try {
+      return parseTemplate(templateId, await readFile(cachePath, "utf-8"), expectedSha256);
+    } catch {
+      return null;
+    }
+  };
+  const readExpiredCache = async (): Promise<TemplateResponse | null> => {
+    const cached = await readCache();
+    if (cached) console.log(`[template] Using expired cache for ${templateId}`);
+    return cached;
+  };
 
   // Check local cache
   try {
     const info = await stat(cachePath);
     if (Date.now() - info.mtimeMs < TEMPLATE_CACHE_TTL_MS) {
-      const cached = await readFile(cachePath, "utf-8");
-      return JSON.parse(cached) as TemplateResponse;
+      const cached = await readCache();
+      if (cached) return cached;
     }
   } catch {
     // No cache or expired, continue to fetch
@@ -4641,22 +7375,17 @@ async function fetchTemplate(
     const resp = await fetch(`${registryUrl}/api/templates/${templateId}`);
     if (!resp.ok) {
       console.warn(`[template] Registry returned ${resp.status} for ${templateId}`);
-      // Fall back to expired cache if available
-      try {
-        const cached = await readFile(cachePath, "utf-8");
-        console.log(`[template] Using expired cache for ${templateId}`);
-        return JSON.parse(cached) as TemplateResponse;
-      } catch {
-        return null;
-      }
+      return await readExpiredCache();
     }
 
-    const template = (await resp.json()) as TemplateResponse;
+    const body = await resp.text();
+    const template = parseTemplate(templateId, body, expectedSha256);
+    if (!template) return await readExpiredCache();
 
-    // Cache the response
+    // Cache the exact body so a later boot can check it against TEMPLATE_SHA256 again
     try {
       await mkdir(cacheDir, { recursive: true });
-      await writeFile(cachePath, JSON.stringify(template), "utf-8");
+      await writeFile(cachePath, body, "utf-8");
     } catch {
       console.warn(`[template] Could not cache template to ${cachePath}`);
     }
@@ -4664,15 +7393,83 @@ async function fetchTemplate(
     return template;
   } catch (err) {
     console.warn(`[template] Failed to fetch from registry: ${err}`);
-    // Fall back to expired cache
-    try {
-      const cached = await readFile(cachePath, "utf-8");
-      console.log(`[template] Using expired cache for ${templateId}`);
-      return JSON.parse(cached) as TemplateResponse;
-    } catch {
-      return null;
-    }
+    return await readExpiredCache();
   }
+}
+
+/**
+ * Claims an active session for a polled trigger and dispatches preparation via
+ * `dispatchPrep` (sequential inline when `prepConcurrency <= 1`, background
+ * when `prepConcurrency > 1`). Exported so tests exercise the real runner claim
+ * path and `preparingTaskEpochs` lifecycle.
+ */
+export async function dispatchRunnerTaskPrep<C extends { taskRunnerSessionId: string }>(opts: {
+  state: Pick<
+    RunnerState,
+    "prepConcurrency" | "preparingTasks" | "preparingTaskEpochs" | "latestTaskEpochs"
+  > &
+    Partial<Pick<RunnerState, "activeTasks" | "preparingTaskCounts">>;
+  locks: KeyedQueue;
+  apiConfig: ApiConfig;
+  role: string;
+  trigger: {
+    type: string;
+    taskId?: string;
+    task?: unknown;
+  };
+  taskDesc?: string;
+  unconfirmedSessions: Map<string, { taskId: string; since: number }>;
+  createClaimed: () => C;
+  run: (claimed: C, start: SerializeStart) => Promise<void>;
+  fail: (claimed: C, err: unknown, claimEpoch?: number) => Promise<void>;
+  settled: (key: string) => void;
+}): Promise<void> {
+  const { state, locks, apiConfig, role, trigger, taskDesc, unconfirmedSessions } = opts;
+  const prepClaimEpoch = (trigger.task as { claimEpoch?: number } | undefined)?.claimEpoch;
+  await dispatchPrep<C>({
+    state,
+    locks,
+    taskId: trigger.taskId,
+    parentTaskId: (trigger.task as { parentTaskId?: string } | undefined)?.parentTaskId,
+    claimEpoch: prepClaimEpoch,
+    claim: async () => {
+      const claimed = opts.createClaimed();
+      // Register the active session at the claim. The API's reboot sweep,
+      // stalled-task sweeps and orphan recovery (run by every runtime of
+      // this agent) treat an in_progress task with no session row as
+      // orphaned, and prep or a cold spawn can outlast their windows. The
+      // provider session id is filled in on `session_init`
+      // (saveProviderSessionId). Pool triggers with no task id get their
+      // synthetic session after the spawn.
+      const registration =
+        trigger.taskId &&
+        (await claimActiveSession(apiConfig, {
+          taskId: trigger.taskId,
+          triggerType: trigger.type,
+          taskDescription: taskDesc,
+          runnerSessionId: claimed.taskRunnerSessionId,
+        }));
+      if (trigger.taskId && registration !== "confirmed") {
+        // Without a confirmed row, orphan recovery can requeue the task
+        // for another poll: starting it here could run it twice. A row
+        // that may exist is released once the API answers again.
+        if (registration === "unconfirmed") {
+          unconfirmedSessions.set(claimed.taskRunnerSessionId, {
+            taskId: trigger.taskId,
+            since: Date.now(),
+          });
+        }
+        console.warn(
+          `[${role}] Not starting task ${trigger.taskId.slice(0, 8)}: its active session was not confirmed; orphan recovery requeues it`,
+        );
+        return null;
+      }
+      return claimed;
+    },
+    run: opts.run,
+    fail: (claimed, err) => opts.fail(claimed, err, prepClaimEpoch),
+    settled: opts.settled,
+  });
 }
 
 export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
@@ -4690,7 +7487,6 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   await mkdir(logDir, { recursive: true });
 
   const prompt = opts.prompt || defaultPrompt;
-  const isYolo = opts.yolo || process.env.YOLO === "true";
 
   // Get agent identity and swarm URL for base prompt
   const agentId = process.env.AGENT_ID || "unknown";
@@ -4806,6 +7602,9 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   }
   telemetry.session("started", {
     agentId,
+    // The boot session is not tied to a task.
+    taskId: null,
+    trigger_surface: null,
     harnessProvider: bootProvider,
     model: bootModel || undefined,
     role,
@@ -4832,40 +7631,44 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   let agentSkillsSummary: { name: string; description: string }[] | undefined;
   let agentMcpServers: string[] | undefined;
 
-  // Per-task repo context — set when processing a task with githubRepo
-  let currentRepoContext: BasePromptArgs["repoContext"] | undefined;
-  // Slack context for current task (gates Slack instructions in prompt)
-  let currentTaskSlackContext: BasePromptArgs["slackContext"] | undefined;
-
   // Generate base prompt (identity fields injected after profile fetch below).
   // Traits are read fresh on each call so a live adapter swap (Section 4)
-  // produces a prompt matching the new provider's capabilities.
-  const buildSystemPrompt = async () => {
-    const { traits } = adapter;
-    return getBasePrompt({
+  // produces a prompt matching the new provider's capabilities. Per-task
+  // context never enters it; see buildTaskSessionPrompts.
+  const basePromptArgs = (
+    forAdapter = adapter,
+    profile: IdentityProfileFields = {
+      name: agentProfileName,
+      description: agentDescription,
+      soulMd: agentSoulMd,
+      identityMd: agentIdentityMd,
+      claudeMd: agentClaudeMd,
+    },
+  ): BasePromptArgs => {
+    const { traits } = forAdapter;
+    return {
       role,
       agentId,
       capabilities,
       serverCapabilities,
       traits,
-      provider: adapter.name as ProviderName,
+      provider: forAdapter.name as ProviderName,
       scriptsOnly: resolvedScriptsOnly,
-      name: agentProfileName,
-      description: agentDescription,
+      name: profile.name,
+      description: profile.description,
       // SOUL.md is the persona and travels to every provider. base-prompt
-      // gates IDENTITY.md (inject when edited) and CLAUDE.md (local
-      // non-claude providers, inject when edited) itself.
-      soulMd: agentSoulMd,
-      identityMd: agentIdentityMd,
-      claudeMd: agentClaudeMd,
-      repoContext: currentRepoContext,
-      slackContext: currentTaskSlackContext,
+      // gates IDENTITY.md and CLAUDE.md (inject when edited) itself.
+      soulMd: profile.soulMd,
+      identityMd: profile.identityMd,
+      claudeMd: profile.claudeMd,
       ...(traits.hasMcp && {
         skillsSummary: agentSkillsSummary,
         mcpServers: agentMcpServers,
       }),
-    });
+    };
   };
+
+  const buildSystemPrompt = async () => getBasePrompt(basePromptArgs());
 
   let basePrompt = await buildSystemPrompt();
 
@@ -4908,7 +7711,6 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   console.log(`[${role}] Agent ID: ${agentId}`);
   console.log(`[${role}] Session ID: ${sessionId}`);
   console.log(`[${role}] Log directory: ${logDir}`);
-  console.log(`[${role}] YOLO mode: ${isYolo ? "enabled" : "disabled"}`);
   console.log(`[${role}] Prompt: ${prompt}`);
   console.log(`[${role}] API URL: ${apiUrl}`);
   console.log(`[${role}] Swarm URL: ${apiUrl}`);
@@ -4919,7 +7721,7 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   console.log(`[${role}] Total system prompt length: ${resolvedSystemPrompt.length} chars`);
 
   // Constants for polling
-  const PollIntervalMs = 2000; // 2 seconds between polls
+  const PollIntervalMs = resolveTestModePollIntervalMs(2000);
   const PollTimeoutMs = 60000; // 1 minute timeout before retrying
 
   let iteration = 0;
@@ -4931,7 +7733,12 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
 
   if (templateId) {
     try {
-      cachedTemplate = await fetchTemplate(templateId, registryUrl, "/workspace/.template-cache");
+      cachedTemplate = await fetchTemplate(
+        templateId,
+        registryUrl,
+        "/workspace/.template-cache",
+        process.env.TEMPLATE_SHA256,
+      );
       if (cachedTemplate) {
         console.log(`[${role}] Fetched template: ${templateId}`);
 
@@ -4955,30 +7762,56 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   const defaultMaxTasks = isLead ? 2 : 1;
   const templateMaxTasks = cachedTemplate?.config.agentDefaults?.maxTasks;
   const maxConcurrent = resolveMaxConcurrent(process.env, templateMaxTasks, defaultMaxTasks);
-  console.log(`[${role}] Mode: runner-level polling`);
+  const exitAfterTasks = resolveExitAfterTasks();
+  console.log(`[${role}] Mode: runner-level delivery`);
   console.log(`[${role}] Max concurrent tasks: ${maxConcurrent}`);
 
   // Initialize runner state for parallel execution
   const state: RunnerState = {
     activeTasks: new Map(),
+    displacedTasks: new Set(),
+    deliveryMode: "poll",
     maxConcurrent,
     startedAt: Date.now(),
     tasksProcessed: 0,
     harnessProvider: bootProvider,
     codexCreditsExhaustedCooldownMs: bootCooldownMs,
+    modelWindowBlocks: new Map(),
+    prepConcurrency: resolvePrepConcurrency(process.env),
+    preparingTasks: new Map(),
+    preparingTaskEpochs: new Map(),
+    preparingTaskCounts: new Map(),
+    latestTaskEpochs: new Map(),
   };
+  console.log(`[${role}] Task prep concurrency: ${state.prepConcurrency}`);
+  // Agents create worktrees under /workspace/personal; without it (local dev) the reaper stays off.
+  const reaperHasWorkspace = existsSync("/workspace/personal");
+  state.worktreeReaper = new WorktreeReaper({
+    ledgerPath: "/workspace/personal/.swarm/worktree-ledger.json",
+    scanRoots: ["/workspace/personal"],
+    getConfig: () =>
+      resolveWorktreeReaperConfig(
+        process.env,
+        reaperHasWorkspace && adapter.traits.hasLocalEnvironment,
+      ),
+    statusOf: (taskId) => fetchTaskStatus(apiUrl, apiKey, taskId),
+  });
+  const reaperFailed = (err: unknown) => console.warn(`[${role}] Worktree reaper failed: ${err}`);
 
   // Track tasks already signaled for cancellation to avoid repeated SIGTERM
   const cancelledSignaled = new Set<string>();
   const steeringDispatchState = isSteeringEnabled() ? createSteeringDispatchState() : null;
 
-  // Migration 055 — cache the harness_provider value used when we last
-  // built a `cred_status` snapshot. Re-runs the post-task check only when
-  // the resolved provider changes. Section 4 of the swarm_config-overrides-
-  // HARNESS_PROVIDER work makes this dynamic: state.harnessProvider is
-  // reconciled below from `swarm_config`, so an operator's change reaches
-  // here without a worker restart.
-  let cachedCredHarnessProvider: string | null = null;
+  // Readiness acknowledged by the API, shared by boot and steady-state checks.
+  const credentialRefreshState: CredentialRefreshState = {
+    harnessProvider: null,
+    ready: null,
+    lastRefreshAt: 0,
+    inFlight: false,
+    fingerprint: null,
+    rejectedKeys: 0,
+  };
+  let latestCredentialEnv: Record<string, string | undefined> | undefined;
 
   // Throttle for live HARNESS_PROVIDER reconciliation. Each reconciliation
   // calls `fetchResolvedEnv` which also re-resolves credential pools — we
@@ -4994,19 +7827,9 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   let lastServerCapsRefreshAt = 0;
   const SERVER_CAPS_REFRESH_INTERVAL_MS = 300_000;
 
-  // Throttle for the periodic Bedrock model-enumeration refresh. The credential
-  // report below only re-runs on a harness_provider change (boot + provider
-  // swap), so enabling Bedrock access after boot would otherwise never reach the
-  // picker. This timer re-runs the enumeration on a fixed interval, decoupled
-  // from the harness-change gate, so the UI stays accurate. 5 minutes keeps it
-  // cheap (one bounded AWS enumeration per tick) while still surfacing newly
-  // granted access within a few minutes.
-  let lastBedrockRefreshAt = 0;
-  const BEDROCK_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
-
   // Fresh per boot and shared by registration, ping, and close: a restarted
   // process is a new runtime, but one process presents one identity.
-  const runtimeInstanceId = crypto.randomUUID();
+  const runtimeInstanceId = process.env.SWARM_RUNTIME_INSTANCE_ID || crypto.randomUUID();
 
   // Session MCP configs are built in provider adapters, which read this to
   // stamp the runtime identity onto worker tool calls.
@@ -5015,8 +7838,51 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   // Create API config for ping/close
   const apiConfig: ApiConfig = { apiUrl, apiKey, agentId, runtimeInstanceId };
 
+  const pushDelivery = new RunnerPushDelivery(
+    new WorkerRealtimeClient({ apiUrl, apiKey, agentId, runtimeInstanceId }),
+  );
+  let shuttingDown = false;
+  let lastPushPingAt = 0;
+  let pushPingTimer: ReturnType<typeof setInterval> | undefined;
+  let lastLoggedDeliveryMode: DeliveryMode | undefined;
+  const applyDeliveryMode = (registration: WorkerRegistration) => {
+    const mode = updateWorkerDeliveryMode(
+      lastLoggedDeliveryMode,
+      registration,
+      isLead,
+      process.env,
+    );
+    lastLoggedDeliveryMode = mode;
+    if (mode !== state.deliveryMode) {
+      state.deliveryMode = mode;
+      pushDelivery.wakeWork();
+      clearInterval(pushPingTimer);
+      if (mode === "push") {
+        pushDelivery.client.start();
+        lastPushPingAt = Date.now();
+        // Budget backoff and provider startup must not interrupt runtime liveness.
+        pushPingTimer = setInterval(() => {
+          lastPushPingAt = Date.now();
+          void pingServer(apiConfig, role).then((draining) =>
+            applyApiDrainSignal(state, role, draining),
+          );
+        }, 30_000);
+        pushPingTimer.unref();
+      } else pushDelivery.client.stop();
+    }
+  };
+
   // Setup graceful shutdown handlers with API config and runner state access
-  setupShutdownHandlers(role, apiConfig, () => state);
+  const shutdown = setupShutdownHandlers(
+    role,
+    apiConfig,
+    () => state,
+    () => {
+      shuttingDown = true;
+      clearInterval(pushPingTimer);
+      pushDelivery.client.stop();
+    },
+  );
 
   // Register agent before starting
   const agentName =
@@ -5055,7 +7921,7 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
           ? `${basePrompt}\n\n${additionalSystemPrompt}`
           : basePrompt;
         promptRebuiltForProvider = true;
-        cachedCredHarnessProvider = null;
+        credentialRefreshState.harnessProvider = null;
         agentVisibleChanged = true;
         console.log(
           `[${role}] [harness] Swapped to ${resolvedProvider} (basePrompt rebuilt: ${basePrompt.length} chars)`,
@@ -5088,6 +7954,11 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
       console.log(`[${role}] [config] maxConcurrent: ${state.maxConcurrent} → ${nextMax}`);
       state.maxConcurrent = nextMax;
       agentVisibleChanged = true;
+    }
+    const nextPrep = resolvePrepConcurrency(freshEnv);
+    if (nextPrep !== state.prepConcurrency) {
+      console.log(`[${role}] [config] prepConcurrency: ${state.prepConcurrency} → ${nextPrep}`);
+      state.prepConcurrency = nextPrep;
     }
 
     // (2b) Codex credits-exhausted cooldown — operator-tunable live. Not
@@ -5150,6 +8021,7 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
     });
     lastServerCapsRefreshAt = Date.now();
     await applyServerCapabilities(reg.serverCapabilities);
+    applyDeliveryMode(reg);
   };
 
   /**
@@ -5165,23 +8037,28 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
     }
   };
   try {
-    const reg = await registerAgent({
-      apiUrl,
-      apiKey,
-      agentId,
-      name: agentName,
-      role,
-      isLead,
-      capabilities,
-      maxTasks: maxConcurrent,
-      harnessProvider: bootProvider,
-      runtimeInstanceId,
-    });
+    const reg = await registerAgentWithRetry(
+      () =>
+        registerAgent({
+          apiUrl,
+          apiKey,
+          agentId,
+          name: agentName,
+          role,
+          isLead,
+          capabilities,
+          maxTasks: maxConcurrent,
+          harnessProvider: bootProvider,
+          runtimeInstanceId,
+        }),
+      { label: role },
+    );
     lastServerCapsRefreshAt = Date.now();
     // Rebuilds the prompt immediately: the initial build above ran before
     // registration (serverCapabilities unknown), and the later identity
     // rebuild only happens when the profile fetch succeeds.
     await applyServerCapabilities(reg.serverCapabilities);
+    applyDeliveryMode(reg);
     console.log(`[${role}] Registered as "${agentName}" (ID: ${agentId})`);
   } catch (error) {
     console.error(`[${role}] Failed to register: ${error}`);
@@ -5206,7 +8083,6 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   // CRED_CHECK_DISABLE=1 opts out entirely: the worker trusts the operator
   // and starts polling immediately, with a NULL `cred_status` row that the
   // dashboard surfaces as "unreported."
-  cachedCredHarnessProvider = state.harnessProvider;
   if (isCredCheckDisabled(process.env)) {
     console.log(`[${role}] CRED_CHECK_DISABLE=1, skipping credential checks`);
   } else {
@@ -5331,6 +8207,13 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
           log: (line) => console.warn(`[${role}] ${line}`),
         },
       );
+      credentialRefreshState.harnessProvider = state.harnessProvider;
+      credentialRefreshState.ready = bootCredSnapshot?.ready ?? true;
+      credentialRefreshState.lastRefreshAt = Date.now();
+      credentialRefreshState.fingerprint = credentialFingerprint(process.env);
+      credentialRefreshState.rejectedKeys = recheckableFailures(bootCredSnapshot?.liveTest);
+      const keys = bootCredSnapshot?.liveTest?.keys;
+      if (keys?.length) await reportKeyValidation(apiConfig, keys);
     } catch (error) {
       console.error(`[${role}] Failed to report credential readiness after recovery: ${error}`);
       process.exit(1);
@@ -5377,13 +8260,11 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
 
       // Generate default templates if missing (runner registers via POST /api/agents
       // which doesn't generate templates like join-swarm does)
-      if (
-        !agentSoulMd ||
-        !agentIdentityMd ||
-        !agentToolsMd ||
-        !agentClaudeMd ||
-        !agentHeartbeatMd
-      ) {
+      const keepEmptyInstructions = state.harnessProvider === "opencode";
+      const missingTools = !profile.toolsMd && !(keepEmptyInstructions && profile.toolsMd === "");
+      const missingClaude =
+        !profile.claudeMd && !(keepEmptyInstructions && profile.claudeMd === "");
+      if (!agentSoulMd || !agentIdentityMd || missingTools || missingClaude || !agentHeartbeatMd) {
         // Use already-fetched template (from pre-registration step)
         if (cachedTemplate) {
           const ctx = {
@@ -5397,9 +8278,8 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
           if (!agentSoulMd) agentSoulMd = interpolate(cachedTemplate.files.soulMd, ctx).result;
           if (!agentIdentityMd)
             agentIdentityMd = interpolate(cachedTemplate.files.identityMd, ctx).result;
-          if (!agentToolsMd) agentToolsMd = interpolate(cachedTemplate.files.toolsMd, ctx).result;
-          if (!agentClaudeMd)
-            agentClaudeMd = interpolate(cachedTemplate.files.claudeMd, ctx).result;
+          if (missingTools) agentToolsMd = interpolate(cachedTemplate.files.toolsMd, ctx).result;
+          if (missingClaude) agentClaudeMd = interpolate(cachedTemplate.files.claudeMd, ctx).result;
           if (!agentSetupScript)
             agentSetupScript = interpolate(cachedTemplate.files.setupScript, ctx).result;
           if (!agentHeartbeatMd)
@@ -5416,33 +8296,20 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
         };
         if (!agentSoulMd) agentSoulMd = generateDefaultSoulMd(agentInfo);
         if (!agentIdentityMd) agentIdentityMd = generateDefaultIdentityMd(agentInfo);
-        if (!agentToolsMd) agentToolsMd = generateDefaultToolsMd(agentInfo);
-        if (!agentClaudeMd) agentClaudeMd = generateDefaultClaudeMd(agentInfo);
+        if (missingTools && !agentToolsMd) agentToolsMd = generateDefaultToolsMd(agentInfo);
+        if (missingClaude && !agentClaudeMd) agentClaudeMd = generateDefaultClaudeMd(agentInfo);
 
         // Push generated templates to server
-        try {
-          const profileUpdate: Record<string, string> = {};
-          if (!profile.soulMd) profileUpdate.soulMd = agentSoulMd;
-          if (!profile.identityMd) profileUpdate.identityMd = agentIdentityMd;
-          if (!profile.toolsMd) profileUpdate.toolsMd = agentToolsMd;
-          if (!profile.claudeMd && agentClaudeMd) profileUpdate.claudeMd = agentClaudeMd;
-          if (!profile.setupScript && agentSetupScript)
-            profileUpdate.setupScript = agentSetupScript;
-          if (!profile.heartbeatMd && agentHeartbeatMd)
-            profileUpdate.heartbeatMd = agentHeartbeatMd;
+        const profileUpdate: Record<string, string> = {};
+        if (!profile.soulMd) profileUpdate.soulMd = agentSoulMd;
+        if (!profile.identityMd) profileUpdate.identityMd = agentIdentityMd;
+        if (missingTools && agentToolsMd) profileUpdate.toolsMd = agentToolsMd;
+        if (missingClaude && agentClaudeMd) profileUpdate.claudeMd = agentClaudeMd;
+        if (!profile.setupScript && agentSetupScript) profileUpdate.setupScript = agentSetupScript;
+        if (!profile.heartbeatMd && agentHeartbeatMd) profileUpdate.heartbeatMd = agentHeartbeatMd;
 
-          await fetch(`${apiUrl}/api/agents/${agentId}/profile`, {
-            method: "PUT",
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              "X-Agent-ID": agentId,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(profileUpdate),
-          });
-          console.log(`[${role}] Generated and saved default identity templates`);
-        } catch {
-          console.warn(`[${role}] Could not save generated templates to server`);
+        if (Object.keys(profileUpdate).length > 0) {
+          await saveGeneratedProfile({ apiUrl, apiKey, agentId, role, profileUpdate });
         }
       }
 
@@ -5491,9 +8358,6 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   }
 
   // Write SOUL.md and IDENTITY.md to workspace before spawning Claude
-  const SOUL_MD_PATH = "/workspace/SOUL.md";
-  const IDENTITY_MD_PATH = "/workspace/IDENTITY.md";
-
   if (agentSoulMd) {
     try {
       const backupPath = await writeProfileFileFromDb(SOUL_MD_PATH, agentSoulMd);
@@ -5517,8 +8381,8 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   // Only create if it doesn't exist — the entrypoint already composed/prepended it at container start
   if (agentSetupScript) {
     try {
-      if (!(await Bun.file("/workspace/start-up.sh").exists())) {
-        await Bun.write("/workspace/start-up.sh", `#!/bin/bash\n${agentSetupScript}\n`);
+      if (!(await Bun.file(SETUP_SCRIPT_PATH).exists())) {
+        await Bun.write(SETUP_SCRIPT_PATH, `#!/bin/bash\n${agentSetupScript}\n`);
         console.log(`[${role}] Wrote start-up.sh to workspace`);
       }
     } catch (err) {
@@ -5526,10 +8390,10 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
     }
   }
 
-  // Write TOOLS.md to workspace (agent can edit during session)
-  if (agentToolsMd) {
+  // Empty instructions clear surviving mirrors too; a later harness may sync them.
+  if (typeof agentToolsMd === "string") {
     try {
-      const backupPath = await writeProfileFileFromDb("/workspace/TOOLS.md", agentToolsMd);
+      const backupPath = await writeProfileFileFromDb(TOOLS_MD_PATH, agentToolsMd);
       if (backupPath) console.warn(`[${role}] Archived differing TOOLS.md at ${backupPath}`);
       console.log(`[${role}] Wrote TOOLS.md to workspace`);
     } catch (err) {
@@ -5540,7 +8404,7 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   // Write HEARTBEAT.md to workspace (lead's periodic checklist)
   if (agentHeartbeatMd) {
     try {
-      const backupPath = await writeProfileFileFromDb("/workspace/HEARTBEAT.md", agentHeartbeatMd);
+      const backupPath = await writeProfileFileFromDb(HEARTBEAT_MD_PATH, agentHeartbeatMd);
       if (backupPath) console.warn(`[${role}] Archived differing HEARTBEAT.md at ${backupPath}`);
       console.log(`[${role}] Wrote HEARTBEAT.md to workspace`);
     } catch (err) {
@@ -5548,10 +8412,13 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
     }
   }
 
-  // Write CLAUDE.md to workspace (agent-level instructions)
-  if (agentClaudeMd) {
+  // Write CLAUDE.md to workspace (agent-level instructions) for every harness:
+  // a live provider swap can start a non-Claude session in this container.
+  // Claude sessions exclude this copy (claude-flag-settings.ts) and read
+  // ~/.claude/CLAUDE.md instead.
+  if (typeof agentClaudeMd === "string") {
     try {
-      const backupPath = await writeProfileFileFromDb("/workspace/CLAUDE.md", agentClaudeMd);
+      const backupPath = await writeProfileFileFromDb(WORKSPACE_CLAUDE_MD_PATH, agentClaudeMd);
       if (backupPath) console.warn(`[${role}] Archived differing CLAUDE.md at ${backupPath}`);
       console.log(`[${role}] Wrote CLAUDE.md to workspace`);
     } catch (err) {
@@ -5564,12 +8431,20 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   // are skipped, which prevents clobbering DB-side edits made by Lead via
   // update-profile during the running session.
   try {
-    const baselines: Record<string, string> = {};
-    if (agentSoulMd) baselines.soulMd = contentSha256(agentSoulMd);
-    if (agentIdentityMd) baselines.identityMd = contentSha256(agentIdentityMd);
-    if (agentToolsMd) baselines.toolsMd = contentSha256(agentToolsMd);
-    if (agentHeartbeatMd) baselines.heartbeatMd = contentSha256(agentHeartbeatMd);
-    if (agentClaudeMd) baselines.claudeMd = contentSha256(agentClaudeMd);
+    // start-up.sh is not rewritten here when it exists: the entrypoint composed
+    // it from the DB at container start, so its agent-managed section is the base.
+    const setupFile = Bun.file(SETUP_SCRIPT_PATH);
+    const baselines = bootIdentityBaselines(
+      {
+        soulMd: agentSoulMd,
+        identityMd: agentIdentityMd,
+        toolsMd: agentToolsMd,
+        heartbeatMd: agentHeartbeatMd,
+        claudeMd: agentClaudeMd,
+      },
+      (await setupFile.exists()) ? await setupFile.text() : undefined,
+      agentId,
+    );
     await writeIdentityBaselines(baselines);
     console.log(`[${role}] Recorded identity file baselines for session-end sync`);
   } catch {
@@ -5581,6 +8456,33 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   // helper per task to hot-reload skills mid-flight. Skipped for
   // `claude-managed` (cloud sandbox owns skill delivery).
   const lastSkillHash: { current: string | null } = { current: null };
+  const refreshTaskIdentity = async (): Promise<IdentityProfileFields> => {
+    const { fields, changed, changedFields } = await refreshIdentityIfChanged(
+      { apiUrl, apiKey, agentId, role },
+      {
+        soulMd: agentSoulMd,
+        identityMd: agentIdentityMd,
+        toolsMd: agentToolsMd,
+        claudeMd: agentClaudeMd,
+        heartbeatMd: agentHeartbeatMd,
+        name: agentProfileName,
+        description: agentDescription,
+      },
+    );
+    if (changed) {
+      agentSoulMd = fields.soulMd;
+      agentIdentityMd = fields.identityMd;
+      agentToolsMd = fields.toolsMd;
+      agentClaudeMd = fields.claudeMd;
+      agentHeartbeatMd = fields.heartbeatMd;
+      agentProfileName = fields.name;
+      agentDescription = fields.description;
+      console.log(
+        `[${role}] Identity changed — refreshing system prompt (${changedFields.join(", ")})`,
+      );
+    }
+    return fields;
+  };
   if (state.harnessProvider !== "claude-managed") {
     console.log(`[${role}] Syncing skills to filesystem...`);
     const skillResult = await refreshSkillsIfChanged(
@@ -5646,8 +8548,11 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
           console.warn(`[${role}] Failed to resume task ${task.id.slice(0, 8)} via API, skipping`);
           continue;
         }
+        // Resume bumps the claim epoch; writes carrying the pre-pause epoch get 409.
+        task.claimEpoch = resumed.claimEpoch ?? task.claimEpoch;
 
         // Build prompt with resume context + memory injection
+        let resumeMemoryChars = 0;
         let resumePrompt = await buildResumePrompt(task, adapter.formatCommand.bind(adapter), {
           hasMcp: adapter.traits.hasMcp,
         });
@@ -5663,6 +8568,7 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
         );
         if (resumeMemoryContext) {
           resumePrompt += resumeMemoryContext;
+          resumeMemoryChars = resumeMemoryContext.length;
           console.log(`[${role}] Injected relevant memories into resumed task prompt`);
         }
 
@@ -5682,6 +8588,7 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
         const resumeWithSyncWarning = await prependProfileSyncRejectionBanner(resumePrompt, {
           ...apiConfig,
           claudeMdPath: resolveClaudeMdPath([state.harnessProvider]),
+          skipInstructionMirrors: usesSessionInstructions(adapter),
         });
         resumePrompt = resumeWithSyncWarning.prompt;
         if (resumeWithSyncWarning.injected) {
@@ -5713,24 +8620,23 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
         const resumeResolution = resolveResumeSession(state.harnessProvider, resumeCandidates);
         logResumeResolution(role, resumeResolution);
 
-        // Spawn Claude process for resumed task
+        // Spawn a fresh provider session for the resumed task.
         iteration++;
         const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
         const logFile = `${logDir}/${timestamp}-resume-${task.id.slice(0, 8)}.jsonl`;
 
         console.log(`\n[${role}] === Resuming paused task (iteration ${iteration}) ===`);
         console.log(`[${role}] Logging to: ${logFile}`);
-        console.log(`[${role}] Prompt: ${resumePrompt.slice(0, 100)}...`);
+        console.log(`[${role}] Prompt: ${scrubSecrets(resumePrompt).slice(0, 100)}...`);
 
         const metadata = {
           type: metadataType,
           sessionId,
           iteration,
           timestamp: new Date().toISOString(),
-          prompt: resumePrompt,
+          prompt: scrubSecrets(resumePrompt),
           trigger: "task_resumed",
           resumedTaskId: task.id,
-          yolo: isYolo,
         };
         await Bun.write(logFile, `${JSON.stringify(metadata)}\n`);
 
@@ -5752,8 +8658,12 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
           }
         }
 
-        if (!resumeCwd && task.vcsRepo && apiUrl) {
+        let resumeRepoContext: RepoContext | undefined;
+        let resumeRepoId: string | undefined;
+        const skipRepositoryInstructions = adapter.skipsRepositoryInstructions?.(task.metadata);
+        if (task.vcsRepo && apiUrl) {
           const repoConfig = await fetchRepoConfig(apiUrl, apiKey, task.vcsRepo);
+          resumeRepoId = repoConfig?.id;
           const effectiveConfig = repoConfig ?? {
             url: task.vcsRepo,
             name: task.vcsRepo.split("/").pop() || task.vcsRepo,
@@ -5762,8 +8672,11 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
           };
           // This is the paused-task-resume-after-restart path — never a first
           // kickoff, so never force-reset the base branch here.
-          const repoContext = await ensureRepoForTask(effectiveConfig, role, false);
-          if (repoContext?.clonePath) {
+          const repoContext = await ensureRepoForTask(effectiveConfig, role, false, {
+            skipRepositoryInstructions,
+          });
+          resumeRepoContext = { ...repoContext, guidelines: repoConfig?.guidelines ?? null };
+          if (!resumeCwd && repoContext?.clonePath) {
             resumeCwd = repoContext.clonePath;
           }
         }
@@ -5782,13 +8695,48 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
         });
 
         let runningTask: RunningTask;
+        let cleanupInstructions: (() => Promise<void>) | undefined;
         try {
+          const profile = usesSessionInstructions(adapter)
+            ? await refreshTaskIdentity()
+            : undefined;
+          const resumeSlackChannelId = (task as { slackChannelId?: string }).slackChannelId;
+          const resumeSession = await prepareTaskSession(
+            {
+              basePromptArgs: {
+                ...basePromptArgs(adapter, profile),
+                agentFsDrive: await fetchAgentFsDrive(apiUrl, apiKey, agentId, resumeRepoId),
+              },
+              additionalSystemPrompt,
+              taskPrompt: resumePrompt,
+              memoryChars: resumeMemoryChars,
+              context: {
+                repoContext: resumeRepoContext,
+                skipRepositoryInstructions,
+                slackContext: resumeSlackChannelId
+                  ? {
+                      channelId: resumeSlackChannelId,
+                      threadTs: (task as { slackThreadTs?: string }).slackThreadTs,
+                    }
+                  : undefined,
+                requestedBy: task.requestedBy,
+                taskKey: task.key,
+                taskType: (task as { taskType?: string }).taskType,
+                threadParticipants: task.threadParticipants,
+                cwdWarning: missingTaskDirWarning(task.dir, resumeCwd),
+              },
+            },
+            profile,
+          );
+          cleanupInstructions = resumeSession.cleanupInstructions;
           runningTask = await spawnProviderProcess(
             adapter,
             {
-              prompt: resumePrompt,
+              prompt: resumeSession.prompt,
               logFile,
-              systemPrompt: resolvedSystemPrompt,
+              systemPrompt: resumeSession.systemPrompt,
+              instructionFiles: resumeSession.instructionFiles,
+              cleanupInstructions: resumeSession.cleanupInstructions,
               additionalArgs: opts.additionalArgs,
               // Native resume deprecated: always undefined. Follow-up continuity flows through
               // the context preamble injected above (see context-preamble.ts).
@@ -5801,18 +8749,28 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
               runnerSessionId: resumeRunnerSessionId,
               iteration,
               taskId: task.id,
-              model: (task as { model?: string }).model,
+              // Only the task's own pin carries over. `model` and the claim
+              // record describe the run before the pause; without a pin the
+              // resumed run resolves from the agent's current config.
+              ...resumedTaskModelSelection(task as TaskModelPinFields),
               modelTier: (task as { modelTier?: string }).modelTier,
               effort: (task as { effort?: ReasoningEffort }).effort,
               harnessProvider: state.harnessProvider,
               cwd: resumeCwd,
               vcsRepo: task.vcsRepo,
               contextKey: (task as { contextKey?: string }).contextKey,
+              localBlocks: state.modelWindowBlocks,
+              compositionParts: resumeSession.parts,
+              outputSchema: normalizeOutputSchema(task.outputSchema),
+              taskMetadata: task.metadata,
+              resolvedProfile: task.resolvedProfile,
+              credentialAllowlist: task.credentialAllowlist,
+              claimEpoch: task.claimEpoch,
             },
             logDir,
-            isYolo,
           );
         } catch (spawnErr) {
+          await cleanupInstructions?.();
           const errMsg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
           console.error(
             `[${role}] Failed to spawn process for resumed task ${task.id.slice(0, 8)}: ${errMsg}`,
@@ -5825,12 +8783,18 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
             `Spawn failed: ${errMsg}`,
             undefined,
             state.harnessProvider,
+            undefined,
+            undefined,
+            undefined,
+            task.claimEpoch,
           );
-          await removeActiveSession(apiConfig, task.id);
+          await removeActiveSession(apiConfig, task.id, resumeRunnerSessionId);
           continue;
         }
 
-        state.activeTasks.set(task.id, runningTask);
+        runningTask.workingDir = resumeCwd;
+        registerActiveTask(state, runningTask, role);
+        state.worktreeReaper?.observe(activeTaskRefs(state)).catch(reaperFailed);
         console.log(
           `[${role}] Resumed task ${task.id.slice(0, 8)} (${state.activeTasks.size}/${state.maxConcurrent} active)`,
         );
@@ -5845,6 +8809,11 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
     // Continue to normal polling even if resume fails
   }
   // ========== END: Resume paused tasks ==========
+
+  // Boot sweep: finishes interrupted removals and reaps what ended while we were down.
+  state.worktreeReaper?.sweep(activeTaskRefs(state)).catch(reaperFailed);
+  let lastWorktreeSweepAt = Date.now();
+  let lastWorktreeObserveAt = 0;
 
   // ========== Lead startup self-check ==========
   if (isLead) {
@@ -5865,13 +8834,64 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
   // Throttle orphan recovery so it runs periodically while the worker is idle or under capacity.
   let lastOrphanRecoveryAt = 0;
   const ORPHAN_RECOVERY_INTERVAL_MS = 60_000;
+  const taskReconcileIntervalMs = resolveTaskReconcileIntervalMs();
+  const terminalTaskGraceMs = resolveTerminalTaskGraceMs();
+  const prepLocks = createKeyedQueue();
+  /** Claims never started whose session row may exist or commit late, by runnerSessionId. */
+  const unconfirmedSessions = new Map<string, { taskId: string; since: number }>();
+  // A throw in background prep fails only its own task; the loop keeps polling.
+  const failTaskPrep = async (
+    taskId: string | undefined,
+    provider: ProviderName,
+    err: unknown,
+    claimEpoch?: number,
+    runnerSessionId?: string,
+  ): Promise<void> => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(
+      `[${role}] Prep failed for task ${taskId?.slice(0, 8) ?? "unknown"}: ${scrubSecrets(message)}`,
+    );
+    if (!taskId) return;
+    try {
+      await ensureTaskFinished(
+        apiConfig,
+        role,
+        taskId,
+        1,
+        `Prep failed: ${message}`,
+        undefined,
+        provider,
+        undefined,
+        undefined,
+        undefined,
+        claimEpoch,
+      );
+      await removeActiveSession(apiConfig, taskId, runnerSessionId);
+    } catch (finishErr) {
+      console.error(
+        `[${role}] Could not fail task ${taskId.slice(0, 8)}: ${scrubSecrets(String(finishErr))}`,
+      );
+    }
+  };
 
-  while (true) {
-    // Ping server on each iteration to keep status updated
-    await pingServer(apiConfig, role);
+  while (shouldRunDeliveryLoop(state.deliveryMode, shuttingDown)) {
+    const deliveryChecks = pushDelivery.checks(state.deliveryMode ?? "poll");
+    // A cancel or steer for a task in prep waits until its session runs.
+    pushDelivery.holdPrepNudges(deliveryChecks, state.preparingTasks);
+    // Poll workers ping each iteration. Push workers retain a 30 second ping.
+    // The response also signals drain to workers at capacity.
+    if (state.deliveryMode !== "push") {
+      applyApiDrainSignal(state, role, await pingServer(apiConfig, role));
+    }
+    if (state.apiDraining) {
+      await handOffTasksForApiDrain(state, role, apiConfig);
+    }
 
     // Check for completed processes first and ensure tasks are marked as finished
+    const activeBeforeCompletion = state.activeTasks.size;
     await checkCompletedProcesses(state, role, apiConfig, cancelledSignaled);
+    if (state.activeTasks.size < activeBeforeCompletion) pushDelivery.wakeWork();
+    if (await exitAfterTasksIfFinished(state, exitAfterTasks, shutdown)) return;
 
     // Live HARNESS_PROVIDER reconciliation. Re-fetches `swarm_config` (overlaid
     // on env) and swaps the adapter if the resolved provider changed —
@@ -5883,14 +8903,16 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
     // the current `adapter` binding and pick up the swap. `basePrompt` is
     // rebuilt because traits (and therefore prompt content) may differ across
     // providers.
-    if (Date.now() - lastHarnessReconcileAt > HARNESS_RECONCILE_INTERVAL_MS) {
+    const reconcileSwarmConfig = async (allowPeriodicReregister: boolean): Promise<void> => {
       lastHarnessReconcileAt = Date.now();
       try {
         const {
           env: freshEnv,
+          credentialEnv,
           resolvedProvider,
           scriptsOnlyConfigValue,
         } = await fetchResolvedEnv(apiUrl, apiKey, agentId);
+        latestCredentialEnv = credentialEnv;
         const nextScriptsOnly = resolveScriptsOnlyMode({
           env: process.env.SCRIPTS_ONLY_MCP,
           configValue: scriptsOnlyConfigValue,
@@ -5902,7 +8924,8 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
         );
         if (
           agentVisibleChanged ||
-          Date.now() - lastServerCapsRefreshAt > SERVER_CAPS_REFRESH_INTERVAL_MS
+          (allowPeriodicReregister &&
+            Date.now() - lastServerCapsRefreshAt > SERVER_CAPS_REFRESH_INTERVAL_MS)
         ) {
           // Re-register so the agents row + dashboard reflect the live
           // harness_provider / maxTasks, and to resync serverCapabilities
@@ -5913,46 +8936,37 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
       } catch (err) {
         console.warn(`[${role}] [harness] Reconcile fetch failed (non-fatal): ${err}`);
       }
+    };
+
+    if (
+      deliveryChecks.config &&
+      (deliveryChecks.push || Date.now() - lastHarnessReconcileAt > HARNESS_RECONCILE_INTERVAL_MS)
+    ) {
+      await reconcileSwarmConfig(true);
     }
 
-    // Migration 055 — post-task credential refresh, cache-keyed on the
-    // *resolved* harness_provider. Re-runs the snapshot when the provider
-    // changes (boot, or after a live swap above) so the dashboard shows
-    // up-to-date credential status for the active adapter.
-    if (!isCredCheckDisabled(process.env)) {
-      const currentHarness = state.harnessProvider;
-      if (currentHarness !== cachedCredHarnessProvider) {
-        cachedCredHarnessProvider = currentHarness;
-        buildCredStatusReport(currentHarness, process.env, {}, "post_task")
-          .then((snap) => reportCredStatus(apiUrl, apiKey, agentId, runtimeInstanceId, snap))
-          .catch((err) =>
-            console.warn(`[${role}] cred_status post_task report failed (non-fatal): ${err}`),
-          );
-      } else if (
-        shouldRefreshBedrockStatus({
-          harnessProvider: currentHarness,
-          env: process.env,
-          lastRefreshAt: lastBedrockRefreshAt,
-          now: Date.now(),
-          intervalMs: BEDROCK_REFRESH_INTERVAL_MS,
-        })
-      ) {
-        // Bedrock enumeration drifts independently of the harness_provider:
-        // access granted (or revoked) in the AWS console after boot won't flip
-        // the provider, so the harness-change gate above never fires. Re-run the
-        // enumeration on the throttled interval so the picker reflects the live
-        // account state. One bounded AWS round-trip per tick.
-        lastBedrockRefreshAt = Date.now();
-        buildCredStatusReport(currentHarness, process.env, {}, "post_task")
-          .then((snap) => reportCredStatus(apiUrl, apiKey, agentId, runtimeInstanceId, snap))
-          .catch((err) =>
-            console.warn(`[${role}] bedrock enumeration refresh failed (non-fatal): ${err}`),
-          );
-      }
-    }
+    // Recheck provider changes, blocked credentials, and Bedrock enumeration.
+    // The helper honors CRED_CHECK_DISABLE, throttles retries, and prevents
+    // overlapping reports while keeping polling responsive.
+    refreshCredentialStatus(
+      apiConfig,
+      credentialRefreshState,
+      state.harnessProvider,
+      latestCredentialEnv ?? process.env,
+    ).catch((err) =>
+      console.warn(`[${role}] cred_status post_task refresh failed (non-fatal): ${err}`),
+    );
 
     // Periodic VCS detection for running tasks (fire-and-forget, throttled per task)
     const now = Date.now();
+    if (state.activeTasks.size > 0 && now - lastWorktreeObserveAt >= VCS_CHECK_INTERVAL) {
+      lastWorktreeObserveAt = now;
+      state.worktreeReaper?.observe(activeTaskRefs(state)).catch(reaperFailed);
+    }
+    if (now - lastWorktreeSweepAt >= resolveWorktreeReaperConfig().sweepIntervalMinutes * 60_000) {
+      lastWorktreeSweepAt = now;
+      state.worktreeReaper?.sweep(activeTaskRefs(state)).catch(reaperFailed);
+    }
     for (const [taskId, task] of state.activeTasks) {
       if (vcsDetectedTasks.has(taskId)) continue;
       const lastCheck = vcsCheckTimestamps.get(taskId) ?? 0;
@@ -5968,56 +8982,77 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
       );
     }
 
-    // Check for cancelled tasks and signal their subprocesses. Deliberately
-    // NOT gated on steeringDispatchState — cancellation abort must keep
-    // working when steering dispatch is off (STEERING_ENABLED unset).
+    // Check for cancelled tasks and signal their subprocesses, and reconcile
+    // active tasks with server-side status so a session that never settles
+    // cannot hold its slot. Deliberately NOT gated on steeringDispatchState —
+    // cancellation abort must keep working when steering dispatch is off
+    // (STEERING_ENABLED=false).
     if (state.activeTasks.size > 0) {
-      for (const [taskId, task] of state.activeTasks) {
-        if (cancelledSignaled.has(taskId)) continue; // Already sent SIGTERM
-        try {
-          const cancelResp = await fetch(
-            `${apiUrl}/cancelled-tasks?taskId=${encodeURIComponent(taskId)}`,
-            {
-              headers: {
-                Authorization: `Bearer ${apiKey}`,
-                "X-Agent-ID": agentId,
-              },
-            },
-          );
-          if (cancelResp.ok) {
-            const cancelData = (await cancelResp.json()) as {
-              cancelled: Array<{ id: string }>;
-            };
-            if (cancelData.cancelled?.some((t) => t.id === taskId)) {
-              console.log(
-                `[${role}] Task ${taskId.slice(0, 8)} was cancelled — sending SIGTERM to subprocess`,
-              );
-              task.session.abort("cancelled").catch(() => {});
-              cancelledSignaled.add(taskId);
-            }
-          }
-        } catch {
-          // Non-blocking — cancellation check is best-effort
-        }
-      }
+      // One agent-wide read per iteration, made only if some task checks.
+      const cancelledIds = sharedRead(() => fetchAgentCancelledTaskIds(apiUrl, apiKey, agentId));
+      await reconcileActiveTasks(state, role, {
+        cancelledSignaled,
+        isCancelled: async (taskId) => (await cancelledIds()).has(taskId),
+        fetchStatus: (taskId) => fetchTaskStatus(apiUrl, apiKey, taskId),
+        intervalMs: taskReconcileIntervalMs,
+        terminalGraceMs: terminalTaskGraceMs,
+        ...taskReconciliation(deliveryChecks),
+      });
     }
 
     // Deliver pending steering to live provider sessions and report the actual outcome.
     if (steeringDispatchState && state.activeTasks.size > 0) {
       const dispatchState = steeringDispatchState;
+      // One agent-wide read per iteration, made only if some task dispatches.
+      const agentSteering = sharedRead(() => fetchAgentPendingSteering(apiConfig));
+      const pendingForTask = async (taskId: string) =>
+        (await agentSteering()).filter((message) => message.taskId === taskId);
       for (const [taskId, task] of state.activeTasks) {
-        scheduleSteeringDispatch(apiConfig, taskId, task.session, dispatchState, (error) => {
-          console.warn(
-            `[${role}] Steering dispatch failed for task ${taskId.slice(0, 8)} (non-fatal): ${scrubSecrets(
-              (error as Error).message,
-            )}`,
-          );
-        });
+        pushDelivery.dispatchSteering(deliveryChecks, taskId, () =>
+          scheduleSteeringDispatch(
+            apiConfig,
+            taskId,
+            task.session,
+            dispatchState,
+            (error) => {
+              console.warn(
+                `[${role}] Steering dispatch failed for task ${taskId.slice(0, 8)} (non-fatal): ${scrubSecrets(
+                  (error as Error).message,
+                )}`,
+              );
+            },
+            fetch,
+            pendingForTask,
+          ),
+        );
       }
     }
 
-    // Only poll if we have capacity
-    if (state.activeTasks.size < state.maxConcurrent) {
+    if (unconfirmedSessions.size > 0)
+      await releaseUnconfirmedSessions(apiConfig, unconfirmedSessions);
+
+    // Only poll if we have capacity and neither the API nor worker is draining
+    const schedule = pushDelivery.schedule({
+      mode: state.deliveryMode ?? "poll",
+      push: deliveryChecks.push,
+      activeCount: heldTaskCount(state),
+      prepFull: (state.preparingTasks?.size ?? 0) >= (state.prepConcurrency ?? 1),
+      maxConcurrent:
+        exitAfterTasks === null
+          ? state.maxConcurrent
+          : Math.min(state.maxConcurrent, Math.max(0, exitAfterTasks - state.tasksProcessed)),
+      draining: state.apiDraining || shuttingDown,
+      lastPushPingAt,
+      pollInterval: PollIntervalMs,
+    });
+    if (!schedule.poll) {
+      if (!state.apiDraining && heldTaskCount(state) >= state.maxConcurrent) {
+        console.log(
+          `[${role}] At capacity (${heldTaskCount(state)}/${state.maxConcurrent}), waiting for completion...`,
+        );
+      }
+      await pushDelivery.waitForSchedule(schedule);
+    } else {
       if (Date.now() - lastOrphanRecoveryAt > ORPHAN_RECOVERY_INTERVAL_MS) {
         lastOrphanRecoveryAt = Date.now();
         const recoveredOrphans = await recoverOrphanedInProgressTasks(apiConfig);
@@ -6029,20 +9064,37 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
       }
 
       console.log(
-        `[${role}] Polling for triggers (${state.activeTasks.size}/${state.maxConcurrent} active)...`,
+        `[${role}] Polling for triggers (${heldTaskCount(state)}/${state.maxConcurrent} active)...`,
       );
 
       // Use shorter timeout if tasks are running (to check completion more often)
-      const effectiveTimeout = state.activeTasks.size > 0 ? 5000 : PollTimeoutMs;
+      const effectiveTimeout = heldTaskCount(state) > 0 ? 5000 : PollTimeoutMs;
 
-      const trigger = await pollForTrigger({
-        apiUrl,
-        apiKey,
-        agentId,
-        pollInterval: PollIntervalMs,
-        runtimeInstanceId,
-        pollTimeout: effectiveTimeout,
-      });
+      let serverHarnessProvider: string | null = null;
+      const { trigger, failed } = await pushDelivery.poll(schedule.singlePoll, (onPollFailure) =>
+        pollForTrigger({
+          apiUrl,
+          apiKey,
+          agentId,
+          pollInterval: PollIntervalMs,
+          runtimeInstanceId,
+          pollTimeout: effectiveTimeout,
+          singlePoll: schedule.singlePoll,
+          shouldStop: () => shuttingDown,
+          onPollFailure,
+          harnessProvider: state.harnessProvider,
+          onApiDrainSignal: (draining) => applyApiDrainSignal(state, role, draining),
+          onHarnessProviderSignal: (provider) => {
+            serverHarnessProvider = provider;
+          },
+        }),
+      );
+
+      if (serverHarnessProvider && serverHarnessProvider !== state.harnessProvider) {
+        await reconcileSwarmConfig(false);
+      }
+      const harnessStillMismatched =
+        Boolean(serverHarnessProvider) && serverHarnessProvider !== state.harnessProvider;
 
       if (trigger) {
         // Phase 4 — server refused to admit a claim because the agent or
@@ -6068,6 +9120,19 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
             `[${role}] budget_refused — backing off ${backoffMs}ms: ${scrubSecrets(refusalPayload)}`,
           );
           await Bun.sleep(backoffMs);
+          continue;
+        }
+
+        // If config reconciliation failed (for example /api/config/resolved returned 503)
+        // and the local harness still disagrees with the poll's X-Agent-Harness-Provider,
+        // do not register an active session or spawn the stale adapter. Orphan recovery
+        // requeues the unstarted claim once the worker reconciles onto the new provider.
+        if (harnessStillMismatched) {
+          console.warn(
+            `[${role}] Not starting trigger ${trigger.taskId?.slice(0, 8) ?? trigger.type}: poll harness "${serverHarnessProvider}" does not match local harness "${state.harnessProvider}" after config reconcile; orphan recovery requeues it`,
+          );
+          pushDelivery.wakeWork();
+          await pushDelivery.waitForSchedule(schedule, true, PollIntervalMs);
           continue;
         }
 
@@ -6098,379 +9163,512 @@ export async function runAgent(config: RunnerConfig, opts: RunnerOptions) {
           });
         }
 
-        // Build prompt based on trigger
-        let triggerPrompt = await buildPromptForTrigger(
-          trigger,
-          prompt,
-          adapter.formatCommand.bind(adapter),
-          { hasMcp: adapter.traits.hasMcp },
-        );
-
-        // Enrich prompt with relevant memories from past sessions
-        if (trigger.type === "task_assigned" || trigger.type === "task_offered") {
-          const task =
-            trigger.task && typeof trigger.task === "object" && "task" in trigger.task
-              ? (trigger.task as { task: string; id?: string; contextKey?: string })
-              : null;
-          if (task?.task) {
-            const memoryContext = await fetchRelevantMemories(
-              apiUrl,
-              apiKey,
-              agentId,
-              task.task,
-              task.id,
-              task.contextKey,
-            );
-            if (memoryContext) {
-              triggerPrompt += memoryContext;
-              console.log(`[${role}] Injected relevant memories into task prompt`);
-            }
-          }
-        }
-
-        // Universal context preamble: inject for all providers when task is a follow-up.
-        // Gives non-resumable providers (opencode/pi/devin) prior-task context; also
-        // acts as a bounded safety net for resumable ones (claude/codex).
-        // For taskType="resume" (created by supersedeTaskViaAPI), use the
-        // larger resume preamble that includes a session-log tool-call summary.
-        const taskObj = trigger.task as { parentTaskId?: string; taskType?: string } | undefined;
-        if (taskObj?.parentTaskId && apiUrl) {
-          const isResumeTask = taskObj.taskType === "resume";
-          const contextPreamble = isResumeTask
-            ? await buildResumeContextPreamble(apiUrl, apiKey, taskObj.parentTaskId)
-            : await buildContextPreamble(apiUrl, apiKey, taskObj.parentTaskId);
-          if (contextPreamble) {
-            triggerPrompt = prependContextPreamble(triggerPrompt, contextPreamble);
-            console.log(
-              `[${role}] Injected ${isResumeTask ? "resume" : "context"} preamble for ${
-                isResumeTask ? "resume" : "follow-up"
-              } task (parent: ${taskObj.parentTaskId.slice(0, 8)})`,
-            );
-          }
-        }
-
-        const triggerWithSyncWarning = await prependProfileSyncRejectionBanner(triggerPrompt, {
-          ...apiConfig,
-          claudeMdPath: resolveClaudeMdPath([state.harnessProvider]),
-        });
-        triggerPrompt = triggerWithSyncWarning.prompt;
-        if (triggerWithSyncWarning.injected) {
-          console.warn(`[${role}] Injected persisted profile sync rejection warning`);
-        }
-
-        // Resolve provider-aware resume for child tasks with parentTaskId.
-        let resumeSessionId: string | undefined;
-        if (taskObj?.parentTaskId) {
-          const parentSession = await fetchProviderSessionInfo(
-            apiUrl,
-            apiKey,
-            taskObj.parentTaskId,
-          );
-          if (parentSession?.sessionId) {
-            const resumeResolution = resolveResumeSession(state.harnessProvider, [
-              {
-                source: "parent",
-                taskId: taskObj.parentTaskId,
-                sessionId: parentSession.sessionId,
-                provider: parentSession.provider,
-                providerMeta: parentSession.providerMeta,
-              },
-            ]);
-            logResumeResolution(role, resumeResolution);
-            // Native resume deprecated: keep `resumeSessionId` undefined so a fresh
-            // session is spawned. Follow-up continuity flows via the context preamble
-            // injected above (see context-preamble.ts).
-          } else {
-            console.log(`[${role}] Child task — parent session ID not found, starting fresh`);
-          }
-        }
-
-        // Extract model from task data for per-task model selection
-        const taskModel = (trigger.task as { model?: string } | undefined)?.model;
-        const taskModelTier = (trigger.task as { modelTier?: string } | undefined)?.modelTier;
-        const taskEffort = (trigger.task as { effort?: ReasoningEffort } | undefined)?.effort;
-        const taskContextKey = (trigger.task as { contextKey?: string } | undefined)?.contextKey;
-
-        // Detect Slack context for conditional prompt sections
-        const taskSlackChannelId = (trigger.task as { slackChannelId?: string } | undefined)
-          ?.slackChannelId;
-        const taskSlackThreadTs = (trigger.task as { slackThreadTs?: string } | undefined)
-          ?.slackThreadTs;
-        currentTaskSlackContext = taskSlackChannelId
-          ? { channelId: taskSlackChannelId, threadTs: taskSlackThreadTs }
-          : undefined;
-
-        // Handle repo context for tasks with vcsRepo (GitHub/GitLab)
-        const taskVcsRepo = (trigger.task as { vcsRepo?: string } | undefined)?.vcsRepo;
-        if (taskVcsRepo && apiUrl) {
-          const repoConfig = await fetchRepoConfig(apiUrl, apiKey, taskVcsRepo);
-          // Fall back to convention-based config if repo is not registered
-          const effectiveConfig = repoConfig ?? {
-            url: taskVcsRepo,
-            name: taskVcsRepo.split("/").pop() || taskVcsRepo,
-            clonePath: `/workspace/personal/repos/${taskVcsRepo.split("/").pop() || taskVcsRepo}`,
-            defaultBranch: "main",
-          };
-          // First kickoff = a genuinely new root task: not a continuation
-          // task-type, and not parent-linked to a still-active task (Slack
-          // follow-ups / sibling-awareness wire parentTaskId with no
-          // reserved taskType). See isFirstKickoffTask() for the full
-          // reasoning and CONTINUATION_TASK_TYPES for the denylist.
-          const isFirstKickoff = await isFirstKickoffTask(taskObj, (parentTaskId) =>
-            fetchTaskStatus(apiUrl, apiKey, parentTaskId),
-          );
-          const repoResult = await ensureRepoForTask(effectiveConfig, role, isFirstKickoff);
-          currentRepoContext = {
-            ...repoResult,
-            guidelines: repoConfig?.guidelines ?? null,
-          };
-        } else {
-          currentRepoContext = undefined;
-        }
-
-        // Resolve effective working directory (priority: task.dir > repoContext.clonePath > process.cwd())
-        const taskDir = (trigger.task as { dir?: string } | undefined)?.dir;
-        let effectiveCwd: string | undefined;
-
-        if (taskDir) {
-          try {
-            if (existsSync(taskDir) && statSync(taskDir).isDirectory()) {
-              effectiveCwd = taskDir;
-            } else {
-              console.warn(
-                `[${role}] Task dir "${taskDir}" does not exist or is not a directory, falling back to default cwd`,
-              );
-            }
-          } catch {
-            console.warn(
-              `[${role}] Failed to check task dir "${taskDir}", falling back to default cwd`,
-            );
-          }
-        }
-
-        if (!effectiveCwd && currentRepoContext?.clonePath) {
-          effectiveCwd = currentRepoContext.clonePath;
-        }
-
-        // Annotate prompt with working directory context
-        if (effectiveCwd && effectiveCwd !== process.cwd()) {
-          triggerPrompt += `\n\n---\n**Working Directory**: You are starting in \`${effectiveCwd}\`. `;
-          if (taskDir) {
-            triggerPrompt += "This was explicitly set on the task.";
-          } else if (currentRepoContext?.clonePath) {
-            triggerPrompt += "This is the repository clone path for this task's VCS repo.";
-          }
-          triggerPrompt +=
-            " You can still access any path on the filesystem — this is just your starting directory.";
-        }
-
-        // Warn in system prompt when task dir was specified but doesn't exist
-        let cwdWarning = "";
-        if (taskDir && !effectiveCwd) {
-          cwdWarning = `\n\nNote: The task requested working directory "${taskDir}" but it does not exist. Falling back to default directory.`;
-        }
-
-        // Per-task skill hot-reload. Reuses the boot-time helper; signature
-        // probe short-circuits when nothing changed. Skipped for
-        // `claude-managed`. Read state.harnessProvider live so an adapter
-        // swap mid-loop honors the new provider.
-        if (state.harnessProvider !== "claude-managed") {
-          const skillResult = await refreshSkillsIfChanged(
-            { apiUrl, swarmUrl, apiKey, agentId, role },
-            lastSkillHash,
-          );
-          if (skillResult.changed && skillResult.summary) {
-            agentSkillsSummary = skillResult.summary;
-            console.log(
-              `[${role}] Skills changed — refreshing system prompt (${agentSkillsSummary.length} skills)`,
-            );
-          }
-        }
-
-        // Refresh prompt inputs per task without rewriting files shared with
-        // active sessions. A failed or bounded-out /me read keeps the cache.
-        const identityResult = await refreshIdentityIfChanged(
-          { apiUrl, apiKey, agentId, role },
-          {
-            soulMd: agentSoulMd,
-            identityMd: agentIdentityMd,
-            toolsMd: agentToolsMd,
-            claudeMd: agentClaudeMd,
-            heartbeatMd: agentHeartbeatMd,
-            name: agentProfileName,
-            description: agentDescription,
-          },
-        );
-        if (identityResult.changed) {
-          agentSoulMd = identityResult.fields.soulMd;
-          agentIdentityMd = identityResult.fields.identityMd;
-          agentToolsMd = identityResult.fields.toolsMd;
-          agentClaudeMd = identityResult.fields.claudeMd;
-          agentHeartbeatMd = identityResult.fields.heartbeatMd;
-          agentProfileName = identityResult.fields.name;
-          agentDescription = identityResult.fields.description;
-          console.log(
-            `[${role}] Identity changed — refreshing system prompt (${identityResult.changedFields.join(", ")})`,
-          );
-        }
-
-        // Rebuild system prompt with per-task repo context
-        const taskBasePrompt = await buildSystemPrompt();
-        const requesterProfilePrompt = await buildRequesterProfilePrompt(trigger.requestedBy);
-        const taskPromptParts = [taskBasePrompt, requesterProfilePrompt, additionalSystemPrompt]
-          .filter((part): part is string => Boolean(part))
-          .join("\n\n");
-        const taskSystemPrompt = taskPromptParts + cwdWarning;
-
-        iteration++;
-        const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-        const taskIdSlice = trigger.taskId?.slice(0, 8) || "notask";
-        const logFile = `${logDir}/${timestamp}-${taskIdSlice}.jsonl`;
-
-        console.log(`\n[${role}] === Iteration ${iteration} ===`);
-        console.log(`[${role}] Logging to: ${logFile}`);
-        console.log(`[${role}] Prompt: ${triggerPrompt.slice(0, 100)}...`);
-        if (effectiveCwd) {
-          console.log(`[${role}] Working directory: ${effectiveCwd}`);
-        }
-
-        const metadata = {
-          type: metadataType,
-          sessionId,
-          iteration,
-          timestamp: new Date().toISOString(),
-          prompt: triggerPrompt,
-          trigger: trigger.type,
-          yolo: isYolo,
-        };
-        await Bun.write(logFile, `${JSON.stringify(metadata)}\n`);
-
-        // Per-task runner session ID so session logs are scoped to this task
-        const taskRunnerSessionId = crypto.randomUUID();
-
-        // Register the active session BEFORE the provider spawn. The API's
-        // reboot sweep and stalled-task sweeps treat an in_progress task with
-        // no session row as orphaned, and a cold opencode spawn can take
-        // longer than the 5s post-boot sweep delay. The provider session id is
-        // filled in on `session_init` (saveProviderSessionId). Pool triggers
-        // with no task id get their synthetic session after the spawn below.
         const taskDesc =
           trigger.task && typeof trigger.task === "object" && "task" in trigger.task
             ? String((trigger.task as { task: string }).task).slice(0, 200)
             : undefined;
-        if (trigger.taskId) {
-          await registerActiveSession(apiConfig, {
-            taskId: trigger.taskId,
-            triggerType: trigger.type,
-            taskDescription: taskDesc,
-            runnerSessionId: taskRunnerSessionId,
-          });
-        }
+        // Values the task keeps from its claim, whatever the loop changes
+        // while it prepares (a harness swap, the next claim's iteration).
+        type Claimed = {
+          adapter: typeof adapter;
+          provider: ProviderName;
+          iteration: number;
+          taskRunnerSessionId: string;
+        };
+        // Prep: everything between the claim and the provider spawn. Sequential
+        // by default; RUNNER_PREP_CONCURRENCY > 1 runs it in the background so
+        // the loop can claim the next task (runner-prep.ts holds the guards).
+        // The claim-time values shadow the live `adapter` and `iteration`.
+        const prepareAndStart = async (
+          { adapter, provider, iteration, taskRunnerSessionId }: Claimed,
+          serializeStart: SerializeStart,
+        ): Promise<void> => {
+          const useSessionInstructions = usesSessionInstructions(adapter);
+          // Build prompt based on trigger
+          let taskMemoryChars = 0;
+          let triggerPrompt = await buildPromptForTrigger(
+            trigger,
+            prompt,
+            adapter.formatCommand.bind(adapter),
+            { hasMcp: adapter.traits.hasMcp },
+          );
 
-        // Spawn without blocking (await to set up session, but process runs async)
-        let runningTask: RunningTask;
-        try {
-          runningTask = await spawnProviderProcess(
-            adapter,
-            {
-              prompt: triggerPrompt,
-              logFile,
-              systemPrompt: taskSystemPrompt,
-              additionalArgs: opts.additionalArgs,
-              resumeSessionId,
-              role,
-              apiUrl,
-              apiKey,
-              agentId,
-              runnerSessionId: taskRunnerSessionId,
-              iteration,
-              taskId: trigger.taskId,
-              model: taskModel,
-              modelTier: taskModelTier,
-              effort: taskEffort,
-              harnessProvider: state.harnessProvider,
-              cwd: effectiveCwd,
-              vcsRepo: taskVcsRepo,
-              contextKey: taskContextKey,
-            },
-            logDir,
-            isYolo,
-          );
-        } catch (spawnErr) {
-          const errMsg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
-          console.error(
-            `[${role}] Failed to spawn process for task ${trigger.taskId?.slice(0, 8) || "unknown"}: ${errMsg}`,
-          );
-          if (trigger.taskId) {
+          const memoryTask =
+            (trigger.type === "task_assigned" || trigger.type === "task_offered") &&
+            trigger.task &&
+            typeof trigger.task === "object" &&
+            "task" in trigger.task
+              ? (trigger.task as { task: string; id?: string; contextKey?: string })
+              : null;
+          const taskObj = trigger.task as
+            | { parentTaskId?: string; taskType?: string; source?: string }
+            | undefined;
+          const isResumeTask = taskObj?.taskType === "resume";
+          // A Sessions message to the Lead reads against the session's last Lead
+          // turns, not one parent: a fresh session per message keeps no transcript.
+          const isSessionFollowUp = isLead && !isResumeTask && taskObj?.source === "ui";
+          const taskVcsRepo = (trigger.task as { vcsRepo?: string } | undefined)?.vcsRepo;
+
+          // The prompt enrichment below needs several API reads that do not
+          // depend on each other. Issue them together; each helper resolves
+          // null/"" on failure, and the results are applied in the original
+          // order, so the composed prompt is unchanged.
+          const [
+            memoryContext,
+            contextPreamble,
+            profileSyncBanner,
+            parentSession,
+            repoConfig,
+            isFirstKickoff,
+          ] = await Promise.all([
+            memoryTask?.task
+              ? fetchRelevantMemories(
+                  apiUrl,
+                  apiKey,
+                  agentId,
+                  memoryTask.task,
+                  memoryTask.id,
+                  memoryTask.contextKey,
+                )
+              : null,
+            taskObj?.parentTaskId && apiUrl
+              ? isResumeTask
+                ? buildResumeContextPreamble(apiUrl, apiKey, taskObj.parentTaskId)
+                : isSessionFollowUp
+                  ? buildSessionFollowUpPreamble(apiUrl, apiKey, taskObj.parentTaskId)
+                  : buildContextPreamble(apiUrl, apiKey, taskObj.parentTaskId)
+              : null,
+            fetchProfileSyncRejectionBanner({
+              ...apiConfig,
+              claudeMdPath: resolveClaudeMdPath([provider]),
+              skipInstructionMirrors: useSessionInstructions,
+            }),
+            taskObj?.parentTaskId
+              ? fetchProviderSessionInfo(apiUrl, apiKey, taskObj.parentTaskId)
+              : null,
+            taskVcsRepo && apiUrl ? fetchRepoConfig(apiUrl, apiKey, taskVcsRepo) : null,
+            // First kickoff = a genuinely new root task: not a continuation
+            // task-type, and not parent-linked to a still-active task (Slack
+            // follow-ups / sibling-awareness wire parentTaskId with no
+            // reserved taskType). See isFirstKickoffTask() for the full
+            // reasoning and CONTINUATION_TASK_TYPES for the denylist.
+            taskVcsRepo && apiUrl
+              ? isFirstKickoffTask(taskObj, (parentTaskId) =>
+                  fetchTaskStatus(apiUrl, apiKey, parentTaskId),
+                )
+              : false,
+          ]);
+
+          // Enrich prompt with relevant memories from past sessions
+          if (memoryContext) {
+            triggerPrompt += memoryContext;
+            taskMemoryChars = memoryContext.length;
+            console.log(`[${role}] Injected relevant memories into task prompt`);
+          }
+
+          // Universal context preamble: inject for all providers when task is a follow-up.
+          // Gives non-resumable providers (opencode/pi/devin) prior-task context; also
+          // acts as a bounded safety net for resumable ones (claude/codex).
+          // For taskType="resume" (created by supersedeTaskViaAPI), use the
+          // larger resume preamble that includes a session-log tool-call summary.
+          if (taskObj?.parentTaskId && apiUrl) {
+            if (contextPreamble) {
+              triggerPrompt = prependContextPreamble(triggerPrompt, contextPreamble);
+              console.log(
+                `[${role}] Injected ${isResumeTask ? "resume" : "context"} preamble for ${
+                  isResumeTask ? "resume" : "follow-up"
+                } task (parent: ${taskObj.parentTaskId.slice(0, 8)})`,
+              );
+            }
+          }
+
+          if (profileSyncBanner) {
+            triggerPrompt = prependContextPreamble(triggerPrompt, profileSyncBanner);
+            console.warn(`[${role}] Injected persisted profile sync rejection warning`);
+          }
+
+          // Resolve provider-aware resume for child tasks with parentTaskId.
+          let resumeSessionId: string | undefined;
+          if (taskObj?.parentTaskId) {
+            if (parentSession?.sessionId) {
+              const resumeResolution = resolveResumeSession(provider, [
+                {
+                  source: "parent",
+                  taskId: taskObj.parentTaskId,
+                  sessionId: parentSession.sessionId,
+                  provider: parentSession.provider,
+                  providerMeta: parentSession.providerMeta,
+                },
+              ]);
+              logResumeResolution(role, resumeResolution);
+              // Native resume deprecated: keep `resumeSessionId` undefined so a fresh
+              // session is spawned. Follow-up continuity flows via the context preamble
+              // injected above (see context-preamble.ts).
+            } else {
+              console.log(`[${role}] Child task — parent session ID not found, starting fresh`);
+            }
+          }
+
+          // Extract model from task data for per-task model selection
+          const taskModel = (trigger.task as { model?: string } | undefined)?.model;
+          const taskModelTier = (trigger.task as { modelTier?: string } | undefined)?.modelTier;
+          const taskEffort = (trigger.task as { effort?: ReasoningEffort } | undefined)?.effort;
+          const taskContextKey = (trigger.task as { contextKey?: string } | undefined)?.contextKey;
+          const taskMetadata = (trigger.task as { metadata?: Record<string, unknown> } | undefined)
+            ?.metadata;
+          const skipRepositoryInstructions = adapter.skipsRepositoryInstructions?.(taskMetadata);
+
+          // Detect Slack context for conditional prompt sections
+          const taskSlackChannelId = (trigger.task as { slackChannelId?: string } | undefined)
+            ?.slackChannelId;
+          const taskSlackThreadTs = (trigger.task as { slackThreadTs?: string } | undefined)
+            ?.slackThreadTs;
+          const taskSlackContext: SlackTaskContext | undefined = taskSlackChannelId
+            ? { channelId: taskSlackChannelId, threadTs: taskSlackThreadTs }
+            : undefined;
+
+          // Handle repo context for tasks with vcsRepo (GitHub/GitLab)
+          let currentRepoContext: RepoContext | undefined;
+          if (taskVcsRepo && apiUrl) {
+            // Fall back to convention-based config if repo is not registered
+            const effectiveConfig = repoConfig ?? {
+              url: taskVcsRepo,
+              name: taskVcsRepo.split("/").pop() || taskVcsRepo,
+              clonePath: `/workspace/personal/repos/${taskVcsRepo.split("/").pop() || taskVcsRepo}`,
+              defaultBranch: "main",
+            };
+            // One git operation at a time per clone.
+            const repoResult = await prepLocks(`repo:${effectiveConfig.clonePath}`, () =>
+              ensureRepoForTask(effectiveConfig, role, isFirstKickoff, {
+                skipRepositoryInstructions,
+              }),
+            );
+            currentRepoContext = {
+              ...repoResult,
+              guidelines: repoConfig?.guidelines ?? null,
+            };
+          }
+
+          // Resolve effective working directory (priority: task.dir > repoContext.clonePath > process.cwd())
+          const taskDir = (trigger.task as { dir?: string } | undefined)?.dir;
+          let effectiveCwd: string | undefined;
+
+          if (taskDir) {
+            try {
+              if (existsSync(taskDir) && statSync(taskDir).isDirectory()) {
+                effectiveCwd = taskDir;
+              } else {
+                console.warn(
+                  `[${role}] Task dir "${taskDir}" does not exist or is not a directory, falling back to default cwd`,
+                );
+              }
+            } catch {
+              console.warn(
+                `[${role}] Failed to check task dir "${taskDir}", falling back to default cwd`,
+              );
+            }
+          }
+
+          if (!effectiveCwd && currentRepoContext?.clonePath) {
+            effectiveCwd = currentRepoContext.clonePath;
+          }
+
+          // Annotate prompt with working directory context
+          if (effectiveCwd && effectiveCwd !== process.cwd()) {
+            triggerPrompt += `\n\n---\n**Working Directory**: You are starting in \`${effectiveCwd}\`. `;
+            if (taskDir) {
+              triggerPrompt += "This was explicitly set on the task.";
+            } else if (currentRepoContext?.clonePath) {
+              triggerPrompt += "This is the repository clone path for this task's VCS repo.";
+            }
+            triggerPrompt +=
+              " You can still access any path on the filesystem — this is just your starting directory.";
+          }
+
+          // Warn when task dir was specified but doesn't exist
+          const cwdWarning = missingTaskDirWarning(taskDir, effectiveCwd);
+
+          // Per-task skill hot-reload. Reuses the boot-time helper; signature
+          // probe short-circuits when nothing changed. Skipped for
+          // `claude-managed`, read from the provider the task was claimed on.
+          //
+          // Refresh the cache under the same lock as the read. Keep the returned
+          // snapshot for this task even if another prep refreshes it again.
+          const profile = await prepLocks("profile-refresh", async () => {
+            const [skillResult, fields] = await Promise.all([
+              provider !== "claude-managed"
+                ? refreshSkillsIfChanged({ apiUrl, swarmUrl, apiKey, agentId, role }, lastSkillHash)
+                : null,
+              refreshTaskIdentity(),
+            ]);
+            if (skillResult?.changed && skillResult.summary) {
+              agentSkillsSummary = skillResult.summary;
+              console.log(
+                `[${role}] Skills changed — refreshing system prompt (${agentSkillsSummary.length} skills)`,
+              );
+            }
+            return fields;
+          });
+
+          const triggerClaimEpoch = (trigger.task as { claimEpoch?: number } | undefined)
+            ?.claimEpoch;
+          // The server refused the task's explicit model for this worker's CLI
+          // version (harness_model_support = unsupported): fail fast, no spawn.
+          const modelUnsupported = (trigger.task as { modelUnsupported?: string } | undefined)
+            ?.modelUnsupported;
+          if (trigger.taskId && modelUnsupported) {
+            console.log(`[${role}] ${modelUnsupported}`);
             await ensureTaskFinished(
               apiConfig,
               role,
               trigger.taskId,
               1,
-              `Spawn failed: ${errMsg}`,
+              modelUnsupported,
               undefined,
-              state.harnessProvider,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              triggerClaimEpoch,
             );
-            await removeActiveSession(apiConfig, trigger.taskId);
+            await removeActiveSession(apiConfig, trigger.taskId, taskRunnerSessionId);
+            return;
           }
-          continue;
-        }
 
-        ensure({
-          id: "worker_process_spawned",
-          flow: "task",
-          runId: runningTask.taskId,
-          depIds: ["worker_received"],
-          data: {
-            taskId: runningTask.taskId,
-            agentId,
-            role,
-            model: taskModel,
-          },
-          // biome-ignore lint/correctness/noEmptyPattern: data unused, ctx needed
-          filter: ({}, ctx) => ctx.deps.length > 0,
-          conditions: [{ timeout_ms: 60_000 }], // 1 min: process startup
-        });
+          const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+          const taskIdSlice = trigger.taskId?.slice(0, 8) || "notask";
+          const logFile = `${logDir}/${timestamp}-${taskIdSlice}.jsonl`;
 
-        // Attach trigger metadata for logging
-        runningTask.triggerType = trigger.type;
-        runningTask.workingDir = effectiveCwd;
+          let startOutcome: Awaited<ReturnType<typeof spawnAndRegisterTaskAttempt>>;
+          let cleanupInstructions: (() => Promise<void>) | undefined;
+          try {
+            const taskSession = await prepareTaskSession(
+              {
+                basePromptArgs: {
+                  ...basePromptArgs(adapter, profile),
+                  agentFsDrive: await fetchAgentFsDrive(apiUrl, apiKey, agentId, repoConfig?.id),
+                },
+                additionalSystemPrompt,
+                taskPrompt: triggerPrompt,
+                memoryChars: taskMemoryChars,
+                context: {
+                  repoContext: currentRepoContext,
+                  skipRepositoryInstructions,
+                  slackContext: taskSlackContext,
+                  requestedBy: trigger.requestedBy,
+                  checklistNudge: trigger.checklistNudge,
+                  workflowSuggest: trigger.workflowSuggest,
+                  taskKey: (trigger.task as { key?: string } | undefined)?.key,
+                  taskType: (trigger.task as { taskType?: string } | undefined)?.taskType,
+                  threadParticipants: trigger.threadParticipants,
+                  cwdWarning,
+                },
+              },
+              useSessionInstructions ? profile : undefined,
+            );
+            cleanupInstructions = taskSession.cleanupInstructions;
+            triggerPrompt = taskSession.prompt;
 
-        // Attach deferred cursor updates for channel_activity triggers
-        if (trigger.type === "channel_activity" && trigger.cursorUpdates) {
-          runningTask.cursorUpdates = trigger.cursorUpdates as Array<{
-            channelId: string;
-            ts: string;
-          }>;
-        }
+            console.log(`\n[${role}] === Iteration ${iteration} ===`);
+            console.log(`[${role}] Logging to: ${logFile}`);
+            console.log(`[${role}] Prompt: ${scrubSecrets(triggerPrompt).slice(0, 100)}...`);
+            if (effectiveCwd) {
+              console.log(`[${role}] Working directory: ${effectiveCwd}`);
+            }
+            const metadata = {
+              type: metadataType,
+              sessionId,
+              iteration,
+              timestamp: new Date().toISOString(),
+              prompt: scrubSecrets(triggerPrompt),
+              trigger: trigger.type,
+            };
+            await Bun.write(logFile, `${JSON.stringify(metadata)}\n`);
 
-        state.activeTasks.set(runningTask.taskId, runningTask);
-
-        // Pool triggers have no task id before the spawn; their session is
-        // keyed on the synthetic id `spawnProviderProcess` minted.
-        if (!trigger.taskId) {
-          registerActiveSession(apiConfig, {
-            taskId: runningTask.taskId,
-            triggerType: trigger.type,
-            taskDescription: taskDesc,
-            runnerSessionId: taskRunnerSessionId,
-          }).catch((err) =>
+            startOutcome = await spawnAndRegisterTaskAttempt({
+              state,
+              serializeStart,
+              taskId: trigger.taskId,
+              claimEpoch: triggerClaimEpoch,
+              role,
+              spawn: async () => {
+                const spawned = await spawnProviderProcess(
+                  adapter,
+                  {
+                    prompt: triggerPrompt,
+                    logFile,
+                    systemPrompt: taskSession.systemPrompt,
+                    instructionFiles: taskSession.instructionFiles,
+                    cleanupInstructions: taskSession.cleanupInstructions,
+                    additionalArgs: opts.additionalArgs,
+                    resumeSessionId,
+                    role,
+                    apiUrl,
+                    apiKey,
+                    agentId,
+                    runnerSessionId: taskRunnerSessionId,
+                    iteration,
+                    taskId: trigger.taskId,
+                    triggerSurface: trigger.triggerSurface,
+                    requestedByUserId: trigger.requestedBy?.id,
+                    model: taskModel,
+                    modelTier: taskModelTier,
+                    resolvedModel: (trigger.task as { resolvedModel?: string } | undefined)
+                      ?.resolvedModel,
+                    modelSource: (trigger.task as { modelSource?: string } | undefined)
+                      ?.modelSource,
+                    effort: taskEffort,
+                    harnessProvider: provider,
+                    cwd: effectiveCwd,
+                    vcsRepo: taskVcsRepo,
+                    contextKey: taskContextKey,
+                    localBlocks: state.modelWindowBlocks,
+                    compositionParts: taskSession.parts,
+                    outputSchema: normalizeOutputSchema(
+                      (trigger.task as { outputSchema?: unknown } | undefined)?.outputSchema,
+                    ),
+                    taskMetadata,
+                    resolvedProfile: (trigger.task as { resolvedProfile?: string } | undefined)
+                      ?.resolvedProfile,
+                    credentialAllowlist: (
+                      trigger.task as { credentialAllowlist?: Record<string, string[]> } | undefined
+                    )?.credentialAllowlist,
+                    claimEpoch: triggerClaimEpoch,
+                  },
+                  logDir,
+                );
+                // The started session now owns cleanup, even if a newer claim displaces it.
+                cleanupInstructions = undefined;
+                // Attach trigger metadata before `registerActiveTask` exposes the task.
+                spawned.triggerType = trigger.type;
+                spawned.workingDir = effectiveCwd;
+                if (trigger.type === "channel_activity" && trigger.cursorUpdates) {
+                  spawned.cursorUpdates = trigger.cursorUpdates as Array<{
+                    channelId: string;
+                    ts: string;
+                  }>;
+                }
+                return spawned;
+              },
+            });
+          } catch (spawnErr) {
+            await cleanupInstructions?.();
+            const errMsg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
             console.error(
-              "[runner] active-session registration failed:",
-              scrubSecrets(err instanceof Error ? err.message : String(err)),
+              `[${role}] Failed to spawn process for task ${trigger.taskId?.slice(0, 8) || "unknown"}: ${errMsg}`,
+            );
+            if (trigger.taskId) {
+              await ensureTaskFinished(
+                apiConfig,
+                role,
+                trigger.taskId,
+                1,
+                `Spawn failed: ${errMsg}`,
+                undefined,
+                provider,
+                undefined,
+                undefined,
+                undefined,
+                triggerClaimEpoch,
+              );
+              await removeActiveSession(apiConfig, trigger.taskId, taskRunnerSessionId);
+            }
+            return;
+          }
+
+          if (startOutcome.kind === "stale") {
+            await cleanupInstructions?.();
+            if (trigger.taskId) {
+              console.warn(
+                `[${role}] Skipping stale task ${trigger.taskId.slice(0, 8)} (epoch ${triggerClaimEpoch ?? "?"})`,
+              );
+              await removeActiveSession(apiConfig, trigger.taskId, taskRunnerSessionId);
+            }
+            return;
+          }
+
+          const runningTask = startOutcome.runningTask;
+
+          ensure({
+            id: "worker_process_spawned",
+            flow: "task",
+            runId: runningTask.taskId,
+            depIds: ["worker_received"],
+            data: {
+              taskId: runningTask.taskId,
+              agentId,
+              role,
+              model: taskModel,
+            },
+            // biome-ignore lint/correctness/noEmptyPattern: data unused, ctx needed
+            filter: ({}, ctx) => ctx.deps.length > 0,
+            conditions: [{ timeout_ms: 60_000 }], // 1 min: process startup
+          });
+
+          state.worktreeReaper?.observe(activeTaskRefs(state)).catch(reaperFailed);
+
+          // Pool triggers have no task id before the spawn; their session is
+          // keyed on the synthetic id `spawnProviderProcess` minted.
+          if (!trigger.taskId) {
+            registerActiveSession(apiConfig, {
+              taskId: runningTask.taskId,
+              triggerType: trigger.type,
+              taskDescription: taskDesc,
+              runnerSessionId: taskRunnerSessionId,
+            }).catch((err) =>
+              console.error(
+                "[runner] active-session registration failed:",
+                scrubSecrets(err instanceof Error ? err.message : String(err)),
+              ),
+            );
+          }
+
+          console.log(
+            `[${role}] Started task ${runningTask.taskId.slice(0, 8)} (${state.activeTasks.size}/${state.maxConcurrent} active, trigger: ${trigger.type})`,
+          );
+        };
+
+        const prepConcurrency = state.prepConcurrency ?? 1;
+        await dispatchRunnerTaskPrep<Claimed>({
+          state,
+          locks: prepLocks,
+          apiConfig,
+          role,
+          trigger,
+          taskDesc,
+          unconfirmedSessions,
+          createClaimed: () => ({
+            adapter,
+            provider: state.harnessProvider,
+            iteration: ++iteration,
+            // Per-task runner session ID so session logs are scoped to this task
+            taskRunnerSessionId: crypto.randomUUID(),
+          }),
+          run: prepareAndStart,
+          fail: (claimed, err, claimEpoch) =>
+            failTaskPrep(
+              trigger.taskId,
+              claimed.provider,
+              err,
+              claimEpoch,
+              claimed.taskRunnerSessionId,
             ),
+          settled: (key) => {
+            pushDelivery.releasePrepNudges(key);
+            pushDelivery.wakeWork();
+          },
+        });
+        if (prepConcurrency > 1 && (!trigger.taskId || state.preparingTasks?.has(trigger.taskId))) {
+          console.log(
+            `[${role}] Preparing task ${(trigger.taskId ?? "untracked").slice(0, 8)} in background (${state.preparingTasks?.size}/${prepConcurrency} prep slots)`,
           );
         }
-
-        console.log(
-          `[${role}] Started task ${runningTask.taskId.slice(0, 8)} (${state.activeTasks.size}/${state.maxConcurrent} active, trigger: ${trigger.type})`,
-        );
+      } else if (harnessStillMismatched) {
+        pushDelivery.wakeWork();
+        await pushDelivery.waitForSchedule(schedule, true, PollIntervalMs);
+      } else if (schedule.singlePoll) {
+        await pushDelivery.waitForSchedule(schedule, failed, PollIntervalMs);
       }
-    } else {
-      console.log(
-        `[${role}] At capacity (${state.activeTasks.size}/${state.maxConcurrent}), waiting for completion...`,
-      );
-      await Bun.sleep(1000);
     }
   }
 }

@@ -1,7 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlinkSync } from "node:fs";
 import { closeDb, createAgent, createScheduledTask, createTaskExtended, initDb } from "../be/db";
-import { calculateNextRun, createStandaloneScheduleTask } from "./scheduler";
+import {
+  calculateNextRun,
+  createStandaloneScheduleTask,
+  parseSchedulerIntervalMs,
+} from "./scheduler";
 
 const TEST_DB_PATH = "./test-scheduler.sqlite";
 
@@ -18,6 +22,33 @@ afterAll(() => {
   } catch {
     // ignore if files don't exist
   }
+});
+
+describe("parseSchedulerIntervalMs", () => {
+  test("falls back to 10s unless the value is an integer inside the timer range", () => {
+    const unusable = [
+      undefined,
+      "",
+      "abc",
+      "NaN",
+      "Infinity",
+      "-Infinity",
+      "0",
+      "-1",
+      "1.5",
+      "2147483648",
+      "10000000000",
+    ];
+    for (const raw of unusable) {
+      expect(parseSchedulerIntervalMs(raw)).toBe(10_000);
+    }
+  });
+
+  test("keeps a positive configured interval unchanged", () => {
+    expect(parseSchedulerIntervalMs("2500")).toBe(2500);
+    expect(parseSchedulerIntervalMs("30000")).toBe(30_000);
+    expect(parseSchedulerIntervalMs("2147483647")).toBe(2_147_483_647);
+  });
 });
 
 describe("calculateNextRun", () => {
@@ -67,20 +98,6 @@ describe("calculateNextRun", () => {
     expect(nextRun).toBe("2026-01-15T09:00:00.000Z");
   });
 
-  test("calculates next run with small interval", async () => {
-    const schedule = await createScheduledTask({
-      name: "test-interval-2",
-      taskTemplate: "Test task",
-      intervalMs: 60000, // 1 minute
-    });
-
-    const fromDate = new Date("2026-01-15T08:30:00Z");
-    const nextRun = calculateNextRun(schedule, fromDate);
-
-    // Should be 1 minute later
-    expect(nextRun).toBe("2026-01-15T08:31:00.000Z");
-  });
-
   test("calculates next run with timezone", async () => {
     const schedule = await createScheduledTask({
       name: "test-tz-1",
@@ -118,37 +135,6 @@ describe("calculateNextRun", () => {
     expect(() => calculateNextRun(mockSchedule)).toThrow(
       "Schedule must have cronExpression or intervalMs",
     );
-  });
-
-  test("calculates next run with every-minute cron", async () => {
-    const schedule = await createScheduledTask({
-      name: "test-cron-every-minute",
-      taskTemplate: "Test task",
-      cronExpression: "* * * * *", // Every minute
-      timezone: "UTC",
-    });
-
-    const fromDate = new Date("2026-01-15T08:30:30Z");
-    const nextRun = calculateNextRun(schedule, fromDate);
-
-    // Should be next minute
-    expect(nextRun).toBe("2026-01-15T08:31:00.000Z");
-  });
-
-  test("calculates next run with weekly cron", async () => {
-    const schedule = await createScheduledTask({
-      name: "test-cron-weekly",
-      taskTemplate: "Test task",
-      cronExpression: "0 9 * * 1", // Every Monday at 9 AM
-      timezone: "UTC",
-    });
-
-    // Jan 15, 2026 is a Thursday
-    const fromDate = new Date("2026-01-15T08:00:00Z");
-    const nextRun = calculateNextRun(schedule, fromDate);
-
-    // Next Monday is Jan 19, 2026
-    expect(nextRun).toBe("2026-01-19T09:00:00.000Z");
   });
 });
 

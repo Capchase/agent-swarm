@@ -1,8 +1,10 @@
 import * as z from "zod";
 import { getApiKey } from "@/utils/api-key";
-import { getMcpBaseUrl } from "@/utils/constants";
+import { getScriptApiBaseUrl } from "@/utils/constants";
 import {
+  managedToolErr,
   type RequestInfo,
+  type SwarmToolData,
   type SwarmToolResult,
   swarmToolOutputSchema,
   toolErr,
@@ -15,6 +17,7 @@ export const SCRIPT_TRANSPORT_ERROR =
 export const scriptNameSchema = z.string().min(1).max(200);
 export const scriptScopeSchema = z.enum(["agent", "global"]);
 export const scriptFsModeSchema = z.enum(["none", "workspace-rw"]);
+export const scriptExecutorSchema = z.enum(["native", "quickjs"]);
 
 export const scriptToolOutputSchema = swarmToolOutputSchema({
   status: z.number().optional(),
@@ -39,7 +42,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function apiBaseUrl(): string {
-  return getMcpBaseUrl();
+  return getScriptApiBaseUrl();
 }
 
 /** `{path, message}` renders as one `path: message` line; anything else verbatim. */
@@ -140,11 +143,7 @@ function describeScriptFailure(
   return undefined;
 }
 
-export async function proxyScriptsApi(args: {
-  method: "GET" | "POST" | "PATCH" | "DELETE";
-  path: string;
-  body?: unknown;
-  requestInfo: RequestInfo;
+type ScriptToolRendering = {
   successMessage: (data: unknown) => string;
   /** Optional model-facing rendering of the success payload (appended to the text channel). */
   successDetails?: (data: unknown) => string | undefined;
@@ -160,8 +159,74 @@ export async function proxyScriptsApi(args: {
    * no pagination) — everything else stays capped.
    */
   uncappedDetails?: boolean;
-}): Promise<SwarmToolResult> {
-  if (!args.requestInfo.agentId) return toolErr(SCRIPT_TRANSPORT_ERROR);
+};
+
+/**
+ * Turn a scripts API response into the tool result. Shared by the agent
+ * tools (over HTTP) and the user MCP code-mode tools (in process).
+ */
+export function scriptsApiToolResult(
+  data: unknown,
+  res: { ok: boolean; status: number },
+  args: ScriptToolRendering,
+): SwarmToolResult {
+  const toolData = { status: res.status, data };
+  // The managed lock (409): the same reason and detach tool as the in-process tools.
+  if (res.status === 409 && isRecord(data) && data.code === "managed_by_extension") {
+    // The body is managedErrorBody (src/http/utils.ts): the fields of a ResourceManagedError.
+    return managedToolErr(
+      {
+        message: String(data.error),
+        code: data.code,
+        kind: data.kind as string,
+        id: data.id as string,
+        extensionId: data.extensionId as string,
+        extensionName: data.extensionName as string,
+        fields: Array.isArray(data.fields) ? data.fields : [],
+      },
+      toolData,
+    );
+  }
+  const failure = describeScriptFailure(res.ok, res.status, data);
+  if (failure) {
+    return toolErr(failure.message, {
+      details: failure.details ?? capDetails(args.failureDetails?.(data)),
+      data: toolData,
+    });
+  }
+
+  const successDetails = args.successDetails?.(data);
+  return toolOk(args.successMessage(data), {
+    details: args.uncappedDetails ? successDetails : capDetails(successDetails),
+    data: toolData,
+    omitStructuredDetails: true,
+  });
+}
+
+export async function proxyScriptsApi(
+  args: {
+    method: "GET" | "POST" | "PATCH" | "DELETE";
+    path: string;
+    body?: unknown;
+    requestInfo: RequestInfo;
+  } & ScriptToolRendering,
+): Promise<SwarmToolResult> {
+  return proxySwarmApi({
+    ...args,
+    transportError: SCRIPT_TRANSPORT_ERROR,
+    respond: (data, res) => scriptsApiToolResult(data, res, args),
+  });
+}
+
+export async function proxySwarmApi<T extends Record<string, unknown>>(args: {
+  method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  path: string;
+  body?: unknown;
+  requestInfo: RequestInfo;
+  transportError: string;
+  respond: (data: unknown, response: { ok: boolean; status: number }) => SwarmToolResult<T>;
+}): Promise<SwarmToolResult<T>> {
+  if (!args.requestInfo.agentId) return toolErr(args.transportError);
 
   const apiKey = getApiKey();
   const headers: Record<string, string> = {
@@ -172,8 +237,7 @@ export async function proxyScriptsApi(args: {
   if (args.requestInfo.sourceTaskId) {
     headers["X-Source-Task-Id"] = args.requestInfo.sourceTaskId;
   }
-  // Runtime identity is process context from the worker's MCP session — it
-  // rides the proxy like the agent identity, never as tool or script input.
+  // Forward runtime identity from the worker's MCP session, like agent identity.
   if (args.requestInfo.runtimeInstanceId) {
     headers["X-Runtime-Instance-ID"] = args.requestInfo.runtimeInstanceId;
   }
@@ -189,22 +253,17 @@ export async function proxyScriptsApi(args: {
     try {
       data = JSON.parse(text);
     } catch {
-      data = { error: text };
+      const contentType = res.headers.get("content-type") ?? "unknown";
+      // Transport-level failure: only `{ status }` is known here, and that shape
+      // is not statically related to the caller's `T`. Tool output schemas are
+      // loose with every data field optional, so the wire result stays valid.
+      const transportData: SwarmToolData = { status: res.status };
+      return toolErr<T>(
+        `Swarm API returned non-JSON response (HTTP ${res.status}, Content-Type: ${contentType}). Check API/proxy routing.`,
+        { details: capDetails(text), data: transportData as T },
+      );
     }
   }
 
-  const toolData = { status: res.status, data };
-  const failure = describeScriptFailure(res.ok, res.status, data);
-  if (failure) {
-    return toolErr(failure.message, {
-      details: failure.details ?? capDetails(args.failureDetails?.(data)),
-      data: toolData,
-    });
-  }
-
-  const successDetails = args.successDetails?.(data);
-  return toolOk(args.successMessage(data), {
-    details: args.uncappedDetails ? successDetails : capDetails(successDetails),
-    data: toolData,
-  });
+  return args.respond(data, res);
 }

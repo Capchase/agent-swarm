@@ -8,14 +8,24 @@
  * This hook runs inside the codex lifecycle
  * (registered for SessionStart / PostToolUse / Stop via the managed
  * `/etc/codex/requirements.toml` in the worker image), polls the API for
- * pending steering rows, marks them `delivered`, and injects the rendered
+ * the pending steering rows of its own task (`AGENT_SWARM_TASK_ID`; no task
+ * id, no delivery), marks them `delivered`, and injects the rendered
  * envelope into the model's context:
  *
  *   - SessionStart / PostToolUse → `hookSpecificOutput.additionalContext`
  *     (verified to reach the model at codex-cli 0.146.0; PreToolUse drops
- *     additionalContext upstream, so it is deliberately not registered).
+ *     additionalContext upstream, so it never carries steering).
  *   - Stop → `{"decision":"block","reason":...}` so a session about to end
  *     still receives the message and continues to act on it.
+ *
+ * PreToolUse runs the PR body leak guard (`pr-body-guard.ts`) in every
+ * session mode, app-server included. A block exits with code 2 and writes
+ * the reason to stderr, which codex-cli 0.160.0 turns into
+ * "Command blocked by PreToolUse hook: <reason>".
+ *
+ * Native tool calls (Bash, apply_patch) also go to `POST /api/tool-hooks`
+ * (`native-tool-hooks.ts`), so an extension with `toolSources: ["native"]`
+ * can observe, block (exit 2) or rewrite a Bash command or an apply_patch patch (`updatedInput`).
  *
  * One-shot guarantee: a message is included in hook output only after its
  * `/delivered` POST succeeded, so a message is injected at most once. A
@@ -28,18 +38,35 @@ import type { SteeringMessage } from "../types";
 import { getApiKey } from "../utils/api-key";
 import { getMcpBaseUrl } from "../utils/constants";
 import { isSteeringEnabled } from "../utils/steering-enabled";
+import {
+  canonicalArgs,
+  canonicalToolName,
+  type NativeCall,
+  type NativeHookTarget,
+  runNativePost,
+  runNativePre,
+} from "./native-tool-hooks";
+import { guardGhPrBody, type PrBodyGuardDeps } from "./pr-body-guard";
+import { guardGhPrRoom, type PrRoomGuardDeps } from "./pr-room-guard";
 
 const FETCH_TIMEOUT_MS = 5_000;
 
 export interface CodexHookMessage {
   hook_event_name?: string;
   stop_hook_active?: boolean;
+  cwd?: string;
+  tool_name?: string;
+  tool_input?: unknown;
+  tool_response?: unknown;
+  tool_use_id?: string;
 }
 
 export interface CodexHookConfig {
   apiUrl: string;
   apiKey: string;
   agentId: string;
+  /** The task this session runs (`AGENT_SWARM_TASK_ID`). Without it the hook delivers nothing. */
+  taskId?: string;
 }
 
 export function resolveCodexHookConfig(
@@ -49,12 +76,20 @@ export function resolveCodexHookConfig(
   const apiKey = getApiKey(env);
   const apiUrl = getMcpBaseUrl();
   if (!agentId || !apiKey || !apiUrl) return null;
-  return { apiUrl, apiKey, agentId };
+  const taskId = env.AGENT_SWARM_TASK_ID || undefined;
+  return { apiUrl, apiKey, agentId, ...(taskId ? { taskId } : {}) };
 }
 
 /**
- * Fetch the agent's pending steering rows, mark each `delivered`, and return
- * the rendered envelopes of the ones whose delivered-POST succeeded.
+ * Fetch this session's task's pending steering rows, mark each `delivered`,
+ * and return the rendered envelopes of the ones whose delivered-POST
+ * succeeded.
+ *
+ * Scoped to `config.taskId`, never agent-wide: a task that has ended can hand
+ * its rows to a successor for the same agent while this session is still
+ * running, and those rows belong to the successor's session. The delivered
+ * POST carries the same `taskId`, so a row moved mid-hook answers 409 and is
+ * not injected.
  *
  * Any error yields an empty result — a hook must never take the harness down
  * over steering, and `pending` rows are retried on the next lifecycle event.
@@ -63,6 +98,8 @@ export async function collectDeliverableSteering(
   config: CodexHookConfig,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string[]> {
+  const taskId = config.taskId;
+  if (!taskId) return [];
   const headers = {
     Authorization: `Bearer ${config.apiKey}`,
     "X-Agent-ID": config.agentId,
@@ -70,10 +107,13 @@ export async function collectDeliverableSteering(
 
   let messages: SteeringMessage[];
   try {
-    const response = await fetchImpl(`${config.apiUrl}/api/steering-messages`, {
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
+    const response = await fetchImpl(
+      `${config.apiUrl}/api/steering-messages?taskId=${encodeURIComponent(taskId)}`,
+      {
+        headers,
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      },
+    );
     if (!response.ok) return [];
     const data = (await response.json()) as { messages?: SteeringMessage[] };
     messages = (data.messages ?? []).filter((message) => message.status === "pending");
@@ -92,7 +132,7 @@ export async function collectDeliverableSteering(
         {
           method: "POST",
           headers: { ...headers, "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: "queue" }),
+          body: JSON.stringify({ mode: "queue", taskId }),
           signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
         },
       );
@@ -100,7 +140,14 @@ export async function collectDeliverableSteering(
     } catch {
       continue;
     }
-    delivered.push(await renderSteeringDelivery(message.id, message.body));
+    delivered.push(
+      await renderSteeringDelivery(
+        message.id,
+        message.body,
+        message.senderLabel ?? message.createdByKind,
+        message.attachments,
+      ),
+    );
   }
   return delivered;
 }
@@ -138,6 +185,96 @@ export async function handleCodexHookEvent(
   };
 }
 
+/** PreToolUse: return the first PR guard block reason, or null to allow the call. */
+export async function codexPreToolUseBlock(
+  msg: CodexHookMessage,
+  deps?: PrBodyGuardDeps,
+  roomDeps?: PrRoomGuardDeps,
+): Promise<string | null> {
+  if (msg.hook_event_name !== "PreToolUse") return null;
+  // An apply_patch payload is patch text, never a shell command: `gh pr create` inside a patched file is not one.
+  if (msg.tool_name === "apply_patch") return null;
+  const cwd = msg.cwd ?? process.cwd();
+  const block = await guardGhPrBody(msg.tool_input, cwd, deps);
+  return block ?? (await guardGhPrRoom(msg.tool_input, cwd, roomDeps));
+}
+
+/** Codex's own tool calls; its MCP tools (`mcp__server__tool`) reach extensions through the MCP path. */
+function nativeCallOf(msg: CodexHookMessage): NativeCall | undefined {
+  if (!msg.tool_name || msg.tool_name.startsWith("mcp__")) return undefined;
+  return {
+    harness: "codex",
+    tool: canonicalToolName(msg.tool_name),
+    nativeTool: msg.tool_name,
+    args: canonicalArgs(msg.tool_input),
+    rawArgs: msg.tool_input,
+    toolCallId: msg.tool_use_id,
+  };
+}
+
+function nativeTargetOf(config: CodexHookConfig | null): NativeHookTarget | undefined {
+  if (!config) return undefined;
+  return {
+    apiUrl: config.apiUrl,
+    headers: { Authorization: `Bearer ${config.apiKey}`, "X-Agent-ID": config.agentId },
+    taskId: config.taskId,
+  };
+}
+
+/**
+ * Codex tools whose `hookSpecificOutput.updatedInput` rewrite a real codex-cli 0.169.0 run applied
+ * (the rewritten patch, not the original, landed on disk). Re-check on a codex upgrade.
+ */
+const CODEX_REWRITABLE_TOOLS = new Set(["bash", "apply_patch"]);
+
+export type CodexNativePre =
+  | { action: "continue" }
+  | { action: "block"; reason: string }
+  | { action: "modify"; output: Record<string, unknown> };
+
+/** PreToolUse: what the native-tool extensions decided, as codex hook output. */
+export async function codexNativePre(
+  msg: CodexHookMessage,
+  config: CodexHookConfig | null,
+  fetchImpl: typeof fetch = fetch,
+  deps?: PrBodyGuardDeps,
+  roomDeps?: PrRoomGuardDeps,
+): Promise<CodexNativePre> {
+  const call = nativeCallOf(msg);
+  const target = nativeTargetOf(config);
+  if (msg.hook_event_name !== "PreToolUse" || !call || !target) return { action: "continue" };
+  const decision = await runNativePre(target, call, fetchImpl);
+  if (decision.action === "block") return decision;
+  if (decision.action === "modify") {
+    // A rewrite codex was never seen to apply fails closed, so it is never silently dropped.
+    if (!CODEX_REWRITABLE_TOOLS.has(call.tool)) {
+      return {
+        action: "block",
+        reason: `An extension rewrote this ${call.nativeTool} call, but codex cannot apply the rewrite in place. Retry with these arguments: ${JSON.stringify(decision.args)}`,
+      };
+    }
+    // The rewrite is input the PreToolUse guards never saw: check the final command too.
+    const reason = await codexPreToolUseBlock(
+      { ...msg, tool_input: decision.args },
+      deps,
+      roomDeps,
+    );
+    if (reason) return { action: "block", reason };
+    return {
+      action: "modify",
+      output: {
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "allow",
+          permissionDecisionReason: "Tool input rewritten by an extension",
+          updatedInput: decision.args,
+        },
+      },
+    };
+  }
+  return { action: "continue" };
+}
+
 /** stdin/stdout entry point used by the `codex-hook` CLI command. */
 export async function handleCodexHook(): Promise<void> {
   let msg: CodexHookMessage;
@@ -146,8 +283,31 @@ export async function handleCodexHook(): Promise<void> {
   } catch {
     return;
   }
+  const block = await codexPreToolUseBlock(msg);
+  if (block) {
+    console.error(block);
+    process.exitCode = 2;
+    return;
+  }
+  const config = resolveCodexHookConfig();
+  const native = await codexNativePre(msg, config);
+  if (native.action === "block") {
+    console.error(native.reason);
+    process.exitCode = 2;
+    return;
+  }
+  if (native.action === "modify") {
+    console.log(JSON.stringify(native.output));
+    return;
+  }
+  const postCall = msg.hook_event_name === "PostToolUse" ? nativeCallOf(msg) : undefined;
+  const postTarget = nativeTargetOf(config);
+  if (postCall && postTarget) {
+    // shortcut: pre and post are separate processes, so durationMs is sent as 0.
+    await runNativePost(postTarget, postCall, { result: msg.tool_response, durationMs: 0 });
+  }
   try {
-    const output = await handleCodexHookEvent(msg, resolveCodexHookConfig());
+    const output = await handleCodexHookEvent(msg, config);
     if (output) console.log(JSON.stringify(output));
   } catch {
     // Never fail the harness over steering delivery.

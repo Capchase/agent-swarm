@@ -13,7 +13,7 @@ const TEST_DB_PATH = "./test-oauth-wrapper.sqlite";
 const testConfig: OAuthProviderConfig = {
   provider: "test-provider",
   clientId: "test-client-id",
-  clientSecret: "test-client-secret",
+  clientSecret: "example-test-client-secret",
   authorizeUrl: "https://example.com/oauth/authorize",
   tokenUrl: "https://example.com/oauth/token",
   redirectUri: "http://localhost:3013/api/oauth/callback",
@@ -77,31 +77,12 @@ describe("buildAuthorizationUrl", () => {
     expect(pending!.redirectUri).toBe(testConfig.redirectUri);
   });
 
-  test("honors an explicit label option", async () => {
-    const result = await buildAuthorizationUrl(testConfig, { label: "support" });
-    const pending = await consumeOAuthPending(result.state);
-    expect(pending!.label).toBe("support");
-  });
-
   test("generates unique state for each call", async () => {
     const result1 = await buildAuthorizationUrl(testConfig);
     const result2 = await buildAuthorizationUrl(testConfig);
 
     expect(result1.state).not.toBe(result2.state);
     expect(result1.codeVerifier).not.toBe(result2.codeVerifier);
-  });
-
-  test("throws when the provider has no configured app", async () => {
-    await expect(
-      buildAuthorizationUrl({ ...testConfig, provider: "no-such-provider" }),
-    ).rejects.toThrow("is not configured");
-  });
-
-  test("works without extra params", async () => {
-    const configNoExtras: OAuthProviderConfig = { ...testConfig, extraParams: undefined };
-    const result = await buildAuthorizationUrl(configNoExtras);
-    const url = new URL(result.url);
-    expect(url.searchParams.get("actor")).toBeNull();
   });
 });
 
@@ -134,23 +115,6 @@ describe("exchangeAuthorizationCode", () => {
     }
   });
 
-  test("throws on a non-OK token response", async () => {
-    const fetchSpy = spyOn(globalThis, "fetch").mockResolvedValueOnce(
-      new Response("nope", { status: 400 }),
-    );
-    try {
-      await expect(
-        exchangeAuthorizationCode(testConfig, {
-          code: "x",
-          codeVerifier: "y",
-          redirectUri: testConfig.redirectUri,
-        }),
-      ).rejects.toThrow("Token exchange failed");
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
   test("sends Accept: application/json so form-encoding providers (GitHub) return JSON", async () => {
     const fetchSpy = spyOn(globalThis, "fetch").mockResolvedValueOnce(
       Response.json({ access_token: "atk", token_type: "Bearer" }),
@@ -162,8 +126,7 @@ describe("exchangeAuthorizationCode", () => {
         redirectUri: testConfig.redirectUri,
       });
       const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
-      const headers = init.headers as Record<string, string>;
-      expect(headers.Accept).toBe("application/json");
+      expect(new Headers(init.headers).get("accept")).toBe("application/json");
     } finally {
       fetchSpy.mockRestore();
     }

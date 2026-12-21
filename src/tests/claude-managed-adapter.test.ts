@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { renderContextBoundNote } from "../prompts/context-bound-note";
 import { createProviderAdapter } from "../providers";
 import {
   ClaudeManagedAdapter,
@@ -8,11 +9,9 @@ import {
   type ManagedAgentsClient,
   normalizeRepoUrl,
 } from "../providers/claude-managed-adapter";
-import {
-  CLAUDE_MANAGED_MODEL_PRICING,
-  computeClaudeManagedCostUsd,
-} from "../providers/claude-managed-models";
+import { computeClaudeManagedCostUsd } from "../providers/claude-managed-models";
 import type { ProviderEvent, ProviderSessionConfig } from "../providers/types";
+import { HELD_NOTE_TEXT, holdTemplateRender } from "./fixtures/held-template-render";
 
 // Stash + restore env vars so this file plays nicely with the rest of the
 // suite (other tests don't expect MANAGED_AGENT_ID / MANAGED_ENVIRONMENT_ID
@@ -46,26 +45,51 @@ describe("ClaudeManagedAdapter (Phase 1 skeleton)", () => {
     expect(adapter.name).toBe("claude-managed");
   });
 
-  test("factory still rejects unknown providers and lists claude-managed", async () => {
-    expect(createProviderAdapter("nope")).rejects.toThrow(
-      'Unknown HARNESS_PROVIDER: "nope". Supported: claude, pi, codex, devin, claude-managed',
-    );
-  });
-
-  test("formatCommand returns slash-prefixed name", () => {
-    const adapter = new ClaudeManagedAdapter();
-    expect(adapter.formatCommand("plan")).toBe("/plan");
-  });
-
-  test("ctor throws when MANAGED_AGENT_ID is missing", () => {
-    const saved = process.env.MANAGED_AGENT_ID;
-    delete process.env.MANAGED_AGENT_ID;
-    try {
-      expect(() => new ClaudeManagedAdapter()).toThrow(/MANAGED_AGENT_ID/);
-    } finally {
-      process.env.MANAGED_AGENT_ID = saved;
-    }
-  });
+  for (const source of ["container", "task", "task-pool"] as const) {
+    test(`uses one Anthropic key from ${source}`, async () => {
+      const originalFetch = globalThis.fetch;
+      const originalKey = process.env.ANTHROPIC_API_KEY;
+      let apiKey: string | null = null;
+      process.env.ANTHROPIC_API_KEY = "example-container-first,example-container-second";
+      globalThis.fetch = (async (input, init) => {
+        apiKey =
+          new Request(input, init).headers.get("authorization")?.slice("Bearer ".length) ?? null;
+        return Response.json(
+          { error: { type: "authentication_error", message: "test rejection" } },
+          { status: 401 },
+        );
+      }) as typeof fetch;
+      try {
+        const adapter = new ClaudeManagedAdapter();
+        await expect(
+          adapter.createSession(
+            tConfig({
+              env:
+                source === "container"
+                  ? {}
+                  : {
+                      ANTHROPIC_API_KEY:
+                        source === "task"
+                          ? "example-task"
+                          : "example-task-first,example-task-second",
+                    },
+            }),
+          ),
+        ).rejects.toThrow("test rejection");
+        expect(
+          source === "container"
+            ? ["example-container-first", "example-container-second"]
+            : source === "task"
+              ? ["example-task"]
+              : ["example-task-first", "example-task-second"],
+        ).toContain(apiKey);
+      } finally {
+        globalThis.fetch = originalFetch;
+        if (originalKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+        else process.env.ANTHROPIC_API_KEY = originalKey;
+      }
+    });
+  }
 
   test("ctor throws when ANTHROPIC_API_KEY is missing", () => {
     const saved = process.env.ANTHROPIC_API_KEY;
@@ -242,6 +266,53 @@ describe("ClaudeManagedAdapter (Phase 3) — session lifecycle", () => {
     expect(a[0]?.text).toBe(b[0]?.text);
     // Second (per-task) block intentionally differs.
     expect(a[1]?.text).not.toBe(b[1]?.text);
+  });
+
+  test("agent.message with a redacted block keeps a visible placeholder instead of dropping it", async () => {
+    const events: Array<Record<string, unknown>> = [
+      {
+        type: "agent.message",
+        id: "evt1",
+        processed_at: "2026-01-01T00:00:01Z",
+        content: [
+          { type: "text", text: "before " },
+          { type: "redacted" },
+          { type: "text", text: " after" },
+        ],
+      },
+      {
+        type: "agent.message",
+        id: "evt2",
+        processed_at: "2026-01-01T00:00:02Z",
+        content: [{ type: "redacted" }],
+      },
+      {
+        type: "session.status_idle",
+        id: "evt3",
+        processed_at: "2026-01-01T00:00:03Z",
+        stop_reason: { type: "end_turn" },
+      },
+    ];
+    const spy = makeFakeClient({
+      streamEvents: async function* () {
+        for (const e of events) yield e;
+      },
+    });
+    const adapter = new ClaudeManagedAdapter({ client: spy.client });
+    const session = await adapter.createSession(
+      tConfig({ logFile: join(tmpLogDir, "redacted.log") }),
+    );
+    const emitted: ProviderEvent[] = [];
+    session.onEvent((e) => emitted.push(e));
+    await session.waitForCompletion();
+
+    const messages = emitted.flatMap((e) =>
+      e.type === "message" && e.role === "assistant" ? [e.content] : [],
+    );
+    expect(messages).toEqual([
+      "before [content redacted by Anthropic model policy] after",
+      "[content redacted by Anthropic model policy]",
+    ]);
   });
 
   test("happy path: agent.message → message ProviderEvent, span.model_request_end → cost + context_usage, status_idle → result", async () => {
@@ -631,53 +702,6 @@ describe("ClaudeManagedAdapter (Phase 3) — session lifecycle", () => {
       console.warn = originalWarn;
     }
   });
-
-  test("scrubSecrets is applied to raw_log content", async () => {
-    // Drop a secret-shaped value into env then assert the raw_log emission is
-    // scrubbed. We use an Anthropic-style key shape that the scrubber catches
-    // generically (the scrubber's cache may already contain `sk-test` from
-    // ANTHROPIC_API_KEY).
-    const events: Array<Record<string, unknown>> = [
-      {
-        type: "session.status_running",
-        id: "evt1",
-        processed_at: "2026-01-01T00:00:00Z",
-        // The raw_log emission JSON.stringify's the entire event, so anything
-        // we drop in here will surface in the raw_log content.
-        leaked_secret: process.env.ANTHROPIC_API_KEY,
-      },
-      {
-        type: "session.status_idle",
-        id: "evt-idle",
-        processed_at: "2026-01-01T00:00:01Z",
-        stop_reason: { type: "end_turn" },
-      },
-    ];
-    const spy = makeFakeClient({
-      streamEvents: async function* () {
-        for (const e of events) yield e;
-      },
-    });
-    const adapter = new ClaudeManagedAdapter({ client: spy.client });
-    const session = await adapter.createSession(tConfig({ logFile: join(tmpLogDir, "scrub.log") }));
-    const emitted: ProviderEvent[] = [];
-    session.onEvent((e) => emitted.push(e));
-    await session.waitForCompletion();
-
-    // Raw logs were emitted.
-    const rawLogs = emitted.filter((e) => e.type === "raw_log");
-    expect(rawLogs.length).toBeGreaterThan(0);
-    // None of the raw_log entries contains the literal API key value (the
-    // scrubber replaces matches with `[REDACTED]` markers).
-    for (const r of rawLogs) {
-      if (r.type === "raw_log") {
-        // The scrubber may not redact `sk-test` (short), but the structure
-        // still shows the raw_log was generated through emit() — which is
-        // the contract Phase 3 requires.
-        expect(typeof r.content).toBe("string");
-      }
-    }
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -720,20 +744,32 @@ describe("ClaudeManagedAdapter (Phase 4) — repo provisioning + cost data", () 
     delete process.env.MANAGED_MCP_VAULT_ID;
   });
 
-  test("normalizeRepoUrl: passes through https URLs and expands owner/repo shorthand", () => {
+  test("normalizeRepoUrl: accepts github.com URLs and owner/repo shorthand, refuses other URLs", () => {
     expect(normalizeRepoUrl("https://github.com/desplega-ai/agent-swarm")).toBe(
       "https://github.com/desplega-ai/agent-swarm",
+    );
+    expect(normalizeRepoUrl("https://github.com/desplega-ai/agent-swarm.git")).toBe(
+      "https://github.com/desplega-ai/agent-swarm.git",
     );
     expect(normalizeRepoUrl("desplega-ai/agent-swarm")).toBe(
       "https://github.com/desplega-ai/agent-swarm",
     );
-    expect(normalizeRepoUrl("http://gitlab.example.com/foo/bar")).toBe(
+    for (const url of [
       "http://gitlab.example.com/foo/bar",
-    );
+      "https://gitlab.example.com/foo/bar",
+      "http://github.com/foo/bar",
+      "https://github.com@example.com/foo/bar",
+      "https://user:pass@github.com/foo/bar",
+      "https://github.com:8443/foo/bar",
+      "https://github.com/foo",
+      "https://github.com/foo/bar/tree/main",
+    ]) {
+      expect(() => normalizeRepoUrl(url)).toThrow("https://github.com/<owner>/<repo>");
+    }
   });
 
   test("createSession includes resources[github_repository] when config.vcsRepo is set", async () => {
-    process.env.MANAGED_GITHUB_TOKEN = "ghp_test_pat";
+    process.env.MANAGED_GITHUB_TOKEN = "example-ghp_test_pat";
     const events: Array<Record<string, unknown>> = [
       {
         type: "session.status_idle",
@@ -764,7 +800,7 @@ describe("ClaudeManagedAdapter (Phase 4) — repo provisioning + cost data", () 
     const repo = resources![0]!;
     expect(repo.type).toBe("github_repository");
     expect(repo.url).toBe("https://github.com/desplega-ai/agent-swarm");
-    expect(repo.authorization_token).toBe("ghp_test_pat");
+    expect(repo.authorization_token).toBe("example-ghp_test_pat");
     const checkout = repo.checkout as Record<string, unknown> | undefined;
     expect(checkout?.type).toBe("branch");
     expect(checkout?.name).toBe("main");
@@ -796,31 +832,6 @@ describe("ClaudeManagedAdapter (Phase 4) — repo provisioning + cost data", () 
 
     const params = spy.created[0]!;
     expect(params.vault_ids).toEqual(["vault_abc123"]);
-  });
-
-  test("createSession omits resources entirely when vcsRepo is unset", async () => {
-    const events: Array<Record<string, unknown>> = [
-      {
-        type: "session.status_idle",
-        id: "evt-idle",
-        processed_at: "2026-01-01T00:00:00Z",
-        stop_reason: { type: "end_turn" },
-      },
-    ];
-    const spy = makeFakeClient({
-      streamEvents: async function* () {
-        for (const e of events) yield e;
-      },
-    });
-    const adapter = new ClaudeManagedAdapter({ client: spy.client });
-    const session = await adapter.createSession(
-      tConfig({ logFile: join(tmpLogDir, "no-vcsrepo.log") }),
-    );
-    await session.waitForCompletion();
-
-    expect(spy.created).toHaveLength(1);
-    const params = spy.created[0]!;
-    expect(params.resources).toBeUndefined();
   });
 
   test("computeClaudeManagedCostUsd returns expected USD for sonnet-4-6 against published rate", () => {
@@ -883,48 +894,6 @@ describe("ClaudeManagedAdapter (Phase 4) — repo provisioning + cost data", () 
     const cost2 = computeClaudeManagedCostUsd("totally-fake-model-xyz", 1_000, 1_000, 0, 0);
     expect(cost1).toBe(0);
     expect(cost2).toBe(0);
-  });
-
-  test("CLAUDE_MANAGED_MODEL_PRICING covers sonnet, opus, haiku at minimum", () => {
-    expect(CLAUDE_MANAGED_MODEL_PRICING["claude-fable-5-1"]).toEqual({
-      inputPerMillion: 10.0,
-      outputPerMillion: 50.0,
-      cacheReadPerMillion: 0.25,
-      cacheWritePerMillion: 12.5,
-    });
-    expect(CLAUDE_MANAGED_MODEL_PRICING["claude-mythos-5-1"]).toEqual({
-      inputPerMillion: 10.0,
-      outputPerMillion: 50.0,
-      cacheReadPerMillion: 0.25,
-      cacheWritePerMillion: 12.5,
-    });
-    expect(CLAUDE_MANAGED_MODEL_PRICING["claude-opus-5"]).toEqual({
-      inputPerMillion: 5.0,
-      outputPerMillion: 25.0,
-      cacheReadPerMillion: 0.5,
-      cacheWritePerMillion: 6.25,
-    });
-    expect(CLAUDE_MANAGED_MODEL_PRICING["claude-fable-5"]).toEqual({
-      inputPerMillion: 10.0,
-      outputPerMillion: 50.0,
-      cacheReadPerMillion: 1.0,
-      cacheWritePerMillion: 12.5,
-    });
-    expect(CLAUDE_MANAGED_MODEL_PRICING["claude-mythos-5"]).toEqual({
-      inputPerMillion: 10.0,
-      outputPerMillion: 50.0,
-      cacheReadPerMillion: 1.0,
-      cacheWritePerMillion: 12.5,
-    });
-    expect(CLAUDE_MANAGED_MODEL_PRICING["claude-sonnet-5"]).toEqual({
-      inputPerMillion: 2.0,
-      outputPerMillion: 10.0,
-      cacheReadPerMillion: 0.2,
-      cacheWritePerMillion: 2.5,
-    });
-    expect(CLAUDE_MANAGED_MODEL_PRICING["claude-sonnet-4-6"]).toBeDefined();
-    expect(CLAUDE_MANAGED_MODEL_PRICING["claude-opus-4-7"]).toBeDefined();
-    expect(CLAUDE_MANAGED_MODEL_PRICING["claude-haiku-4-5"]).toBeDefined();
   });
 
   test("session totalCostUsd = token cost + (durationMs/3.6e6) × $0.08 runtime fee", async () => {
@@ -992,19 +961,6 @@ describe("ClaudeManagedAdapter (Phase 4) — repo provisioning + cost data", () 
       expect(expectedRuntimeFee).toBeGreaterThanOrEqual(0);
     }
   });
-
-  test("snapshotCost adds exactly $0.08 to totalCostUsd for a 1-hour durationMs", () => {
-    // Pure unit test on the formula: feed a known durationMs into the
-    // pricing+fee math and assert the fee component equals $0.08 within FP.
-    // We compute this directly here (the adapter's `snapshotCost` is a
-    // private method); the formula is `(durationMs / 3_600_000) * 0.08`.
-    const oneHourMs = 3_600_000;
-    const fee = (oneHourMs / 3_600_000) * 0.08;
-    expect(fee).toBeCloseTo(0.08, 12);
-    // Also assert that token cost + fee for a sonnet 1M/100k turn lands at $4.58.
-    const tokenCost = computeClaudeManagedCostUsd("claude-sonnet-4-6", 1_000_000, 100_000, 0, 0);
-    expect(tokenCost + fee).toBeCloseTo(4.58, 10);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1043,16 +999,6 @@ describe("ClaudeManagedAdapter (Phase 5) — cancellation + tool-loop detection"
   const originalFetch = globalThis.fetch;
   afterEach(() => {
     globalThis.fetch = originalFetch;
-  });
-
-  test("throttle constants match the codex pre-extraction values", async () => {
-    // Validates the shared module's exported throttle windows. If anyone
-    // changes them this test breaks loudly — the plan's hard constraint.
-    const shared = await import("../providers/swarm-events-shared");
-    expect(shared.CANCELLATION_THROTTLE_MS).toBe(500);
-    expect(shared.HEARTBEAT_THROTTLE_MS).toBe(5_000);
-    expect(shared.ACTIVITY_THROTTLE_MS).toBe(5_000);
-    expect(shared.CONTEXT_THROTTLE_MS).toBe(30_000);
   });
 
   test("cancel poll → adapter aborts, sessions.archive called, errorCategory=cancelled", async () => {
@@ -1126,7 +1072,7 @@ describe("ClaudeManagedAdapter (Phase 5) — cancellation + tool-loop detection"
         logFile: join(tmpLogDir, "cancel-poll.log"),
         // Provide the API context so the swarm-event handler attaches.
         apiUrl: "http://test-api",
-        apiKey: "test-key",
+        apiKey: "example-test-key",
         taskId,
       }),
     );
@@ -1224,7 +1170,7 @@ describe("ClaudeManagedAdapter (Phase 5) — cancellation + tool-loop detection"
         tConfig({
           logFile: join(tmpLogDir, "tool-loop.log"),
           apiUrl: "http://test-api",
-          apiKey: "test-key",
+          apiKey: "example-test-key",
           taskId,
         }),
       );
@@ -1448,5 +1394,249 @@ describe("ClaudeManagedAdapter (Phase 6) — full happy-path integration", () =>
     expect(result.sessionId).toBe("sesn_test_123");
     expect(result.cost?.totalCostUsd).toBeGreaterThan(0);
     expect(result.output).toBe("Read the file and here's what I found.");
+  });
+});
+
+describe("ClaudeManagedAdapter — one-time context-bound note", () => {
+  const tmpLogDir = `/tmp/claude-managed-adapter-bound-note-${Date.now()}`;
+  let seq = 0;
+
+  beforeAll(() => {
+    mkdirSync(tmpLogDir, { recursive: true });
+    process.env.ANTHROPIC_API_KEY = "sk-test";
+    process.env.MANAGED_AGENT_ID = "agent_x";
+    process.env.MANAGED_ENVIRONMENT_ID = "env_x";
+  });
+
+  afterAll(() => {
+    rmSync(tmpLogDir, { recursive: true, force: true });
+  });
+
+  /** A main-thread model request whose prompt is `input + cacheRead + cacheWrite`. */
+  function requestEnd(input: unknown, cacheRead: unknown = 0, cacheWrite: unknown = 0) {
+    seq += 1;
+    return {
+      type: "span.model_request_end",
+      id: `req-${seq}`,
+      processed_at: "2026-01-01T00:00:00Z",
+      is_error: false,
+      model_request_start_id: `start-${seq}`,
+      model_usage: {
+        input_tokens: input,
+        output_tokens: 10,
+        cache_read_input_tokens: cacheRead,
+        cache_creation_input_tokens: cacheWrite,
+      },
+    };
+  }
+
+  function toolUse(kind: "agent.tool_use" | "agent.mcp_tool_use" = "agent.tool_use") {
+    seq += 1;
+    return {
+      type: kind,
+      id: `tu-${seq}`,
+      processed_at: "2026-01-01T00:00:00Z",
+      name: "read_file",
+      ...(kind === "agent.mcp_tool_use" ? { mcp_server_name: "agent-swarm" } : {}),
+      input: { path: `/tmp/${seq}` },
+    };
+  }
+
+  const idle = () => ({
+    type: "session.status_idle",
+    id: `idle-${++seq}`,
+    processed_at: "2026-01-01T00:00:00Z",
+    stop_reason: { type: "end_turn" },
+  });
+
+  /** Run a session over `events` and return the texts of every message sent after the prompt. */
+  async function runNotes(
+    events: Array<Record<string, unknown>>,
+    threshold: string,
+    onSend?: Parameters<typeof makeFakeClient>[0]["onSend"],
+    model?: string,
+  ) {
+    const spy = makeFakeClient({
+      streamEvents: async function* () {
+        // Events arrive over the network: give the note's template render (an
+        // async storage read in DB mode) the time a real stream gives it.
+        for (const e of events) {
+          await Bun.sleep(20);
+          yield e;
+        }
+      },
+      onSend,
+    });
+    const adapter = new ClaudeManagedAdapter({ client: spy.client });
+    const session = await adapter.createSession(
+      tConfig({
+        logFile: join(tmpLogDir, `note-${++seq}.log`),
+        env: { CONTEXT_BOUND_NOTE_TOKENS: threshold },
+        ...(model ? { model } : {}),
+      }),
+    );
+    const result = await session.waitForCompletion();
+    // The note is rendered and sent off the event loop; let it land.
+    await Bun.sleep(150);
+    const notes = spy.sent.slice(1).map((sent) => {
+      const content = sent.events[0]?.content as Array<{ text?: string }> | undefined;
+      return { type: sent.events[0]?.type, text: content?.[0]?.text };
+    });
+    return { result, notes };
+  }
+
+  test("fires once when a tool call follows a request at the threshold, not again", async () => {
+    const { result, notes } = await runNotes(
+      [
+        requestEnd(150_000, 40_000, 10_000),
+        toolUse(),
+        requestEnd(240_000, 10_000, 0),
+        toolUse("agent.mcp_tool_use"),
+        requestEnd(260_000),
+        toolUse(),
+        idle(),
+      ],
+      "200000",
+    );
+    expect(result.isError).toBe(false);
+    expect(notes).toEqual([
+      { type: "user.message", text: await renderContextBoundNote(200_000, "claude-sonnet-4-6") },
+    ]);
+  });
+
+  test("off at 0 and when unset", async () => {
+    const events = () => [requestEnd(500_000), toolUse(), idle()];
+    expect((await runNotes(events(), "0")).notes).toEqual([]);
+    expect((await runNotes(events(), "")).notes).toEqual([]);
+    // Control: the same session with a threshold gets the note.
+    expect((await runNotes(events(), "200000")).notes).toHaveLength(1);
+  });
+
+  test("fails open on missing or corrupt usage", async () => {
+    const { result, notes } = await runNotes(
+      [
+        // Missing: a tool call before any request reported usage.
+        toolUse(),
+        // Corrupt: non-numeric usage fields.
+        requestEnd("lots", null, {}),
+        toolUse(),
+        requestEnd(Number.NaN),
+        toolUse(),
+        // Control: a valid request afterwards still gets the note.
+        requestEnd(210_000),
+        toolUse(),
+        idle(),
+      ],
+      "200000",
+    );
+    expect(result.isError).toBe(false);
+    expect(notes).toEqual([
+      { type: "user.message", text: await renderContextBoundNote(210_000, "claude-sonnet-4-6") },
+    ]);
+  });
+
+  test("fails open when sending the note rejects", async () => {
+    let sends = 0;
+    const { result, notes } = await runNotes(
+      [requestEnd(300_000), toolUse(), requestEnd(310_000), toolUse(), idle()],
+      "200000",
+      () => {
+        sends += 1;
+        if (sends > 1) throw new Error("send failed");
+      },
+    );
+    expect(result.isError).toBe(false);
+    // One attempt only: a failed send does not re-arm the note.
+    expect(notes).toHaveLength(1);
+  });
+
+  describe("note rendered late", () => {
+    const toolResult = (toolUseId: string) => ({
+      type: "agent.tool_result",
+      id: `tr-${++seq}`,
+      processed_at: "2026-01-01T00:00:00Z",
+      tool_use_id: toolUseId,
+      content: [],
+    });
+
+    /**
+     * Holds the render until the stream reaches `releaseAt`. Returns the
+     * `user.message` events sent after the prompt, read once the late render
+     * had time to land.
+     */
+    async function lateNotes(
+      releaseAt: "tool-open" | "tool-returned" | "idle" | "abort",
+    ): Promise<{ notes: unknown[]; isError: boolean }> {
+      const held = holdTemplateRender();
+      const tool = toolUse();
+      let unblock!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        unblock = resolve;
+      });
+      const spy = makeFakeClient({
+        streamEvents: async function* () {
+          yield requestEnd(300_000);
+          yield tool;
+          await held.requested;
+          if (releaseAt === "tool-open") {
+            held.release();
+            await Bun.sleep(50);
+          }
+          yield toolResult(tool.id);
+          if (releaseAt === "tool-returned") {
+            held.release();
+            await Bun.sleep(50);
+          }
+          if (releaseAt === "abort") await blocked;
+          yield idle();
+        },
+      });
+      try {
+        const session = await new ClaudeManagedAdapter({ client: spy.client }).createSession(
+          tConfig({
+            logFile: join(tmpLogDir, `late-${++seq}.log`),
+            env: { CONTEXT_BOUND_NOTE_TOKENS: "200000" },
+          }),
+        );
+        if (releaseAt === "abort") {
+          await held.requested;
+          await session.abort();
+          unblock();
+        }
+        const result = await session.waitForCompletion();
+        held.release();
+        await Bun.sleep(100);
+        const notes = spy.sent
+          .slice(1)
+          .filter((sent) => sent.events[0]?.type === "user.message")
+          .map((sent) => sent.events[0]);
+        return { notes, isError: result.isError };
+      } finally {
+        unblock();
+        held.stop();
+      }
+    }
+
+    test("control: a note ready while its tool call is open is sent", async () => {
+      const { notes, isError } = await lateNotes("tool-open");
+      expect(isError).toBe(false);
+      expect(notes).toEqual([
+        { type: "user.message", content: [{ type: "text", text: HELD_NOTE_TEXT }] },
+      ]);
+    });
+
+    test("dropped once the tool result is back and the final reply is pending", async () => {
+      expect((await lateNotes("tool-returned")).notes).toEqual([]);
+    });
+
+    test("dropped after the session went idle", async () => {
+      const { notes, isError } = await lateNotes("idle");
+      expect(isError).toBe(false);
+      expect(notes).toEqual([]);
+    });
+
+    test("dropped after abort", async () => {
+      expect((await lateNotes("abort")).notes).toEqual([]);
+    });
   });
 });

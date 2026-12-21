@@ -1,5 +1,5 @@
 /**
- * Sidebar-footer user switcher — surfaces the current identity at the bottom
+ * Sidebar-footer user switcher: surfaces the current identity at the bottom
  * of the app sidebar (always visible, single click to change). Replaces the
  * "you must pick one" modal as a discovery point: users see who they're
  * acting as, and switch / create a new identity from a dropdown.
@@ -13,6 +13,7 @@ import { Check, ChevronsUpDown, Plus, UserPlus } from "lucide-react";
 import { useState } from "react";
 import { useFeatureGate } from "@/api/hooks/use-feature-gate";
 import { useCreateUser, useUsers } from "@/api/hooks/use-users";
+import { UserAvatar } from "@/components/shared/user-avatar";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -36,7 +37,7 @@ import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "@/components/ui
 import { useCurrentUser } from "@/contexts/current-user-context";
 import { cn } from "@/lib/utils";
 
-function userInitials(name: string): string {
+export function userInitials(name: string): string {
   const parts = name.trim().split(/\s+/);
   if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
   return (name.slice(0, 2) || "?").toUpperCase();
@@ -51,7 +52,7 @@ export function UserSwitcher() {
   const [newName, setNewName] = useState("");
   const [newEmail, setNewEmail] = useState("");
 
-  // Older API servers (no /api/users) — hide entirely.
+  // Older API servers (no /api/users): hide entirely.
   if (!gate.supported) return null;
 
   // A deployment user or user-bound token fixes attribution. Show the
@@ -62,12 +63,16 @@ export function UserSwitcher() {
       <SidebarMenu>
         <SidebarMenuItem>
           <div className="flex w-full items-center gap-2 overflow-hidden rounded-md p-2 text-left text-sm">
-            <span
-              aria-hidden="true"
-              className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-primary font-mono text-[10px] font-semibold text-primary-foreground shadow-sm"
-            >
-              {userInitials(user.name)}
-            </span>
+            {user.avatar ? (
+              <UserAvatar id={user.id} name={user.name} avatar={user.avatar} />
+            ) : (
+              <span
+                aria-hidden="true"
+                className="inline-flex size-6 shrink-0 items-center justify-center rounded-full bg-primary font-mono text-[10px] font-semibold text-primary-foreground shadow-sm"
+              >
+                {userInitials(user.name)}
+              </span>
+            )}
             <span className="grid flex-1 text-left text-sm leading-tight text-foreground">
               <span className="sr-only">Signed in as </span>
               <span className="truncate font-medium">{user.name}</span>
@@ -101,17 +106,21 @@ export function UserSwitcher() {
             <DropdownMenuTrigger asChild>
               <SidebarMenuButton
                 tooltip={user ? `Acting as ${user.name}` : "Pick identity"}
-                aria-label={user ? `Acting as ${user.name} — click to switch` : "Pick identity"}
+                aria-label={user ? `Acting as ${user.name}. Click to switch.` : "Pick identity"}
               >
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "inline-flex size-6 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-semibold shadow-sm",
-                    user ? "bg-primary text-primary-foreground" : "bg-primary/20 text-primary",
-                  )}
-                >
-                  {user ? initials : <UserPlus className="size-3.5" />}
-                </span>
+                {user?.avatar ? (
+                  <UserAvatar id={user.id} name={user.name} avatar={user.avatar} />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "inline-flex size-6 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-semibold shadow-sm",
+                      user ? "bg-primary text-primary-foreground" : "bg-primary/20 text-primary",
+                    )}
+                  >
+                    {user ? initials : <UserPlus className="size-3.5" />}
+                  </span>
+                )}
                 <span
                   className={cn(
                     "grid flex-1 text-left text-sm leading-tight",
@@ -135,19 +144,23 @@ export function UserSwitcher() {
                     onClick={() => setUserId(u.id)}
                     className="flex items-center gap-2"
                   >
-                    <span
-                      aria-hidden="true"
-                      className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-muted font-mono text-[9px] font-semibold text-muted-foreground shrink-0"
-                    >
-                      {userInitials(u.name)}
-                    </span>
+                    {u.avatar ? (
+                      <UserAvatar id={u.id} name={u.name} avatar={u.avatar} className="size-5" />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-muted font-mono text-[9px] font-semibold text-muted-foreground shrink-0"
+                      >
+                        {userInitials(u.name)}
+                      </span>
+                    )}
                     <span className="flex-1 truncate">{u.name}</span>
                     {u.id === userId ? <Check className="h-3.5 w-3.5 text-primary" /> : null}
                   </DropdownMenuItem>
                 ))
               ) : (
                 <div className="px-2 py-3 text-xs text-muted-foreground italic">
-                  No users yet — create the first one below.
+                  No users yet. Create the first one below.
                 </div>
               )}
               <DropdownMenuSeparator />

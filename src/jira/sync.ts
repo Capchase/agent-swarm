@@ -531,7 +531,7 @@ export async function handleIssueDeleteEvent(event: Record<string, unknown>): Pr
 
   const task = sync.swarmId ? await getTaskById(sync.swarmId) : null;
   if (task && !isTerminalTaskStatus(task.status)) {
-    await cancelTask(sync.swarmId, "Jira issue deleted");
+    await cancelTask(sync.swarmId, "Jira issue deleted", { statusKind: "external" });
     console.log(
       `[Jira Sync] Cancelled task ${sync.swarmId} (Jira issue ${issue.key ?? issue.id} deleted)`,
     );
@@ -574,19 +574,25 @@ async function createInitialJiraTask(input: {
         description_section: descriptionSection,
       };
 
-  const result = resolveTemplate(tmplName, variables);
+  const result = await resolveTemplate(tmplName, variables);
   if (result.skipped) {
     console.log(`[Jira Sync] Template ${tmplName} resolved as skipped — not creating task`);
     return;
   }
 
-  const task = await createTaskWithSiblingAwareness(result.text, {
-    agentId: lead?.id ?? "",
-    source: "jira",
-    taskType: "jira-issue",
-    requestedByUserId: input.requestedByUserId,
-    contextKey: buildJiraContextKey(input.issueKey),
-  });
+  const task = await createTaskWithSiblingAwareness(
+    result.text,
+    {
+      agentId: lead?.id ?? "",
+      routingReason: lead ? "skill" : undefined,
+      routingSource: lead ? "engine_default" : undefined,
+      source: "jira",
+      taskType: "jira-issue",
+      requestedByUserId: input.requestedByUserId,
+      contextKey: buildJiraContextKey(input.issueKey),
+    },
+    { origin: "webhook" },
+  );
 
   await updateTrackerSyncSwarmId(input.syncRowId, task.id);
 
@@ -611,7 +617,7 @@ async function createCommentMentionTask(input: {
     ? `\nDescription:\n${input.descriptionText}\n`
     : "";
 
-  const result = resolveTemplate("jira.issue.commented", {
+  const result = await resolveTemplate("jira.issue.commented", {
     issue_key: input.issueKey,
     issue_summary: input.summary,
     issue_url: input.issueUrl,
@@ -625,13 +631,19 @@ async function createCommentMentionTask(input: {
     return;
   }
 
-  const task = await createTaskWithSiblingAwareness(result.text, {
-    agentId: lead?.id ?? "",
-    source: "jira",
-    taskType: "jira-issue",
-    requestedByUserId: input.requestedByUserId,
-    contextKey: buildJiraContextKey(input.issueKey),
-  });
+  const task = await createTaskWithSiblingAwareness(
+    result.text,
+    {
+      agentId: lead?.id ?? "",
+      routingReason: lead ? "skill" : undefined,
+      routingSource: lead ? "engine_default" : undefined,
+      source: "jira",
+      taskType: "jira-issue",
+      requestedByUserId: input.requestedByUserId,
+      contextKey: buildJiraContextKey(input.issueKey),
+    },
+    { origin: "webhook" },
+  );
 
   await updateTrackerSyncSwarmId(input.syncRowId, task.id);
 

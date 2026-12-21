@@ -1,5 +1,6 @@
 import { ExternalLink, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
+import { ImagePreview } from "@/components/shared/image-preview";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -12,10 +13,15 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { isTruthyConfigValue, useSwarmConfig } from "@/hooks/use-swarm-config";
+import { AVATAR_COLOR_INPUT_FALLBACK } from "@/lib/agent-color";
 import type { ConfigCatalogEntry } from "@/lib/configuration-catalog";
+import { formatDuration, isJsonObject } from "@/lib/configuration-values";
 import { cn } from "@/lib/utils";
+import { ConfigurationMultiselect } from "./configuration-multiselect";
+import { DurationInput } from "./duration-input";
 
 // Radix `SelectItem` rejects an empty string value, so "fall back to the
 // default" needs its own sentinel. It never reaches the API — picking it
@@ -33,7 +39,18 @@ interface SourceChip {
  * (`components/integrations/field-renderer.tsx`) so both surfaces read the
  * same way.
  */
-function deriveSourceChip(inDb: boolean, inEnv: boolean): SourceChip | null {
+function deriveSourceChip(
+  inDb: boolean,
+  inEnv: boolean,
+  appliesOnSave?: boolean,
+): SourceChip | null {
+  if (inDb && appliesOnSave) {
+    return {
+      label: "db",
+      className: "bg-status-success/10 text-status-success-strong border-status-success/30",
+      title: "The saved value is active on the server.",
+    };
+  }
   if (inDb) {
     return inEnv
       ? {
@@ -52,8 +69,9 @@ function deriveSourceChip(inDb: boolean, inEnv: boolean): SourceChip | null {
     ? {
         label: "env",
         className: "bg-status-info/10 text-status-info-strong border-status-info/30",
-        title:
-          "Set via deployment env (.env / docker) only. No saved value — saving here creates one that takes over on reload.",
+        title: appliesOnSave
+          ? "Set via the deployment environment. Saving here overrides it immediately."
+          : "Set via deployment env (.env / docker) only. A saved override takes effect on reload.",
       }
     : null;
 }
@@ -62,23 +80,36 @@ export interface ConfigurationRowProps {
   entry: ConfigCatalogEntry;
   /** Whether the key is currently present in the API server's `process.env`. */
   inEnv: boolean;
+  /** Rewrite a typed value before it is saved (e.g. a URL to its bare hostname). */
+  normalize?: (value: string) => string;
+  /** Called after a value is sent for saving. */
+  onSave?: (value: string) => void;
 }
 
-export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
-  const { config, value: savedValue, save, reset, isSaving } = useSwarmConfig(entry.key);
+export function ConfigurationRow({ entry, inEnv, normalize, onSave }: ConfigurationRowProps) {
+  const { config, value: savedValue, save, reset, isSaving, isLoading } = useSwarmConfig(entry.key);
   const inputId = `config-${entry.key}`;
-  const isPending = isSaving;
-  const sourceChip = deriveSourceChip(config !== undefined, inEnv);
+  const isPending = isSaving || isLoading;
+  const iconDisabled = !!entry.emptyDisablesIcon && savedValue?.trim() === "";
+  const sourceChip = deriveSourceChip(config !== undefined, inEnv, entry.appliesOnSave);
 
   // Text/number rows are draft-edited and committed with an explicit Save.
   // Re-sync whenever the server value changes underneath us (save, reset,
   // reload, or another tab).
-  const [draft, setDraft] = useState(savedValue ?? "");
+  const initialDraft =
+    savedValue ?? (entry.kind === "multiselect" ? entry.defaultValue : undefined) ?? "";
+  const [draft, setDraft] = useState(initialDraft);
   useEffect(() => {
-    setDraft(savedValue ?? "");
-  }, [savedValue]);
+    setDraft(initialDraft);
+  }, [initialDraft]);
 
-  const isDirty = draft !== (savedValue ?? "");
+  const isDirty = draft !== initialDraft;
+  const invalidDraft =
+    entry.kind === "number"
+      ? draft !== "" &&
+        (!Number.isFinite(Number(draft)) ||
+          (entry.unit !== undefined && !Number.isInteger(Number(draft))))
+      : entry.kind === "json" && !isJsonObject(draft);
 
   // A key present in the server's `process.env` with no DB row: the API only
   // exposes presence, never the env value, so rendering a control seeded from
@@ -96,6 +127,11 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
   const [choiceDraft, setChoiceDraft] = useState<string | null>(null);
 
   function beginOverride() {
+    setDraft(
+      entry.kind === "number" && !Number.isFinite(Number(entry.defaultValue))
+        ? ""
+        : (entry.defaultValue ?? ""),
+    );
     setChoiceDraft(
       entry.kind === "boolean"
         ? isTruthyConfigValue(entry.defaultValue)
@@ -115,11 +151,15 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
   }, [config]);
 
   function handleSave(value: string) {
-    save(value, { description: entry.description });
+    const next =
+      entry.emptyDisablesIcon && value.trim() === "" ? "" : normalize ? normalize(value) : value;
+    save(next, { description: entry.description });
+    if (next !== value) setDraft(next);
+    onSave?.(next);
   }
 
   function cancelOverride() {
-    setDraft(savedValue ?? "");
+    setDraft(initialDraft);
     setChoiceDraft(null);
     setIsOverriding(false);
   }
@@ -134,6 +174,10 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
     </button>
   ) : null;
 
+  // Any saved row gets a remove action, even when it equals the catalog
+  // default: the row still overrides the deployment env, and removing it is
+  // the only way back to inheriting that env value. The slot stays reserved
+  // on `sm+` so every row's control shares one right edge.
   const resetButton = config ? (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -142,16 +186,40 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
           size="icon"
           variant="ghost"
           className="h-8 w-8 shrink-0"
-          onClick={reset}
+          onClick={() =>
+            reset(entry.emptyDisablesIcon ? `Removed saved value for ${entry.key}` : undefined)
+          }
           disabled={isPending}
-          aria-label={`Reset ${entry.key} to its default`}
+          aria-label={`Remove the saved value for ${entry.key}`}
         >
           <RotateCcw className="h-3.5 w-3.5" />
         </Button>
       </TooltipTrigger>
-      <TooltipContent>Reset to default (removes the saved value)</TooltipContent>
+      <TooltipContent>
+        Remove the saved value. The deployment env value, or the default, applies again.
+      </TooltipContent>
     </Tooltip>
-  ) : null;
+  ) : (
+    <span aria-hidden="true" className="hidden h-8 w-8 shrink-0 sm:block" />
+  );
+
+  const textInput = (
+    <Input
+      id={inputId}
+      type={entry.kind === "number" ? "number" : "text"}
+      step={entry.kind === "number" ? "any" : undefined}
+      value={draft}
+      placeholder={
+        entry.emptyDisablesIcon
+          ? (entry.placeholder ?? "Enter shortcode")
+          : (entry.placeholder ?? entry.defaultValue)
+      }
+      aria-describedby={entry.emptyDisablesIcon ? `${inputId}-help` : undefined}
+      disabled={isPending}
+      onChange={(event) => setDraft(event.target.value)}
+      className="min-w-0 w-full font-mono text-xs"
+    />
+  );
 
   return (
     <div
@@ -160,7 +228,10 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
     >
       <div className="min-w-0 space-y-1 sm:flex-1">
         <div className="flex flex-wrap items-center gap-2">
-          <Label htmlFor={showEnvOnly ? undefined : inputId} className="text-sm font-medium">
+          <Label
+            htmlFor={showEnvOnly || iconDisabled ? undefined : inputId}
+            className="text-sm font-medium"
+          >
             {entry.label}
           </Label>
           <code className="font-mono text-[10px] text-muted-foreground select-text">
@@ -195,7 +266,7 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
               href={entry.docsUrl}
               target="_blank"
               rel="noreferrer"
-              className="text-muted-foreground hover:text-foreground"
+              className="hit-area text-muted-foreground hover:text-foreground"
               aria-label={`Documentation for ${entry.key}`}
               title="Open documentation"
             >
@@ -204,14 +275,85 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
           )}
         </div>
         <p className="text-xs text-muted-foreground">{entry.description}</p>
+        {entry.emptyDisablesIcon && (
+          <p id={`${inputId}-help`} className="text-xs text-muted-foreground">
+            {entry.key.startsWith("CHAT_SDK_TELEGRAM_REACTION_") ? (
+              <>
+                Click “No icon” to remove this reaction. Otherwise, enter one emoji Telegram allows
+                for bot reactions, such as 👀.
+              </>
+            ) : (
+              <>
+                Click “No icon” to remove this icon. Otherwise, enter an emoji shortcode such as
+                :eyes:.{" "}
+                {entry.key === "SLACK_STATUS_ICON_COMPLETED"
+                  ? "Text renders the value as :name:. Unknown emoji names appear literally, without a fallback."
+                  : "If Slack rejects the emoji name, the reaction falls back to its default."}
+              </>
+            )}{" "}
+            Remove the saved value to restore the deployment setting or default.
+          </p>
+        )}
+        {entry.resolvesTo && (
+          <p className="text-[11px] text-muted-foreground" data-testid={`resolves-to-${entry.key}`}>
+            Resolves to{" "}
+            {entry.resolvesTo.model ? (
+              <code className="font-mono text-foreground">{entry.resolvesTo.model}</code>
+            ) : (
+              <span>nothing in the catalog</span>
+            )}
+            {entry.resolvesTo.alias && (
+              <>
+                {" "}
+                via <code className="font-mono">{entry.resolvesTo.alias}</code>
+              </>
+            )}{" "}
+            (
+            {entry.resolvesTo.source === "tier-config"
+              ? "configured"
+              : entry.resolvesTo.fellBack
+                ? "configured value matched nothing, built-in default"
+                : "built-in default"}
+            )
+          </p>
+        )}
         {entry.defaultValue && (
           <p className="text-[11px] text-muted-foreground">
-            Default: <code className="font-mono">{entry.defaultValue}</code>
+            Default:{" "}
+            <code className="font-mono">
+              {entry.unit ? formatDuration(entry.defaultValue, entry.unit) : entry.defaultValue}
+            </code>
           </p>
         )}
       </div>
 
-      <div className="flex items-center gap-2 shrink-0 sm:w-80 sm:justify-end">
+      <div className="flex flex-wrap items-center gap-2 shrink-0 sm:w-80 sm:justify-end">
+        {entry.emptyDisablesIcon &&
+          (iconDisabled ? (
+            <>
+              <output className="text-xs text-muted-foreground">No icon</output>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={isPending}
+                onClick={() => handleSave(entry.defaultValue ?? "")}
+              >
+                Restore icon
+              </Button>
+              {resetButton}
+            </>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={isPending}
+              onClick={() => handleSave("")}
+            >
+              No icon
+            </Button>
+          ))}
         {showEnvOnly && (
           <>
             <Tooltip>
@@ -221,8 +363,9 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
                 </span>
               </TooltipTrigger>
               <TooltipContent className="max-w-xs">
-                This key is set in the API server's environment. The dashboard can see that it is
-                set, but not its value. Override to save a value here — it takes over on reload.
+                {entry.appliesOnSave
+                  ? "The deployment environment supplies this value. Save an override to apply it immediately."
+                  : "This key is set in the API server's environment. The dashboard can see that it is set, but not its value. Override to save a value here. It takes over on reload."}
               </TooltipContent>
             </Tooltip>
             <Button type="button" size="sm" variant="outline" onClick={beginOverride}>
@@ -270,9 +413,7 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
           <>
             <Select
               value={
-                isDraftOverride
-                  ? (choiceDraft ?? UNSET_SENTINEL)
-                  : (savedValue ?? entry.defaultValue ?? UNSET_SENTINEL)
+                isDraftOverride ? (choiceDraft ?? UNSET_SENTINEL) : savedValue || UNSET_SENTINEL
               }
               disabled={isPending}
               onValueChange={(next) => {
@@ -287,13 +428,16 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
                 handleSave(next);
               }}
             >
-              <SelectTrigger id={inputId} className="w-full sm:w-56">
+              <SelectTrigger id={inputId} className="min-w-0 flex-1 sm:w-56 sm:flex-none">
                 <SelectValue placeholder="Not set" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={UNSET_SENTINEL}>
                   {entry.defaultValue ? `Default (${entry.defaultValue})` : "Not set"}
                 </SelectItem>
+                {savedValue && !entry.options?.includes(savedValue) && (
+                  <SelectItem value={savedValue}>{savedValue} (unrecognized)</SelectItem>
+                )}
                 {(entry.options ?? []).map((opt) => (
                   <SelectItem key={opt} value={opt}>
                     {opt}
@@ -317,28 +461,87 @@ export function ConfigurationRow({ entry, inEnv }: ConfigurationRowProps) {
           </>
         )}
 
-        {!showEnvOnly && (entry.kind === "string" || entry.kind === "number") && (
+        {!showEnvOnly && !iconDisabled && entry.kind !== "boolean" && entry.kind !== "enum" && (
           <>
-            <Input
-              id={inputId}
-              type={entry.kind === "number" ? "number" : "text"}
-              value={draft}
-              placeholder={entry.placeholder ?? entry.defaultValue}
-              disabled={isPending}
-              onChange={(e) => setDraft(e.target.value)}
-              className="w-full sm:w-56 font-mono text-xs"
-            />
+            {entry.unit ? (
+              <DurationInput
+                id={inputId}
+                value={draft}
+                nativeUnit={entry.unit}
+                defaultValue={entry.defaultValue}
+                disabled={isPending}
+                onChange={setDraft}
+              />
+            ) : entry.kind === "multiselect" ? (
+              <ConfigurationMultiselect
+                id={inputId}
+                value={draft}
+                options={entry.options ?? []}
+                disabled={isPending}
+                onChange={setDraft}
+              />
+            ) : entry.kind === "json" ? (
+              <Textarea
+                id={inputId}
+                value={draft}
+                placeholder={entry.defaultValue}
+                disabled={isPending}
+                onChange={(event) => setDraft(event.target.value)}
+                aria-invalid={invalidDraft}
+                className="min-w-0 font-mono text-xs"
+                rows={4}
+              />
+            ) : (
+              <>
+                {entry.kind === "color" && (
+                  <Input
+                    type="color"
+                    aria-label={`${entry.label} picker`}
+                    value={/^#[0-9a-f]{6}$/i.test(draft) ? draft : AVATAR_COLOR_INPUT_FALLBACK}
+                    disabled={isPending}
+                    onChange={(event) => setDraft(event.target.value)}
+                    className="w-10 shrink-0 p-1"
+                  />
+                )}
+                {entry.preview === "image" ? (
+                  <div className="flex w-full min-w-0 items-center gap-2">
+                    <ImagePreview src={draft} label={entry.label} />
+                    {textInput}
+                  </div>
+                ) : (
+                  textInput
+                )}
+              </>
+            )}
             <Button
               type="button"
               size="sm"
               variant="outline"
-              disabled={!isDirty || isPending}
-              onClick={() => handleSave(draft)}
+              disabled={
+                (!isDirty &&
+                  !isDraftOverride &&
+                  !(entry.emptyDisablesIcon && config === undefined)) ||
+                isPending ||
+                invalidDraft ||
+                (entry.kind === "number" && draft === "" && !config)
+              }
+              onClick={() =>
+                entry.kind === "number" && draft.trim() === "" ? reset() : handleSave(draft)
+              }
             >
               Save
             </Button>
             {cancelOverrideButton}
             {resetButton}
+            {invalidDraft && draft !== "" && (
+              <p role="alert" className="w-full text-xs text-status-error-strong">
+                {entry.kind === "json"
+                  ? "Enter a valid JSON object."
+                  : entry.unit
+                    ? `Use a whole number of ${entry.unit}.`
+                    : "Enter a finite number."}
+              </p>
+            )}
           </>
         )}
       </div>

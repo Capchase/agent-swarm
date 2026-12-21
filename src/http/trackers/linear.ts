@@ -6,13 +6,24 @@ import {
   getDefaultAuthorizationIdForProvider,
   getOAuthTokens,
 } from "../../be/db-queries/oauth";
-import { isLinearEnabled } from "../../linear/app";
+import { isLinearEnabled, linearInitSettled } from "../../linear/app";
 import { getLinearAuthorizationUrl, revokeLinearToken } from "../../linear/oauth";
 import { handleLinearWebhook } from "../../linear/webhook";
 import { forceRefreshAuthorizationOrThrow } from "../../oauth/ensure-token";
 import { completeGenericOAuthCallback } from "../oauth-callback";
+import { refuseAgentTokenWithout } from "../request-principal";
 import { route } from "../route-def";
-import { deriveApiBaseUrl, parseQueryParams } from "../utils";
+import {
+  allowedCredentialRedirect,
+  deriveApiBaseUrl,
+  parseQueryParams,
+  readWebhookBody,
+} from "../utils";
+import {
+  ensureTrackerAuthorizeAdmin,
+  TrackerAuthorizeQuerySchema,
+  TrackerAuthorizeUrlSchema,
+} from "./authorize-gate";
 
 // ─── Schemas ─────────────────────────────────────────────────────────────────
 
@@ -42,11 +53,20 @@ const linearAuthorize = route({
   method: "get",
   path: "/api/trackers/linear/authorize",
   pattern: ["api", "trackers", "linear", "authorize"],
-  summary: "Redirect to Linear OAuth consent screen",
+  summary: "Start the Linear OAuth flow (admin): redirect to the consent screen, or return its URL",
   tags: ["Trackers"],
-  auth: { apiKey: false },
+  // Bearer-required (route default) and gated on oauth-authorization.manage:
+  // the grant lands on the swarm-wide default authorization. Only the
+  // provider callback below stays public.
+  query: TrackerAuthorizeQuerySchema,
+  rbac: { permission: "oauth-authorization.manage" },
   responses: {
+    200: {
+      description: "Consent URL (format=json), for clients that navigate themselves",
+      schema: TrackerAuthorizeUrlSchema,
+    },
     302: { description: "Redirect to Linear OAuth" },
+    403: { description: "Caller lacks oauth-authorization.manage" },
     500: { description: "Failed to generate authorization URL" },
     503: { description: "Linear integration not configured" },
   },
@@ -102,6 +122,7 @@ const linearRefresh = route({
     500: { description: "Refresh failed" },
     503: { description: "Linear integration not configured" },
   },
+  rbac: { permission: "oauth-authorization.manage" },
 });
 
 const linearWebhook = route({
@@ -113,8 +134,13 @@ const linearWebhook = route({
   auth: { apiKey: false },
   responses: {
     200: { description: "Event accepted", schema: LinearWebhookAcceptedSchema },
+    400: { description: "Signed body is not valid JSON" },
     401: { description: "Invalid signature" },
+    413: { description: "Body exceeds 5 MiB" },
     503: { description: "Linear integration not configured" },
+  },
+  rbac: {
+    ungated: "inbound webhook: the provider signature is the credential, no bearer principal",
   },
 });
 
@@ -127,6 +153,7 @@ const linearDisconnect = route({
   pattern: ["api", "trackers", "linear", "disconnect"],
   summary: "Fully disconnect Linear: revoke OAuth grant + drop tokens",
   tags: ["Trackers"],
+  rbac: { permission: "oauth-authorization.manage" },
   responses: {
     200: { description: "Disconnected", schema: LinearDisconnectSchema },
     503: { description: "Linear not configured" },
@@ -160,6 +187,11 @@ export async function handleLinearTracker(
 ): Promise<boolean> {
   // GET /api/trackers/linear/authorize — redirect to Linear OAuth
   if (linearAuthorize.match(req.method, pathSegments)) {
+    const queryParams = parseQueryParams(req.url || "");
+    const parsed = await linearAuthorize.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+    const initiator = await ensureTrackerAuthorizeAdmin(req, res, "Linear");
+    if (!initiator) return true;
     if (!isLinearEnabled()) {
       res.writeHead(503, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Linear integration not configured" }));
@@ -167,13 +199,22 @@ export async function handleLinearTracker(
     }
 
     try {
-      const url = await getLinearAuthorizationUrl();
+      // The boot path seeds the oauth_apps row while /health already answers.
+      await linearInitSettled();
+      const url = await getLinearAuthorizationUrl(
+        allowedCredentialRedirect(parsed.query.redirect),
+        initiator.userId,
+      );
       if (!url) {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Failed to generate authorization URL" }));
         return true;
       }
 
+      if (parsed.query.format === "json") {
+        linearAuthorize.respond(res, 200, { authorizeUrl: url });
+        return true;
+      }
       res.writeHead(302, { Location: url });
       res.end();
     } catch (err) {
@@ -254,11 +295,8 @@ export async function handleLinearTracker(
   // POST /api/trackers/linear/webhook — handle Linear webhook events
   if (linearWebhook.match(req.method, pathSegments)) {
     // Read raw body for HMAC signature verification (same pattern as GitHub/GitLab webhooks)
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(chunk);
-    }
-    const rawBody = Buffer.concat(chunks).toString();
+    const rawBody = await readWebhookBody(req, res);
+    if (rawBody === null) return true;
 
     // Collect headers into a plain object for the webhook handler
     const headers: Record<string, string | undefined> = {
@@ -269,7 +307,7 @@ export async function handleLinearTracker(
 
     const result = await handleLinearWebhook(rawBody, headers);
     // handleLinearWebhook's return type is `{ status: number; body: unknown }` (it
-    // can send 503/401/200 — all declared on this route); narrow to the literal
+    // can send 503/401/400/200, all declared on this route); narrow to the literal
     // 200 code to use the typed egress for the one 2xx case, keep the raw
     // passthrough (same status/body/header as before) for 401/503.
     if (result.status === 200) {
@@ -283,6 +321,7 @@ export async function handleLinearTracker(
 
   // DELETE /api/trackers/linear/disconnect — full cleanup.
   if (linearDisconnect.match(req.method, pathSegments)) {
+    if (await refuseAgentTokenWithout(req, res, "oauth-authorization.manage")) return true;
     if (!isLinearEnabled()) {
       res.writeHead(503, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Linear integration not configured" }));

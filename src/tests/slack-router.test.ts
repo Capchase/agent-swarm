@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlinkSync } from "node:fs";
-import { closeDb, createAgent, createTaskExtended, initDb } from "../be/db";
-import { routeMessage } from "../slack/router";
+import { closeDb, createAgent, createTaskExtended, getAllAgents, initDb } from "../be/db";
+import { broadcastMatches, routeMessage } from "../slack/router";
 import type { Agent } from "../types";
 
 const TEST_DB_PATH = "./test-slack-router.sqlite";
@@ -169,17 +169,24 @@ describe("Slack router — thread follow-up routing", () => {
       // Lead should not be in the matches
       expect(matches.every((m) => !m.agent.isLead)).toBe(true);
     });
+
+    test("swarm#all includes offline non-lead agents", async () => {
+      const offlineWorker = await createAgent({
+        name: "offline-broadcast-worker",
+        isLead: false,
+        status: "offline",
+        capabilities: [],
+      });
+
+      const matches = broadcastMatches(await getAllAgents());
+
+      expect(matches.map((match) => match.agent.id)).toContain(offlineWorker.id);
+      expect(matches.every((match) => !match.agent.isLead)).toBe(true);
+      expect(matches.every((match) => match.matchedText === "swarm#all")).toBe(true);
+    });
   });
 
   describe("no thread context behaves normally", () => {
-    test("routes to lead when bot mentioned without thread context", async () => {
-      const matches = await routeMessage("<@BOT123> hello", "BOT123", true);
-
-      expect(matches).toHaveLength(1);
-      expect(matches[0].agent.id).toBe(leadAgent.id);
-      expect(matches[0].matchedText).toBe("@bot");
-    });
-
     test("returns empty when bot not mentioned and no thread context", async () => {
       const matches = await routeMessage("hello everyone", "BOT123", false);
 

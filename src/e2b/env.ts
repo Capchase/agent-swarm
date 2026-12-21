@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
+import { openAICompatibleBaseUrlVars, openAICompatibleKeyVars } from "@desplega/model-catalog";
 import { getApiKey } from "../utils/api-key";
-import { isSensitiveKey, scrubSecrets } from "../utils/secret-scrubber";
+import { isSensitiveKey, scrubSecrets, urlForms } from "../utils/secret-scrubber";
 
 export type EnvMap = Record<string, string>;
 
@@ -20,8 +21,17 @@ export const DEFAULT_E2B_FORWARD_KEYS = [
   "CLAUDE_CODE_OAUTH_TOKEN",
   "OPENAI_API_KEY",
   "OPENROUTER_API_KEY",
+  // OpenAI-compatible registry providers: key vars (canonical and alias) and
+  // their `<ID>_BASE_URL` overrides.
+  ...openAICompatibleKeyVars(),
+  ...openAICompatibleBaseUrlVars(),
   "GITHUB_TOKEN",
+  "GITHUB_URL",
+  "GITHUB_API_URL",
   "GITLAB_TOKEN",
+  "AZURE_DEVOPS_TOKEN",
+  "AZURE_DEVOPS_ORG_URL",
+  "BITBUCKET_TOKEN",
   "LINEAR_API_KEY",
   "SLACK_BOT_TOKEN",
   "SLACK_SIGNING_SECRET",
@@ -164,6 +174,8 @@ export function redactWithEnv(text: string, env: EnvMap): string {
   let out = text;
   const entries = Object.entries(env)
     .filter(([key, value]) => isSensitiveKey(key) && value.length >= 8)
+    .flatMap(([key, value]) => urlForms(value).map((form): [string, string] => [key, form]))
+    .filter(([, form]) => form.length >= 8)
     .sort((a, b) => b[1].length - a[1].length);
 
   for (const [key, value] of entries) {

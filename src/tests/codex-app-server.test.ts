@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CodexAppServer,
@@ -42,6 +44,22 @@ async function waitForProcessGone(pid: number): Promise<boolean> {
 }
 
 describe("CodexAppServer", () => {
+  test.each(["CODEX_PATH_OVERRIDE", "CODEX_BINARY"])(
+    "launches the executable selected by %s in the resolved environment",
+    async (variable) => {
+      const server = new CodexAppServer({ env: fixtureEnv({ [variable]: FIXTURE }) });
+      try {
+        expect(await server.request("echo", { override: variable })).toEqual({
+          params: { override: variable },
+          initialized: true,
+        });
+      } finally {
+        await server.close();
+      }
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
+
   test(
     "initializes before requests without config in process arguments",
     async () => {
@@ -152,7 +170,7 @@ describe("CodexAppServer", () => {
   test(
     "scrubs stderr before callbacks and process-exit errors",
     async () => {
-      const secret = "sk-abcdefghijklmnopqrstuvwx";
+      const secret = "example-sk-abcdefghijklmnopqrstuvwx";
       const stderr: string[] = [];
       const server = new CodexAppServer({
         codexPath: FIXTURE,
@@ -163,7 +181,7 @@ describe("CodexAppServer", () => {
       const error = await server.request("exit").catch((caught) => caught as Error);
       expect(error.message).toContain("exited with code 7");
       expect(error.message).not.toContain(secret);
-      expect(stderr).toEqual(["[REDACTED:sk_key]"]);
+      expect(stderr).toEqual(["example-[REDACTED:sk_key]"]);
       await server.close();
     },
     CHILD_PROCESS_TEST_BUDGET_MS,
@@ -205,4 +223,75 @@ describe("CodexAppServer", () => {
     },
     CHILD_PROCESS_TEST_BUDGET_MS,
   );
+
+  for (const { name, launchOnGateway } of [
+    {
+      // Codex <= 0.167 rejected this turn ("your current provider is openai").
+      // 0.168+ honors the thread-level provider, so both launches start the turn.
+      name: "pinned Codex accepts a gateway turn on an app-server launched without it",
+      launchOnGateway: false,
+    },
+    {
+      name: "pinned Codex accepts a gateway turn on an app-server launched on the gateway",
+      launchOnGateway: true,
+    },
+  ]) {
+    test(
+      name,
+      async () => {
+        const gateway = {
+          model_provider: "swarm-gateway",
+          model_providers: {
+            "swarm-gateway": {
+              name: "Swarm gateway",
+              base_url: "http://127.0.0.1:9/v1",
+              env_key: "CODEX_GATEWAY_API_KEY",
+              wire_api: "responses",
+              requires_openai_auth: false,
+            },
+          },
+        };
+        const home = await mkdtemp(join(tmpdir(), "codex-app-server-provider-"));
+        const server = new CodexAppServer({
+          codexPath: join(import.meta.dir, "..", "..", "node_modules", ".bin", "codex"),
+          env: fixtureEnv({ HOME: home, CODEX_HOME: home, CODEX_GATEWAY_API_KEY: "example" }),
+          ...(launchOnGateway ? { configOverrides: gateway } : {}),
+        });
+        try {
+          const started = await server.request<{ thread: { id: string } }>("thread/start", {
+            cwd: home,
+            approvalPolicy: "never",
+            sandbox: "danger-full-access",
+            config: gateway,
+            ephemeral: true,
+          });
+          const turn = server.request("turn/start", {
+            threadId: started.thread.id,
+            input: [{ type: "text", text: "hi" }],
+          });
+          await turn;
+        } finally {
+          await server.close();
+          await rm(home, { recursive: true, force: true });
+        }
+      },
+      CHILD_PROCESS_TEST_BUDGET_MS,
+    );
+  }
 });
+
+test(
+  "a quota request timeout releases pending work and leaves the client usable",
+  async () => {
+    const server = new CodexAppServer({ codexPath: FIXTURE, env: fixtureEnv() });
+    try {
+      await expect(server.request("hang", {}, { timeoutMs: 25 })).rejects.toThrow(
+        "timed out after 25ms",
+      );
+      expect(await server.request("fast")).toBe("fast");
+    } finally {
+      await server.close();
+    }
+  },
+  CHILD_PROCESS_TEST_BUDGET_MS,
+);

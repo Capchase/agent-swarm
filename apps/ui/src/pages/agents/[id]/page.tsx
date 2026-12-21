@@ -12,11 +12,18 @@ import type {
   AgentSkill,
   AgentTask,
   McpServerWithInstallInfo,
+  SessionCost,
 } from "@/api/types";
-import { AgentAppearancePicker } from "@/components/shared/agent-appearance-picker";
+import { AgentActivityGraph } from "@/components/shared/agent-activity-graph";
 import { AgentAvatar as AgentAvatarDisc } from "@/components/shared/agent-avatar";
+import { AgentRuntimePoolSelect } from "@/components/shared/agent-runtime-pool-select";
 import { AgentRuntimeSettings } from "@/components/shared/agent-runtime-settings";
+import { AgentSlackIconField } from "@/components/shared/agent-slack-icon-field";
+import { AgentStatusBadge } from "@/components/shared/agent-status-badge";
+import { BetaTag } from "@/components/shared/beta-tag";
 import { HarnessCell } from "@/components/shared/harness-cell";
+import { MediaIconField } from "@/components/shared/media-icon-field";
+import { MobileList, MobileListRow } from "@/components/shared/mobile-list";
 import { StatusBadge } from "@/components/shared/status-badge";
 import {
   ignoreRowClickFromInteractives,
@@ -46,8 +53,14 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { readNumberParam, readStringParam, useUrlSearchState } from "@/hooks/use-url-search-state";
-import { formatSmartTime } from "@/lib/utils";
+import { resolveAgentIcon } from "@/lib/agent-icon";
+import { formatCost } from "@/lib/cost-format";
+import { useRuntimePoolsGate } from "@/lib/runtime-pools";
+import { taskListTitle } from "@/lib/task-title";
+import { useCan } from "@/lib/use-can";
+import { cn, formatRelativeTime, formatSmartTime } from "@/lib/utils";
 import { CredentialsPanel } from "./credentials-panel";
 import { RuntimeInstancesSection } from "./runtime-instances-section";
 
@@ -65,6 +78,11 @@ const AGENT_TABS = [
   "usage",
 ] as const;
 
+// Seven tabs do not fit a phone: the list scrolls sideways inside itself
+// instead of clipping the last tabs or widening the page.
+const SCROLLABLE_TABS_LIST =
+  "w-full justify-start overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:w-fit";
+
 const DOCUMENT_FIELDS: Array<{ field: MdField; tab: string; label: string }> = [
   { field: "soulMd", tab: "soul", label: "SOUL.md" },
   { field: "identityMd", tab: "identity", label: "IDENTITY.md" },
@@ -74,18 +92,34 @@ const DOCUMENT_FIELDS: Array<{ field: MdField; tab: string; label: string }> = [
   { field: "heartbeatMd", tab: "heartbeat", label: "HEARTBEAT.md" },
 ];
 
+/** A tab label with its count, e.g. `Skills (12)`, or `Skills (... loading)`. */
+function tabLabel(name: string, loading: boolean, value: number | string): string {
+  return `${name} (${loading ? "... loading" : value})`;
+}
+
+/** The Usage tab's Total Cost: the sum over the sessions it loads. */
+function totalCostUsd(costs: SessionCost[]): number {
+  return costs.reduce((sum, cost) => sum + cost.totalCostUsd, 0);
+}
+
 function MarkdownDocumentEditor({
   field,
   label,
   agent,
   onSave,
   saving,
+  heading,
+  readOnly = false,
 }: {
   field: MdField;
   label: string;
   agent: Agent;
   onSave: (field: MdField, value: string) => void;
   saving: boolean;
+  /** Replaces the label, e.g. the phone's document picker, so the picker and Edit share one row. */
+  heading?: React.ReactNode;
+  /** Shows the content without Edit, with `readOnly` as the reason when it is a string. */
+  readOnly?: boolean | string;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -106,8 +140,12 @@ function MarkdownDocumentEditor({
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
-        <h3 className="text-sm font-semibold text-muted-foreground">{label}</h3>
-        {!editing ? (
+        {heading ?? <h3 className="text-sm font-semibold text-muted-foreground">{label}</h3>}
+        {readOnly ? (
+          typeof readOnly === "string" && (
+            <span className="text-xs text-muted-foreground">{readOnly}</span>
+          )
+        ) : !editing ? (
           <Button size="sm" variant="ghost" onClick={start}>
             <Pencil className="h-3.5 w-3.5 mr-1.5" />
             Edit
@@ -133,26 +171,66 @@ function MarkdownDocumentEditor({
           autoFocus
         />
       ) : value ? (
-        <pre className="rounded-md border border-border/50 bg-muted/30 p-3 text-xs font-mono leading-relaxed text-foreground/80 overflow-auto max-h-[60vh]">
+        <pre className="rounded-md border border-border/50 bg-muted/30 p-3 text-xs font-mono leading-relaxed text-foreground/80 max-md:whitespace-pre-wrap max-md:break-words md:overflow-auto md:max-h-[60vh]">
           {value}
         </pre>
       ) : (
-        <div className="rounded-md border border-dashed border-border/50 p-6 text-center">
-          <p className="text-sm text-muted-foreground italic">
-            No content yet — click Edit to add.
-          </p>
-        </div>
+        <EmptyPanel>
+          {readOnly ? "No content yet." : "No content yet. Click Edit to add it."}
+        </EmptyPanel>
       )}
     </div>
+  );
+}
+
+function EmptyPanel({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="rounded-lg border border-dashed border-border px-4 py-8 text-center">
+      <p className="text-sm text-muted-foreground text-pretty">{children}</p>
+    </div>
+  );
+}
+
+/** Skill and MCP server rows: name and badges wrap, the action stays right. */
+function InstalledItemRow({
+  name,
+  description,
+  badges,
+  action,
+}: {
+  name: string;
+  description?: string | null;
+  badges: React.ReactNode;
+  action: React.ReactNode;
+}) {
+  return (
+    <Card className="gap-0 py-0">
+      <CardContent className="flex items-center gap-3 p-3">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <p className="font-medium text-sm break-words">{name}</p>
+            {badges}
+          </div>
+          {description ? (
+            <p className="text-xs text-muted-foreground line-clamp-2">{description}</p>
+          ) : null}
+        </div>
+        <div className="shrink-0">{action}</div>
+      </CardContent>
+    </Card>
   );
 }
 
 export default function AgentDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const isMobile = useIsMobile();
   const { data: agent, isLoading } = useAgent(id!);
   const updateName = useUpdateAgentName();
   const updateProfile = useUpdateAgentProfile();
+  const runtimePools = useRuntimePoolsGate();
+  // Workers run the setup script as bash at boot: only an admin may change it.
+  const canWriteSetupScript = useCan("agent.setup-script.write");
 
   const [editing, setEditing] = useState(false);
   const [editName, setEditName] = useState("");
@@ -186,27 +264,35 @@ export default function AgentDetailPage() {
   const taskPage = readNumberParam(searchParams, "taskPage", 0, { min: 0 });
 
   const taskFilters = useMemo(() => {
-    const f: { agentId?: string; status?: string; search?: string; limit: number; offset: number } =
-      {
-        agentId: id,
-        limit: PAGE_SIZE,
-        offset: taskPage * PAGE_SIZE,
-      };
+    const f: {
+      agentId?: string;
+      status?: string;
+      search?: string;
+      limit: number;
+      offset: number;
+      includeTotal: true;
+    } = {
+      agentId: id,
+      limit: PAGE_SIZE,
+      offset: taskPage * PAGE_SIZE,
+      includeTotal: true,
+    };
     if (taskStatus !== "all") f.status = taskStatus;
     if (taskSearch) f.search = taskSearch;
     return f;
   }, [id, taskStatus, taskSearch, taskPage]);
 
+  // The tab queries run on mount, in parallel, so each tab label shows its
+  // count before the tab is opened. Opening a tab reads the same cache.
   const { data: tasksData, isLoading: tasksLoading } = useTasks(taskFilters);
-  const { data: agentCosts } = useSessionCosts({
+  const { data: agentCosts, isLoading: agentCostsLoading } = useSessionCosts({
     agentId: id,
     limit: 1000,
-    enabled: activeTab === "usage",
   });
-  const { data: agentSkillsData } = useAgentSkills(id!, activeTab === "skills");
+  const { data: agentSkillsData, isLoading: agentSkillsLoading } = useAgentSkills(id!);
   const uninstallSkill = useUninstallSkill();
   const agentSkillsList = agentSkillsData?.skills ?? [];
-  const { data: agentMcpServersData } = useAgentMcpServers(id!, activeTab === "mcp-servers");
+  const { data: agentMcpServersData, isLoading: agentMcpServersLoading } = useAgentMcpServers(id!);
   const uninstallMcpServer = useUninstallMcpServer();
   const agentMcpServersList = agentMcpServersData?.servers ?? [];
 
@@ -236,10 +322,10 @@ export default function AgentDetailPage() {
     }
   }
 
-  function saveAvatar(avatar: AgentAvatar | null) {
-    if (id) {
-      updateProfile.mutate({ id, profile: { avatar } });
-    }
+  /** The Avatar field shows its own toast, so it awaits the save. */
+  async function saveAvatar(avatar: AgentAvatar | null) {
+    if (!id) return;
+    await updateProfile.mutateAsync({ id, profile: { avatar } });
   }
 
   const onTaskClicked = useMemo(
@@ -271,8 +357,8 @@ export default function AgentDetailPage() {
   }
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 overflow-hidden gap-3">
-      <div className="shrink-0">
+    <div className="flex flex-col gap-3 md:flex-1 md:min-h-0 md:overflow-hidden">
+      <div className="hidden shrink-0 md:block">
         <button
           type="button"
           onClick={() => navigate("/agents")}
@@ -282,83 +368,143 @@ export default function AgentDetailPage() {
         </button>
       </div>
 
-      <div className="flex items-center gap-3 shrink-0">
+      {/* Name row wraps on a phone: role and status drop under the name
+          instead of squeezing it to one word per line. */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 shrink-0">
+        <Button
+          variant="ghost"
+          size="icon"
+          className="-ml-2 -mr-1 md:hidden"
+          onClick={() => navigate("/agents")}
+          aria-label="Back to Agents"
+        >
+          <ArrowLeft className="h-4 w-4" />
+        </Button>
         {editing ? (
-          <div className="flex items-center gap-2">
-            <AgentAppearancePicker
-              avatar={agent.avatar}
-              onChange={saveAvatar}
-              trigger={
-                <button
-                  type="button"
-                  title="Edit avatar"
-                  className="shrink-0 rounded-full ring-offset-2 ring-offset-background transition-shadow hover:ring-2 hover:ring-ring"
-                >
-                  <AgentAvatarDisc agentId={id} agentName={agent.name} size="md" />
-                </button>
-              }
-            />
+          <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
+            <AgentAvatarDisc agentId={id} agentName={agent.name} size="md" className="shrink-0" />
             <Input
               value={editName}
               onChange={(e) => setEditName(e.target.value)}
-              className="h-11 w-72 text-2xl font-semibold"
+              className="h-10 min-w-0 flex-1 text-xl font-semibold sm:h-11 sm:w-72 sm:flex-none sm:text-2xl"
               onKeyDown={(e) => {
                 if (e.key === "Enter") saveName();
                 if (e.key === "Escape") setEditing(false);
               }}
               autoFocus
             />
-            <Button size="icon" variant="ghost" onClick={saveName}>
+            <Button size="icon" variant="ghost" onClick={saveName} aria-label="Save name">
               <Check className="h-4 w-4" />
             </Button>
-            <Button size="icon" variant="ghost" onClick={() => setEditing(false)}>
+            <Button
+              size="icon"
+              variant="ghost"
+              onClick={() => setEditing(false)}
+              aria-label="Cancel rename"
+            >
               <X className="h-4 w-4" />
             </Button>
           </div>
         ) : (
-          <div className="flex items-center gap-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
             <AgentAvatarDisc agentId={id} agentName={agent.name} size="md" />
-            <h1 className="text-3xl font-bold tracking-tight">{agent.name}</h1>
-            <Button size="icon" variant="ghost" onClick={startEditing}>
+            <h1 className="min-w-0 break-words text-2xl font-bold tracking-tight text-balance sm:text-3xl">
+              {agent.name}
+            </h1>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="shrink-0"
+              onClick={startEditing}
+              aria-label="Rename agent"
+            >
               <Pencil className="h-4 w-4" />
             </Button>
           </div>
         )}
-        {agent.role && (
-          <span className="text-base text-muted-foreground font-medium">{agent.role}</span>
-        )}
-        <StatusBadge status={agent.status} size="md" />
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+          {agent.role && (
+            <span className="text-sm text-muted-foreground font-medium sm:text-base">
+              {agent.role}
+            </span>
+          )}
+          <AgentStatusBadge agent={agent} size="md" />
+        </div>
       </div>
 
-      <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col flex-1 min-h-0">
-        <TabsList className="shrink-0">
-          <TabsTrigger value="profile">Profile</TabsTrigger>
-          <TabsTrigger value="credentials">Credentials</TabsTrigger>
-          <TabsTrigger value="documents">Documents</TabsTrigger>
-          <TabsTrigger value="tasks">Tasks ({taskTotal})</TabsTrigger>
-          <TabsTrigger value="skills">Skills ({agentSkillsList.length})</TabsTrigger>
-          <TabsTrigger value="mcp-servers">MCP Servers ({agentMcpServersList.length})</TabsTrigger>
-          <TabsTrigger value="usage">Usage</TabsTrigger>
-        </TabsList>
+      <Tabs
+        value={activeTab}
+        onValueChange={setActiveTab}
+        className="flex flex-col md:flex-1 md:min-h-0"
+      >
+        {/* On a phone the header scrolls away and the tabs stay pinned, as on the task page. */}
+        <div className="sticky top-0 z-20 -mx-4 shrink-0 bg-background px-4 py-2 md:static md:mx-0 md:bg-transparent md:p-0">
+          <TabsList className={cn("shrink-0", SCROLLABLE_TABS_LIST)}>
+            <TabsTrigger value="profile">Profile</TabsTrigger>
+            <TabsTrigger value="credentials">Credentials</TabsTrigger>
+            <TabsTrigger value="documents">Documents</TabsTrigger>
+            <TabsTrigger value="tasks">{tabLabel("Tasks", tasksLoading, taskTotal)}</TabsTrigger>
+            <TabsTrigger value="skills">
+              {tabLabel("Skills", agentSkillsLoading, agentSkillsList.length)}
+            </TabsTrigger>
+            <TabsTrigger value="mcp-servers">
+              {tabLabel("MCP Servers", agentMcpServersLoading, agentMcpServersList.length)}
+            </TabsTrigger>
+            <TabsTrigger value="usage">
+              {tabLabel("Usage", agentCostsLoading, formatCost(totalCostUsd(agentCosts ?? [])))}
+            </TabsTrigger>
+          </TabsList>
+        </div>
 
-        <TabsContent value="profile" className="mt-4 overflow-y-auto">
+        <TabsContent value="profile" className="mt-2 md:mt-4 md:overflow-y-auto">
           <DetailPageBody
             main={
               <div className="space-y-4">
-                <Card>
+                <Card className="gap-0 py-0">
                   <CardContent className="p-4">
                     <DefinitionList>
-                      <InfoRow label="Harness">
-                        <HarnessCell
-                          harnessProvider={agent.harnessProvider}
-                          credStatus={agent.credStatus}
-                          claudeTransport={agent.claudeTransport}
-                        />
-                      </InfoRow>
+                      {/* An unreported harness rendered a lone "—" right above
+                          the Runtime harness picker. */}
+                      {agent.harnessProvider && (
+                        <InfoRow label="Harness">
+                          <HarnessCell
+                            harnessProvider={agent.harnessProvider}
+                            credStatus={agent.credStatus}
+                            claudeTransport={agent.claudeTransport}
+                          />
+                        </InfoRow>
+                      )}
                       <InfoRow label="Runtime">
                         <AgentRuntimeSettings agent={agent} />
                       </InfoRow>
-                      {agent.role && <InfoRow label="Role">{agent.role}</InfoRow>}
+                      <InfoRow label="Avatar">
+                        <MediaIconField
+                          value={agent.avatar}
+                          fallback={resolveAgentIcon(null, {
+                            agentId: agent.id,
+                            isLead: agent.isLead,
+                            role: agent.role ?? null,
+                            agentName: agent.name,
+                          })}
+                          uploadPrefix={`/agents/${agent.id}/avatar`}
+                          onSave={saveAvatar}
+                        />
+                      </InfoRow>
+                      <InfoRow label="Slack icon">
+                        <AgentSlackIconField agent={agent} />
+                      </InfoRow>
+                      {runtimePools.open && (
+                        <InfoRow
+                          label={
+                            <span className="inline-flex items-center gap-2">
+                              Runtime pool
+                              <BetaTag tooltip="Run agents on Docker or E2B runtimes" side="top" />
+                            </span>
+                          }
+                        >
+                          <AgentRuntimePoolSelect agent={agent} />
+                        </InfoRow>
+                      )}
                       {agent.description && (
                         <InfoRow label="Description">{agent.description}</InfoRow>
                       )}
@@ -376,6 +522,12 @@ export default function AgentDetailPage() {
                       <InfoRow label="Joined">{formatSmartTime(agent.createdAt)}</InfoRow>
                       <InfoRow label="Last update">{formatSmartTime(agent.lastUpdatedAt)}</InfoRow>
                     </DefinitionList>
+                  </CardContent>
+                </Card>
+                <Card className="gap-0 py-0">
+                  <CardContent className="space-y-3 p-4">
+                    <h3 className="font-medium text-sm">Task activity</h3>
+                    <AgentActivityGraph agentId={agent.id} />
                   </CardContent>
                 </Card>
                 <RuntimeInstancesSection agent={agent} />
@@ -407,20 +559,20 @@ export default function AgentDetailPage() {
           />
         </TabsContent>
 
-        <TabsContent value="credentials" className="mt-4 overflow-y-auto">
+        <TabsContent value="credentials" className="mt-2 md:mt-4 md:overflow-y-auto">
           <CredentialsPanel agent={agent} />
         </TabsContent>
 
         <TabsContent
           value="documents"
-          className="mt-4 flex flex-col flex-1 min-h-0 overflow-hidden"
+          className="mt-2 flex flex-col md:mt-4 md:flex-1 md:min-h-0 md:overflow-hidden"
         >
           <Tabs
             value={activeDocType}
             onValueChange={setActiveDocType}
-            className="flex flex-col flex-1 min-h-0"
+            className="flex flex-col md:flex-1 md:min-h-0"
           >
-            <TabsList className="shrink-0 w-full justify-start">
+            <TabsList className={cn("shrink-0 max-md:hidden", SCROLLABLE_TABS_LIST, "sm:w-full")}>
               {DOCUMENT_FIELDS.map(({ tab, label, field }) => {
                 const empty = !agent[field];
                 return (
@@ -436,22 +588,45 @@ export default function AgentDetailPage() {
               })}
             </TabsList>
             {DOCUMENT_FIELDS.map(({ tab, label, field }) => (
-              <TabsContent key={tab} value={tab} className="mt-3 overflow-y-auto">
+              <TabsContent key={tab} value={tab} className="mt-1 md:mt-3 md:overflow-y-auto">
                 <MarkdownDocumentEditor
+                  heading={
+                    <Select value={activeDocType} onValueChange={setActiveDocType}>
+                      <SelectTrigger className="h-9 w-48 md:hidden" aria-label="Document">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {DOCUMENT_FIELDS.map((d) => (
+                          <SelectItem key={d.tab} value={d.tab}>
+                            {d.label}
+                            {agent[d.field] ? "" : " (empty)"}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  }
                   field={field}
                   label={label}
                   agent={agent}
                   onSave={saveField}
                   saving={updateProfile.isPending}
+                  readOnly={
+                    field === "setupScript" && !canWriteSetupScript
+                      ? "Only an admin can change it."
+                      : false
+                  }
                 />
               </TabsContent>
             ))}
           </Tabs>
         </TabsContent>
 
-        <TabsContent value="tasks" className="flex flex-col flex-1 min-h-0 mt-4 gap-3">
-          <div className="flex items-center gap-3 shrink-0">
-            <div className="relative flex-1 max-w-sm">
+        <TabsContent
+          value="tasks"
+          className="mt-2 flex flex-col gap-3 md:mt-4 md:flex-1 md:min-h-0"
+        >
+          <div className="flex flex-wrap items-center gap-2 shrink-0 sm:gap-3">
+            <div className="relative min-w-0 flex-1 basis-48 sm:max-w-sm">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 placeholder="Search tasks..."
@@ -469,7 +644,7 @@ export default function AgentDetailPage() {
                 })
               }
             >
-              <SelectTrigger className="w-[160px]">
+              <SelectTrigger className="w-[140px] sm:w-[160px]">
                 <SelectValue placeholder="Status" />
               </SelectTrigger>
               <SelectContent>
@@ -480,21 +655,45 @@ export default function AgentDetailPage() {
                 <SelectItem value="failed">Failed</SelectItem>
                 <SelectItem value="cancelled">Cancelled</SelectItem>
                 <SelectItem value="superseded">Superseded</SelectItem>
+                <SelectItem value="skipped">Skipped</SelectItem>
               </SelectContent>
             </Select>
-            <div className="ml-auto">
-              <TasksColumnsMenu state={taskColumns} />
-            </div>
+            {isMobile ? null : (
+              <div className="ml-auto">
+                <TasksColumnsMenu state={taskColumns} />
+              </div>
+            )}
           </div>
 
-          <TasksTable
-            rowData={tasksData?.tasks ?? []}
-            loading={tasksLoading}
-            onRowClicked={onTaskClicked}
-            columns={taskColumns}
-            emptyMessage="No tasks for this agent"
-            pagination={false}
-          />
+          {/* The grid clips its columns at phone width; the tasks list page
+              renders the same rows as cards below md. */}
+          {isMobile ? (
+            <MobileList
+              label="Agent tasks"
+              loading={tasksLoading}
+              emptyMessage="No tasks for this agent"
+            >
+              {(tasksData?.tasks ?? []).map((task) => (
+                <MobileListRow
+                  key={task.id}
+                  to={`/tasks/${task.id}`}
+                  live={task.status === "in_progress"}
+                  title={taskListTitle(task)}
+                  status={<StatusBadge status={task.status} />}
+                  meta={[formatRelativeTime(task.createdAt)]}
+                />
+              ))}
+            </MobileList>
+          ) : (
+            <TasksTable
+              rowData={tasksData?.tasks ?? []}
+              loading={tasksLoading}
+              onRowClicked={onTaskClicked}
+              columns={taskColumns}
+              emptyMessage="No tasks for this agent"
+              pagination={false}
+            />
+          )}
 
           <div className="flex items-center justify-between shrink-0 text-sm text-muted-foreground">
             <span>
@@ -509,6 +708,7 @@ export default function AgentDetailPage() {
                 className="h-8 w-8"
                 disabled={taskPage === 0}
                 onClick={() => setParam("taskPage", taskPage - 1, { defaultValue: "0" })}
+                aria-label="Previous page"
               >
                 <ArrowLeft className="h-4 w-4" />
               </Button>
@@ -521,6 +721,7 @@ export default function AgentDetailPage() {
                 className="h-8 w-8"
                 disabled={taskPage >= taskTotalPages - 1}
                 onClick={() => setParam("taskPage", taskPage + 1, { defaultValue: "0" })}
+                aria-label="Next page"
               >
                 <ArrowLeft className="h-4 w-4 rotate-180" />
               </Button>
@@ -528,34 +729,35 @@ export default function AgentDetailPage() {
           </div>
         </TabsContent>
 
-        <TabsContent value="skills" className="mt-4 overflow-y-auto">
+        <TabsContent value="skills" className="mt-2 md:mt-4 md:overflow-y-auto">
           {agentSkillsList.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No skills installed for this agent.</p>
+            <EmptyPanel>No skills installed for this agent.</EmptyPanel>
           ) : (
             <div className="space-y-2">
               {agentSkillsList.map((skill: AgentSkill) => (
-                <Card key={skill.id}>
-                  <CardContent className="p-3 flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <div>
-                        <p className="font-medium text-sm">{skill.name}</p>
-                        <p className="text-xs text-muted-foreground">{skill.description}</p>
-                      </div>
+                <InstalledItemRow
+                  key={skill.id}
+                  name={skill.name}
+                  description={skill.description}
+                  badges={
+                    <>
                       <Badge variant="outline" size="tag">
                         {skill.type}
                       </Badge>
                       <Badge
                         variant="outline"
                         size="tag"
-                        className={`${
+                        className={
                           skill.isActive
                             ? "border-status-success/30 text-status-success-strong"
                             : "border-status-neutral/30 text-status-neutral-strong"
-                        }`}
+                        }
                       >
                         {skill.isActive ? "Active" : "Inactive"}
                       </Badge>
-                    </div>
+                    </>
+                  }
+                  action={
                     <Button
                       variant="destructive-outline"
                       size="sm"
@@ -563,55 +765,52 @@ export default function AgentDetailPage() {
                     >
                       Uninstall
                     </Button>
-                  </CardContent>
-                </Card>
+                  }
+                />
               ))}
             </div>
           )}
         </TabsContent>
 
-        <TabsContent value="mcp-servers" className="mt-4 overflow-y-auto">
+        <TabsContent value="mcp-servers" className="mt-2 md:mt-4 md:overflow-y-auto">
           {agentMcpServersList.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              No MCP servers installed for this agent.
-            </p>
+            <EmptyPanel>No MCP servers installed for this agent.</EmptyPanel>
           ) : (
             <div className="space-y-2">
               {agentMcpServersList.map((server: McpServerWithInstallInfo) => (
-                <Card key={server.id}>
-                  <CardContent className="p-3 flex items-center justify-between">
-                    <div className="flex items-center gap-3">
-                      <div>
-                        <p className="font-medium text-sm">{server.name}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {server.description || server.transport}
-                        </p>
-                      </div>
+                <InstalledItemRow
+                  key={server.id}
+                  name={server.name}
+                  description={server.description || server.transport}
+                  badges={
+                    <>
                       <Badge
                         variant="outline"
                         size="tag"
-                        className={`${
+                        className={
                           server.transport === "stdio"
                             ? "border-action-default/30 text-action-default"
                             : server.transport === "http"
                               ? "border-action-delegate-to-agent/30 text-action-delegate-to-agent"
                               : "border-action-script/30 text-action-script"
-                        }`}
+                        }
                       >
                         {server.transport}
                       </Badge>
                       <Badge
                         variant="outline"
                         size="tag"
-                        className={`${
+                        className={
                           server.isActive
                             ? "border-status-success/30 text-status-success-strong"
                             : "border-status-neutral/30 text-status-neutral-strong"
-                        }`}
+                        }
                       >
                         {server.isActive ? "Active" : "Inactive"}
                       </Badge>
-                    </div>
+                    </>
+                  }
+                  action={
                     <Button
                       variant="destructive-outline"
                       size="sm"
@@ -621,8 +820,8 @@ export default function AgentDetailPage() {
                     >
                       Uninstall
                     </Button>
-                  </CardContent>
-                </Card>
+                  }
+                />
               ))}
             </div>
           )}

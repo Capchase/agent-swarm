@@ -37,6 +37,7 @@ afterAll(async () => {
 describe("task tool ctx", () => {
   test("sendTaskHandler with user ctx writes requestedByUserId", async () => {
     const user = await createUser({ name: "MCP User" });
+    const lead = await createAgent({ name: "MCP User Lead", isLead: true, status: "idle" });
 
     const result = await sendTaskHandler(userCtx(user), {
       task: "user requested task",
@@ -49,10 +50,11 @@ describe("task tool ctx", () => {
     // composes structuredContent (data spread + success/message) only at the
     // registerTool boundary, not inside the handler itself.
     expect(result.ok).toBe(true);
-    const data = result.data as { task: { id: string; requestedByUserId?: string } };
-    expect(data.task.requestedByUserId).toBe(user.id);
+    const data = result.data as { task: { id: string } };
 
     const stored = await getTaskById(data.task.id);
+    expect(stored?.status).toBe("pending");
+    expect(stored?.agentId).toBe(lead.id);
     expect(stored?.creatorAgentId).toBeUndefined();
     expect(stored?.requestedByUserId).toBe(user.id);
   });
@@ -85,6 +87,8 @@ describe("task tool ctx", () => {
     const result = await sendTaskHandler(ownerCtx({ agentId: sender.id }), {
       task: "ordinary direct assignment",
       agentId: lead.id,
+      routingReason: "skill",
+      routingNote: "This test explicitly selects the target worker",
       offerMode: false,
       allowDuplicate: false,
     });
@@ -106,6 +110,8 @@ describe("task tool ctx", () => {
     const result = await sendTaskHandler(ownerCtx({ agentId: sender.id }), {
       task: "ordinary offer",
       agentId: lead.id,
+      routingReason: "skill",
+      routingNote: "This test explicitly selects the target worker",
       offerMode: true,
       allowDuplicate: false,
     });
@@ -130,8 +136,10 @@ describe("task tool ctx", () => {
     });
     await updateAgentProfile(lead.id, { capabilities: ["merge"] });
     await updateAgentProfile(underprivilegedLead.id, { capabilities: ["typescript"] });
+    // The sender created the parent, so it may continue it (task.parent.attach).
     const parent = await createTaskExtended("privileged parent", {
       agentId: lead.id,
+      creatorAgentId: sender.id,
       routingAffinity: { capabilities: ["merge"], leadOnly: true },
     });
 
@@ -211,8 +219,9 @@ describe("task tool ctx", () => {
     const owner = await createUser({ name: "Task Owner" });
     const foreignUser = await createUser({ name: "Foreign User" });
     const ownedTask = await createTaskExtended("owned", { requestedByUserId: owner.id });
+    const readOwnGrant = { grantsAll: false, verbs: new Set(["task.read.own" as const]) };
 
-    expect(assertOwnsTask(userCtx(owner), ownedTask)).toBeNull();
+    expect(assertOwnsTask(userCtx(owner, undefined, readOwnGrant), ownedTask)).toBeNull();
     expect(
       assertOwnsTask(
         ownerCtx({
@@ -228,9 +237,21 @@ describe("task tool ctx", () => {
     // CallToolResult — isError/content/structuredContent are only synthesized
     // by finalizeSwarmToolResult at the registrar boundary. Assert ok:false +
     // the real error text in `message` + the payload under `data`.
-    const forbidden = assertOwnsTask(userCtx(foreignUser), ownedTask);
+    const forbidden = assertOwnsTask(userCtx(foreignUser, undefined, readOwnGrant), ownedTask);
     expect(forbidden?.ok).toBe(false);
     expect(forbidden?.message).toContain("this task is not yours");
     expect((forbidden?.data as { code?: string })?.code).toBe("forbidden");
+
+    const previousRbacEnabled = process.env.RBAC_ENABLED;
+    process.env.RBAC_ENABLED = "true";
+    try {
+      const missingGrant = assertOwnsTask(userCtx(owner), ownedTask);
+      expect(missingGrant?.ok).toBe(false);
+      expect(missingGrant?.message).toContain("missing permission 'task.read.own'");
+      expect((missingGrant?.data as { code?: string })?.code).toBe("forbidden");
+    } finally {
+      if (previousRbacEnabled === undefined) delete process.env.RBAC_ENABLED;
+      else process.env.RBAC_ENABLED = previousRbacEnabled;
+    }
   });
 });

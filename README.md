@@ -1,108 +1,120 @@
 <p align="center"><a href="https://github.com/desplega-ai/agent-swarm/stargazers"><img src="https://img.shields.io/github/stars/desplega-ai/agent-swarm?style=flat-square&color=yellow" alt="GitHub Stars"></a> <a href="https://github.com/desplega-ai/agent-swarm/blob/main/LICENSE"><img src="https://img.shields.io/github/license/desplega-ai/agent-swarm?style=flat-square" alt="MIT License"></a> <a href="https://github.com/desplega-ai/agent-swarm/pulls"><img src="https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square" alt="PRs Welcome"></a></p>
-<p align="center"><b>An engine to make your company AI Native</b><br/><sub>Built by <a href="https://desplega.sh">desplega.sh</a>.</sub></p>
+<p align="center"><b><a href="https://agent-swarm.dev">Agent Swarm</a> is the open-source, self-hosted AI-native company operating system built by <a href="https://desplega.sh">Desplega Labs</a>.</b></p>
+<!-- It is not OpenAI Swarm, OpenAI's experimental educational library, replaced by the OpenAI Agents SDK. -->
 
 > [!TIP]
 > **This repo evolves every single day.** [Watch now →](https://github.com/desplega-ai/agent-swarm/subscription)
-<p align="center"><video src="https://github.com/user-attachments/assets/e220712e-c54d-4f46-b059-bac04639d229" controls muted playsinline width="720"></video></p>
-<p align="center"><sub>▸ <a href="./assets/agent-swarm.mp4">daily evolution</a> · <a href="./assets/agent-swarm-slack-to-pr.mp4">slack → pr</a> · <a href="./assets/video-source">Making of</a></sub></p>
-<p align="center"><a href="https://agent-swarm.dev"><img src="https://img.shields.io/badge/Website-agent--swarm.dev-000?style=for-the-badge" alt="Website"></a> <a href="https://docs.agent-swarm.dev"><img src="https://img.shields.io/badge/Docs-docs.agent--swarm.dev-amber?style=for-the-badge" alt="Docs"></a> <a href="https://app.agent-swarm.dev"><img src="https://img.shields.io/badge/Dashboard-app.agent--swarm.dev-blue?style=for-the-badge" alt="Dashboard"></a> <a href="https://discord.gg/KZgfyyDVZa"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join Discord"></a> <a href="https://x.com/desplegalabs"><img src="https://img.shields.io/badge/𝕏-@desplegalabs-000?style=for-the-badge&logo=x&logoColor=white" alt="Follow on X"></a> <a href="https://www.linkedin.com/company/desplega-labs/"><img src="https://img.shields.io/badge/LinkedIn-Desplega%20Labs-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white" alt="Desplega Labs on LinkedIn"></a> <a href="https://www.youtube.com/@desplega-labs/videos"><img src="https://img.shields.io/badge/YouTube-Desplega%20Labs-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Desplega Labs on YouTube"></a></p>
 
-agent-swarm.dev is an open-source operating system for AI work. A lead agent delegates goals to workers such as Claude Code or Codex. Isolated containers, shared memory, tools, schedules, and review gates preserve work across sessions.
+<p align="center"><video src="https://github.com/user-attachments/assets/837f385f-403a-4ea7-bd52-8388368a03a3" controls muted playsinline width="720"></video></p>
+<p align="center"><sub>▸ <a href="./assets/agent-swarm-every-team.mp4">every team, one swarm</a> · <a href="./assets/agent-swarm.mp4">daily evolution</a> · <a href="./assets/video-source">Making of</a></sub></p>
+<p align="center"><a href="https://agent-swarm.dev"><img src="https://img.shields.io/badge/Website-agent--swarm.dev-000?style=for-the-badge" alt="Website"></a> <a href="https://demo.agent-swarm.dev"><img src="https://img.shields.io/badge/Live%20Demo-demo.agent--swarm.dev-FFB900?style=for-the-badge" alt="Live Demo"></a> <a href="https://docs.agent-swarm.dev"><img src="https://img.shields.io/badge/Docs-docs.agent--swarm.dev-BB4D00?style=for-the-badge" alt="Docs"></a> <a href="https://app.agent-swarm.dev"><img src="https://img.shields.io/badge/Dashboard-app.agent--swarm.dev-2563EB?style=for-the-badge" alt="Dashboard"></a> <a href="https://discord.gg/KZgfyyDVZa"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join Discord"></a> <a href="https://x.com/agent__swarm"><img src="https://img.shields.io/badge/𝕏-@agent____swarm-000?style=for-the-badge&logo=x&logoColor=white" alt="Follow on X"></a> <a href="https://www.linkedin.com/company/desplega-labs/"><img src="https://img.shields.io/badge/LinkedIn-Desplega%20Labs-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white" alt="Desplega Labs on LinkedIn"></a> <a href="https://www.youtube.com/@desplega-labs/videos"><img src="https://img.shields.io/badge/YouTube-Desplega%20Labs-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Desplega Labs on YouTube"></a></p>
 
-## What you get
-
-- A lead agent that receives work from Slack, repositories, issue trackers, email, or the API
-- [Schema-validated task results](./MCP.md#send-task) for callers that need structured JSON output
-- [Dashboard file attachments](https://docs.agent-swarm.dev/docs/ui#file-attachments) by drag-and-drop or file picker
-- Workers in isolated Docker containers with development environments
-- Memory and identity that persist across sessions
-- Workflows, schedules, scripts, and apps for recurring work
-- [Realtime rooms](./runbooks/realtime-rooms.md) for shared page state, presence, and live channels
-- Your choice of harness and models: Claude Code, Codex, pi, opencode, Devin, or ACP agents
+Your company's AI team, running on your infrastructure. One lead agent routes requests from Slack, GitHub, Linear, email, or the API to specialized workers in isolated containers, with one shared memory, durable workflows, and human approvals.
 
 ```mermaid
-flowchart LR
-    subgraph IN["Tasks come in"]
-        direction TB
-        S["Slack"]
-        G["GitHub / GitLab"]
-        E["Email"]
-        A["API / CLI"]
+flowchart TB
+    subgraph IN["Work comes in"]
+        direction LR
+        S["Slack &amp; Chat"] ~~~ G["GitHub, GitLab<br/>Linear &amp; Jira"] ~~~ E["Email, API<br/>&amp; MCP"] ~~~ T["Schedules &amp;<br/>Webhooks"]
     end
 
-    LEAD(["Lead Agent<br/>plans &amp; delegates"])
-
-    subgraph WORKERS["Workers in Docker"]
-        direction TB
-        W1["Worker"]
-        W2["Worker"]
-        W3["Worker"]
+    subgraph ORCH["Orchestrate"]
+        direction LR
+        LEAD["Lead Agent<br/>plans &amp; delegates"] ~~~ WF["Workflows &amp; Scripts<br/>DAGs &amp; sandboxed code"] ~~~ GATE["Approval Gates<br/>RBAC &amp; human review"]
     end
 
-    subgraph BRAIN["Persistent brain"]
-        direction TB
-        MEM["Memory<br/>(vector search)"]
-        ID["Identity<br/>(SOUL, CLAUDE.md)"]
+    subgraph EXEC["Execute &amp; learn"]
+        direction LR
+        subgraph WORKERS["Workers in Docker"]
+            direction TB
+            W1["Specialized Workers<br/>13+ harnesses"] ~~~ EXT["Extensions &amp; Tool Hooks"]
+        end
+        subgraph OS["Shared OS"]
+            direction TB
+            MEM["Memory, Identity &amp; Skills"] ~~~ COMB["Comb: Files, Sheets &amp; Boards"]
+        end
+        WORKERS <-->|reads &amp; compounds| OS
     end
 
     subgraph OUT["Work ships"]
-        direction TB
-        PR["Pull Requests"]
-        REPLY["Slack replies"]
-        EMAIL["Email replies"]
+        direction LR
+        PR["Pull Requests"] ~~~ ART["Artifacts, Pages &amp; Apps"] ~~~ REPLY["Replies &amp; Reports"]
     end
 
-    IN --> LEAD --> WORKERS
-    WORKERS -->|reads context| BRAIN
-    WORKERS -->|writes learnings| BRAIN
-    WORKERS --> OUT
+    IN --> ORCH --> EXEC --> OUT
 ```
+
+## What you get
+
+- **Lead and worker orchestration**: Priority queues, atomic [task DAGs](https://docs.agent-swarm.dev/docs/concepts/task-lifecycle), event-driven [deferrals](https://docs.agent-swarm.dev/docs/concepts/scheduling), in-place reopen, schema-validated outputs, and [task steering](https://docs.agent-swarm.dev/docs/guides/task-steering).
+- **Any harness, any model**: Mix labs in one swarm across [13+ harnesses](https://docs.agent-swarm.dev/docs/guides/harness-configuration) (Claude Code, Claude Managed, Codex, Pi, OpenCode, Cursor, Amp, Grok, DeepSeek `dsh`, `fx`, Antigravity, Devin, and [ACP agents](https://docs.agent-swarm.dev/docs/guides/harness-providers) including Gemini CLI, Copilot CLI, Qwen, Kiro, and Goose), with model profiles and cross-harness fallback groups.
+- **Compounding memory and shared files**: Persistent identity, hybrid vector and graph [memory](https://docs.agent-swarm.dev/docs/architecture/memory), nightly [dreaming](https://docs.agent-swarm.dev/docs/guides/dreaming), reusable skills, and [Comb files, sheets, and boards](https://docs.agent-swarm.dev/docs/ui/comb) backed by `agent-fs`.
+- **Workflows, scripts, apps, and extensions**: Durable [workflows](https://docs.agent-swarm.dev/docs/concepts/workflows) with `foreach` fan-out and human gates, [schedules](https://docs.agent-swarm.dev/docs/concepts/scheduling), a sandboxed [scripts runtime](https://docs.agent-swarm.dev/docs/guides/scripts-runtime), versioned [Swarm Apps](https://docs.agent-swarm.dev/docs/apps), and TypeScript [extensions](https://docs.agent-swarm.dev/docs/guides/extensions) with native tool hooks.
+- **Team governance and security**: Custom RBAC roles, role-scoped [approval requests](https://docs.agent-swarm.dev/docs/features/team-collaboration) (dashboard, Slack, Telegram), [self-hosted SSO](https://docs.agent-swarm.dev/docs/guides/self-hosted-sso), encrypted secrets, and [OpenTelemetry](https://docs.agent-swarm.dev/docs/guides/observability-opentelemetry) metrics.
+- **Dashboard, User MCP, and SDK**: Operate your swarm in [app.agent-swarm.dev](https://app.agent-swarm.dev) (or explore the [live demo](https://demo.agent-swarm.dev)), connect ChatGPT, Claude, Codex, Cursor, or Grok through [User MCP](https://docs.agent-swarm.dev/docs/guides/user-mcp), or call it from code with [`@desplega.ai/agent-swarm-sdk`](./packages/agent-swarm-sdk/README.md).
 
 ## Quick Start
 
-Give your coding agent the operator skill for Docker Compose or Kubernetes:
+### 1. Ask your coding agent (recommended)
+
+Give your coding agent the operator skill, then ask it to install and operate Agent Swarm on your infrastructure:
 
 ```bash
 npx skills add desplega-ai/agent-swarm
 ```
 
-Or install it as a plugin in your harness:
+<details>
+<summary>Or install as a plugin in your harness</summary>
 
 | Harness | Command |
 |---|---|
 | Claude Code | `/plugin marketplace add desplega-ai/agent-swarm` then `/plugin install agent-swarm@agent-swarm` |
-| Codex | `codex plugin add https://github.com/desplega-ai/agent-swarm` (or use `npx skills` above) |
+| Codex | `codex plugin marketplace add desplega-ai/agent-swarm && codex plugin add agent-swarm@agent-swarm` |
 | Cursor | `/add-plugin desplega-ai/agent-swarm` |
 | Gemini CLI | `gemini extensions install https://github.com/desplega-ai/agent-swarm` |
 | Antigravity / Factory Droid | `droid plugin marketplace add https://github.com/desplega-ai/agent-swarm` then `droid plugin install agent-swarm@agent-swarm` |
-| OpenCode, pi, Devin, Kimi, others | `npx skills add desplega-ai/agent-swarm` |
 
-Or use the examples directly:
+The plugin's [privacy](https://www.agent-swarm.dev/privacy) and [terms](https://www.agent-swarm.dev/terms) links describe the Agent Swarm website and Cloud service. Self-hosted software stays under the [MIT License](./LICENSE).
+
+</details>
+
+### 2. Run the one-line installer
+
+Requires Docker (plan for at least 4 vCPU, 8 GB RAM, and 40 GB free disk, see [Host requirements](https://docs.agent-swarm.dev/docs/guides/host-requirements)):
+
+```bash
+curl -fsSL https://agent-swarm.dev/install.sh | bash
+```
+
+Pass `bash -s -- --no-tunnel` to keep the API local.
+
+### 3. Run manually with Docker Compose
 
 ```bash
 git clone https://github.com/desplega-ai/agent-swarm.git && cd agent-swarm
-cp .env.docker.example .env  # Set API_KEY, a harness credential, and all eight agent UUIDs.
-openssl rand -base64 32 > encryption_key
-chmod 600 .env encryption_key
+cp .env.docker.example .env  # Set API_KEY and the credential for your HARNESS_PROVIDER
+openssl rand -base64 32 > encryption_key && chmod 600 .env encryption_key
 docker compose -f docker-compose.example.yml --env-file .env up -d
 ```
 
-Read the [Compose checklist](./skills/agent-swarm/references/compose.md) before starting. API: http://localhost:3013, with `/docs` and `/openapi.json`. [Dashboard](https://app.agent-swarm.dev): connect it to your API.
-Kubernetes: [install the OCI Helm chart](./charts/agent-swarm/README.md).
+Open [app.agent-swarm.dev](https://app.agent-swarm.dev) and connect to `http://localhost:3013` with your `API_KEY`. Fresh installs land on `/setup` to guide providers, agents, memory, integrations, and your first task.
+
+**Other deployment options:** [Getting Started](https://docs.agent-swarm.dev/docs/getting-started) · [One-click deploy](https://docs.agent-swarm.dev/docs/guides/one-click-deploy) (Railway, cloud-init VPS, 1-hour E2B trial) · [Kubernetes Helm chart](./charts/agent-swarm/README.md) · [Local development](https://docs.agent-swarm.dev/docs/getting-started#option-c-local-api--docker-workers) · [Deployment guide](https://docs.agent-swarm.dev/docs/guides/deployment).
 
 ## Integrations
 
-Slack · GitHub · GitLab · Linear · Jira · AgentMail · WhatsApp (Kapso) · Composio · Sentry · Devin. [Integration guides](https://docs.agent-swarm.dev/docs/integrations).
+Slack · GitHub · GitLab · Azure DevOps · Bitbucket · Linear · Jira · AgentMail · WhatsApp (Kapso) · Telegram, Teams, Discord, and Rocket.Chat ([Chat SDK](https://docs.agent-swarm.dev/docs/integrations/chat-sdk)) · Composio · Sentry · Salesforce · Microsoft Graph · Serply. See all [integration guides](https://docs.agent-swarm.dev/docs/integrations).
 
-## Learn more
+## Docs and resources
 
-- [Getting started](https://docs.agent-swarm.dev/docs/getting-started) · [Architecture](https://docs.agent-swarm.dev/docs/architecture/overview) · [Playbooks](https://docs.agent-swarm.dev/docs/playbooks) · [CLI](https://docs.agent-swarm.dev/docs/reference/cli) · [API reference](https://docs.agent-swarm.dev/docs/api-reference)
-- [Agent templates](https://templates.agent-swarm.dev)
-- Help: [contact@desplega.sh](mailto:contact@desplega.sh) · [Discord](https://discord.gg/KZgfyyDVZa)
+- [Getting Started](https://docs.agent-swarm.dev/docs/getting-started) · [Architecture](https://docs.agent-swarm.dev/docs/architecture/overview) · [Playbooks](https://docs.agent-swarm.dev/docs/playbooks) · [CLI](https://docs.agent-swarm.dev/docs/reference/cli) · [Environment Variables](https://docs.agent-swarm.dev/docs/reference/environment-variables) · [API Reference](https://docs.agent-swarm.dev/docs/api-reference) · [Release Notes](https://docs.agent-swarm.dev/docs/releases)
+- [Agent Templates](https://templates.agent-swarm.dev) · [Orchestration Patterns](./docs/orchestration-patterns.md) · [TypeScript SDK](./packages/agent-swarm-sdk/README.md) · [Public Ranking](https://agent-swarm.dev/ranking) ([how to opt in](https://docs.agent-swarm.dev/docs/reference/telemetry#public-ranking))
+- Help and enterprise support: [contact@desplega.sh](mailto:contact@desplega.sh) · [Discord](https://discord.gg/KZgfyyDVZa)
 
 ## Contributing
 
 Read [CONTRIBUTING.md](./CONTRIBUTING.md), fork the repository, create a branch, and open a PR. Discuss ideas on [Discord](https://discord.gg/KZgfyyDVZa).
+
 > Are you an agent? Run `npx skills add desplega-ai/agent-swarm` or read the [operator skill](./skills/agent-swarm/SKILL.md).
 
 ## Star History
@@ -111,4 +123,4 @@ Read [CONTRIBUTING.md](./CONTRIBUTING.md), fork the repository, create a branch,
 
 ## License
 
-[MIT](./LICENSE) · 2025-2026 [desplega.sh](https://desplega.sh)
+[MIT](./LICENSE) · 2025-2026 [Desplega Labs](https://desplega.sh)

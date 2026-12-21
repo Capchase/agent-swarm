@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { AssetKeyAuthorizationError, authorizeAssetKeyWrite } from "../be/asset-key-auth";
-import { resolveHttpAuditUserId } from "../be/audit-user";
+import { AssetKeyAuthorizationError } from "../be/asset-key-auth";
 import {
   countAllPages,
   countPagesByAgent,
   createPage,
   deletePage,
   getLatestPageBySlug,
+  getLeadAgent,
   getPage,
   getPageBySlug,
   getPageVersion,
@@ -18,7 +18,16 @@ import {
   updatePage,
   withFavoriteFlags,
 } from "../be/db";
+import { getPageEditCounter } from "../be/db/page-versions";
 import { snapshotPage } from "../pages/version";
+import { resolveTemplate } from "../prompts/resolver";
+import { authorizeHttpAssetKeyWrite, resolveDashboardUser } from "./asset-key-write";
+// Side-effect import: registers `task.page.feedback`.
+import "../prompts/session-templates";
+import { can } from "../rbac";
+import { createTaskWithSiblingAwareness } from "../tasks/sibling-awareness";
+import { readThemeFields } from "../themes/page-fields";
+import { THEME_PRESET_IDS } from "../themes/presets";
 import {
   AssetKeySchema,
   type Page,
@@ -26,13 +35,16 @@ import {
   PageContentTypeSchema,
   PageSchema,
   type PageSummary,
+  PageThemeTokensInputSchema,
   PageVersionSchema,
 } from "../types";
 import { getAppUrl, getPublicMcpBaseUrl } from "../utils/constants";
-import { issuePageSessionCookie } from "../utils/page-session";
-import { getRequestAuth } from "../utils/request-auth-context";
+import { isLocalDevPageRequest, pageSessionSetCookies } from "../utils/page-session";
+import { authUser, getRequestAuth, isOperatorAuth } from "../utils/request-auth-context";
 import { resolveHttpFavoriteOwner } from "./favorite-owner";
+import { resolveRequestPrincipal } from "./request-principal";
 import { route } from "./route-def";
+import { resolveTaskRequester } from "./tasks";
 import {
   BODY_TOO_LARGE,
   enforceContentLengthCap,
@@ -49,6 +61,9 @@ import {
  * every update).
  */
 const MAX_PAGE_BODY_BYTES = 5 * 1024 * 1024;
+
+/** Per-request cap for page feedback bodies. */
+const MAX_PAGE_FEEDBACK_BYTES = 256 * 1024;
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -86,11 +101,42 @@ const PageWithShareUrlsSchema = PageSchema.extend({
  * used, which omits them entirely) — modeled as optional rather than a union
  * since both shapes share every other field verbatim.
  */
-const PageListItemSchema = PageSchema.partial({ body: true, passwordHash: true }).extend({
+const PageListItemSchema = PageSchema.partial({
+  body: true,
+  passwordHash: true,
+  theme: true,
+  themeTokens: true,
+  designVersion: true,
+}).extend({
   favorite: z.boolean(),
   api_url: z.string(),
   app_url: z.string(),
 });
+
+/** Design fields shared by the create and update bodies. */
+const pageDesignBodyFields = {
+  theme: z
+    .string()
+    .nullable()
+    .optional()
+    .describe(
+      `Theme preset id that restyles the whole page. One of: ${THEME_PRESET_IDS.join(", ")}. Omit to follow the viewer's theme. Pass null on update to clear it.`,
+    ),
+  themeTokens: PageThemeTokensInputSchema.nullable()
+    .optional()
+    .describe(
+      'Per-page token overrides, applied on top of the preset. Send { light, dark } maps of token name to CSS value, or { format: "css", css } with a CSS variable block (:root, .dark, @theme). Stored normalized. Names outside the token contract, and values that reference a variable outside it, are ignored and listed in ignoredTokens. Replaces the stored overrides. Pass null on update to clear them.',
+    ),
+  designVersion: z
+    .number()
+    .int()
+    .min(1)
+    .max(2)
+    .optional()
+    .describe(
+      "Design system version. 2 is the swarm design system and the default for new pages. 1 is the original look that older pages keep. Omit on update to keep the stored value.",
+    ),
+};
 
 // ─── Route Definitions ──────────────────────────────────────────────────────
 
@@ -110,7 +156,9 @@ const createPageRoute = route({
     password: z.string().min(1).optional(),
     body: z.string(),
     needsCredentials: z.array(z.string()).optional(),
+    ...pageDesignBodyFields,
   }),
+  maxBodyBytes: MAX_PAGE_BODY_BYTES,
   responses: {
     201: {
       description: "Page created",
@@ -120,10 +168,25 @@ const createPageRoute = route({
         version: z.literal(1),
         api_url: z.string(),
         app_url: z.string(),
+        ignoredTokens: z
+          .array(z.string())
+          .optional()
+          .describe(
+            "Theme tokens the importer ignored. A bare name is outside the token contract. Other entries give the reason, for example --font-sans (references --font-geist-sans) or --ring (in .card). Absent when none were ignored.",
+          ),
+        designVersion: z
+          .number()
+          .int()
+          .min(1)
+          .describe("The design version of the new page: 2 unless the body set designVersion: 1."),
       }),
     },
-    400: { description: "Invalid body" },
+    400: { description: "Invalid body, unknown theme, or invalid themeTokens" },
     409: { description: "Slug already exists for this agent" },
+  },
+  rbac: {
+    ungated:
+      "agents publish pages like the create-page tool; no verb covers page writes, so user roles need admin",
   },
 });
 
@@ -136,6 +199,21 @@ const getPageRoute = route({
   params: z.object({ id: z.string() }),
   responses: {
     200: { description: "Page row", schema: PageWithShareUrlsSchema },
+    404: { description: "Page not found" },
+  },
+});
+
+const getPageMetaRoute = route({
+  method: "get",
+  path: "/api/pages/{id}/meta",
+  pattern: ["api", "pages", null, "meta"],
+  summary: "Get a page's metadata by ID",
+  description:
+    "The `/api/pages` list row of one page: title, slug, key, timestamps and share URLs, WITHOUT the `body`, `passwordHash` and design fields. For views that show a page's name, not the page.",
+  tags: ["Pages"],
+  params: z.object({ id: z.string() }),
+  responses: {
+    200: { description: "Page list row", schema: PageListItemSchema },
     404: { description: "Page not found" },
   },
 });
@@ -167,18 +245,22 @@ const resolvePageRoute = route({
  *     `?key=` query / HTTP Basic on `/p/:id` directly (step-5). Bearer-side
  *     issuance would bypass the password check entirely.
  *
- * Response: 204 No Content + `Set-Cookie: page_session=<signed>; HttpOnly; ...`.
+ * Response: 204 No Content + `Set-Cookie: page_session_<id>=<signed>; HttpOnly; ...`.
  */
 const launchPageRoute = route({
   method: "post",
   path: "/api/pages/{id}/launch",
   pattern: ["api", "pages", null, "launch"],
   summary: "Launch a page session (issues HttpOnly cookie)",
+  description:
+    "The session acts as the caller's user for a user token, or as the active user named in `X-Swarm-User-Id` for the operator key (the dashboard's user picker). Any other operator-key launch gets an operator session with a guest name.",
   tags: ["Pages"],
   params: z.object({ id: z.string() }),
+  rbac: { permission: "page.launch" },
   responses: {
     204: { description: "Cookie issued" },
     400: { description: "Launch not supported for this page (e.g. password mode)" },
+    403: { description: "Caller may not open pages" },
     404: { description: "Page not found" },
   },
 });
@@ -206,14 +288,97 @@ const updatePageRoute = route({
     password: z.string().min(1).nullable().optional(),
     body: z.string().optional(),
     needsCredentials: z.array(z.string()).nullable().optional(),
+    ...pageDesignBodyFields,
   }),
+  maxBodyBytes: MAX_PAGE_BODY_BYTES,
   responses: {
     200: {
       description: "Page updated",
-      schema: z.object({ id: z.string(), key: AssetKeySchema, version: z.number().int().min(1) }),
+      schema: z.object({
+        id: z.string(),
+        key: AssetKeySchema,
+        version: z.number().int().min(1),
+        ignoredTokens: z
+          .array(z.string())
+          .optional()
+          .describe(
+            "Theme tokens the importer ignored. A bare name is outside the token contract. Other entries give the reason, for example --font-sans (references --font-geist-sans) or --ring (in .card). Absent when none were ignored.",
+          ),
+        designVersion: z
+          .number()
+          .int()
+          .min(1)
+          .describe(
+            "The design version the page has after the update. An omitted designVersion keeps the stored one, so an older page stays on 1.",
+          ),
+      }),
     },
+    400: { description: "Unknown theme or invalid themeTokens" },
     404: { description: "Page not found" },
     413: { description: "Payload too large" },
+  },
+  rbac: {
+    ungated:
+      "agents publish pages like the create-page tool; no verb covers page writes, so user roles need admin",
+  },
+});
+
+/**
+ * POST /api/pages/:id/feedback — turn the element comments collected by the
+ * in-page feedback overlay (`?__swarm-feedback`, see
+ * `src/pages/feedback-overlay.ts`) into one task for the lead. In the
+ * dashboard the SPA calls it with its bearer for the page it shows. A page
+ * opened directly reaches it through the `/@swarm/api/*` page proxy, which
+ * pins `X-Page-Id` to the cookie's page, so a page can only file feedback on
+ * itself. Guest (password) sessions are refused by the proxy allowlist.
+ */
+const PageFeedbackCommentSchema = z.object({
+  selector: z.string().min(1).max(1000),
+  comment: z.string().trim().min(1).max(4000),
+  tagName: z.string().max(64).optional(),
+  text: z.string().max(500).optional(),
+  html: z.string().max(1000).optional(),
+});
+
+const pageFeedbackRoute = route({
+  method: "post",
+  path: "/api/pages/{id}/feedback",
+  pattern: ["api", "pages", null, "feedback"],
+  summary: "Send element comments on a page to the lead as a feedback task",
+  tags: ["Pages"],
+  params: z.object({ id: z.string() }),
+  body: z.object({
+    pageUrl: z.string().max(2000).optional(),
+    note: z.string().trim().max(4000).optional(),
+    comments: z.array(PageFeedbackCommentSchema).min(1).max(50),
+    /**
+     * Session context key from the dashboard's contextual session panel,
+     * `task:ui:page:<page id or slug>:<uuid>`. Lets the task show up as a
+     * session for this page. Defaults to a fresh key under the page id.
+     */
+    contextKey: z.string().max(300).optional(),
+    /** Requester hint, same rules as `POST /api/tasks` (TRUST_BODY_REQUESTED_BY_USER_ID). */
+    requestedByUserId: z.string().optional(),
+  }),
+  maxBodyBytes: MAX_PAGE_FEEDBACK_BYTES,
+  responses: {
+    201: {
+      description: "Feedback task created",
+      schema: z.object({
+        taskId: z.string(),
+        status: z.string(),
+        agentId: z.string().nullable(),
+        task_url: z.string(),
+      }),
+    },
+    400: { description: "Invalid body, or a context key for another page" },
+    403: { description: "Page session is scoped to a different page" },
+    404: { description: "Page not found" },
+    413: { description: "Payload too large" },
+  },
+  rbac: {
+    ungated:
+      "creates a lead task, same posture as POST /api/tasks; guest page sessions are refused by the page proxy",
   },
 });
 
@@ -228,6 +393,7 @@ const deletePageRoute = route({
     204: { description: "Page deleted" },
     404: { description: "Page not found" },
   },
+  rbac: { permission: "page.delete.any" },
 });
 
 const listPagesRoute = route({
@@ -242,6 +408,8 @@ const listPagesRoute = route({
     agentId: z.string().min(1).optional(),
     key: AssetKeySchema.optional(),
     keyPrefix: AssetKeySchema.optional(),
+    /** Matches the title, slug or description anywhere, case-insensitive. */
+    q: z.string().trim().min(1).max(200).optional(),
     limit: z.coerce.number().int().min(1).max(500).optional(),
     offset: z.coerce.number().int().min(0).optional(),
     /** `full` restores the legacy shape (includes `body`); default is slim. */
@@ -359,7 +527,7 @@ const getPageVersionRoute = route({
  * Cookie issuance moved to `src/utils/page-session.ts::issuePageSessionCookie`
  * so the password-flow on `/p/:id` (step-5) can mint cookies via the same
  * helper. `dev=true` softens the cookie for `http://localhost` (no Secure
- * required; SameSite=Lax). Detected by `isDevRequest()` below.
+ * required; SameSite=Lax). Detected by `isLocalDevPageRequest()` in `src/utils/page-session.ts`.
  */
 
 /**
@@ -416,28 +584,46 @@ function withShareUrls<T extends { id: string; slug: string }>(
 }
 
 /**
- * Compute the page's "edit counter" — `MAX(page_versions.version) + 1`. Means
- * "this is the N-th edit since the page was created". After the first PUT the
- * value is 2 (one snapshot row → version 1 → counter becomes 2). This is the
- * value POST and PUT return as `version` on the wire.
+ * Viewer and page-supplied text sits inside a `<page_feedback>` block in the
+ * task prompt. Defuse any tag of that name so the text cannot close the block
+ * early and pose as instructions.
  */
-async function pageEditCounter(pageId: string): Promise<number> {
-  const versions = await getPageVersions(pageId);
-  return versions.length > 0 ? versions[0]!.version + 1 : 1;
+function defuseFeedbackTags(value: string): string {
+  return value.replace(/<(\/?page_feedback)/gi, "‹$1");
 }
 
-function isDevRequest(req: IncomingMessage): boolean {
-  if (process.env.NODE_ENV === "production") return false;
-  // We want `SameSite=Lax` only when the request itself comes from the same
-  // local-`http://localhost` origin as the API — same-site loads tolerate
-  // Lax without Secure. Anything else (including portless `*.localhost`
-  // setups talking from HTTPS to the HTTP API) must use `SameSite=None;
-  // Secure` so the cookie travels on cross-site fetches; Chrome treats
-  // localhost as a secure origin so the Secure flag is fine on HTTP.
-  const origin = (req.headers.origin as string | undefined) ?? "";
-  return (
-    origin === "" || origin.startsWith("http://localhost") || origin.startsWith("http://127.0.0.1")
-  );
+/**
+ * Session context key for a feedback task, matching the dashboard's
+ * contextual session panel (`apps/ui/src/lib/page-context.ts`): page key
+ * `task:ui:page:<ref>` plus a per-session uuid. `ref` is whatever the SPA
+ * route used, so it may be the page id or its slug. Returns null for a key
+ * that names anything else.
+ */
+function feedbackContextKey(page: Page, requested: string | undefined): string | null {
+  if (requested === undefined) return `task:ui:page:${page.id}:${randomUUID()}`;
+  const match = /^task:ui:page:([^:]+):[0-9a-f-]{36}$/i.exec(requested);
+  if (!match) return null;
+  let ref: string;
+  try {
+    ref = decodeURIComponent(match[1]!);
+  } catch {
+    return null;
+  }
+  return ref === page.id || ref === page.slug ? requested : null;
+}
+
+/** Render the overlay's element comments as a numbered markdown list for the task prompt. */
+function formatFeedbackComments(comments: z.infer<typeof PageFeedbackCommentSchema>[]): string {
+  const indent = (value: string) => value.replace(/\n/g, "\n   ");
+  return comments
+    .map((c, i) => {
+      const lines = [`${i + 1}. Element: \`${c.selector}\`${c.tagName ? ` (<${c.tagName}>)` : ""}`];
+      if (c.text) lines.push(`   Excerpt: "${indent(c.text)}"`);
+      if (c.html) lines.push(`   HTML: ${indent(c.html)}`);
+      lines.push(`   Comment: ${indent(c.comment)}`);
+      return lines.join("\n");
+    })
+    .join("\n\n");
 }
 
 // ─── Handler ────────────────────────────────────────────────────────────────
@@ -460,6 +646,12 @@ export async function handlePages(
       return true;
     }
 
+    const themeFields = readThemeFields(parsed.body);
+    if ("error" in themeFields) {
+      jsonError(res, themeFields.error, 400);
+      return true;
+    }
+
     const slug = parsed.body.slug ?? slugify(parsed.body.title);
 
     // Hash password if provided. Bun.password.hash is async (Argon2 by default;
@@ -471,10 +663,7 @@ export async function handlePages(
 
     try {
       const key = parsed.body.key
-        ? await authorizeAssetKeyWrite(
-            parsed.body.key,
-            await resolveHttpAuditUserId(req, myAgentId),
-          )
+        ? await authorizeHttpAssetKeyWrite(req, myAgentId, parsed.body.key)
         : undefined;
       const page = await createPage({
         key,
@@ -487,6 +676,9 @@ export async function handlePages(
         passwordHash,
         body: parsed.body.body,
         needsCredentials: parsed.body.needsCredentials,
+        theme: themeFields.theme,
+        themeTokens: themeFields.themeTokens,
+        designVersion: parsed.body.designVersion,
       });
       // First write has no prior snapshot — version 1 is implicit (the parent
       // IS v1). Subsequent edits land via PUT and bump the counter.
@@ -496,6 +688,8 @@ export async function handlePages(
         version: 1,
         api_url: `${getApiBaseUrl()}/p/${page.id}`,
         app_url: `${getAppBaseUrl()}/pages/${page.slug}`,
+        ...(themeFields.ignored.length > 0 ? { ignoredTokens: themeFields.ignored } : {}),
+        designVersion: page.designVersion,
       });
     } catch (err) {
       if (err instanceof AssetKeyAuthorizationError) {
@@ -568,7 +762,11 @@ export async function handlePages(
     const offset = parsed.query.offset ?? 0;
     // List responses default to slim (no `body`); `?fields=full` restores it.
     const full = parsed.query.fields === "full";
-    const keyFilters = { key: parsed.query.key, keyPrefix: parsed.query.keyPrefix };
+    const keyFilters = {
+      key: parsed.query.key,
+      keyPrefix: parsed.query.keyPrefix,
+      q: parsed.query.q,
+    };
     let pages: Array<Page | PageSummary>;
     let total: number;
     if (parsed.query.agentId) {
@@ -642,6 +840,39 @@ export async function handlePages(
     return true;
   }
 
+  if (getPageMetaRoute.match(req.method, pathSegments)) {
+    const parsed = await getPageMetaRoute.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+    const full = await getPage(parsed.params.id);
+    if (!full) {
+      res.writeHead(404);
+      res.end();
+      return true;
+    }
+    // The list row: no body, password hash or design fields.
+    const {
+      body: _body,
+      passwordHash: _passwordHash,
+      theme: _theme,
+      themeTokens: _themeTokens,
+      designVersion: _designVersion,
+      ...page
+    } = full;
+    // Same object-level rule as GET /api/pages/:id.
+    if (myAgentId && page.agentId !== myAgentId) {
+      jsonError(res, "Page belongs to another agent", 403);
+      return true;
+    }
+    const favoriteScope = (await resolveHttpFavoriteOwner(req, myAgentId))?.scope;
+    const [decorated] = await withFavoriteFlags([page], { favoriteScope, itemType: "page" });
+    getPageMetaRoute.respond(
+      res,
+      200,
+      withShareUrls({ ...page, favorite: decorated?.favorite ?? false }),
+    );
+    return true;
+  }
+
   if (getPageRoute.match(req.method, pathSegments)) {
     const parsed = await getPageRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
@@ -660,7 +891,9 @@ export async function handlePages(
     }
     const favoriteScope = (await resolveHttpFavoriteOwner(req, myAgentId))?.scope;
     const [decorated] = await withFavoriteFlags([page], { favoriteScope, itemType: "page" });
-    getPageRoute.respond(res, 200, withShareUrls(decorated ?? page));
+    const body = withShareUrls(decorated ?? page);
+    if (getRequestAuth(req)?.kind === "guest") delete body.passwordHash;
+    getPageRoute.respond(res, 200, body);
     return true;
   }
 
@@ -682,6 +915,13 @@ export async function handlePages(
       return true;
     }
 
+    // Before the snapshot: a rejected theme must not leave a version row behind.
+    const themeFields = readThemeFields(parsed.body);
+    if ("error" in themeFields) {
+      jsonError(res, themeFields.error, 400);
+      return true;
+    }
+
     // Hash password if a new one was provided. `null` → clear the hash.
     let passwordHashUpdate: string | null | undefined;
     if (parsed.body.password === null) {
@@ -700,10 +940,7 @@ export async function handlePages(
     let key: string | undefined;
     if (parsed.body.key !== undefined) {
       try {
-        key = await authorizeAssetKeyWrite(
-          parsed.body.key,
-          await resolveHttpAuditUserId(req, myAgentId),
-        );
+        key = await authorizeHttpAssetKeyWrite(req, myAgentId, parsed.body.key);
       } catch (error) {
         if (error instanceof AssetKeyAuthorizationError) {
           jsonError(res, error.message, error.statusCode);
@@ -722,6 +959,9 @@ export async function handlePages(
       passwordHash: passwordHashUpdate,
       body: parsed.body.body,
       needsCredentials: parsed.body.needsCredentials ?? undefined,
+      theme: themeFields.theme,
+      themeTokens: themeFields.themeTokens,
+      designVersion: parsed.body.designVersion,
     });
     if (!updated) {
       res.writeHead(404);
@@ -731,7 +971,9 @@ export async function handlePages(
     updatePageRoute.respond(res, 200, {
       id: updated.id,
       key: updated.key,
-      version: await pageEditCounter(updated.id),
+      version: await getPageEditCounter(updated.id),
+      ...(themeFields.ignored.length > 0 ? { ignoredTokens: themeFields.ignored } : {}),
+      designVersion: updated.designVersion,
     });
     return true;
   }
@@ -761,6 +1003,75 @@ export async function handlePages(
     return true;
   }
 
+  // POST /api/pages/:id/feedback — overlay comments → one task for the lead.
+  if (pageFeedbackRoute.match(req.method, pathSegments)) {
+    if (enforceContentLengthCap(req, res, MAX_PAGE_FEEDBACK_BYTES) === BODY_TOO_LARGE) return true;
+    const parsed = await pageFeedbackRoute.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+
+    const page = await getPage(parsed.params.id);
+    if (!page) {
+      jsonError(res, "Page not found", 404);
+      return true;
+    }
+    // Only the page proxy sets X-Page-Id. A session for page A must not file
+    // feedback as page B.
+    const proxiedPageId = req.headers["x-page-id"];
+    if (typeof proxiedPageId === "string" && proxiedPageId !== page.id) {
+      jsonError(res, "Page session is scoped to a different page", 403);
+      return true;
+    }
+
+    const contextKey = feedbackContextKey(page, parsed.body.contextKey);
+    if (!contextKey) {
+      jsonError(res, "contextKey must be task:ui:page:<this page's id or slug>:<uuid>", 400);
+      return true;
+    }
+
+    const note = parsed.body.note;
+    const taskPrompt = await resolveTemplate("task.page.feedback", {
+      page_id: page.id,
+      page_title: page.title,
+      page_slug: page.slug,
+      page_agent_id: page.agentId,
+      page_url: defuseFeedbackTags(parsed.body.pageUrl || `${getApiBaseUrl()}/p/${page.id}`),
+      note_section: note ? `\nOverall note from the viewer:\n${defuseFeedbackTags(note)}\n` : "",
+      comments: defuseFeedbackTags(formatFeedbackComments(parsed.body.comments)),
+    });
+    const lead = await getLeadAgent();
+    const requestedByUserId = await resolveTaskRequester(
+      req,
+      myAgentId,
+      parsed.body.requestedByUserId,
+    );
+    const task = await createTaskWithSiblingAwareness(
+      taskPrompt.text,
+      {
+        // A `ui` root task with a page context key is what the dashboard's
+        // contextual session panel lists, so the feedback shows up there as
+        // a session about this page.
+        source: "ui",
+        contextKey,
+        agentId: lead?.id,
+        routingReason: lead ? "skill" : undefined,
+        routingSource: lead ? "engine_default" : undefined,
+        taskType: "page-feedback",
+        tags: ["page-feedback"],
+        // Group the task with the page's asset namespace.
+        key: page.key,
+        requestedByUserId,
+      },
+      { origin: "rest" },
+    );
+    pageFeedbackRoute.respond(res, 201, {
+      taskId: task.id,
+      status: task.status,
+      agentId: task.agentId ?? null,
+      task_url: `${getAppBaseUrl()}/tasks/${task.id}`,
+    });
+    return true;
+  }
+
   // CORS preflight for the launch endpoint. The SPA on localhost:5274 sends
   // an OPTIONS preflight before the credentialed POST. Match the same path
   // pattern (`api/pages/<id>/launch`) so we only respond for this one route.
@@ -780,6 +1091,19 @@ export async function handlePages(
   if (launchPageRoute.match(req.method, pathSegments)) {
     const parsed = await launchPageRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
+
+    // Role grants were checked at admission; this refuses guest and controller sessions.
+    const principal = await resolveRequestPrincipal(req, myAgentId, {
+      unauthenticatedFallback: "operator",
+    });
+    const decision = principal
+      ? can({ principal, verb: "page.launch", resource: { kind: "none" }, source: "http" })
+      : { allow: false as const, reason: "no authenticated principal" };
+    if (!decision.allow) {
+      applyLaunchCors(req, res);
+      jsonError(res, decision.reason, 403);
+      return true;
+    }
 
     const page = await getPage(parsed.params.id);
     if (!page) {
@@ -801,22 +1125,24 @@ export async function handlePages(
     }
 
     // public + authed both mint a cookie here. The signed cookie carries the
-    // user identity when a user-bound bearer launched it. Operator sessions
-    // receive a guest handle, while password sessions remain anonymous.
+    // user identity when a user-bound bearer launched it, or when the operator
+    // key names an active user in `X-Swarm-User-Id` (the dashboard's user
+    // picker, trusted as favorites trust it). Other operator sessions receive
+    // a guest handle, while password sessions remain anonymous.
     const auth = getRequestAuth(req);
-    const identity =
-      auth?.kind === "user"
-        ? { uid: auth.userId, name: auth.user.name }
-        : auth?.kind === "operator"
-          ? { name: `guest-${randomUUID().slice(0, 8)}` }
-          : undefined;
-    const cookie = await issuePageSessionCookie(page.id, {
-      dev: isDevRequest(req),
+    const user = authUser(auth) ?? (await resolveDashboardUser(req, myAgentId));
+    const identity = user
+      ? { uid: user.id, name: user.name }
+      : isOperatorAuth(auth)
+        ? { name: `guest-${randomUUID().slice(0, 8)}`, op: true as const }
+        : undefined;
+    const cookies = await pageSessionSetCookies(req, page.id, {
+      dev: isLocalDevPageRequest(req),
       ...identity,
     });
 
     applyLaunchCors(req, res);
-    res.setHeader("Set-Cookie", cookie);
+    res.setHeader("Set-Cookie", cookies);
     res.writeHead(204);
     res.end();
     return true;

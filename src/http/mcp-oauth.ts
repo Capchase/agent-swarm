@@ -24,6 +24,7 @@ import {
   discoverProtectedResourceMetadata,
   exchangeCodeForTokens,
   isInvalidClientError,
+  mcpOAuthSsrfOptions,
   normalizeTokenEndpointAuthMethod,
   refreshMcpToken,
   registerClient,
@@ -33,18 +34,11 @@ import {
 } from "../oauth/mcp-wrapper";
 import { McpAuthMethodSchema } from "../types";
 import { getAppUrl, getPublicMcpBaseUrl } from "../utils/constants";
-import { isEnvFlagEnabled } from "../utils/env-flag";
+import { refuseAgentTokenWithout } from "./request-principal";
 import { route } from "./route-def";
 import { jsonError } from "./utils";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-
-function ssrfOptions() {
-  return {
-    allowPrivateHosts: isEnvFlagEnabled("MCP_OAUTH_ALLOW_PRIVATE_HOSTS", false),
-    allowInsecure: process.env.NODE_ENV !== "production",
-  };
-}
 
 function callbackRedirectUri(): string {
   // The callback route lives on the API server, so it must use the PUBLIC MCP
@@ -58,7 +52,7 @@ function dashboardBase(): string {
 }
 
 function defaultFinalRedirect(mcpServerId: string): string {
-  return `${dashboardBase()}/mcp-servers/${mcpServerId}?oauth=success`;
+  return `${dashboardBase()}/integrations/tools/mcp-servers/${mcpServerId}?oauth=success`;
 }
 
 interface DiscoveryResult {
@@ -68,7 +62,10 @@ interface DiscoveryResult {
   tokenUrl: string;
   revocationUrl: string | null;
   registrationEndpoint: string | null;
+  /** Requested when the caller names no scopes. */
   scopes: string[];
+  /** Everything the resource and its authorization server advertise. */
+  availableScopes: string[];
   requiresOAuth: boolean;
   dcrSupported: boolean;
   bearerMethodsSupported: string[] | null;
@@ -99,6 +96,7 @@ const DiscoveryResultSchema = z.object({
   revocationUrl: z.string().nullable(),
   registrationEndpoint: z.string().nullable(),
   scopes: z.array(z.string()),
+  availableScopes: z.array(z.string()),
   requiresOAuth: z.literal(true),
   dcrSupported: z.boolean(),
   bearerMethodsSupported: z.array(z.string()).nullable(),
@@ -160,15 +158,48 @@ function scopesAreCovered(requested: string[], registered: string[]): boolean {
   return requested.every((scope) => registeredSet.has(scope));
 }
 
+/**
+ * Scopes requested when the caller names none: the resource's own list (the
+ * authorization server's when the resource lists none), plus `offline_access`
+ * when the authorization server advertises it and the refresh_token grant. A resource rarely lists
+ * `offline_access`, and without it such a server issues no refresh token, so
+ * the connection ends when the first access token expires.
+ */
+function defaultScopes(
+  resourceScopes: string[] | undefined,
+  as: { scopes_supported?: string[]; grant_types_supported?: string[] },
+): string[] {
+  const scopes = resourceScopes ?? as.scopes_supported ?? [];
+  if (
+    // Omitted grant types default to authorization_code and implicit (RFC 8414 §2).
+    as.grant_types_supported?.includes("refresh_token") &&
+    as.scopes_supported?.includes("offline_access") &&
+    !scopes.includes("offline_access")
+  ) {
+    return [...scopes, "offline_access"];
+  }
+  return scopes;
+}
+
+/**
+ * `scopes` are what the provider last granted a reused client. A provider may
+ * leave `offline_access` out of that list, and it must still be requested.
+ */
+function withOfflineAccess(scopes: string[], defaults: string[]): string[] {
+  return defaults.includes("offline_access") && !scopes.includes("offline_access")
+    ? [...scopes, "offline_access"]
+    : scopes;
+}
+
 function manualClientFromToken(token: McpOAuthToken | null): OAuthClientForAuthorize | null {
   if (!token || token.clientSource !== "manual" || !token.dcrClientId) return null;
 
   // The manual-client route validates these on write. Re-check before using the
   // stored endpoints because /authorize redirects the browser to authorizeUrl.
-  assertUrlSafe(token.resourceUrl, ssrfOptions());
-  assertUrlSafe(token.authorizeUrl, ssrfOptions());
-  assertUrlSafe(token.tokenUrl, ssrfOptions());
-  if (token.revocationUrl) assertUrlSafe(token.revocationUrl, ssrfOptions());
+  assertUrlSafe(token.resourceUrl, mcpOAuthSsrfOptions());
+  assertUrlSafe(token.authorizeUrl, mcpOAuthSsrfOptions());
+  assertUrlSafe(token.tokenUrl, mcpOAuthSsrfOptions());
+  if (token.revocationUrl) assertUrlSafe(token.revocationUrl, mcpOAuthSsrfOptions());
 
   return {
     clientId: token.dcrClientId,
@@ -184,7 +215,7 @@ function manualClientFromToken(token: McpOAuthToken | null): OAuthClientForAutho
 }
 
 async function discoverForMcp(resourceUrl: string): Promise<DiscoveryResult | null> {
-  assertUrlSafe(resourceUrl, ssrfOptions());
+  assertUrlSafe(resourceUrl, mcpOAuthSsrfOptions());
 
   const prmd = await discoverProtectedResourceMetadata(resourceUrl);
   if (!prmd) return null;
@@ -193,6 +224,15 @@ async function discoverForMcp(resourceUrl: string): Promise<DiscoveryResult | nu
   if (!issuer) return null;
 
   const as = await discoverAuthorizationServerMetadata(issuer);
+  // The browser is sent to authorization_endpoint and the API posts to the others.
+  for (const endpoint of [
+    as.authorization_endpoint,
+    as.token_endpoint,
+    as.registration_endpoint,
+    as.revocation_endpoint,
+  ]) {
+    if (endpoint) assertUrlSafe(endpoint, mcpOAuthSsrfOptions());
+  }
 
   return {
     resourceUrl: prmd.resource ?? resourceUrl,
@@ -201,7 +241,10 @@ async function discoverForMcp(resourceUrl: string): Promise<DiscoveryResult | nu
     tokenUrl: as.token_endpoint,
     revocationUrl: as.revocation_endpoint ?? null,
     registrationEndpoint: as.registration_endpoint ?? null,
-    scopes: prmd.scopes_supported ?? as.scopes_supported ?? [],
+    scopes: defaultScopes(prmd.scopes_supported, as),
+    availableScopes: [
+      ...new Set([...(prmd.scopes_supported ?? []), ...(as.scopes_supported ?? [])]),
+    ],
     requiresOAuth: true,
     dcrSupported: !!as.registration_endpoint,
     bearerMethodsSupported: prmd.bearer_methods_supported ?? null,
@@ -246,6 +289,10 @@ const metadataRoute = route({
     },
     400: { description: "MCP has no URL / invalid transport" },
     404: { description: "MCP server not found" },
+    502: {
+      description:
+        "Metadata discovery failed: the protected-resource or authorization-server metadata could not be fetched or was refused by the egress guard",
+    },
   },
 });
 
@@ -337,6 +384,7 @@ const refreshRoute = route({
   tags: ["MCP OAuth"],
   auth: { apiKey: true },
   params: z.object({ mcpServerId: z.string() }),
+  rbac: { permission: "mcp-oauth.manage" },
   body: z
     .object({
       userId: z.string().optional(),
@@ -354,9 +402,12 @@ const disconnectRoute = route({
   path: "/api/mcp-oauth/{mcpServerId}",
   pattern: ["api", "mcp-oauth", null],
   summary: "Revoke and delete the OAuth token for an MCP server",
+  description:
+    "Idempotent: the connection row is kept with status revoked (its tokens are cleared) and the server returns to static auth, so a repeat call answers 200 and /status keeps returning the revoked token object.",
   tags: ["MCP OAuth"],
   auth: { apiKey: true },
   params: z.object({ mcpServerId: z.string() }),
+  rbac: { permission: "mcp-oauth.manage" },
   query: z.object({ userId: z.string().optional() }),
   responses: {
     200: { description: "Token revoked/deleted", schema: OkResponseSchema },
@@ -372,6 +423,7 @@ const manualClientRoute = route({
   tags: ["MCP OAuth"],
   auth: { apiKey: true },
   params: z.object({ mcpServerId: z.string() }),
+  rbac: { permission: "mcp-oauth.manage" },
   body: z.object({
     clientId: z.string().min(1),
     clientSecret: z.string().optional(),
@@ -538,7 +590,10 @@ async function runAuthorizeFlow(
         authorizeUrl: discovery.authorizeUrl,
         tokenUrl: discovery.tokenUrl,
         revocationUrl: discovery.revocationUrl,
-        scopes: reusable.scopes.length > 0 ? reusable.scopes : discovery.scopes,
+        scopes: withOfflineAccess(
+          reusable.scopes.length > 0 ? reusable.scopes : discovery.scopes,
+          discovery.scopes,
+        ),
         // Reusing the client means reusing how it authenticates. A stored null
         // predates the field, so resolve it the same way every other stored
         // read does rather than falling back to the RFC default.
@@ -919,6 +974,7 @@ export async function handleMcpOAuth(
   if (refreshRoute.match(req.method, pathSegments)) {
     const parsed = await refreshRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
+    if (await refuseAgentTokenWithout(req, res, "mcp-oauth.manage")) return true;
 
     const userId = parsed.body?.userId ?? null;
     const existing = await getMcpOAuthToken(parsed.params.mcpServerId, userId);
@@ -966,6 +1022,7 @@ export async function handleMcpOAuth(
   if (disconnectRoute.match(req.method, pathSegments)) {
     const parsed = await disconnectRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
+    if (await refuseAgentTokenWithout(req, res, "mcp-oauth.manage")) return true;
 
     const userId = parsed.query.userId ?? null;
     const token = await getMcpOAuthToken(parsed.params.mcpServerId, userId);
@@ -1003,6 +1060,7 @@ export async function handleMcpOAuth(
   if (manualClientRoute.match(req.method, pathSegments)) {
     const parsed = await manualClientRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
+    if (await refuseAgentTokenWithout(req, res, "mcp-oauth.manage")) return true;
 
     const server = await getMcpOrError(res, parsed.params.mcpServerId);
     if (!server) return true;

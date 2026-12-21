@@ -17,7 +17,31 @@ helm install swarm oci://ghcr.io/desplega-ai/charts/agent-swarm \
 
 Omit `--version` for latest, or pin the release you want.
 
-That's a minimal install: API + lead + 1 coder pool, no agent-fs, no litestream. Override `pools` in your own values to size the swarm.
+This installs the API and the CLI's **Full Swarm**: one lead plus one each of coder, content-reviewer, content-strategist, content-writer, discoverability-optimizer, forward-deployed-engineer, researcher, reviewer, tester, and ux-principles. agent-fs and litestream are opt-in.
+
+That is the agent roster of the reference deployment, [`docker-compose.example.yml`](https://github.com/desplega-ai/agent-swarm/blob/main/docker-compose.example.yml), with one coder where it runs two (add `--set pools.coder.replicas=2` to match it). Keep every pool by default and remove pools only when you have a reason to.
+
+For a smaller install, use [examples/values-minimal.yaml](examples/values-minimal.yaml) with the Secret created above. From the repository root:
+
+```bash
+helm install swarm ./charts/agent-swarm \
+  -f charts/agent-swarm/examples/values-minimal.yaml \
+  --set auth.existingSecret=agent-swarm-secrets
+```
+
+The minimal example deploys only lead + coder. Helm merges `pools` maps, so it explicitly sets the other default pools to `null` to remove them.
+
+### Resource sizing
+
+| Pool | CPU request | Memory request | Memory limit |
+|---|---|---|---|
+| Lead (one) | 500m | 1Gi | 4Gi |
+| Each worker (ten) | 250m | 512Mi | 4Gi |
+| All default pools | **3 CPU** | **6Gi** | **44Gi** |
+
+These requests reserve a baseline for agents polling for tasks; harness processes start when work arrives. For example, three nodes with 4 CPU each can place lead + two workers on one node and four workers on each remaining node, requesting **1 CPU / 2Gi per node**. Leave additional allocatable capacity for the API, system pods, and active tasks. The API has no resource requests by default. The default persistent storage requirement is **230Gi** (eleven 20Gi personal PVCs plus the API's 10Gi PVC), using the cluster's default StorageClass.
+
+Workers inherit `poolDefaults.resources`; a nonempty `pools.<name>.resources` replaces the entire resource map. The lead has its own larger allocation. CPU has no limit so tasks can use spare capacity; memory may grow to the per-pod limit. These are starting requests, not a benchmark or a capacity guarantee for simultaneous builds or browsers. Increase requests and cluster capacity for sustained workloads. The minimal example requests **750m CPU / 1.5Gi** across its two pools, with **50Gi** of PVC storage.
 
 ## Connect the dashboard
 
@@ -31,7 +55,7 @@ Follow the [Kubernetes and Helm guide](https://docs.agent-swarm.dev/docs/guides/
 | Pool StatefulSets | yes | One per entry in `.Values.pools`. Each pod persists its `AGENT_ID` to its personal PVC on first boot — scaling up just bumps `replicas`. |
 | API Service | yes | ClusterIP by default. |
 | Auth Secret | conditional | Created from `auth.*` inline values, or skipped when `auth.existingSecret` is set. |
-| ServiceAccount | conditional | `serviceAccount.create: true` by default. |
+| ServiceAccounts | conditional | `serviceAccount` (API and agent-fs) and `poolServiceAccount` (every pool pod), both `create: true` by default. Put workload identity annotations on the one whose pods need the cloud role. |
 | Ingress | opt-in | `ingress.enabled: true`. Standard `networking.k8s.io/v1` Ingress. |
 | Litestream sidecar | opt-in | `litestream.enabled: true`. Streams the SQLite WAL to S3-compatible object storage. |
 | agent-fs | opt-in | `agentFs.enabled: true`. Cross-agent searchable filesystem service. |
@@ -58,7 +82,7 @@ pools:
     templateId: official/lead
   coder:
     replicas: 4
-    # role omitted → defaults to "worker"
+    role: coder
     templateId: official/coder
 ```
 
@@ -83,7 +107,7 @@ Deploys the [agent-fs](https://github.com/desplega-ai/agent-fs) HTTP service alo
 agentFs:
   enabled: true
   image:
-    tag: 0.13.5
+    tag: 0.18.56
   bucket: my-agent-fs-bucket
   # Optional. When blank, the API boot seeder registers a service user with
   # agent-fs and stores the generated bootstrap key in encrypted swarm_config.
@@ -95,6 +119,8 @@ agentFs:
   embedding:
     provider: local                         # Or openai/gemini + apiKey
 ```
+
+The chart defaults `agentFs.proxy` to `true` and serves agent-fs through the API at `/agentfs`. This also exposes public `/share/*` and `/site/*` pages on the API origin. Files (Comb) requires a browser-reachable API URL, derived from `ingress.host` or set through `PUBLIC_MCP_BASE_URL`. Set `agentFs.proxy: false` to disable the proxy. With the proxy disabled, Files requires a public agent-fs URL. The chart derives that URL from `agentFs.publicUrl` or `agentFs.ingress.host` when the agent-fs ingress is enabled.
 
 Local-disk variant (no bucket; objects live on the agent-fs PVC, so keep that PVC backed up):
 
@@ -216,6 +242,18 @@ Kubernetes' native pod spec has no per-pod pids field — `resources.limits` onl
    Empty (the default) sets no `runtimeClassName` — zero behavior change from before this field existed.
 
 Docker Compose deployments get `pids_limit` directly on the `api` service — see the sizing arithmetic in `docker-compose.example.yml`'s `api.pids_limit` comment. That number was derived from process/thread measurements in a container, not validated against a live compose stack under real load; treat it as a documented starting point and tune it against your own traffic.
+
+### Linux capabilities for dropped-privilege scripts
+
+When the API container runs as `root` (`euid=0`), `setpriv` drops native script and durable script-workflow subprocesses to `nobody:nogroup` (`65534:65534`). If you harden the API container with `securityContext.capabilities.drop: [ALL]`, add back `KILL` alongside the privilege-drop and run-dir ownership capabilities so the API can terminate timed-out or aborted children (`SIGTERM`/`SIGKILL`) instead of hitting `EPERM`:
+
+```yaml
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+    add: [SETUID, SETGID, CHOWN, DAC_OVERRIDE, FOWNER, KILL]
+```
 
 ## Configuration
 

@@ -6,7 +6,10 @@ import { Box, render, Text, useApp } from "ink";
 import type { ComponentType } from "react";
 import { createElement, useEffect, useState } from "react";
 import pkg from "../package.json";
+import { dbCopyHelp } from "./commands/db-copy-help.ts";
 import { getApiKey, setApiKey } from "./utils/api-key.ts";
+import { installConsoleScrub } from "./utils/console-scrub.ts";
+import { scrubSecrets } from "./utils/secret-scrubber.ts";
 
 // Get CLI name from bin field (assumes single key)
 const binName = Object.keys(pkg.bin)[0];
@@ -32,13 +35,14 @@ interface ParsedArgs {
   dryRun: boolean;
   restore: boolean;
   yes: boolean;
-  yolo: boolean;
   systemPrompt: string;
   systemPromptFile: string;
   additionalArgs: string[];
   preset: string;
   maxConcurrentTasks: string | undefined;
   pullPolicy: string | undefined;
+  containerEngine: string | undefined;
+  noAgentFs: boolean;
   open: boolean;
   showHelp: boolean;
   dbPath: string;
@@ -53,13 +57,14 @@ function parseArgs(args: string[]): ParsedArgs {
   let dryRun = false;
   let restore = false;
   let yes = false;
-  let yolo = false;
   let systemPrompt = "";
   let systemPromptFile = "";
   let additionalArgs: string[] = [];
   let preset = "";
   let maxConcurrentTasks: string | undefined;
   let pullPolicy: string | undefined;
+  let containerEngine: string | undefined;
+  let noAgentFs = false;
   let open = false;
   let showHelp = false;
   let dbPath = "";
@@ -88,8 +93,6 @@ function parseArgs(args: string[]): ParsedArgs {
       restore = true;
     } else if (arg === "-y" || arg === "--yes") {
       yes = true;
-    } else if (arg === "--yolo") {
-      yolo = true;
     } else if (arg === "--system-prompt") {
       systemPrompt = mainArgs[i + 1] || systemPrompt;
       i++;
@@ -113,6 +116,14 @@ function parseArgs(args: string[]): ParsedArgs {
       if (value && !value.startsWith("-")) i++;
     } else if (arg?.startsWith("--pull-policy=")) {
       pullPolicy = arg.slice("--pull-policy=".length);
+    } else if (arg === "--container-engine") {
+      const value = mainArgs[i + 1];
+      containerEngine = value && !value.startsWith("-") ? value : "";
+      if (value && !value.startsWith("-")) i++;
+    } else if (arg?.startsWith("--container-engine=")) {
+      containerEngine = arg.slice("--container-engine=".length);
+    } else if (arg === "--no-agent-fs") {
+      noAgentFs = true;
     } else if (arg === "--open") {
       open = true;
     } else if (arg === "--help" || arg === "-h") {
@@ -132,13 +143,14 @@ function parseArgs(args: string[]): ParsedArgs {
     dryRun,
     restore,
     yes,
-    yolo,
     systemPrompt,
     systemPromptFile,
     additionalArgs,
     preset,
     maxConcurrentTasks,
     pullPolicy,
+    containerEngine,
+    noAgentFs,
     open,
     showHelp,
     dbPath,
@@ -151,16 +163,32 @@ const COMMAND_HELP: Record<
   string,
   { usage: string; description: string; options: string; examples: string }
 > = {
+  controller: {
+    usage: `${binName} controller --api-url <url> --kind docker [options]`,
+    description: "Run a remote controller next to the worker infrastructure.",
+    options: [
+      "  --api-url <url>        Swarm API URL (default: MCP_BASE_URL)",
+      "  Token: AGENT_SWARM_CONTROLLER_TOKEN environment variable",
+      "  --kind <kind>         Runtime provider: docker, e2b, boxd (default: docker)",
+      "  Keys: E2B_API_KEY or BOXD_API_KEY environment variable",
+      "  --docker-host <url>   Docker Unix socket (or DOCKER_HOST)",
+      "  --docker-network <n>  Worker network (or DOCKER_NETWORK)",
+      "  -h, --help            Show this help",
+    ].join("\n"),
+    examples: `  ${binName} controller --api-url https://api.example.test --kind docker`,
+  },
   onboard: {
     usage: `${binName} onboard [options]`,
     description:
-      "Set up a new swarm from scratch using Docker Compose.\nInteractive wizard that collects credentials, generates docker-compose.yml + .env,\nstarts the stack, and verifies health.",
+      "Set up a new swarm from scratch using Docker Compose (or Podman with a Compose provider).\nInteractive wizard that collects credentials, generates docker-compose.yml + .env,\nstarts the stack, and verifies health.",
     options: [
       "  --dry-run              Preview what would be generated without writing",
       "  -y, --yes              Non-interactive mode (reads from env vars)",
       "  --preset <name>        Preset: full, dev, content, research, solo (required with --yes)",
       "  --max-concurrent-tasks <n>  Tasks per agent (1-100; default: lead 2, worker 1)",
       "  --pull-policy <policy> Pull policy: always, missing, never (default: always)",
+      "  --container-engine <engine>  auto, docker, podman (default: $AGENT_SWARM_CONTAINER_ENGINE, else auto; auto prefers Docker)",
+      "  --no-agent-fs          With --yes: skip the bundled agent-fs (files, Comb) and TEI (memory embeddings)",
       "  -h, --help             Show this help",
     ].join("\n"),
     examples: [
@@ -168,6 +196,8 @@ const COMMAND_HELP: Record<
       `  ${binName} onboard --dry-run`,
       `  ${binName} onboard --yes --preset=full`,
       `  ${binName} onboard --yes --preset=dev`,
+      `  ${binName} onboard --yes --preset=solo --no-agent-fs`,
+      `  ${binName} onboard --container-engine=podman`,
       `  ANTHROPIC_API_KEY=sk-... ${binName} onboard --yes --preset=solo`,
     ].join("\n"),
   },
@@ -222,7 +252,6 @@ const COMMAND_HELP: Record<
     description: "Run Claude in headless loop mode as a worker agent.",
     options: [
       "  -m, --msg <prompt>          Custom prompt (default: /agent-swarm:start-worker)",
-      "  --yolo                      Continue on errors instead of stopping",
       "  --system-prompt <text>      Custom system prompt (appended to Claude)",
       "  --system-prompt-file <path> Read system prompt from file",
       "  -- <args...>                Additional arguments to pass to Claude CLI",
@@ -230,7 +259,6 @@ const COMMAND_HELP: Record<
     ].join("\n"),
     examples: [
       `  ${binName} worker`,
-      `  ${binName} worker --yolo`,
       `  ${binName} worker -m "Custom prompt"`,
       `  ${binName} worker --system-prompt "You are a Python specialist"`,
     ].join("\n"),
@@ -240,13 +268,12 @@ const COMMAND_HELP: Record<
     description: "Run Claude as lead agent in headless loop mode.\nSame options as worker.",
     options: [
       "  -m, --msg <prompt>          Custom prompt",
-      "  --yolo                      Continue on errors instead of stopping",
       "  --system-prompt <text>      Custom system prompt",
       "  --system-prompt-file <path> Read system prompt from file",
       "  -- <args...>                Additional arguments to pass to Claude CLI",
       "  -h, --help                  Show this help",
     ].join("\n"),
-    examples: [`  ${binName} lead`, `  ${binName} lead --yolo`].join("\n"),
+    examples: [`  ${binName} lead`].join("\n"),
   },
   docs: {
     usage: `${binName} docs [--open]`,
@@ -268,7 +295,7 @@ const COMMAND_HELP: Record<
   "codex-hook": {
     usage: `${binName} codex-hook`,
     description:
-      "Handle Codex CLI hook events from stdin (steering delivery).\nUsed internally by the codex hooks registered in the worker image.",
+      "Handle Codex CLI hook events from stdin (steering delivery, PR body leak guard).\nUsed internally by the codex hooks registered in the worker image.",
     options: "  -h, --help             Show this help",
     examples: `  ${binName} codex-hook`,
   },
@@ -277,12 +304,6 @@ const COMMAND_HELP: Record<
     description: "Generate a Claude session summary from a JSON request read over stdin.",
     options: "  Internal command; no user-facing options",
     examples: `  ${binName} session-summary-stdin`,
-  },
-  artifact: {
-    usage: `${binName} artifact <subcommand> [options]`,
-    description: "Manage agent artifacts (serve, list, etc.).",
-    options: "  -h, --help             Show this help",
-    examples: [`  ${binName} artifact serve`, `  ${binName} artifact help`].join("\n"),
   },
   x: {
     usage: `${binName} x <target> [args]`,
@@ -304,12 +325,13 @@ const COMMAND_HELP: Record<
     examples: `  ${binName} scripts reembed`,
   },
   rbac: {
-    usage: `${binName} rbac bootstrap`,
+    usage: `${binName} rbac bootstrap | match-titles [--apply]`,
     description:
-      "RBAC role management.\nBootstraps built-in RBAC roles and attaches the default role to users with zero roles.",
+      "RBAC role management.\nbootstrap seeds built-in roles and assigns the default role where missing.\nmatch-titles reports approval roles and profile titles. Use --apply to update user roles.",
     options: "  -h, --help             Show this help",
-    examples: `  ${binName} rbac bootstrap`,
+    examples: `  ${binName} rbac bootstrap\n  ${binName} rbac match-titles`,
   },
+  "db-copy": dbCopyHelp(binName ?? "agent-swarm"),
   "codex-login": {
     usage: `${binName} codex-login [options]`,
     description:
@@ -323,6 +345,24 @@ const COMMAND_HELP: Record<
       `  ${binName} codex-login`,
       `  ${binName} codex-login --api-url https://swarm.example.com`,
       `  ${binName} codex-login --api-url https://swarm.example.com --api-key <api-key>`,
+    ].join("\n"),
+  },
+  "antigravity-login": {
+    usage: `${binName} antigravity-login [options]`,
+    description:
+      "Authenticate Google Antigravity via OAuth (local browser, remote code paste, or token file import).\nStores credentials in the swarm API config store (`antigravity_oauth_<n>`) for deployed workers.",
+    options: [
+      "  --api-url <url>        Swarm API URL (default: MCP_BASE_URL or http://localhost:3013)",
+      "  --api-key <key>        Swarm API key (default: AGENT_SWARM_API_KEY or API_KEY, falling back to 123123)",
+      "  --slot <n>             Target pool slot (0-100; default: next free slot)",
+      "  --remote               Use remote code paste instead of local browser callback",
+      "  --from-file [path]     Import an existing antigravity-oauth-token file",
+      "  -h, --help             Show this help",
+    ].join("\n"),
+    examples: [
+      `  ${binName} antigravity-login`,
+      `  ${binName} antigravity-login --remote --api-url https://swarm.example.com`,
+      `  ${binName} antigravity-login --from-file`,
     ].join("\n"),
   },
   "claude-managed-setup": {
@@ -339,6 +379,44 @@ const COMMAND_HELP: Record<
       `  ${binName} claude-managed-setup`,
       `  ${binName} claude-managed-setup --force`,
       `  ${binName} claude-managed-setup --api-url https://swarm.example.com`,
+    ].join("\n"),
+  },
+  "ui-dev": {
+    usage: `${binName} ui-dev (--app <id> | --page <id|slug> | --route <path>) [options]`,
+    description:
+      "Open a swarm app or page in the dashboard, already connected to the swarm API as a fixed user, with no repo checkout. Serves the dashboard of APP_URL (default https://app.agent-swarm.dev) on 127.0.0.1 and prints UI_DEV_READY {json} with the URL to open. Runs until SIGINT/SIGTERM. The UI acts with your swarm key: an action click or form submit writes to that API.",
+    options: [
+      "  --app <id>          Open /apps/<id>",
+      "  --page <id|slug>    Open /pages/<id> (a slug resolves to the newest matching page)",
+      "  --route <path>      Open any dashboard path",
+      "  --api-url <url>     Swarm API (default MCP_BASE_URL). Another URL must be loopback",
+      "  --as-email <email>  Dashboard user to view as (default: the first user with an email)",
+      "  --port <n>          Local port (default 5274)",
+      "  --json              Print only the ready JSON line",
+      "  -h, --help          Show this help",
+    ].join("\n"),
+    examples: [
+      `  ${binName} ui-dev --app <app-id>`,
+      `  ${binName} ui-dev --page my-report --json`,
+    ].join("\n"),
+  },
+  "worker-token": {
+    usage: `${binName} worker-token <create|rotate|revoke> (--agent-id <id> | --name <name>) [options]`,
+    description:
+      "Manage the agent-bound token a worker runs on in place of the swarm API key. The token acts only as its agent. create and rotate print the new token to stdout once; messages go to stderr. Uses your operator swarm API key.",
+    options: [
+      "  --agent-id <id>    Agent the token is bound to",
+      "  --name <name>      Agent name; create makes the agent when no agent has this name",
+      "  --ttl-days <n>     Token lifetime (create, rotate). Default: no expiry",
+      "  --grace-sec <n>    How long the old token keeps working after rotate (default 300)",
+      "  --api-url <url>    Swarm API URL (default: MCP_BASE_URL or http://localhost:3013)",
+      "  --api-key <key>    Operator swarm API key (default: AGENT_SWARM_API_KEY or API_KEY, falling back to 123123)",
+      "  -h, --help         Show this help",
+    ].join("\n"),
+    examples: [
+      `  ${binName} worker-token create --name worker-1`,
+      `  ${binName} worker-token rotate --agent-id <agent-id> --grace-sec 600`,
+      `  ${binName} worker-token revoke --agent-id <agent-id>`,
     ].join("\n"),
   },
   e2b: {
@@ -415,17 +493,21 @@ function printHelp(command?: string) {
     ["worker", "Run Claude in headless loop mode"],
     ["lead", "Run Claude as lead agent in headless loop"],
     ["api", "Start the API + MCP HTTP server"],
+    ["controller", "Run a remote runtime controller"],
     ["claude", "Run Claude CLI"],
     ["hook", "Handle Claude Code hook events (stdin)"],
     ["codex-hook", "Handle Codex CLI hook events (stdin, steering delivery)"],
     ["session-summary-stdin", "Generate a Claude session summary (internal, stdin)"],
-    ["artifact", "Manage agent artifacts"],
     ["x", "Execute external command routes"],
     ["scripts", "Reusable scripts maintenance"],
-    ["rbac", "RBAC role management (bootstrap)"],
+    ["rbac", "RBAC role management (bootstrap, match-titles)"],
+    ["db-copy", "Copy a SQLite database into an empty Postgres database"],
     ["docs", "Open documentation (--open to launch in browser)"],
     ["codex-login", "Authenticate Codex via ChatGPT OAuth"],
+    ["antigravity-login", "Authenticate Google Antigravity via OAuth"],
     ["claude-managed-setup", "Bootstrap Anthropic Managed Agents (agent + env + skills)"],
+    ["worker-token", "Mint, rotate, or revoke an agent-bound worker token"],
+    ["ui-dev", "Open a swarm app or page in a pre-connected dashboard"],
     ["e2b", "Build templates and start E2B API/worker sandboxes"],
     ["version", "Show version number"],
     ["help", "Show this help message"],
@@ -516,27 +598,22 @@ function ClaudeRunner({ msg, headless, additionalArgs }: ClaudeRunnerProps) {
 
 interface RunnerProps {
   prompt: string;
-  yolo: boolean;
   systemPrompt: string;
   systemPromptFile: string;
   additionalArgs: string[];
 }
 
-function WorkerRunner({
-  prompt,
-  yolo,
-  systemPrompt,
-  systemPromptFile,
-  additionalArgs,
-}: RunnerProps) {
+function WorkerRunner({ prompt, systemPrompt, systemPromptFile, additionalArgs }: RunnerProps) {
   const { exit } = useApp();
 
   useEffect(() => {
+    // Inside the effect, not before render(): Ink's console patch would
+    // replace a wrap installed earlier.
+    installConsoleScrub();
     import("./commands/worker.ts")
       .then(({ runWorker }) =>
         runWorker({
           prompt: prompt || undefined,
-          yolo,
           systemPrompt: systemPrompt || undefined,
           systemPromptFile: systemPromptFile || undefined,
           additionalArgs,
@@ -548,20 +625,22 @@ function WorkerRunner({
         exit(err);
       });
     // Note: runWorker runs indefinitely, so we don't call exit() on success
-  }, [prompt, yolo, systemPrompt, systemPromptFile, additionalArgs, exit]);
+  }, [prompt, systemPrompt, systemPromptFile, additionalArgs, exit]);
 
   return null;
 }
 
-function LeadRunner({ prompt, yolo, systemPrompt, systemPromptFile, additionalArgs }: RunnerProps) {
+function LeadRunner({ prompt, systemPrompt, systemPromptFile, additionalArgs }: RunnerProps) {
   const { exit } = useApp();
 
   useEffect(() => {
+    // Inside the effect, not before render(): Ink's console patch would
+    // replace a wrap installed earlier.
+    installConsoleScrub();
     import("./commands/lead.ts")
       .then(({ runLead }) =>
         runLead({
           prompt: prompt || undefined,
-          yolo,
           systemPrompt: systemPrompt || undefined,
           systemPromptFile: systemPromptFile || undefined,
           additionalArgs,
@@ -573,7 +652,7 @@ function LeadRunner({ prompt, yolo, systemPrompt, systemPromptFile, additionalAr
         exit(err);
       });
     // Note: runLead runs indefinitely, so we don't call exit() on success
-  }, [prompt, yolo, systemPrompt, systemPromptFile, additionalArgs, exit]);
+  }, [prompt, systemPrompt, systemPromptFile, additionalArgs, exit]);
 
   return null;
 }
@@ -640,13 +719,14 @@ function App({ args }: { args: ParsedArgs }) {
     dryRun,
     restore,
     yes,
-    yolo,
     systemPrompt,
     systemPromptFile,
     additionalArgs,
     preset,
     maxConcurrentTasks,
     pullPolicy,
+    containerEngine,
+    noAgentFs,
   } = args;
 
   switch (command) {
@@ -660,6 +740,8 @@ function App({ args }: { args: ParsedArgs }) {
             preset: preset || undefined,
             maxConcurrentTasks,
             pullPolicy,
+            containerEngine,
+            noAgentFs,
           }}
         />
       );
@@ -673,7 +755,6 @@ function App({ args }: { args: ParsedArgs }) {
       return (
         <WorkerRunner
           prompt={msg}
-          yolo={yolo}
           systemPrompt={systemPrompt}
           systemPromptFile={systemPromptFile}
           additionalArgs={additionalArgs}
@@ -683,7 +764,6 @@ function App({ args }: { args: ParsedArgs }) {
       return (
         <LeadRunner
           prompt={msg}
-          yolo={yolo}
           systemPrompt={systemPrompt}
           systemPromptFile={systemPromptFile}
           additionalArgs={additionalArgs}
@@ -697,6 +777,26 @@ function App({ args }: { args: ParsedArgs }) {
 
 const args = parseArgs(process.argv.slice(2));
 
+// Commands that send AGENT_SWARM_API_HEADERS check it up front: some of their API
+// calls catch fetch errors, and a bad value must fail loudly, not look like a network error.
+const API_HEADERS_COMMANDS = new Set([
+  "codex-login",
+  "antigravity-login",
+  "claude-managed-setup",
+  "worker-token",
+  "ui-dev",
+]);
+if (!args.showHelp && args.command && API_HEADERS_COMMANDS.has(args.command)) {
+  const { ApiHeadersError, readApiHeaders } = await import("./utils/swarm-api-fetch");
+  try {
+    readApiHeaders();
+  } catch (error) {
+    if (!(error instanceof ApiHeadersError)) throw error;
+    console.error(`${binName} ${args.command}: ${error.message}`);
+    process.exit(1);
+  }
+}
+
 // Handle non-UI commands separately (plain stdout, no Ink)
 if (args.showHelp || args.command === "help" || args.command === undefined) {
   printHelp(args.showHelp ? args.command : undefined);
@@ -704,6 +804,22 @@ if (args.showHelp || args.command === "help" || args.command === undefined) {
 } else if (args.command === "version") {
   console.log(`${binName} v${pkg.version}`);
   process.exit(0);
+} else if (
+  (args.command === "onboard" ||
+    args.command === "controller" ||
+    args.command === "db-copy" ||
+    args.command === "ui-dev") &&
+  !process.versions.bun
+) {
+  // The published bin uses Node, but these commands require Bun APIs.
+  const { spawnSync } = await import("node:child_process");
+  const result = spawnSync("bun", process.argv.slice(1), { stdio: "inherit" });
+  if (result.error) {
+    console.error(
+      `${args.command === "onboard" ? "Onboarding" : args.command === "controller" ? "Controller" : args.command} requires Bun. Install Bun from https://bun.sh, then retry this command.`,
+    );
+  }
+  process.exit(result.status ?? 1);
 } else if (args.command === "docs") {
   const docsUrl = "https://docs.agent-swarm.dev";
   console.log(`\n${binName} docs — v${pkg.version}\n`);
@@ -722,20 +838,12 @@ if (args.showHelp || args.command === "help" || args.command === undefined) {
 } else if (args.command === "codex-hook") {
   const { handleCodexHook } = await import("./hooks/codex-hook.ts");
   await handleCodexHook();
-  process.exit(0);
+  // Exit code 2 from the PreToolUse guard blocks the tool call.
+  process.exit(process.exitCode ?? 0);
 } else if (args.command === "session-summary-stdin") {
   const { runSessionSummaryFromStdin } = await import("./hooks/hook.ts");
   await runSessionSummaryFromStdin();
   process.exit(process.exitCode ?? 0);
-} else if (args.command === "artifact") {
-  // Pass all args after "artifact" directly
-  const artifactArgs = process.argv.slice(process.argv.indexOf("artifact") + 1);
-  const { runArtifact } = await import("./commands/artifact");
-  await runArtifact(artifactArgs[0] || "help", {
-    additionalArgs: artifactArgs.slice(1),
-    port: args.port,
-    key: args.key,
-  });
 } else if (args.command === "x") {
   const xArgs = process.argv.slice(process.argv.indexOf("x") + 1);
   const { runXCommand } = await import("./commands/x");
@@ -751,17 +859,34 @@ if (args.showHelp || args.command === "help" || args.command === undefined) {
   console.log("Scripts re-embedded.");
 } else if (args.command === "rbac") {
   const rbacArgs = process.argv.slice(process.argv.indexOf("rbac") + 1);
-  const isValidRbacCommand = rbacArgs.length === 1 && rbacArgs[0] === "bootstrap";
+  const isValidRbacCommand =
+    (rbacArgs.length === 1 && ["bootstrap", "match-titles"].includes(rbacArgs[0] ?? "")) ||
+    (rbacArgs.length === 2 && rbacArgs[0] === "match-titles" && rbacArgs[1] === "--apply");
   if (args.showHelp || !isValidRbacCommand) {
     printHelp("rbac");
     process.exit(args.showHelp ? 0 : 1);
   }
-  const { runRbacCliCommand } = await import("./be/rbac-roles");
-  await runRbacCliCommand(rbacArgs);
+  try {
+    const { runRbacCliCommand } = await import("./be/rbac-roles");
+    await runRbacCliCommand(rbacArgs);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const url = process.env.DATABASE_URL?.trim();
+    console.error(scrubSecrets(url ? message.replaceAll(url, "[REDACTED:DATABASE_URL]") : message));
+    process.exitCode = 1;
+  }
+} else if (args.command === "db-copy") {
+  const copyArgs = process.argv.slice(process.argv.indexOf("db-copy") + 1);
+  const { runDataCopyCommand } = await import("./be/data-copy-command");
+  process.exit(await runDataCopyCommand(copyArgs));
 } else if (args.command === "codex-login") {
   const { runCodexLogin } = await import("./commands/codex-login");
   const codexLoginArgs = process.argv.slice(process.argv.indexOf("codex-login") + 1);
   await runCodexLogin(codexLoginArgs);
+} else if (args.command === "antigravity-login") {
+  const { runAntigravityLogin } = await import("./commands/antigravity-login");
+  const agyLoginArgs = process.argv.slice(process.argv.indexOf("antigravity-login") + 1);
+  await runAntigravityLogin(agyLoginArgs);
 } else if (args.command === "codex-session-runner") {
   // Internal subcommand — invoked by CodexSubprocessSession to host a single
   // codex session in a throwaway subprocess. See src/commands/codex-session-runner.ts
@@ -772,10 +897,20 @@ if (args.showHelp || args.command === "help" || args.command === undefined) {
   const { runClaudeManagedSetup } = await import("./commands/claude-managed-setup");
   const setupArgs = process.argv.slice(process.argv.indexOf("claude-managed-setup") + 1);
   await runClaudeManagedSetup(setupArgs);
+} else if (args.command === "worker-token") {
+  const { runWorkerToken } = await import("./commands/worker-token");
+  const tokenArgs = process.argv.slice(process.argv.indexOf("worker-token") + 1);
+  process.exit(await runWorkerToken(tokenArgs));
+} else if (args.command === "ui-dev") {
+  const { runUiDev } = await import("./commands/ui-dev");
+  process.exit(await runUiDev(process.argv.slice(process.argv.indexOf("ui-dev") + 1)));
 } else if (args.command === "e2b") {
   const { runE2BCommand } = await import("./commands/e2b");
   const e2bArgs = process.argv.slice(process.argv.indexOf("e2b") + 1);
   await runE2BCommand(e2bArgs);
+} else if (args.command === "controller") {
+  const { runController } = await import("./commands/controller");
+  await runController(process.argv.slice(process.argv.indexOf("controller") + 1));
 } else {
   render(<App args={args} />);
 }

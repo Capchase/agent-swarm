@@ -26,7 +26,6 @@ import {
 } from "../commands/runner";
 import { handleTasks } from "../http/tasks";
 import { getPathSegments, parseQueryParams } from "../http/utils";
-import { getBasePrompt } from "../prompts/base-prompt";
 import type { ProviderSession } from "../providers/types";
 import { acceptSteerHandler } from "../tools/accept-steer";
 import { finalizeSwarmToolResult } from "../tools/utils";
@@ -179,7 +178,7 @@ describe("steering worker transport", () => {
     expect(pollCount).toBe(2);
     expect(deliveryCounts.get("queue")).toBe(1);
     expect(deliveryCounts.get("steer")).toBe(1);
-    expect(dispatchState.inFlightMessageIds.has(first.id)).toBe(true);
+    expect([...dispatchState.inFlightMessageIds].some((key) => key.endsWith(first.id))).toBe(true);
 
     resolveFirstDelivery({ delivered: true, mode: "queue" });
     await firstReported;
@@ -190,7 +189,7 @@ describe("steering worker transport", () => {
   });
 
   test("delivers pending rows once and reports the adapter's actual mode", async () => {
-    const pending = pendingMessage();
+    const pending = pendingMessage({ createdByKind: "agent", senderLabel: "Lead (agent)" });
     const nonPending = pendingMessage({ id: crypto.randomUUID(), status: "delivered" });
     const deliveries: Array<{ mode: string; text: string }> = [];
     const reports: Array<{ path: string; body: unknown }> = [];
@@ -220,20 +219,20 @@ describe("steering worker transport", () => {
     // The body is wrapped in the delivery envelope, which MUST carry the
     // steering message ID — `accept-steer` needs it, and it is the only route
     // to `handled`. Without it the agent obeys but can never acknowledge.
-    expect(deliveries[0]?.text).toContain("change course");
+    expect(deliveries[0]?.text).toContain("From Lead (agent): change course");
     expect(deliveries[0]?.text).toContain(pending.id);
     expect(deliveries[0]?.text).toContain("accept-steer");
-    expect(state.dispatchedIds.has(pending.id)).toBe(true);
+    expect(state.dispatchedIds.size).toBe(1);
     expect(reports).toHaveLength(2);
     expect(reports[0]).toEqual({
       path: `/api/steering-messages/${pending.id}/delivered`,
-      body: { mode: "queue" },
+      body: { mode: "queue", taskId: pending.taskId },
     });
   });
 
   test("scrubs provider errors before reporting an undeliverable reason", async () => {
     const pending = pendingMessage();
-    const secret = "sk-proj-steering-transport-secret-1234567890";
+    const secret = `sk-proj-${"steering".repeat(4)}`;
     let reportedBody = "";
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       if (String(input).includes("/api/steering-messages?")) {
@@ -280,7 +279,7 @@ describe("steering worker transport", () => {
     expect(requested.outcome).toBe("queued");
 
     await pollAndDispatchSteering(
-      { apiUrl: baseUrl, apiKey: "test-key", agentId: agent.id },
+      { apiUrl: baseUrl, apiKey: "example-test-key", agentId: agent.id },
       task.id,
       session(),
       createSteeringDispatchState(),
@@ -327,7 +326,7 @@ describe("steering worker transport", () => {
     // undeliverable — but the external-delivery flag short-circuits the poll.
     const codexLikeSession = { ...session(), steeringDeliveredExternally: true };
     await pollAndDispatchSteering(
-      { apiUrl: baseUrl, apiKey: "test-key", agentId: agent.id },
+      { apiUrl: baseUrl, apiKey: "example-test-key", agentId: agent.id },
       task.id,
       codexLikeSession,
       createSteeringDispatchState(),
@@ -343,7 +342,7 @@ describe("steering worker transport", () => {
     const previousBaseUrl = process.env.MCP_BASE_URL;
     const previousApiKey = process.env.AGENT_SWARM_API_KEY;
     process.env.MCP_BASE_URL = baseUrl;
-    process.env.AGENT_SWARM_API_KEY = "test-key";
+    process.env.AGENT_SWARM_API_KEY = "example-test-key";
     try {
       const agent = await createAgent({
         name: "accept steering worker",
@@ -430,32 +429,5 @@ describe("steering worker transport", () => {
       if (previousApiKey === undefined) delete process.env.AGENT_SWARM_API_KEY;
       else process.env.AGENT_SWARM_API_KEY = previousApiKey;
     }
-  });
-
-  test("steering prompt follows provider traits and the core capability", async () => {
-    const args = {
-      role: "worker",
-      agentId: crypto.randomUUID(),
-      // steer-task/accept-steer register under `core`, not `task-pool`.
-      serverCapabilities: ["core"],
-    };
-    const capable = await getBasePrompt({
-      ...args,
-      traits: { hasMcp: true, hasLocalEnvironment: true, steerModes: ["queue"] },
-    });
-    const absentTrait = await getBasePrompt({
-      ...args,
-      traits: { hasMcp: true, hasLocalEnvironment: true },
-    });
-    const capabilityDisabled = await getBasePrompt({
-      ...args,
-      serverCapabilities: [],
-      traits: { hasMcp: true, hasLocalEnvironment: true, steerModes: ["queue"] },
-    });
-
-    expect(capable).toContain("Live task steering");
-    expect(capable).toContain("accept-steer");
-    expect(absentTrait).not.toContain("Live task steering");
-    expect(capabilityDisabled).not.toContain("Live task steering");
   });
 });

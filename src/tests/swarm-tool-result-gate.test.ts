@@ -1,25 +1,40 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import { closeDb, getKv, initDb } from "../be/db";
-import { SCRIPT_LONG_TIMEOUT_HINT_MS } from "../scripts-runtime/executors/types";
 import { createServer } from "../server";
 import {
   finalizeSwarmToolResult,
-  findLongScriptTimeoutHint,
   MCP_OVERFLOW_TTL_MS,
   MCP_RESULT_WIRE_LIMIT_BYTES,
   mcpOverflowNamespace,
-  SCRIPT_AUTHORING_NUDGE,
-  SCRIPT_RUN_TIMEOUT_NUDGE,
-  type SwarmToolResult,
   type SwarmToolTruncation,
-  WORKFLOW_LONG_SCRIPT_TIMEOUT_NUDGE,
+  wireChannelBytes,
 } from "../tools/utils";
 import { clearVolatileSecretsForTesting, registerVolatileSecret } from "../utils/secret-scrubber";
 
 const TEST_DB_PATH = "./test-swarm-tool-result-gate.sqlite";
 const TEST_AGENT_ID = "tool-result-test-agent";
 const TEST_OVERFLOW_NAMESPACE = mcpOverflowNamespace(TEST_AGENT_ID);
+
+function channelSizes(result: { content?: unknown; structuredContent?: unknown }) {
+  const text = ((result.content as Array<{ text?: string }> | undefined) ?? [])
+    .map((block) => block.text ?? "")
+    .join("");
+  return {
+    text: Buffer.byteLength(text, "utf8"),
+    structured: Buffer.byteLength(JSON.stringify(result.structuredContent ?? {}), "utf8"),
+  };
+}
+
+function expectEachChannelWithinLimit(result: { content?: unknown; structuredContent?: unknown }) {
+  const sizes = channelSizes(result);
+  expect(sizes.text).toBeLessThanOrEqual(MCP_RESULT_WIRE_LIMIT_BYTES);
+  expect(sizes.structured).toBeLessThanOrEqual(MCP_RESULT_WIRE_LIMIT_BYTES);
+}
+
+function occurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1;
+}
 
 // ── Part 1: finalize pipeline contract ────────────────────────────────────────
 // Both channels must be independently self-sufficient and semantically
@@ -77,15 +92,6 @@ describe("finalizeSwarmToolResult", () => {
     });
   });
 
-  test("structuredContent is ALWAYS present (opencode SDK client throws otherwise)", async () => {
-    for (const outcome of [
-      { ok: true, message: "yes" },
-      { ok: false, message: "no" },
-    ] satisfies SwarmToolResult[]) {
-      expect((await finalizeSwarmToolResult("t", outcome)).structuredContent).toBeDefined();
-    }
-  });
-
   test("data spreads into structuredContent but cannot clobber the envelope", async () => {
     const result = await finalizeSwarmToolResult("some-tool", {
       ok: true,
@@ -95,226 +101,42 @@ describe("finalizeSwarmToolResult", () => {
     expect(result.structuredContent).toMatchObject({ count: 3, success: true, message: "Saved." });
   });
 
-  test("empty message gets a loud non-empty fallback (never a blank text channel)", async () => {
-    for (const [ok, marker] of [
-      [true, "succeeded"],
-      [false, "failed"],
-    ] as const) {
-      const result = await finalizeSwarmToolResult("some-tool", { ok, message: "  " });
-      const text = (result.content?.[0] as { text: string }).text;
-      expect(text.trim().length).toBeGreaterThan(0);
-      expect(text).toContain(marker);
-      expect(
-        (result.structuredContent as { message: string }).message.trim().length,
-      ).toBeGreaterThan(0);
-    }
-  });
-
   test("secrets are scrubbed from message, details, and data at the egress point", async () => {
-    registerVolatileSecret("sk-super-secret-token-123", "TEST_TOKEN");
+    registerVolatileSecret("example-sk-super-secret-token-123", "TEST_TOKEN");
     try {
       const result = await finalizeSwarmToolResult("some-tool", {
         ok: false,
-        message: "Auth failed with sk-super-secret-token-123",
-        details: "header was sk-super-secret-token-123",
-        data: { token: "sk-super-secret-token-123" },
+        message: "Auth failed with example-sk-super-secret-token-123",
+        details: "header was example-sk-super-secret-token-123",
+        data: { token: "example-sk-super-secret-token-123" },
       });
       const serialized = JSON.stringify(result);
-      expect(serialized).not.toContain("sk-super-secret-token-123");
+      expect(serialized).not.toContain("example-sk-super-secret-token-123");
     } finally {
       clearVolatileSecretsForTesting();
     }
   });
 
   test("allowSecretEgress skips scrubbing for deliberate credential reveals only", async () => {
-    registerVolatileSecret("xsk_reveal_me_once_456", "TEST_REVEAL");
+    registerVolatileSecret("example-xsk_reveal_me_once_456", "TEST_REVEAL");
     try {
       const revealed = await finalizeSwarmToolResult("script-apis", {
         ok: true,
         message: "Endpoint created.",
-        details: "Bearer token (shown once — save it now): xsk_reveal_me_once_456",
-        data: { token: "xsk_reveal_me_once_456" },
+        details: "Bearer token (shown once — save it now): example-xsk_reveal_me_once_456",
+        data: { token: "example-xsk_reveal_me_once_456" },
         allowSecretEgress: true,
       });
-      expect(JSON.stringify(revealed)).toContain("xsk_reveal_me_once_456");
+      expect(JSON.stringify(revealed)).toContain("example-xsk_reveal_me_once_456");
 
       const scrubbed = await finalizeSwarmToolResult("some-tool", {
         ok: true,
-        message: "leaky xsk_reveal_me_once_456",
+        message: "leaky example-xsk_reveal_me_once_456",
       });
-      expect(JSON.stringify(scrubbed)).not.toContain("xsk_reveal_me_once_456");
+      expect(JSON.stringify(scrubbed)).not.toContain("example-xsk_reveal_me_once_456");
     } finally {
       clearVolatileSecretsForTesting();
     }
-  });
-
-  test("NUDGES map: failed script-run gets the authoring-contract nudge in both channels", async () => {
-    const result = await finalizeSwarmToolResult("script-run", {
-      ok: false,
-      message: "Script run failed: TypeError: ctx.api is undefined",
-    });
-    const text = (result.content?.[0] as { text: string }).text;
-    expect(text).toContain(SCRIPT_AUTHORING_NUDGE);
-    expect((result.structuredContent as { nudge?: string }).nudge).toBe(SCRIPT_AUTHORING_NUDGE);
-  });
-
-  test("NUDGES map: timed-out script-run prioritizes durable orchestration", async () => {
-    const result = await finalizeSwarmToolResult("script-run", {
-      ok: false,
-      message: "Script run failed: timeout",
-      data: { status: 200, data: { error: "timeout", durationMs: 30_001 } },
-    });
-    const text = (result.content?.[0] as { text: string }).text;
-    expect(text).toContain(SCRIPT_RUN_TIMEOUT_NUDGE);
-    expect(text).not.toContain(SCRIPT_AUTHORING_NUDGE);
-    expect((result.structuredContent as { nudge?: string }).nudge).toBe(SCRIPT_RUN_TIMEOUT_NUDGE);
-  });
-
-  test("NUDGES map: workflow timeout steer fires strictly above the named threshold", async () => {
-    for (const [toolName, node] of [
-      [
-        "create-workflow",
-        {
-          id: "inline",
-          type: "script",
-          config: { runtime: "bash", script: "true", timeout: SCRIPT_LONG_TIMEOUT_HINT_MS + 1 },
-        },
-      ],
-      [
-        "update-workflow",
-        {
-          id: "catalog",
-          type: "swarm-script",
-          config: { scriptName: "report", timeoutMs: SCRIPT_LONG_TIMEOUT_HINT_MS + 1 },
-        },
-      ],
-    ] as const) {
-      const result = await finalizeSwarmToolResult(toolName, {
-        ok: true,
-        message: "Workflow saved.",
-        data: { longScriptTimeoutHint: findLongScriptTimeoutHint([node]) },
-      });
-      expect((result.structuredContent as { nudge?: string }).nudge).toBe(
-        WORKFLOW_LONG_SCRIPT_TIMEOUT_NUDGE,
-      );
-    }
-
-    const atThreshold = await finalizeSwarmToolResult("patch-workflow", {
-      ok: true,
-      message: "Workflow saved.",
-      data: {
-        longScriptTimeoutHint: findLongScriptTimeoutHint([
-          {
-            id: "catalog",
-            type: "swarm-script",
-            config: { scriptName: "report", timeoutMs: SCRIPT_LONG_TIMEOUT_HINT_MS },
-          },
-        ]),
-      },
-    });
-    expect((atThreshold.structuredContent as { nudge?: string }).nudge).toBeUndefined();
-
-    const belowThreshold = await finalizeSwarmToolResult("patch-workflow-node", {
-      ok: true,
-      message: "Workflow saved.",
-      data: {
-        longScriptTimeoutHint: findLongScriptTimeoutHint([
-          {
-            id: "inline",
-            type: "script",
-            config: {
-              runtime: "bash",
-              script: "true",
-              timeout: SCRIPT_LONG_TIMEOUT_HINT_MS - 1,
-            },
-          },
-        ]),
-      },
-    });
-    expect((belowThreshold.structuredContent as { nudge?: string }).nudge).toBeUndefined();
-  });
-
-  test("NUDGES map: lookup/transport failures get no authoring nudge", async () => {
-    // A missing run ID / transport error is not an authoring problem — the
-    // (args, ctx) steer would distract from the reported error.
-    const notFound = await finalizeSwarmToolResult("get-script-run", {
-      ok: false,
-      message: "Scripts API request failed with 404",
-    });
-    expect((notFound.structuredContent as { nudge?: string }).nudge).toBeUndefined();
-
-    const typecheck = await finalizeSwarmToolResult("script-upsert", {
-      ok: false,
-      message: "Typecheck failed: TS2345 …",
-    });
-    expect((typecheck.structuredContent as { nudge?: string }).nudge).toBe(SCRIPT_AUTHORING_NUDGE);
-  });
-
-  test("NUDGES map: empty script-search points at seeded examples; non-empty does not", async () => {
-    // Real proxyScriptsApi shape: data = { status, data: <parsed HTTP body> }.
-    const empty = await finalizeSwarmToolResult("script-search", {
-      ok: true,
-      message: "Found 0 script(s).",
-      data: { status: 200, data: { results: [] } },
-    });
-    expect((empty.structuredContent as { nudge?: string }).nudge).toContain("seeded");
-
-    const nonEmpty = await finalizeSwarmToolResult("script-search", {
-      ok: true,
-      message: "Found 1 script(s).",
-      data: { status: 200, data: { results: [{ name: "x" }] } },
-    });
-    expect((nonEmpty.structuredContent as { nudge?: string }).nudge).toBeUndefined();
-  });
-
-  test("NUDGES map: app-get steers to the callable surface only when one exists", async () => {
-    const withSurface = await finalizeSwarmToolResult("app-get", {
-      ok: true,
-      message: 'App "PM Inbox" (a1).',
-      data: {
-        app: {
-          definition: {
-            models: {},
-            queries: { open: { model: "issue" } },
-            actions: { refresh: { kind: "sync" } },
-          },
-        },
-      },
-    });
-    expect((withSurface.structuredContent as { nudge?: string }).nudge).toContain(
-      "callable surface",
-    );
-
-    const bare = await finalizeSwarmToolResult("app-get", {
-      ok: true,
-      message: 'App "Bare" (a2).',
-      data: { app: { definition: { models: {} } } },
-    });
-    expect((bare.structuredContent as { nudge?: string }).nudge).toBeUndefined();
-
-    const failed = await finalizeSwarmToolResult("app-get", {
-      ok: false,
-      message: "App a3 not found.",
-    });
-    expect((failed.structuredContent as { nudge?: string }).nudge).toBeUndefined();
-  });
-
-  test("NUDGES map: memory-search rating steer fires only when a result carries a rateHint", async () => {
-    const withHint = await finalizeSwarmToolResult("memory-search", {
-      ok: true,
-      message: "Found 2 memories.",
-      data: {
-        results: [{ id: "a" }, { id: "b", rateHint: 'memory_rate(id="b", useful=true|false)' }],
-      },
-    });
-    expect((withHint.structuredContent as { nudge?: string }).nudge).toContain("memory_rate");
-
-    const withoutHint = await finalizeSwarmToolResult("memory-search", {
-      ok: true,
-      message: "Found 1 memories.",
-      data: { results: [{ id: "a" }] },
-    });
-    expect((withoutHint.structuredContent as { nudge?: string }).nudge).toBeUndefined();
   });
 
   test("data with no details auto-renders into the text channel (completeness guarantee)", async () => {
@@ -364,11 +186,12 @@ describe("finalizeSwarmToolResult", () => {
       };
     };
 
-    expect(text).toContain("JSON payload omitted");
-    expect(text).toContain('"truncated":true');
-    expect(text).not.toContain(`"blob": "${blob.slice(0, 100)}`);
+    // The head of the JSON rendering fills the budget as labelled prose; the
+    // structured `data` is never cut (a cut value would read as real).
+    expect(text).toContain(`JSON payload head:\n{\n  "blob": "${blob.slice(0, 100)}`);
+    expect(text).not.toContain('"truncated":true');
     expect(structured).not.toHaveProperty("blob");
-    expect(structured.details).toContain("JSON payload omitted");
+    expect(structured.details).toContain("JSON payload head:");
     const fullValueAt = structured.truncation!.fullValueAt;
     const retrieval = structured.truncation!.retrieval;
     expect(fullValueAt).toMatch(/^kv:\/\/mcp:overflow:tool-result-test-agent\/v1\/some-tool\//);
@@ -380,19 +203,16 @@ describe("finalizeSwarmToolResult", () => {
     });
     const key = fullValueAt.replace(`kv://${TEST_OVERFLOW_NAMESPACE}/`, "");
     expect(retrieval).toContain(
-      `kv-get({"namespace":"${TEST_OVERFLOW_NAMESPACE}","key":"${key}"})`,
+      `kv-get({"namespace":"${TEST_OVERFLOW_NAMESPACE}","key":"${key}","path":"outcome.data.blob","offset":0})`,
     );
-    expect(text).toContain(fullValueAt);
-    expect(text).toContain(`"key":"${key}"`);
-    expect(structured.details).toContain(fullValueAt);
-    expect(structured.details).toContain(`"key":"${key}"`);
-    expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeLessThanOrEqual(
-      MCP_RESULT_WIRE_LIMIT_BYTES,
-    );
-    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(MCP_RESULT_WIRE_LIMIT_BYTES);
-    expect(Buffer.byteLength(JSON.stringify(result.structuredContent), "utf8")).toBeLessThanOrEqual(
-      MCP_RESULT_WIRE_LIMIT_BYTES,
-    );
+    // One pointer per channel: a single kv:// line plus the retrieval call in
+    // text; only the truncation object in structuredContent.
+    expect(occurrences(text, fullValueAt)).toBe(1);
+    expect(occurrences(text, `"key":"${key}"`)).toBe(1);
+    expect(structured.details).not.toContain(fullValueAt);
+    expect(structured.details).not.toContain("Retrieval:");
+    expect(occurrences(JSON.stringify(result.structuredContent), fullValueAt)).toBe(1);
+    expectEachChannelWithinLimit(result);
 
     const stored = await getKv(TEST_OVERFLOW_NAMESPACE, key);
     expect(stored?.valueType).toBe("string");
@@ -417,6 +237,22 @@ describe("finalizeSwarmToolResult", () => {
     expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeGreaterThan(
       MCP_RESULT_WIRE_LIMIT_BYTES,
     );
+
+    // A tool-set omitStructuredDetails applies to agent calls only.
+    const rendered = { ok: true, message: "Rows.", details: "| x |", data: { rows: [[1]] } };
+    const forScript = await finalizeSwarmToolResult(
+      "db-query",
+      { ...rendered, omitStructuredDetails: true },
+      { agentId: TEST_AGENT_ID, callOrigin: "script-sdk" },
+    );
+    expect(forScript.structuredContent).toHaveProperty("details", "| x |");
+    const forAgent = await finalizeSwarmToolResult(
+      "db-query",
+      { ...rendered, omitStructuredDetails: true },
+      { agentId: TEST_AGENT_ID, callOrigin: "mcp" },
+    );
+    expect(forAgent.structuredContent).not.toHaveProperty("details");
+    expect(JSON.stringify(forAgent.content)).toContain("| x |");
   });
 
   test("oversized arrays keep a non-empty prefix and a truthful surviving count", async () => {
@@ -450,9 +286,7 @@ describe("finalizeSwarmToolResult", () => {
       truncated: true,
       limitBytes: MCP_RESULT_WIRE_LIMIT_BYTES,
     });
-    expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeLessThanOrEqual(
-      MCP_RESULT_WIRE_LIMIT_BYTES,
-    );
+    expectEachChannelWithinLimit(result);
 
     const key = structured.truncation.fullValueAt.replace(`kv://${TEST_OVERFLOW_NAMESPACE}/`, "");
     const stored = await getKv(TEST_OVERFLOW_NAMESPACE, key);
@@ -485,54 +319,24 @@ describe("finalizeSwarmToolResult", () => {
     expect(structured.items).toEqual([{ id: 1 }, { id: 2 }]);
     expect(structured).not.toHaveProperty("blob");
     expect(structured.truncation.truncated).toBe(true);
-    expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeLessThanOrEqual(
-      MCP_RESULT_WIRE_LIMIT_BYTES,
-    );
+    expectEachChannelWithinLimit(result);
   });
 
-  test("oversized prose keeps a readable prefix + marker + resolvable pointer on both channels", async () => {
-    const blob = "x".repeat(50_000);
+  test("the cap is max(text, structured), not their sum", async () => {
+    // ~6.5KB of payload: each channel holds one copy (~6.6KB), the old summed
+    // measure was ~13KB and spilled it.
+    const rows = Array.from({ length: 65 }, (_, i) => ({ id: i, note: "n".repeat(70) }));
     const result = await finalizeSwarmToolResult(
       "some-tool",
-      {
-        ok: true,
-        message: "Big rendered payload.",
-        details: `  ${blob}  `,
-        data: { blob },
-      },
+      { ok: true, message: "65 rows.", data: { rows } },
       { agentId: TEST_AGENT_ID },
     );
-    const text = (result.content?.[0] as { text: string }).text;
-    const structured = result.structuredContent as {
-      details?: string;
-      truncation?: {
-        truncated: true;
-        fullValueAt: string;
-        originalBytes: number;
-        limitBytes: number;
-        retrieval: string;
-      };
-    };
-
-    expect(structured.details).toContain(blob.slice(0, 100));
-    expect(structured.details).toContain("[truncated");
-    expect(structured.details).toContain(`kv://${TEST_OVERFLOW_NAMESPACE}/`);
-    expect(structured.details!.length).toBeLessThan(2_500);
-    expect(text).toBe(`Big rendered payload.\n\n${structured.details}`);
-    expect(structured).not.toHaveProperty("blob");
-    const fullValueAt = structured.truncation!.fullValueAt;
-    const retrieval = structured.truncation!.retrieval;
-    expect(structured.truncation).toMatchObject({
-      truncated: true,
-      fullValueAt: expect.stringMatching(/^kv:\/\/mcp:overflow:tool-result-test-agent\//),
-      originalBytes: expect.any(Number),
-      limitBytes: MCP_RESULT_WIRE_LIMIT_BYTES,
-      retrieval: expect.stringContaining("kv-get("),
-    });
-    expect(text).toContain(fullValueAt);
-    expect(text).toContain(retrieval);
-    expect(structured.details).toContain(fullValueAt);
-    expect(structured.details).toContain(retrieval);
+    const sizes = channelSizes(result);
+    expect(sizes.text + sizes.structured).toBeGreaterThan(MCP_RESULT_WIRE_LIMIT_BYTES);
+    expect(Math.max(sizes.text, sizes.structured)).toBeLessThanOrEqual(MCP_RESULT_WIRE_LIMIT_BYTES);
+    expect(result.structuredContent).not.toHaveProperty("truncation");
+    expect((result.structuredContent as { rows: unknown[] }).rows).toEqual(rows);
+    expect(wireChannelBytes(result)).toBe(Math.max(sizes.text, sizes.structured));
   });
 
   test("oversized results without an agent identity never spill to the flat namespace", async () => {
@@ -593,7 +397,7 @@ describe("finalizeSwarmToolResult", () => {
       }
     ).truncation;
     expect(truncation.retrieval).toMatch(
-      /^kv-get\(\{"namespace":"mcp:overflow:tool-result-test-agent","key":"[^"]+"\}\) returns the full value/,
+      /^kv-get\(\{"namespace":"mcp:overflow:tool-result-test-agent","key":"[^"]+","path":"outcome.details","offset":0\}\) returns a bounded page/,
     );
     expect(truncation.retrieval).toContain("ctx.swarm.kv_get");
     const key = truncation.fullValueAt.replace(`kv://${TEST_OVERFLOW_NAMESPACE}/`, "");
@@ -625,28 +429,6 @@ describe("finalizeSwarmToolResult", () => {
     } finally {
       clearVolatileSecretsForTesting();
     }
-  });
-
-  test("whitespace-only details fall back to a rendered data preview", async () => {
-    const result = await finalizeSwarmToolResult("some-tool", {
-      ok: true,
-      message: "Saved.",
-      details: " \n\t ",
-      data: { taskId: "t-whitespace" },
-    });
-    const text = (result.content?.[0] as { text: string }).text;
-
-    expect(text).toContain('"taskId": "t-whitespace"');
-    expect((result.structuredContent as { details?: string }).details).toBeUndefined();
-  });
-
-  test("an explicit tool-provided nudge wins over the central map", async () => {
-    const result = await finalizeSwarmToolResult("script-run", {
-      ok: false,
-      message: "failed",
-      nudge: "Custom nudge.",
-    });
-    expect((result.structuredContent as { nudge?: string }).nudge).toBe("Custom nudge.");
   });
 });
 

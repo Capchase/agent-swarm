@@ -2,6 +2,7 @@ import { upsertKv } from "../be/db";
 import { getOAuthApp } from "../be/db-queries/oauth";
 import { oauthAppRowToProviderConfig } from "../oauth/ensure-token";
 import { buildAuthorizationUrl, type OAuthProviderConfig } from "../oauth/wrapper";
+import { linearApiUrl } from "./host";
 
 /** kv namespace for the Linear bot's appUserId (Q21.C). Keyed by workspace ID. */
 const APP_USER_ID_NAMESPACE = "integration:linear:bot-app-user-id";
@@ -16,13 +17,23 @@ export async function getLinearOAuthConfig(): Promise<OAuthProviderConfig | null
   return app ? oauthAppRowToProviderConfig(app) : null;
 }
 
-export async function getLinearAuthorizationUrl(): Promise<string | null> {
+export async function getLinearAuthorizationUrl(
+  finalRedirect?: string,
+  userId?: string | null,
+): Promise<string | null> {
   const config = await getLinearOAuthConfig();
   if (!config) return null;
   // flow='tracker' so the unified state-keyed callback runs the tracker
   // post-processing (appUserId capture) after landing tokens on the default
   // authorization.
-  const result = await buildAuthorizationUrl(config, { flow: "tracker", label: "default" });
+  const result = await buildAuthorizationUrl(config, {
+    flow: "tracker",
+    label: "default",
+    ...(finalRedirect ? { finalRedirect } : {}),
+    // The initiating user, recorded on the pending row and then on the
+    // authorization (connectedByUserId), same as the generic authorize-url route.
+    ...(userId ? { userId } : {}),
+  });
   return result.url;
 }
 
@@ -37,7 +48,7 @@ export async function getLinearAuthorizationUrl(): Promise<string | null> {
  */
 export async function captureLinearAppUserId(accessToken: string): Promise<void> {
   const query = `query { viewer { id organization { id } } }`;
-  const res = await fetch("https://api.linear.app/graphql", {
+  const res = await fetch(linearApiUrl("/graphql"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -79,7 +90,7 @@ export async function captureLinearAppUserId(accessToken: string): Promise<void>
  */
 export async function revokeLinearToken(accessToken: string): Promise<boolean> {
   try {
-    const res = await fetch("https://api.linear.app/oauth/revoke", {
+    const res = await fetch(linearApiUrl("/oauth/revoke"), {
       method: "POST",
       headers: { Authorization: `Bearer ${accessToken}` },
     });

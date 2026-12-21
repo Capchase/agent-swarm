@@ -10,7 +10,7 @@
  * Secret resolution (first match wins), mirroring `src/be/crypto/key-bootstrap.ts`:
  *   1. `PAGE_SESSION_SECRET` env var
  *   2. `PAGE_SESSION_SECRET_FILE` env var — path to a file containing the secret
- *   3. `<dirname(DATABASE_PATH)>/.page-session-secret` on-disk file
+ *   3. `<data dir>/.page-session-secret` on-disk file (`SWARM_DATA_DIR`, default: dirname(DATABASE_PATH))
  *   4. Auto-generate 32 random bytes (base64), persist to the path from step 3
  *      with mode 0600, and use it from then on.
  *
@@ -27,7 +27,10 @@
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import type { IncomingHttpHeaders } from "node:http";
 import path from "node:path";
+import { swarmDataDir } from "./data-dir";
+import { isDevOrTestNodeEnv } from "./node-env";
 
 const ENV_SECRET = "PAGE_SESSION_SECRET";
 const ENV_SECRET_FILE = "PAGE_SESSION_SECRET_FILE";
@@ -35,8 +38,7 @@ const SECRET_FILENAME = ".page-session-secret";
 const GENERATED_SECRET_BYTES = 32;
 
 function defaultSecretFilePath(): string {
-  const dbPath = process.env.DATABASE_PATH || "./agent-swarm-db.sqlite";
-  return path.join(path.dirname(dbPath), SECRET_FILENAME);
+  return path.join(swarmDataDir(), SECRET_FILENAME);
 }
 
 export interface PageSessionPayload {
@@ -47,6 +49,8 @@ export interface PageSessionPayload {
   uid?: string;
   /** Display name for a user or generated guest session. */
   name?: string;
+  /** Set only when the shared swarm key launched the session. A session with neither this nor `uid` is a guest. */
+  op?: true;
 }
 
 /** base64url encode a byte buffer (no padding). */
@@ -212,7 +216,8 @@ export async function verifyPageSession(
     return null;
   }
 
-  const candidate = payload as { uid?: unknown; name?: unknown };
+  const candidate = payload as { uid?: unknown; name?: unknown; op?: unknown };
+  if (candidate.op !== undefined && candidate.op !== true) return null;
   if (candidate.uid !== undefined && typeof candidate.uid !== "string") return null;
   if (candidate.name !== undefined && typeof candidate.name !== "string") return null;
 
@@ -243,23 +248,83 @@ export function parseCookieHeader(
 }
 
 /**
- * One-shot helper: pull `page_session` out of a request's `Cookie` header and
- * verify it. Returns the parsed payload on success, `null` on any failure
- * (no cookie, malformed, bad signature, expired, etc.).
- *
- * Shared by `/@swarm/api/*` (`src/http/page-proxy.ts`) and the authed `/p/:id`
- * branch (`src/http/pages-public.ts`) so both call sites converge on the same
- * verification semantics.
+ * The single shared cookie name used before sessions became per-page. Every
+ * launch overwrote it, so only the newest page in a browser had a session.
+ * Still read for back-compat, but only for the page its payload names.
+ */
+export const LEGACY_PAGE_SESSION_COOKIE = "page_session";
+
+/** Page ids are 32 hex chars today; anything outside the cookie-name-safe set is refused. */
+const COOKIE_SAFE_PAGE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function isCookieSafePageId(pageId: string): boolean {
+  return COOKIE_SAFE_PAGE_ID.test(pageId);
+}
+
+/** Per-page cookie name, so sessions for different pages coexist in one browser. */
+export function pageSessionCookieName(pageId: string): string {
+  return `${LEGACY_PAGE_SESSION_COOKIE}_${pageId}`;
+}
+
+export interface VerifiedPageSession {
+  /** The raw signed token, forwarded upstream by the page proxy. */
+  token: string;
+  payload: PageSessionPayload;
+}
+
+type CookieRequest = { headers: { cookie?: string | string[] | undefined } };
+
+async function verifyNamedCookie(
+  req: CookieRequest,
+  name: string,
+): Promise<VerifiedPageSession | null> {
+  const token = parseCookieHeader(req.headers.cookie, name);
+  const payload = await verifyPageSession(token);
+  return payload && token ? { token, payload } : null;
+}
+
+/**
+ * Find and verify the session for `pageId`: `page_session_<pageId>` first,
+ * then the legacy `page_session`. A cookie whose signed payload names a
+ * different page is ignored, so the result always satisfies
+ * `payload.pageId === pageId`. Returns `null` on any failure (no cookie,
+ * malformed, bad signature, expired, wrong page).
+ */
+export async function extractPageSession(
+  req: CookieRequest,
+  pageId: string,
+): Promise<VerifiedPageSession | null> {
+  if (!isCookieSafePageId(pageId)) return null;
+  for (const name of [pageSessionCookieName(pageId), LEGACY_PAGE_SESSION_COOKIE]) {
+    const session = await verifyNamedCookie(req, name);
+    if (session?.payload.pageId === pageId) return session;
+  }
+  return null;
+}
+
+/**
+ * Verify the legacy `page_session` cookie for whatever page it names. Only for
+ * callers that send no page id (clients predating per-page cookies).
+ */
+export async function extractLegacyPageSession(
+  req: CookieRequest,
+): Promise<VerifiedPageSession | null> {
+  return verifyNamedCookie(req, LEGACY_PAGE_SESSION_COOKIE);
+}
+
+/**
+ * Payload-only form of `extractPageSession`. Shared by the `/p/:id` handler
+ * (`src/http/pages-public.ts`) and the realtime upgrade
+ * (`src/realtime/transport.ts`) so they converge on the same semantics.
  *
  * Accepts an object with a `headers.cookie` field — duck-typed to keep this
  * helper test-friendly without dragging `node:http` types into the utility.
  */
-export async function extractAndVerifyCookie(req: {
-  headers: { cookie?: string | string[] | undefined };
-}): Promise<PageSessionPayload | null> {
-  const token = parseCookieHeader(req.headers.cookie, "page_session");
-  if (!token) return null;
-  return verifyPageSession(token);
+export async function extractAndVerifyCookie(
+  req: CookieRequest,
+  pageId: string,
+): Promise<PageSessionPayload | null> {
+  return (await extractPageSession(req, pageId))?.payload ?? null;
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -273,6 +338,41 @@ export async function extractAndVerifyCookie(req: {
  */
 const PAGE_SESSION_TTL_SECONDS = 3600;
 
+const LOCAL_DEV_HOSTNAMES = new Set(["localhost", "127.0.0.1"]);
+
+/** True only for a parsed `http:` URL whose hostname is exactly a loopback dev name. */
+function isLocalHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" && LOCAL_DEV_HOSTNAMES.has(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Decide the `dev` flag for `issuePageSessionCookie`. Shared by the launch
+ * endpoint (`src/http/pages.ts`) and the password flow on `/p/:id`
+ * (`src/http/pages-public.ts`) so both issue the same cookie.
+ *
+ * Fails closed: only an explicit development or test NODE_ENV can soften the
+ * cookie. Deployed images leave NODE_ENV unset and get `SameSite=None; Secure`.
+ * In dev, the request must come from `http://localhost` or `http://127.0.0.1`
+ * (parsed, so `http://localhost.evil.example` does not match). Without an
+ * Origin, the Host header decides; a missing Host counts as local.
+ * Anything else, including portless `https://*.localhost`, keeps
+ * `SameSite=None; Secure` so the cookie travels on cross-site fetches.
+ * Chrome treats localhost as a secure context, so Secure also works over http.
+ */
+export function isLocalDevPageRequest(req: { headers: IncomingHttpHeaders }): boolean {
+  if (!isDevOrTestNodeEnv()) return false;
+  const origin = req.headers.origin ?? "";
+  if (origin !== "") return isLocalHttpUrl(origin);
+  const host = req.headers.host;
+  if (!host) return true;
+  return isLocalHttpUrl(`http://${host}`);
+}
+
 /**
  * Mint a signed page-session token + build the `Set-Cookie` header value for
  * `pageId`. Shared by the bearer-authed launch endpoint (`src/http/pages.ts`)
@@ -281,12 +381,16 @@ const PAGE_SESSION_TTL_SECONDS = 3600;
  * - `dev=true` → `SameSite=Lax` without `Secure` (works on http://localhost).
  * - `dev=false` → `SameSite=None; Secure` (cross-site iframe embedding in prod).
  *
+ * The cookie is named `page_session_<pageId>`, so launching page B leaves
+ * page A's session intact. Responses should go through `pageSessionSetCookies`,
+ * which also bounds how many of these a browser keeps.
+ *
  * The caller is responsible for setting `Set-Cookie` on the response — this
  * helper only builds the string. TTL is 1 hour; renewed on every issuance.
  */
 export async function issuePageSessionCookie(
   pageId: string,
-  opts: { dev: boolean; uid?: string; name?: string },
+  opts: { dev: boolean; uid?: string; name?: string; op?: true },
 ): Promise<string> {
   const exp = Math.floor(Date.now() / 1000) + PAGE_SESSION_TTL_SECONDS;
   const token = await signPageSession({
@@ -294,18 +398,68 @@ export async function issuePageSessionCookie(
     exp,
     ...(opts.uid ? { uid: opts.uid } : {}),
     ...(opts.name ? { name: opts.name } : {}),
+    ...(opts.op ? { op: true as const } : {}),
   });
-  const attrs = [
-    `page_session=${token}`,
-    "HttpOnly",
-    "Path=/",
-    `Max-Age=${PAGE_SESSION_TTL_SECONDS}`,
-  ];
-  if (opts.dev) {
+  return buildCookie(pageSessionCookieName(pageId), token, PAGE_SESSION_TTL_SECONDS, opts.dev);
+}
+
+function buildCookie(name: string, value: string, maxAge: number, dev: boolean): string {
+  const attrs = [`${name}=${value}`, "HttpOnly", "Path=/", `Max-Age=${maxAge}`];
+  if (dev) {
     attrs.push("SameSite=Lax");
   } else {
     attrs.push("SameSite=None");
     attrs.push("Secure");
   }
   return attrs.join("; ");
+}
+
+/**
+ * Most per-page session cookies one browser keeps, counting the one being
+ * issued. Each is ~220 bytes on the wire, and `Path=/` sends all of them on
+ * every request to this host, so an unbounded jar grows past the server's
+ * 16 KB header limit (431 on every route, `/health` included) after ~75
+ * launches within the hour. 20 keeps the jar near 4.5 KB.
+ */
+export const MAX_PAGE_SESSION_COOKIES = 20;
+
+const PAGE_SESSION_COOKIE_RE = new RegExp(
+  `(?:^|;\\s*)(${LEGACY_PAGE_SESSION_COOKIE}_[A-Za-z0-9_-]{1,64})=([^;]*)`,
+  "g",
+);
+
+/**
+ * `Set-Cookie` values for a launch of `pageId`: the new session, plus an
+ * expiring cookie for every other per-page session in the request's jar that
+ * is invalid or expired, or falls outside the `MAX_PAGE_SESSION_COOKIES - 1`
+ * newest. The browser then holds at most `MAX_PAGE_SESSION_COOKIES` of them.
+ * An evicted page's open tab loses its session, the same as after expiry.
+ */
+export async function pageSessionSetCookies(
+  req: CookieRequest,
+  pageId: string,
+  opts: { dev: boolean; uid?: string; name?: string; op?: true },
+): Promise<string[]> {
+  const issued = await issuePageSessionCookie(pageId, opts);
+  const header = Array.isArray(req.headers.cookie)
+    ? req.headers.cookie.join("; ")
+    : (req.headers.cookie ?? "");
+  const keep: { name: string; exp: number; order: number }[] = [];
+  const evict = new Set<string>();
+  const seen = new Set([pageSessionCookieName(pageId)]);
+  for (const [, name, token] of header.matchAll(PAGE_SESSION_COOKIE_RE)) {
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const payload = await verifyPageSession(token);
+    if (payload && name === pageSessionCookieName(payload.pageId)) {
+      keep.push({ name, exp: payload.exp, order: keep.length });
+    } else {
+      evict.add(name);
+    }
+  }
+  // `exp` has one-second granularity. Browsers list older cookies first, so a
+  // later position breaks ties toward the more recent launch.
+  keep.sort((a, b) => b.exp - a.exp || b.order - a.order);
+  for (const { name } of keep.slice(MAX_PAGE_SESSION_COOKIES - 1)) evict.add(name);
+  return [issued, ...[...evict].map((name) => buildCookie(name, "", 0, opts.dev))];
 }

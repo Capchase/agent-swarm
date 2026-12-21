@@ -27,6 +27,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatRelative } from "@/lib/relative-time";
 import { formatSmartTime } from "@/lib/utils";
+import { CONNECT_CHATGPT_HINT, ConnectChatGptButton } from "./connect-chatgpt-button";
 import { MintTokenDialog } from "./mint-token-dialog";
 
 export function TokensTable({ user }: { user: User }) {
@@ -54,18 +55,22 @@ export function TokensTable({ user }: { user: User }) {
     <>
       <Card>
         <CardContent className="p-4 space-y-4">
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
             <div>
               <h2 className="text-sm font-semibold tracking-tight">MCP tokens</h2>
               <p className="text-xs text-muted-foreground">
                 Hosted client access for this user. Plaintext tokens are only shown at mint time.
               </p>
             </div>
-            <Button size="sm" onClick={() => setMintOpen(true)}>
-              <Plus className="h-3.5 w-3.5 mr-1.5" />
-              Mint token
-            </Button>
+            <div className="flex flex-wrap gap-2 sm:shrink-0 sm:justify-end">
+              <ConnectChatGptButton user={user} />
+              <Button size="sm" onClick={() => setMintOpen(true)}>
+                <Plus className="h-3.5 w-3.5 mr-1.5" />
+                Mint token
+              </Button>
+            </div>
           </div>
+          <p className="text-xs text-muted-foreground">{CONNECT_CHATGPT_HINT}</p>
 
           <div className="flex items-center gap-2">
             <Badge variant="outline" size="tag">

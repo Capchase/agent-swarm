@@ -1,5 +1,5 @@
 import type { LucideIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import type { AriaRole, ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
 // AlertCallout — an inline status-toned callout box. shadcn's `Alert` only
@@ -83,18 +83,32 @@ export interface AlertCalloutProps {
   title?: ReactNode;
   className?: string;
   children: ReactNode;
+  /** A control at the callout's end (e.g. a small Button), vertically centered. */
+  action?: ReactNode;
+  /** `alert` by default. A callout that is part of a page (not news) takes `note`. */
+  role?: AriaRole;
 }
 
-export function AlertCallout({ tone, icon: Icon, title, className, children }: AlertCalloutProps) {
+export function AlertCallout({
+  tone,
+  icon: Icon,
+  title,
+  className,
+  children,
+  action,
+  role = "alert",
+}: AlertCalloutProps) {
   const t = TONE_CLASSES[tone];
   return (
     <div
-      role="alert"
+      role={role}
       className={cn(
         "flex items-start gap-2 rounded-md border p-3 text-sm",
         t.border,
         t.bg,
         t.text,
+        // A phone gives the text the full width and puts the action on its own row.
+        action && "max-sm:flex-wrap",
         className,
       )}
     >
@@ -103,6 +117,16 @@ export function AlertCallout({ tone, icon: Icon, title, className, children }: A
         {title ? <p className="font-medium">{title}</p> : null}
         {title ? <div className="text-xs mt-0.5">{children}</div> : <div>{children}</div>}
       </div>
+      {action ? (
+        <div
+          className={cn(
+            "shrink-0 self-center max-sm:basis-full max-sm:self-start",
+            Icon && "max-sm:pl-6",
+          )}
+        >
+          {action}
+        </div>
+      ) : null}
     </div>
   );
 }

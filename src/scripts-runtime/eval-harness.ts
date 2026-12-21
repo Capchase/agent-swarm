@@ -1,6 +1,9 @@
 import { buildCtx } from "./ctx";
+import { DURABLE_OBJECT_RESERVED_METHODS } from "./durable-object-base";
 import { patchFetchWithEgressSubstitution } from "./egress-secrets";
-import type { SwarmConfigPayload } from "./executors/types";
+import { type SwarmConfigPayload, UNAWAITED_WORK_DRAIN_MS } from "./executors/types";
+import { isHostValidationEquivalent } from "./host-validated-args";
+import { ctxSignatureHintFor } from "./script-error-hints";
 import { SwarmConfig } from "./swarm-config";
 
 function requiredEnv(name: string): string {
@@ -19,14 +22,6 @@ type StructuredError = {
   userScriptColumn?: number;
   ctxSignatureHint?: string;
 };
-
-// Matches runtime errors that look like a swapped/misused (args, ctx) signature,
-// e.g. destructuring `ctx.api`/`ctx.kv`/`ctx.fetchJson`/`ctx.log` off `undefined`/`null`
-// because the script read them off `args` instead.
-const CTX_UNDEFINED_ACCESS_RE = /cannot read propert(?:y|ies)(?: .*)? of (?:undefined|null)/i;
-const CTX_MEMBER_RE = /\b(api|kv|fetchJson|log)\b/i;
-const CTX_SIGNATURE_HINT =
-  "Hint: swarm scripts export default async function (args, ctx) — args comes first, ctx second.";
 
 function buildStructuredError(err: unknown, userModulePath: string): StructuredError {
   const errObj = err instanceof Error ? err : new Error(String(err));
@@ -57,10 +52,7 @@ function buildStructuredError(err: unknown, userModulePath: string): StructuredE
     }
   }
 
-  const ctxSignatureHint =
-    CTX_UNDEFINED_ACCESS_RE.test(message) && CTX_MEMBER_RE.test(message)
-      ? CTX_SIGNATURE_HINT
-      : undefined;
+  const ctxSignatureHint = ctxSignatureHintFor(message);
 
   return {
     name,
@@ -122,10 +114,21 @@ try {
     swarmConfig,
     apiConnections: payload.apiConnections,
     mcpConnections: payload.mcpConnections,
+    agentFs: payload.agentFs,
+    dbDialect: payload.db?.dialect,
+    caller:
+      payload.durable?.caller ??
+      payload.caller ??
+      (payload.system.agentId.value
+        ? { kind: "agent", agentId: payload.system.agentId.value }
+        : null),
   });
 
-  const sourceText = await Bun.file(requiredEnv("SWARM_SCRIPT_SOURCE_FILE")).text();
-  await Bun.write(userModulePath, sourceText);
+  const sourceFile = requiredEnv("SWARM_SCRIPT_SOURCE_FILE");
+  if (sourceFile !== userModulePath) {
+    const sourceText = await Bun.file(sourceFile).text();
+    await Bun.write(userModulePath, sourceText);
+  }
 
   if (startedFile) await Bun.write(startedFile, "1");
 
@@ -134,14 +137,27 @@ try {
   // dynamic absolute-path import through that symlink ("Cannot find module ...
   // from ''"). The URL form resolves identically on all supported versions.
   const mod = await import(Bun.pathToFileURL(userModulePath).href);
+  const durable = payload.durable;
+  if (durable && !mod.default?.__swarmDurable) {
+    throw new Error("this script is not a DurableObject");
+  }
+  if (!durable && mod.default?.__swarmDurable) {
+    throw new Error("this script is a DurableObject. Call it with object: { id, method }");
+  }
   if (typeof mod.default !== "function") {
     throw new Error(
       "Swarm script must export a default function. Script must export default async function (args, ctx) — args FIRST, ctx second.",
     );
   }
 
+  const hostValidatedArgs = process.env.SWARM_SCRIPT_HOST_VALIDATED_ARGS === "1";
   let validatedArgs = parsedArgs;
-  if (mod.argsSchema && typeof mod.argsSchema === "object" && "parse" in mod.argsSchema) {
+  if (
+    mod.argsSchema &&
+    typeof mod.argsSchema === "object" &&
+    "parse" in mod.argsSchema &&
+    !(hostValidatedArgs && isHostValidationEquivalent(mod.argsSchema, parsedArgs))
+  ) {
     try {
       // biome-ignore lint/suspicious/noExplicitAny: argsSchema is a Zod schema at runtime
       validatedArgs = (mod.argsSchema as any).parse(parsedArgs);
@@ -164,8 +180,52 @@ try {
     }
   }
 
-  const result = await mod.default(validatedArgs, ctx);
+  let result: unknown;
+  if (durable) {
+    const obj = new mod.default(durable.id);
+    obj.state = durable.state === undefined ? await obj.initialState() : durable.state;
+    if (durable.storedCodeVersion < durable.codeVersion && typeof obj.migrate === "function") {
+      obj.state = await obj.migrate(obj.state, durable.storedCodeVersion);
+    }
+    const method = durable.method;
+    let prototype = mod.default.prototype;
+    let descriptor: PropertyDescriptor | undefined;
+    while (Object.getPrototypeOf(prototype)?.constructor?.__swarmDurable) {
+      descriptor = Object.getOwnPropertyDescriptor(prototype, method);
+      if (descriptor) break;
+      prototype = Object.getPrototypeOf(prototype);
+    }
+    if (
+      method.startsWith("_") ||
+      DURABLE_OBJECT_RESERVED_METHODS.has(method) ||
+      typeof descriptor?.value !== "function"
+    ) {
+      throw new Error(`DurableObject method "${method}" is not callable`);
+    }
+    result = {
+      __swarmDurable: 1,
+      result: (await obj[method](validatedArgs, ctx)) ?? null,
+      state: obj.state,
+      destroyed: Boolean(obj._destroyed),
+      idleTtlSec: mod.default.idleTtlSec ?? null,
+    };
+  } else {
+    result = await mod.default(validatedArgs, ctx);
+  }
   await Bun.write(requiredEnv("SWARM_SCRIPT_RESULT_FILE"), JSON.stringify(result ?? null));
+  // The run settles once the entry function resolves. Bun would otherwise keep
+  // the process alive while any call the script did not await is pending (a
+  // nested script_run that lost a Promise.race, a fire-and-forget kv_set), so
+  // the executor kept waiting until that call settled or the wall-clock
+  // watchdog killed the run and discarded the result. The timer is unref'd:
+  // with nothing pending the process exits at once, as before. Un-awaited work
+  // gets this window to finish; whatever is still pending then is stopped.
+  setTimeout(() => {
+    console.error(
+      `[swarm-script] the script returned, but un-awaited calls were still pending ${UNAWAITED_WORK_DRAIN_MS} ms later; they were stopped. Await every call whose effect must land.`,
+    );
+    process.exit(0);
+  }, UNAWAITED_WORK_DRAIN_MS).unref();
 } catch (error) {
   await emitError(error);
   process.exit(1);

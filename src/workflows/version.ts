@@ -1,10 +1,5 @@
-import {
-  createWorkflowVersion,
-  getDbClient,
-  getWorkflow,
-  getWorkflowVersions,
-  updateWorkflow,
-} from "../be/db";
+import { createWorkflowVersion, getWorkflow, getWorkflowVersions, updateWorkflow } from "../be/db";
+import { getStorage } from "../be/storage";
 import type { Workflow, WorkflowSnapshot, WorkflowVersion } from "../types";
 
 /**
@@ -84,18 +79,36 @@ export async function snapshotAndUpdateWorkflow(
   updates: Parameters<typeof updateWorkflow>[1],
   opts: { changedByAgentId?: string; snapshotOptional?: boolean } = {},
 ): Promise<{ workflow: Workflow | null; version: WorkflowVersion | null }> {
-  return await getDbClient().transaction(async () => {
-    let version: WorkflowVersion | null = null;
-    if (opts.snapshotOptional) {
-      try {
-        version = await snapshotWorkflow(workflowId, opts.changedByAgentId);
-      } catch {
-        // Snapshot failure must not block the update on this path.
-      }
-    } else {
+  return await getStorage().transaction(() =>
+    snapshotAndUpdateWorkflowInTx(workflowId, updates, opts),
+  );
+}
+
+/**
+ * The body of `snapshotAndUpdateWorkflow`, for a caller that already holds the
+ * transaction (src/be/resources/workflows.ts authorizes in the same one).
+ */
+export async function snapshotAndUpdateWorkflowInTx(
+  workflowId: string,
+  updates: Parameters<typeof updateWorkflow>[1],
+  opts: { changedByAgentId?: string; snapshotOptional?: boolean },
+): Promise<{ workflow: Workflow | null; version: WorkflowVersion | null }> {
+  let version: WorkflowVersion | null = null;
+  if (opts.snapshotOptional) {
+    try {
       version = await snapshotWorkflow(workflowId, opts.changedByAgentId);
+    } catch {
+      // Snapshot failure must not block the update on this path.
     }
-    const workflow = await updateWorkflow(workflowId, updates);
-    return { workflow, version };
+  } else {
+    version = await snapshotWorkflow(workflowId, opts.changedByAgentId);
+  }
+  // Every caller is a user-intent write: record the pair for this write
+  // (person null = unknown), never a previous writer's person.
+  const workflow = await updateWorkflow(workflowId, {
+    ...updates,
+    updatedBy: updates.updatedBy ?? null,
+    updatedByAgentId: opts.changedByAgentId ?? null,
   });
+  return { workflow, version };
 }

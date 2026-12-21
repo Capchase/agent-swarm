@@ -3,14 +3,46 @@ import {
   type CredentialBindingStore,
   type CredentialBindingStoreContext,
   CredentialBroker,
-  DEFAULT_CREDENTIAL_BINDINGS,
+  defaultCredentialBindings,
   type FailedCredentialBinding,
+  placeholderForConfigKey,
 } from "@/scripts-runtime/credential-broker";
-import type { EgressSecretEntry } from "@/scripts-runtime/executors/types";
+import type { EgressSecretEntry, ScriptAgentFsDescriptor } from "@/scripts-runtime/executors/types";
+import { AGENT_FS_API_KEY_CONFIG } from "@/scripts-runtime/script-fs";
 import { registerVolatileSecret } from "@/utils/secret-scrubber";
+import { resolveAgentFsIdentity } from "./agent-fs-identity";
 import { getResolvedConfig } from "./db";
+import { readDeploymentEnv } from "./deployment-env";
 import { resolveOAuthBindingToken } from "./oauth-credential-bindings";
 import { listRelationalCredentialBindings } from "./script-connections";
+import { isApiOnlyConfigKey, isInternalConfigKey, isReservedConfigKey } from "./swarm-config-guard";
+
+/**
+ * Binding keys that may also resolve from the API process env when no config
+ * row holds them. Only the documented default GitHub binding. Every other
+ * binding resolves from swarm_config rows alone.
+ */
+const ENV_FALLBACK_CONFIG_KEYS = new Set(["GITHUB_TOKEN"]);
+
+/**
+ * The value a config binding substitutes. Reserved, API-only and internal keys
+ * never resolve, from config or from the env.
+ */
+function resolveBindingConfigValue(
+  configMap: Map<string, string>,
+  configKey: string,
+): string | undefined {
+  if (
+    isReservedConfigKey(configKey) ||
+    isApiOnlyConfigKey(configKey) ||
+    isInternalConfigKey(configKey)
+  ) {
+    return undefined;
+  }
+  const value = configMap.get(configKey);
+  if (value !== undefined) return value;
+  return ENV_FALLBACK_CONFIG_KEYS.has(configKey) ? process.env[configKey] : undefined;
+}
 
 // Relational-only credential binding store. The legacy SCRIPT_CREDENTIAL_BINDINGS
 // swarm-config JSON blob is retired (migrated to relational rows at boot), so
@@ -20,6 +52,80 @@ class RelationalCredentialBindingStore implements CredentialBindingStore {
   listActiveBindings(context: CredentialBindingStoreContext): Promise<CredentialBinding[]> {
     return listRelationalCredentialBindings(context);
   }
+}
+
+export type ScriptUserConfig = Record<string, { value: string; isSecret: boolean }>;
+
+/**
+ * The values behind `ctx.swarm.config.get(KEY)`: the invoking agent's resolved
+ * config (agent over global, plus repo when given), minus the keys the
+ * `/api/config/resolved` route never hands out. A script's own SDK bearer
+ * already reads every one of these through `ctx.swarm.config_get`, so this
+ * widens nothing; it only makes the documented accessor return them. Secret
+ * values are registered with the scrubber so they never leave in run output.
+ */
+function toScriptUserConfig(configs: Awaited<ReturnType<typeof getResolvedConfig>>) {
+  const exposed = configs.filter(
+    (config) => !isApiOnlyConfigKey(config.key) && !isInternalConfigKey(config.key),
+  );
+  for (const config of exposed) {
+    if (config.isSecret && config.value) {
+      registerVolatileSecret(config.value, `config:${config.key}`);
+    }
+  }
+  // fromEntries defines own properties, so a `__proto__` key survives
+  // (assigning it into `{}` would hit the prototype setter instead).
+  return Object.fromEntries(
+    exposed.map((config) => [config.key, { value: config.value, isSecret: config.isSecret }]),
+  ) as ScriptUserConfig;
+}
+
+/**
+ * The origin of `AGENT_FS_API_URL` in the environment the process started
+ * with, ignoring stored config that the server copies into `process.env` and
+ * the agent-fs seeder's write-back. A lead agent, or a script it runs, can write
+ * stored config at any scope; only the operator sets the deployment
+ * environment. The quickjs egress guard trusts this origin only.
+ */
+function deploymentAgentFsOrigin(): string | undefined {
+  const value = readDeploymentEnv("AGENT_FS_API_URL")?.trim();
+  if (!value || !URL.canParse(value)) return undefined;
+  return new URL(value).origin;
+}
+
+/**
+ * The agent's default agent-fs drive for `ctx.fs` / `ctx.sh`, and the egress
+ * entry that lets the patched fetch put the agent's key on agent-fs requests.
+ * Identity rules (own agent-scoped key only): `resolveAgentFsIdentity`.
+ */
+async function agentFsMount(
+  agentId: string | undefined,
+  configMap: Map<string, string>,
+): Promise<{ descriptor: ScriptAgentFsDescriptor; entry: EgressSecretEntry } | undefined> {
+  const identity = await resolveAgentFsIdentity(agentId, configMap);
+  if (!agentId || !identity) return undefined;
+  const { apiUrl, apiKey, orgId, driveId } = identity;
+  const placeholder = placeholderForConfigKey(AGENT_FS_API_KEY_CONFIG);
+  const operatorOrigin = deploymentAgentFsOrigin();
+  return {
+    descriptor: {
+      apiUrl,
+      orgId,
+      driveId,
+      ...(operatorOrigin === new URL(apiUrl).origin ? { operatorOrigin } : {}),
+    },
+    entry: {
+      configKey: AGENT_FS_API_KEY_CONFIG,
+      allowedHosts: [new URL(apiUrl).hostname],
+      headerTemplate: `Authorization: Bearer ${placeholder}`,
+      scope: "agent",
+      scopeId: agentId,
+      active: true,
+      authKind: "config",
+      placeholder,
+      value: apiKey,
+    },
+  };
 }
 
 /**
@@ -32,13 +138,20 @@ class RelationalCredentialBindingStore implements CredentialBindingStore {
 export async function buildScriptCredentialBindingsWithFailures(input: {
   agentId?: string;
   repoId?: string;
-}): Promise<{ egressSecrets: EgressSecretEntry[]; failedBindings: FailedCredentialBinding[] }> {
+}): Promise<{
+  egressSecrets: EgressSecretEntry[];
+  failedBindings: FailedCredentialBinding[];
+  userConfig: ScriptUserConfig;
+  agentFs?: ScriptAgentFsDescriptor;
+}> {
   const resolvedConfigs = await getResolvedConfig(input.agentId, input.repoId);
+  // Before the binding loop below, so a binding's own scrubber label wins.
+  const userConfig = toScriptUserConfig(resolvedConfigs);
   const configMap = new Map(resolvedConfigs.map((config) => [config.key, config.value]));
   const broker = new CredentialBroker(
     new RelationalCredentialBindingStore(),
-    (configKey) => configMap.get(configKey) ?? process.env[configKey],
-    DEFAULT_CREDENTIAL_BINDINGS,
+    (configKey) => resolveBindingConfigValue(configMap, configKey),
+    defaultCredentialBindings(),
     (oauthAuthorizationId) => resolveOAuthBindingToken(oauthAuthorizationId),
   );
 
@@ -49,7 +162,16 @@ export async function buildScriptCredentialBindingsWithFailures(input: {
   for (const binding of resolved) {
     registerVolatileSecret(binding.value, binding.configKey);
   }
-  return { egressSecrets: resolved, failedBindings: failed };
+  const agentFs = await agentFsMount(input.agentId, configMap);
+  if (agentFs) registerVolatileSecret(agentFs.entry.value, AGENT_FS_API_KEY_CONFIG);
+  return {
+    // First, so the agent's own key claims the placeholder on the agent-fs host
+    // before any operator binding for the same config key.
+    egressSecrets: agentFs ? [agentFs.entry, ...resolved] : resolved,
+    failedBindings: failed,
+    userConfig,
+    ...(agentFs ? { agentFs: agentFs.descriptor } : {}),
+  };
 }
 
 export async function buildScriptCredentialBindings(input: {

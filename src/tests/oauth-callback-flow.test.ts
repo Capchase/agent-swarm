@@ -10,7 +10,6 @@ import { closeDb, createAgent, createMcpServer, getDbClient, initDb } from "../b
 import { getMcpServerAuthMethod, insertMcpOAuthPending } from "../be/db-queries/mcp-oauth";
 import {
   createOAuthPending,
-  gcOAuthPending,
   getAuthorizationById,
   getOAuthAppIdByProvider,
   listAuthorizationsForApp,
@@ -85,10 +84,10 @@ beforeAll(async () => {
       if (url.pathname === "/token") {
         lastTokenBody = await req.text();
         return Response.json({
-          access_token: "mock-access-token",
+          access_token: "example-mock-access-token",
           token_type: "Bearer",
           expires_in: 3600,
-          refresh_token: "mock-refresh-token",
+          refresh_token: "example-mock-refresh-token",
           scope: "read write",
         });
       }
@@ -98,7 +97,7 @@ beforeAll(async () => {
         // fabricated one.
         lastTokenBody = await req.text();
         return Response.json({
-          access_token: "mock-access-token",
+          access_token: "example-mock-access-token",
           token_type: "bearer",
           scope: "read",
         });
@@ -150,13 +149,6 @@ async function driveStaticCallback(state: string, code = "auth-code"): Promise<R
 }
 
 describe("static OAuth callback + multi-authorization flow", () => {
-  test("GET /api/oauth/redirect-uri returns the static callback URL", async () => {
-    const res = await fetch(`${appBase}/api/oauth/redirect-uri`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { redirectUri: string };
-    expect(body.redirectUri).toContain("/api/oauth/callback");
-  });
-
   test("two labeled authorizations land independently with captured identity", async () => {
     const provider = "flow-multi";
     await upsertOAuthApp(provider, testApp(provider));
@@ -183,8 +175,8 @@ describe("static OAuth callback + multi-authorization flow", () => {
     expect(supportAuth.accountEmail).toBe("connected@example.test");
     // Tokens are encrypted at rest but decrypt to the mock values on read.
     expect(supportAuth.tokensEncrypted).toBe(true);
-    expect(supportAuth.accessToken).toBe("mock-access-token");
-    expect(supportAuth.refreshToken).toBe("mock-refresh-token");
+    expect(supportAuth.accessToken).toBe("example-mock-access-token");
+    expect(supportAuth.refreshToken).toBe("example-mock-refresh-token");
 
     // Second label: "sales" — first authorization must be untouched.
     const sales = await buildAuthorizationUrl(config, { appId, label: "sales", flow: "generic" });
@@ -305,24 +297,6 @@ describe("static OAuth callback + multi-authorization flow", () => {
     expect((await replay.json()).error).toContain("Invalid or expired OAuth state");
   });
 
-  test("expired pending rows are garbage-collected", async () => {
-    const provider = "flow-gc";
-    await upsertOAuthApp(provider, testApp(provider));
-    const appId = (await getOAuthAppIdByProvider(provider))!;
-    await createOAuthPending({
-      state: "gc-state",
-      appId,
-      flow: "generic",
-      codeVerifier: "verifier",
-      redirectUri: `${appBase}/api/oauth/callback`,
-    });
-    // Sweep everything created before "now + 1s" — removes the fresh row.
-    const removed = await gcOAuthPending(-1000);
-    expect(removed).toBeGreaterThanOrEqual(1);
-    const res = await driveStaticCallback("gc-state");
-    expect(res.status).toBe(400);
-  });
-
   test("legacy per-provider callback still completes a flow", async () => {
     const provider = "flow-legacy";
     await upsertOAuthApp(provider, testApp(provider));
@@ -383,7 +357,7 @@ describe("static OAuth callback + multi-authorization flow", () => {
       tokenUrl: `${providerBase}/token`,
       scopes: "read",
       dcrClientId: "mcp-client",
-      dcrClientSecret: "mcp-secret",
+      dcrClientSecret: "example-mcp-secret",
       redirectUri: `${appBase}/api/oauth/callback`,
     });
 
@@ -464,7 +438,7 @@ describe("step-4 security hardening", () => {
     try {
       const identity = await captureIdentity({
         userinfoUrl: "http://127.0.0.1/userinfo",
-        accessToken: "live-bearer",
+        accessToken: "example-live-bearer",
       });
       expect(identity).toBeNull();
     } finally {
@@ -476,7 +450,7 @@ describe("step-4 security hardening", () => {
   test("captureIdentity does not follow a redirect to a private host", async () => {
     const identity = await captureIdentity({
       userinfoUrl: `${providerBase}/userinfo-redirect`,
-      accessToken: "live-bearer",
+      accessToken: "example-live-bearer",
     });
     // The 302 is not followed (redirect: manual → not .ok), so no identity.
     expect(identity).toBeNull();

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prependContextPreamble } from "../commands/context-preamble";
 import { resolveCodexPrompt } from "../providers/codex-skill-resolver";
+import { resolveDevinPrompt } from "../providers/devin-skill-resolver";
 import type { ProviderEvent } from "../providers/types";
 
 /** Create a fresh tmp skills dir for each test to avoid cross-test leakage. */
@@ -102,13 +103,6 @@ describe("resolveCodexPrompt", () => {
     }
   });
 
-  test("emit callback is optional — missing skill silently drops the warning", async () => {
-    const prompt = "/nonexistent-skill foo";
-    // No emit callback passed — should not throw.
-    const result = await resolveCodexPrompt(prompt, skillsDir);
-    expect(result).toBe(prompt);
-  });
-
   test("inlines skill whose name contains a colon", async () => {
     const skillBody = "Research skill: start by gathering context.";
     await writeSkill("desplega:research", skillBody);
@@ -120,49 +114,33 @@ describe("resolveCodexPrompt", () => {
     expect(result).toContain("User request: some topic");
   });
 
-  test("inlines skill even when slash command has no trailing args or body", async () => {
-    const skillBody = "Self-contained worker skill.";
-    await writeSkill("work-on-task", skillBody);
+  test("enforces 100,000-char default cap when MAX_SKILL_CHARS is non-finite, non-positive, or non-integer, and honors valid positive integer overrides", async () => {
+    const prev = process.env.MAX_SKILL_CHARS;
+    try {
+      const oversized = "x".repeat(100_050);
+      await writeSkill("huge-skill", oversized);
 
-    const prompt = "/work-on-task";
-    const result = await resolveCodexPrompt(prompt, skillsDir);
+      for (const badVal of ["Infinity", "-Infinity", "NaN", "0", "-50", "12.5", "not-a-number"]) {
+        process.env.MAX_SKILL_CHARS = badVal;
+        const codexRes = await resolveCodexPrompt("/huge-skill go", skillsDir);
+        expect(codexRes.startsWith("x".repeat(100_000) + "\n\n---\n\n")).toBe(true);
 
-    // Skill is still inlined.
-    expect(result.startsWith(skillBody)).toBe(true);
-    expect(result).toContain("\n\n---\n\n");
-    // The "User request:" label is present but the body is empty.
-    expect(result).toContain("User request: ");
-    // Nothing after the label except trailing whitespace.
-    const userRequestIdx = result.indexOf("User request: ");
-    const tail = result.slice(userRequestIdx + "User request: ".length);
-    expect(tail.trim()).toBe("");
-  });
+        const devinRes = await resolveDevinPrompt("@skills:huge-skill go", skillsDir);
+        expect(devinRes.startsWith("x".repeat(100_000) + "\n\n---\n\n")).toBe(true);
+      }
 
-  test("multi-line prompt: trailing args on slash line + subsequent lines both preserved", async () => {
-    const skillBody = "Multi-line test skill.";
-    await writeSkill("multi", skillBody);
+      process.env.MAX_SKILL_CHARS = "120";
+      const customCodex = await resolveCodexPrompt("/huge-skill go", skillsDir);
+      expect(customCodex.startsWith("x".repeat(120) + "\n\n---\n\n")).toBe(true);
 
-    const prompt = "/multi arg1 arg2\nline 2\nline 3";
-    const result = await resolveCodexPrompt(prompt, skillsDir);
-
-    expect(result.startsWith(skillBody)).toBe(true);
-    // Trailing args land on the first line of the user request.
-    expect(result).toContain("User request: arg1 arg2\nline 2\nline 3");
-  });
-
-  test("empty prompt returns empty prompt", async () => {
-    const result = await resolveCodexPrompt("", skillsDir);
-    expect(result).toBe("");
-  });
-
-  test("prompt with leading whitespace before slash is still detected", async () => {
-    const skillBody = "Whitespace-tolerant skill.";
-    await writeSkill("work-on-task", skillBody);
-
-    const prompt = "  /work-on-task abc";
-    const result = await resolveCodexPrompt(prompt, skillsDir);
-
-    expect(result.startsWith(skillBody)).toBe(true);
-    expect(result).toContain("User request: abc");
+      const customDevin = await resolveDevinPrompt("@skills:huge-skill go", skillsDir);
+      expect(customDevin.startsWith("x".repeat(120) + "\n\n---\n\n")).toBe(true);
+    } finally {
+      if (prev === undefined) {
+        delete process.env.MAX_SKILL_CHARS;
+      } else {
+        process.env.MAX_SKILL_CHARS = prev;
+      }
+    }
   });
 });

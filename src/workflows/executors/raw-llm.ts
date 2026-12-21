@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ExecutorMeta } from "../../types";
+import { scrubSecrets } from "../../utils/secret-scrubber";
 import { BaseExecutor, type ExecutorResult } from "./base";
 import { resolveWorkflowLlmConfig } from "./workflow-llm";
 
@@ -32,6 +33,7 @@ export async function executeRawLlm(
     const provider = createOpenAI({
       baseURL: llmConfig.baseURL,
       apiKey: llmConfig.apiKey,
+      headers: llmConfig.headers,
     });
     const model = provider(llmConfig.model);
 
@@ -71,7 +73,7 @@ export async function executeRawLlm(
     const isRateLimited =
       httpStatus === 429 ||
       httpStatus === 529 ||
-      (err instanceof Error && /rate.?limit|too many requests|529/i.test(err.message));
+      (err instanceof Error && /rate.?limit|too many requests|\b529\b/i.test(err.message));
     if (isRateLimited) {
       throw err;
     }
@@ -79,12 +81,16 @@ export async function executeRawLlm(
       return {
         status: "success",
         output: { result: null, model: modelName },
-        error: `LLM call failed, using fallback port: ${err instanceof Error ? err.message : String(err)}`,
+        error: scrubSecrets(
+          `LLM call failed, using fallback port: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       };
     }
     return {
       status: "failed",
-      error: `LLM call failed: ${err instanceof Error ? err.message : String(err)}`,
+      // Provider errors can echo the request key back; scrub before any
+      // consumer (journal, HTTP route, workflow step) sees the text.
+      error: scrubSecrets(`LLM call failed: ${err instanceof Error ? err.message : String(err)}`),
     };
   }
 }

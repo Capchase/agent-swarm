@@ -5,12 +5,16 @@ import { useNavigate } from "react-router-dom";
 import { useAgents } from "@/api/hooks/use-agents";
 import { useConfigs } from "@/api/hooks/use-config-api";
 import { useFeatureGate } from "@/api/hooks/use-feature-gate";
-import type { AgentStatus, AgentWithTasks } from "@/api/types";
+import { useModelProfiles } from "@/api/hooks/use-model-profiles";
+import { useModelsCatalog } from "@/api/hooks/use-models-catalog";
+import type { AgentWithTasks } from "@/api/types";
 import { AgentAvatar } from "@/components/shared/agent-avatar";
 import { AgentModelCell } from "@/components/shared/agent-model-cell";
-import { DataGrid } from "@/components/shared/data-grid";
-import { HarnessCell } from "@/components/shared/harness-cell";
-import { StatusBadge } from "@/components/shared/status-badge";
+import { AgentStatusBadge } from "@/components/shared/agent-status-badge";
+import { DataGridColumnsMenu } from "@/components/shared/columns-menu";
+import { DataGrid, HIDE_WHEN_COMPACT, useDataGridColumns } from "@/components/shared/data-grid";
+import { HarnessCell, harnessLabel } from "@/components/shared/harness-cell";
+import { MobileList, MobileListRow } from "@/components/shared/mobile-list";
 import { Input } from "@/components/ui/input";
 import { PageHeader } from "@/components/ui/page-header";
 import {
@@ -20,8 +24,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { readStringParam, useUrlSearchState } from "@/hooks/use-url-search-state";
+import { savedRuntimeByAgent } from "@/lib/agent-saved-runtime";
 import { getAgentModelDisplay, getAgentModelPresentation } from "@/lib/agents-list-model-display";
+import { agentSearchText, matchesSearchTerms } from "@/lib/list-search";
 import { formatSmartTime } from "@/lib/utils";
 
 export default function AgentsPage() {
@@ -29,10 +36,13 @@ export default function AgentsPage() {
   const { searchParams, setParam } = useUrlSearchState();
   const { data: agents, isLoading } = useAgents();
   const { data: agentConfigs } = useConfigs({ scope: "agent" });
+  const { data: modelsCatalog } = useModelsCatalog();
+  const { data: modelProfiles } = useModelProfiles();
   const search = readStringParam(searchParams, "search");
   const statusFilter = readStringParam(searchParams, "status", "all");
 
   const modelColumnGate = useFeatureGate("1.77.2");
+  const isMobile = useIsMobile();
 
   const filteredAgents = useMemo(() => {
     if (!agents) return [];
@@ -41,56 +51,54 @@ export default function AgentsPage() {
     return filtered.sort((a, b) => (b.isLead ? 1 : 0) - (a.isLead ? 1 : 0));
   }, [agents, statusFilter]);
 
-  const configuredModelByAgentId = useMemo(() => {
-    const visibleIds = new Set(filteredAgents.map((agent) => agent.id));
-    const modelByAgentId = new Map<string, string>();
-    for (const config of agentConfigs ?? []) {
-      if (
-        config.scope === "agent" &&
-        config.scopeId &&
-        visibleIds.has(config.scopeId) &&
-        config.key === "MODEL_OVERRIDE" &&
-        config.value.trim()
-      ) {
-        modelByAgentId.set(config.scopeId, config.value.trim());
-      }
-    }
-    return modelByAgentId;
-  }, [agentConfigs, filteredAgents]);
+  const savedByAgentId = useMemo(
+    () => savedRuntimeByAgent(agentConfigs, filteredAgents, modelProfiles),
+    [agentConfigs, filteredAgents, modelProfiles],
+  );
 
+  const modelDisplay = useCallback(
+    (agent: AgentWithTasks) => {
+      const saved = savedByAgentId.get(agent.id);
+      const latest = agent.credStatus?.latestModel;
+      const pi = agent.harnessProvider === "pi";
+      const lastUsed = pi && latest?.harnessProvider !== "pi" ? null : latest;
+      return getAgentModelDisplay(
+        saved?.model,
+        lastUsed?.model,
+        pi && lastUsed ? lastUsed.reasoningEffort : (saved?.effort ?? lastUsed?.reasoningEffort),
+        lastUsed?.source,
+        pi,
+      );
+    },
+    [savedByAgentId],
+  );
+
+  const modelSearchText = useCallback(
+    (agent: AgentWithTasks) => {
+      const display = modelDisplay(agent);
+      const primary = getAgentModelPresentation(display.primary, modelsCatalog?.providers);
+      return [primary?.label, primary?.raw, primary?.provider, display.configured, display.lastUsed]
+        .filter(Boolean)
+        .join(" ");
+    },
+    [modelDisplay, modelsCatalog?.providers],
+  );
+
+  const gridColumns = useDataGridColumns("agents");
   const columnDefs = useMemo<ColDef<AgentWithTasks>[]>(() => {
     const modelColumn: ColDef<AgentWithTasks> = {
+      colId: "model",
       headerName: "Model",
+      context: { ...HIDE_WHEN_COMPACT, compactHidePriority: 4 },
       width: 320,
       minWidth: 260,
-      valueGetter: (params) => {
-        const agent = params.data;
-        if (!agent) return "";
-        const display = getAgentModelDisplay(
-          configuredModelByAgentId.get(agent.id),
-          agent.credStatus?.latestModel?.model,
-          agent.credStatus?.latestModel?.reasoningEffort,
-        );
-        const primary = getAgentModelPresentation(display.primary);
-        return [
-          primary?.label,
-          primary?.raw,
-          primary?.provider,
-          display.configured,
-          display.lastUsed,
-        ]
-          .filter(Boolean)
-          .join(" ");
-      },
+      valueGetter: (params) => (params.data ? modelSearchText(params.data) : ""),
       cellRenderer: (params: { data: AgentWithTasks | undefined }) => {
         const agent = params.data;
         if (!agent) return null;
-        const display = getAgentModelDisplay(
-          configuredModelByAgentId.get(agent.id),
-          agent.credStatus?.latestModel?.model,
-          agent.credStatus?.latestModel?.reasoningEffort,
+        return (
+          <AgentModelCell display={modelDisplay(agent)} liveCatalog={modelsCatalog?.providers} />
         );
-        return <AgentModelCell display={display} />;
       },
     };
     return [
@@ -111,10 +119,16 @@ export default function AgentsPage() {
           </span>
         ),
       },
-      { field: "role", headerName: "Role", width: 150 },
+      {
+        field: "role",
+        headerName: "Role",
+        width: 150,
+        context: { ...HIDE_WHEN_COMPACT, compactHidePriority: 1 },
+      },
       {
         field: "harnessProvider",
         headerName: "Harness",
+        context: { ...HIDE_WHEN_COMPACT, compactHidePriority: 3 },
         width: 200,
         cellRenderer: (params: { data: AgentWithTasks | undefined }) => (
           <HarnessCell
@@ -128,10 +142,13 @@ export default function AgentsPage() {
         field: "status",
         headerName: "Status",
         width: 120,
-        cellRenderer: (params: { value: AgentStatus }) => <StatusBadge status={params.value} />,
+        cellRenderer: (params: { data: AgentWithTasks | undefined }) =>
+          params.data ? <AgentStatusBadge agent={params.data} /> : null,
       },
       {
+        colId: "capacity",
         headerName: "Capacity",
+        context: { ...HIDE_WHEN_COMPACT, compactHidePriority: 2 },
         width: 110,
         valueGetter: (params) => {
           const agent = params.data;
@@ -170,7 +187,21 @@ export default function AgentsPage() {
         valueFormatter: (params) => (params.value ? formatSmartTime(params.value) : ""),
       },
     ];
-  }, [configuredModelByAgentId, modelColumnGate.supported]);
+  }, [modelDisplay, modelColumnGate.supported, modelSearchText, modelsCatalog?.providers]);
+
+  // One search for both widths, so a phone finds the same agents as the grid.
+  const searchedAgents = useMemo(() => {
+    if (!search.trim()) return filteredAgents;
+    return filteredAgents.filter((agent) =>
+      matchesSearchTerms(
+        agentSearchText(agent, [
+          agent.harnessProvider ? harnessLabel(agent.harnessProvider) : null,
+          modelColumnGate.supported ? modelSearchText(agent) : null,
+        ]),
+        search,
+      ),
+    );
+  }, [filteredAgents, modelColumnGate.supported, modelSearchText, search]);
 
   const onRowClicked = useCallback(
     (event: RowClickedEvent<AgentWithTasks>) => {
@@ -210,17 +241,48 @@ export default function AgentsPage() {
             <SelectItem value="waiting_for_credentials">Waiting for credentials</SelectItem>
           </SelectContent>
         </Select>
+        {isMobile ? null : (
+          <div className="ml-auto">
+            <DataGridColumnsMenu state={gridColumns} />
+          </div>
+        )}
       </div>
 
-      <DataGrid
-        rowData={filteredAgents}
-        columnDefs={columnDefs}
-        quickFilterText={search}
-        onRowClicked={onRowClicked}
-        loading={isLoading}
-        emptyMessage="No agents found"
-        paginationQueryKey="agents"
-      />
+      {isMobile ? (
+        <MobileList label="Agents" loading={isLoading} emptyMessage="No agents found">
+          {searchedAgents.map((agent) => {
+            const model = getAgentModelPresentation(
+              modelDisplay(agent).primary,
+              modelsCatalog?.providers,
+            );
+            return (
+              <MobileListRow
+                key={agent.id}
+                to={`/agents/${agent.id}`}
+                live={agent.status === "busy"}
+                leading={<AgentAvatar agentId={agent.id} agentName={agent.name} size="sm" />}
+                title={agent.name}
+                status={<AgentStatusBadge agent={agent} />}
+                meta={[
+                  agent.role,
+                  agent.harnessProvider ? harnessLabel(agent.harnessProvider) : null,
+                  model?.label,
+                ]}
+              />
+            );
+          })}
+        </MobileList>
+      ) : (
+        <DataGrid
+          rowData={searchedAgents}
+          columnDefs={columnDefs}
+          columns={gridColumns}
+          onRowClicked={onRowClicked}
+          loading={isLoading}
+          emptyMessage="No agents found"
+          paginationQueryKey="agents"
+        />
+      )}
     </div>
   );
 }

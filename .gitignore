@@ -22,9 +22,12 @@ work
 # Anything reusable belongs under scripts/ or src/tests/.
 tmp/
 
+# Dev notes left on the dashboard dev server (apps/ui/dev-notes).
+apps/ui/.dev-notes/
+
 # local-fs file-storage provider root (task attachments; AGENT_FS_LOCAL_DIR
 # defaults to ./data/fs when the server runs from the repo root)
-data/
+/data/
 
 # dependencies (bun install)
 node_modules
@@ -84,10 +87,13 @@ docker-compose.desplega.yaml
 
 # bun test --timings scratch dir (CI restores it from the actions cache)
 .bun-test-timings/
+.bun-test-results/
 
 # Standalone black-box E2E reports
 e2e-results.json
 e2e-summary.md
+e2e-coverage/
+e2e-coverage-comment.md
 packages/ui-e2e/test-results/
 packages/ui-e2e/playwright-report/
 packages/ui-e2e/blob-report/
@@ -97,3 +103,21 @@ packages/ui-e2e/images.json
 packages/ui-e2e/comment.md
 packages/ui-e2e/ingest-payloads/
 packages/ui-e2e/artifacts.json
+packages/ui-e2e/coverage/
+packages/ui-e2e/all-coverage/
+packages/ui-e2e/coverage.json
+packages/ui-e2e/lcov.info
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Claude Code lays the mod API types here when it loads this checkout as a plugin
+.claude-plugin/types/
+
+# Bun compile scratch files
+*.bun-build
+.e2e-state
+
+# bun run ui:dev --api local state (database, log, api-key)
+.ui-dev/

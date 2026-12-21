@@ -1,12 +1,20 @@
 import * as z from "zod";
-import { listScriptConnections } from "../be/script-connections";
+import { isScriptConnectionReachable } from "../be/script-connections";
 import { getScriptById } from "../be/scripts/db";
 import { getSavedScriptOwnerAgentId } from "../be/scripts/run-saved";
+import {
+  APPS_DEFINITION_LIMIT_BOUNDS,
+  APPS_JSON_COLUMN_MAX_BYTES_BOUNDS,
+} from "../be/swarm-config-guard";
+import { checkQuickJSCompat, quickJSCompatWarnings } from "../scripts-runtime/quickjs-compat";
+import { AppIconSchema } from "../types";
+import { compileStringFilter } from "../workflows/wait-filter";
 import catalog from "./catalog.generated.json";
 import {
   crossPageDefinitionIssues,
   type ElementReferenceContext,
   elementDefinitionIssues,
+  shellDefinitionIssues,
   validatePage,
 } from "./page-validator";
 import { resolveSyncRunAs } from "./sync-run-as";
@@ -15,12 +23,144 @@ export const AppNameSchema = z.string().regex(/^[a-z][a-zA-Z0-9_]{0,39}$/, {
   message: "must start with a lowercase letter and contain only letters, numbers, or underscores",
 });
 
-export const ColumnKindSchema = z.enum(["string", "number", "boolean", "date", "enum"]);
+export const ColumnKindSchema = z.enum([
+  "string",
+  "number",
+  "boolean",
+  "date",
+  "enum",
+  "json",
+  "ref",
+]);
+
+/**
+ * Column kinds allowed where values must stay scalar (user-config fields and
+ * element props) — `json` and `ref` are model-column only.
+ */
+export const ScalarColumnKindSchema = ColumnKindSchema.exclude(["json", "ref"]);
+
+/** A `ref` column's target: a model of the same app, or a swarm task. */
+export const SWARM_TASK_REF = "swarm:task";
+
+/**
+ * The stored row-id shape (imported ids and `ref` values). Task UUIDs fit, and
+ * a value in this shape is never cut by the 128-character index value limit.
+ */
+export const ROW_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 const ISO_8601_PREFIX = /^\d{4}-\d{2}-\d{2}(?:T.*)?$/;
 
 export function isIso8601Date(value: string): boolean {
   return ISO_8601_PREFIX.test(value) && !Number.isNaN(Date.parse(value));
+}
+
+/** Default serialized-size cap for json column values AND defaults: 256 KB. */
+export const DEFAULT_JSON_COLUMN_MAX_BYTES = 256 * 1024;
+
+/**
+ * The serialized-size cap for json column values and defaults, read on every
+ * call — never at module load — so a stored `APPS_JSON_COLUMN_MAX_BYTES`
+ * override, injected over the process env on config reload, applies without
+ * a restart. Mirrors the retention knobs: a non-digit or out-of-range value
+ * falls back to the default, and the config API rejects writes outside the
+ * same `APPS_JSON_COLUMN_MAX_BYTES_BOUNDS`.
+ */
+function jsonColumnMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  return boundedIntegerKnob(
+    env.APPS_JSON_COLUMN_MAX_BYTES,
+    DEFAULT_JSON_COLUMN_MAX_BYTES,
+    APPS_JSON_COLUMN_MAX_BYTES_BOUNDS,
+  );
+}
+
+function boundedIntegerKnob(
+  rawValue: string | undefined,
+  fallback: number,
+  { min, max }: { min: number; max: number },
+): number {
+  const raw = rawValue?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+/** Default per-definition size caps: models (tables), columns per model, actions. */
+export const DEFAULT_APP_DEFINITION_LIMITS = {
+  maxModels: 50,
+  maxColumnsPerModel: 200,
+  maxActions: 100,
+} as const;
+
+export type AppDefinitionLimits = { [K in keyof typeof DEFAULT_APP_DEFINITION_LIMITS]: number };
+
+/**
+ * The definition size caps, read on every call like `jsonColumnMaxBytes`, so
+ * a stored `APPS_MAX_MODELS` / `APPS_MAX_COLUMNS_PER_MODEL` /
+ * `APPS_MAX_ACTIONS` override applies on the next config reload. Out-of-range
+ * or non-digit values fall back to the defaults.
+ */
+export function appDefinitionLimits(env: NodeJS.ProcessEnv = process.env): AppDefinitionLimits {
+  const knob = (raw: string | undefined, fallback: number) =>
+    boundedIntegerKnob(raw, fallback, APPS_DEFINITION_LIMIT_BOUNDS);
+  return {
+    maxModels: knob(env.APPS_MAX_MODELS, DEFAULT_APP_DEFINITION_LIMITS.maxModels),
+    maxColumnsPerModel: knob(
+      env.APPS_MAX_COLUMNS_PER_MODEL,
+      DEFAULT_APP_DEFINITION_LIMITS.maxColumnsPerModel,
+    ),
+    maxActions: knob(env.APPS_MAX_ACTIONS, DEFAULT_APP_DEFINITION_LIMITS.maxActions),
+  };
+}
+
+/** The cap as a message label: whole KB when it divides evenly (`256KB`), else bytes. */
+export function jsonColumnSizeLabel(bytes: number = jsonColumnMaxBytes()): string {
+  return bytes % 1024 === 0 ? `${bytes / 1024}KB` : `${bytes} bytes`;
+}
+
+export type JsonColumnValueIssue = "unserializable" | "non-finite" | "oversized";
+
+/**
+ * Why a value cannot live in a json column — not JSON-serializable, carrying a
+ * non-finite number anywhere inside it, or over `jsonColumnMaxBytes()` once
+ * serialized — or `null` when it fits. The single implementation of the cap:
+ * it serializes exactly once, flagging non-finite numbers on that same walk
+ * (a lenient parser turns `1e400` into `Infinity`, which `JSON.stringify`
+ * would quietly store as `null`), and each caller maps the reason to its own
+ * message.
+ */
+export function jsonColumnValueIssue(value: unknown): JsonColumnValueIssue | null {
+  let nonFinite = false;
+  let serialized: string | undefined;
+  try {
+    serialized = JSON.stringify(value, (_key, entry: unknown) => {
+      if (typeof entry === "number" && !Number.isFinite(entry)) nonFinite = true;
+      return entry;
+    });
+  } catch {
+    return "unserializable"; // circular reference / BigInt / throwing toJSON
+  }
+  if (serialized === undefined) return "unserializable";
+  if (nonFinite) return "non-finite";
+  return Buffer.byteLength(serialized, "utf8") > jsonColumnMaxBytes() ? "oversized" : null;
+}
+
+/**
+ * The one per-kind check for a NON-null column value, shared by the row store,
+ * schema migrations and the sync engine so a value the store accepts is a
+ * value a migration directive or a projection accepts too. Null policy
+ * (required / hidden / nulling a projection) stays with each caller.
+ */
+export function isValidColumnValue(
+  column: Pick<ColumnDef, "kind" | "enum">,
+  value: unknown,
+): boolean {
+  if (column.kind === "string") return typeof value === "string";
+  if (column.kind === "number") return typeof value === "number" && Number.isFinite(value);
+  if (column.kind === "boolean") return typeof value === "boolean";
+  if (column.kind === "date") return typeof value === "string" && isIso8601Date(value);
+  if (column.kind === "json") return jsonColumnValueIssue(value) === null;
+  if (column.kind === "ref") return typeof value === "string" && ROW_ID_PATTERN.test(value);
+  return typeof value === "string" && Boolean(column.enum?.includes(value));
 }
 
 export const SourceTransformSchema = z.enum(["slug", "lower", "upper", "cents", "date-parse"]);
@@ -48,11 +188,61 @@ const ColumnDefSchema = z
     required: z.boolean().optional(),
     enum: z.array(z.string()).optional(),
     index: z.boolean().optional(),
-    default: z.union([z.string(), z.number(), z.boolean()]).optional(),
+    default: z
+      .union([
+        z.string(),
+        z.number(),
+        z.boolean(),
+        z.record(z.string(), z.unknown()),
+        z.array(z.unknown()),
+      ])
+      .optional(),
     hidden: z.boolean().optional(),
     source: ColumnSourceBindingSchema.optional(),
+    /** `ref` only: a model of the same app, or `swarm:task`. */
+    to: z.union([AppNameSchema, z.literal(SWARM_TASK_REF)]).optional(),
+    /** `ref` to a model only: what deleting the target does. Default `restrict`. */
+    onDelete: z.enum(["restrict", "nullify"]).optional(),
   })
   .superRefine((column, ctx) => {
+    if (column.kind === "json" && column.index) {
+      ctx.addIssue({ code: "custom", path: ["index"], message: "json columns cannot be indexed" });
+    }
+
+    if (column.kind !== "ref") {
+      for (const key of ["to", "onDelete"] as const) {
+        if (column[key] !== undefined) {
+          ctx.addIssue({
+            code: "custom",
+            path: [key],
+            message: `${key} is only allowed for ref columns`,
+          });
+        }
+      }
+    } else if (column.to === undefined) {
+      ctx.addIssue({ code: "custom", path: ["to"], message: "ref columns require to" });
+    } else if (column.to === SWARM_TASK_REF && column.onDelete !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["onDelete"],
+        message: "onDelete is not allowed on a swarm:task ref",
+      });
+    } else if (column.onDelete === "nullify" && column.required === true) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["onDelete"],
+        message: "onDelete nullify is not allowed on a required ref",
+      });
+    } else if (column.onDelete === "nullify" && column.source !== undefined) {
+      // Nulling the ref is a row write, and a bound column is the source's
+      // read-only projection: deleting the target could never complete.
+      ctx.addIssue({
+        code: "custom",
+        path: ["onDelete"],
+        message: "onDelete nullify is not allowed on a source-bound ref; use restrict",
+      });
+    }
+
     if (column.kind === "enum") {
       if (!column.enum || column.enum.length === 0) {
         ctx.addIssue({ code: "custom", path: ["enum"], message: "enum values are required" });
@@ -70,6 +260,24 @@ const ColumnDefSchema = z
     }
 
     if (column.default === undefined) return;
+    if (column.kind === "json") {
+      // Structural checks only; the size cap is write-time (`jsonColumnDefaultSizeIssues`).
+      const issue = jsonColumnValueIssue(column.default);
+      if (issue === "unserializable") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["default"],
+          message: "json column default must be JSON-serializable",
+        });
+      } else if (issue === "non-finite") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["default"],
+          message: "json column default contains a non-finite number",
+        });
+      }
+      return;
+    }
     const valid =
       (column.kind === "string" && typeof column.default === "string") ||
       (column.kind === "number" &&
@@ -93,7 +301,7 @@ const ColumnDefSchema = z
 
 const UserConfigFieldSchema = z
   .object({
-    kind: ColumnKindSchema,
+    kind: ScalarColumnKindSchema,
     default: z.union([z.string(), z.number(), z.boolean()]).optional(),
     enum: z.array(z.string()).optional(),
     label: z.string().optional(),
@@ -173,9 +381,9 @@ const ModelDefSchema = z
     sources: z.record(AppNameSchema, SourceDefSchema).optional(),
   })
   .superRefine((model, ctx) => {
-    const count = Object.keys(model.columns).length;
-    if (count < 1 || count > 40) {
-      ctx.addIssue({ code: "custom", path: ["columns"], message: "must define 1 to 40 columns" });
+    // The upper bound is write-time (`definitionLimitIssues`), so a lowered cap never breaks a stored app.
+    if (Object.keys(model.columns).length < 1) {
+      ctx.addIssue({ code: "custom", path: ["columns"], message: "must define at least 1 column" });
     }
     for (const name of Object.keys(model.columns)) {
       if (Object.hasOwn(SYSTEM_COLUMN_KINDS, name)) {
@@ -220,7 +428,67 @@ export const SYSTEM_COLUMN_KINDS: Record<string, "string" | "date" | "boolean"> 
  */
 export const SORTABLE_SYSTEM_DATE_COLUMNS = new Set(["createdAt", "updatedAt", "syncedAt"]);
 
-const AppQueryDefSchema = z.object({
+export const BACKLINKS_DEFAULT_LIMIT = 20;
+export const BACKLINKS_MAX_LIMIT = 100;
+
+/** Linked rows to attach to listed rows: see `appRowLinkIssues`. */
+export const AppRowLinksSchema = z.object({
+  /** Ref columns of the listed model: `row.$expand.<column>` holds the target. */
+  expand: z.array(AppNameSchema).max(20).optional(),
+  /** Rows of `model` whose ref column `via` points at the listed row, per row. */
+  backlinks: z
+    .array(
+      z
+        .object({
+          model: AppNameSchema,
+          via: AppNameSchema,
+          limit: z.number().int().positive().max(BACKLINKS_MAX_LIMIT).optional(),
+        })
+        .strict(),
+    )
+    .max(10)
+    .optional(),
+});
+
+export type AppRowLinks = z.infer<typeof AppRowLinksSchema>;
+
+/**
+ * Why `links` cannot apply to rows of `modelName`: every `expand` entry must be
+ * a visible ref column of the model, and every backlink `via` a visible ref
+ * column of its `model` pointing at `modelName`.
+ */
+export function appRowLinkIssues(
+  models: Record<string, ModelDef>,
+  modelName: string,
+  links: AppRowLinks,
+  path = "",
+): AppValidationIssue[] {
+  const issues: AppValidationIssue[] = [];
+  const refColumn = (model: string, column: string) => {
+    const columns = Object.hasOwn(models, model) ? models[model]!.columns : {};
+    const def = Object.hasOwn(columns, column) ? columns[column] : undefined;
+    return def?.kind === "ref" && def.hidden !== true ? def : undefined;
+  };
+  (links.expand ?? []).forEach((column, index) => {
+    if (!refColumn(modelName, column)) {
+      issues.push({
+        path: `${path}expand.${index}`,
+        message: `"${column}" is not a ref column of model "${modelName}"`,
+      });
+    }
+  });
+  (links.backlinks ?? []).forEach((backlink, index) => {
+    if (refColumn(backlink.model, backlink.via)?.to !== modelName) {
+      issues.push({
+        path: `${path}backlinks.${index}`,
+        message: `"${backlink.model}.${backlink.via}" is not a ref column pointing at model "${modelName}"`,
+      });
+    }
+  });
+  return issues;
+}
+
+const AppQueryDefSchema = AppRowLinksSchema.extend({
   model: AppNameSchema,
   filter: z
     .record(z.string(), z.union([z.string(), z.number(), z.boolean(), AppQueryParamRefSchema]))
@@ -234,11 +502,38 @@ const AppQueryDefSchema = z.object({
   limit: z.number().int().positive().max(1000).optional(),
 });
 
+/** One typed action input field: a scalar kind, or a `ref` to a model of the app or a swarm task. */
+export const ActionParamDefSchema = z
+  .object({
+    kind: ColumnKindSchema.exclude(["json"]),
+    required: z.boolean().optional(),
+    enum: z.array(z.string().min(1)).min(1).optional(),
+    to: z.union([AppNameSchema, z.literal(SWARM_TASK_REF)]).optional(),
+  })
+  .strict()
+  .superRefine((param, ctx) => {
+    if ((param.kind === "enum") !== (param.enum !== undefined)) {
+      ctx.addIssue({ code: "custom", path: ["enum"], message: "enum values go with kind enum" });
+    }
+    if ((param.kind === "ref") !== (param.to !== undefined)) {
+      ctx.addIssue({ code: "custom", path: ["to"], message: "to goes with kind ref" });
+    }
+  });
+
+/** What every action kind may declare about its input, checked before it runs. */
+const actionInputFields = {
+  /** Declared input fields. With `params`, an input key it does not name is refused. */
+  params: z.record(AppNameSchema, ActionParamDefSchema).optional(),
+  /** Wait-filter (dot-path object or predicate source) over `{input, caller}`; no match refuses the call. */
+  validate: z.union([z.record(z.string(), z.unknown()), z.string().max(2048)]).optional(),
+};
+
 const AppActionDefSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("script"),
     scriptId: z.string().uuid(),
     args: z.record(z.string(), z.unknown()).optional(),
+    ...actionInputFields,
   }),
   z.object({
     kind: z.literal("task"),
@@ -246,12 +541,14 @@ const AppActionDefSchema = z.discriminatedUnion("kind", [
     // Agent ids come verbatim from X-Agent-ID at registration and may be
     // non-UUID (custom stable ids), so no format pin here.
     agentId: z.string().min(1).optional(),
+    ...actionInputFields,
   }),
   z.object({
     kind: z.literal("sync"),
     // Omitting both fans out to every (model x source) pair the app declares.
     model: AppNameSchema.optional(),
     source: AppNameSchema.optional(),
+    ...actionInputFields,
   }),
 ]);
 
@@ -270,12 +567,25 @@ const AppPageSchema = z
     elements: z.record(z.string(), z.unknown()),
     title: z.string().optional(),
     params: z.record(AppNameSchema, AppPageParamSchema).optional(),
+    // Sidebar layout (`layout: "sidebar"`) metadata. `icon` is a catalog icon
+    // name (checked against the generated catalog in `shellDefinitionIssues`).
+    icon: z.string().optional(),
+    /** One line under the title in the sticky page header. */
+    description: z.string().max(280).optional(),
+    /** Element of this page rendered in the header's actions slot, outside `root`'s tree. */
+    headerActions: z.string().optional(),
+    /** Element of this page pinned to the bottom of the sidebar, outside `root`'s tree. */
+    sidebarFooter: z.string().optional(),
+    /** `false` leaves the page out of the sidebar. Pages with a required param never list. */
+    nav: z.boolean().optional(),
+    /** Page-local state: initial JSON values, read and written at `/local/<name>`. */
+    state: z.record(AppNameSchema, z.unknown()).optional(),
   })
   .strict();
 
 const ElementPropDefSchema = z
   .object({
-    kind: ColumnKindSchema,
+    kind: ScalarColumnKindSchema,
     required: z.boolean().optional(),
     enum: z.array(z.string()).min(1).optional(),
     default: z.union([z.string(), z.number(), z.boolean()]).optional(),
@@ -337,11 +647,12 @@ export const AppElementsSchema = z.record(AppNameSchema, AppElementSchema);
 
 /**
  * Preset theme id applied to the app's rendered surface. The catalog of
- * presets lives in the dashboard (`apps/ui/src/lib/themes.ts`) — the server
- * validates shape only, and the renderer resolves unknown ids to its default
- * theme, so definitions stay portable across dashboard versions whose preset
- * catalogs differ. Viewers can override it per-user via the reserved
- * `$theme` user-config key (see `user-config.ts`).
+ * presets lives in `src/themes/presets.ts` (the dashboard re-exports it from
+ * `apps/ui/src/lib/themes.ts`). App definitions are validated by shape only,
+ * and the renderer resolves unknown ids to its default theme, so definitions
+ * stay portable across dashboard versions whose preset catalogs differ.
+ * Viewers can override it per-user via the reserved `$theme` user-config key
+ * (see `user-config.ts`).
  */
 export const AppThemeIdSchema = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/, {
   message: "must be a lowercase slug (letters, digits, dashes)",
@@ -356,7 +667,29 @@ export const AppDefinitionSchema = z
     userConfig: UserConfigSchema.optional(),
     pages: z.record(AppNameSchema, AppPageSchema),
     defaultPage: AppNameSchema,
+    /** App-wide state: initial JSON values, read and written at `/app/<name>` from every page. */
+    state: z.record(AppNameSchema, z.unknown()).optional(),
     theme: AppThemeIdSchema.optional(),
+    /**
+     * `sidebar` wraps every page in the app shell: a left sidebar listing the
+     * pages (optional `sidebarFooter` at its bottom) and a sticky page header
+     * (title, description, `headerActions`).
+     * Omitted = the plain page canvas.
+     */
+    layout: z.enum(["sidebar"]).optional(),
+    /**
+     * Icon shown for the app on the dashboard Apps page. One of:
+     * - `{type:"lucide", icon, color?}`: a lucide icon name + optional hex color.
+     *   The dashboard owns the curated icon catalog and falls back to a generic
+     *   icon when the name is unknown (`AVATAR_ICON_CATALOG` in
+     *   `apps/ui/src/lib/agent-icon.ts`).
+     * - `{type:"url", url}`: an https image link (no credentials, max 2048).
+     * - `{type:"agent-fs", path, orgId?, driveId?}`: an image in agent-fs. Omit
+     *   both IDs for the swarm drive, or pass both for another drive.
+     * The server validates shape only; the dashboard shows the glyph fallback
+     * when an image cannot load. A merge patch replaces `icon` whole.
+     */
+    icon: AppIconSchema.optional(),
   })
   .superRefine((definition, ctx) => {
     if (!Object.hasOwn(definition.pages, definition.defaultPage)) {
@@ -379,20 +712,6 @@ export const AppDefinitionSchema = z
       }
     }
 
-    const modelCount = Object.keys(definition.models).length;
-    if (modelCount > 10) {
-      ctx.addIssue({ code: "custom", path: ["models"], message: "must define at most 10 models" });
-    }
-
-    const actionCount = Object.keys(definition.actions ?? {}).length;
-    if (actionCount > 20) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["actions"],
-        message: "must define at most 20 actions",
-      });
-    }
-
     const userConfigCount = Object.keys(definition.userConfig ?? {}).length;
     if (userConfigCount > 20) {
       ctx.addIssue({
@@ -411,6 +730,39 @@ export const AppDefinitionSchema = z
       });
     }
 
+    for (const [modelName, model] of Object.entries(definition.models)) {
+      for (const [columnName, column] of Object.entries(model.columns)) {
+        if (
+          column.kind === "ref" &&
+          column.to !== undefined &&
+          column.to !== SWARM_TASK_REF &&
+          !Object.hasOwn(definition.models, column.to)
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["models", modelName, "columns", columnName, "to"],
+            message: `unknown model "${column.to}"`,
+          });
+        }
+      }
+    }
+
+    for (const [actionName, action] of Object.entries(definition.actions ?? {})) {
+      for (const [paramName, param] of Object.entries(action.params ?? {})) {
+        if (
+          param.to &&
+          param.to !== SWARM_TASK_REF &&
+          !Object.hasOwn(definition.models, param.to)
+        ) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["actions", actionName, "params", paramName, "to"],
+            message: `unknown model "${param.to}"`,
+          });
+        }
+      }
+    }
+
     for (const [queryName, query] of Object.entries(definition.queries ?? {})) {
       if (!Object.hasOwn(definition.models, query.model)) {
         ctx.addIssue({
@@ -421,6 +773,13 @@ export const AppDefinitionSchema = z
         continue;
       }
       const model = definition.models[query.model]!;
+      for (const issue of appRowLinkIssues(definition.models, query.model, query)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["queries", queryName, ...issue.path.split(".")],
+          message: issue.message,
+        });
+      }
       for (const [column, value] of Object.entries(query.filter ?? {})) {
         const columnDefinition = Object.hasOwn(model.columns, column)
           ? model.columns[column]!
@@ -438,9 +797,18 @@ export const AppDefinitionSchema = z
           });
           continue;
         }
+        if (columnDefinition.kind === "json") {
+          ctx.addIssue({
+            code: "custom",
+            path: ["queries", queryName, "filter", column],
+            message: "json columns cannot be filtered",
+          });
+          continue;
+        }
         if (typeof value === "object") continue;
         const valid =
-          (columnDefinition.kind === "string" && typeof value === "string") ||
+          ((columnDefinition.kind === "string" || columnDefinition.kind === "ref") &&
+            typeof value === "string") ||
           (columnDefinition.kind === "number" &&
             typeof value === "number" &&
             Number.isFinite(value)) ||
@@ -468,6 +836,12 @@ export const AppDefinitionSchema = z
           path: ["queries", queryName, "sort", "column"],
           message: `unknown or hidden column "${sortColumn}"`,
         });
+      } else if (sortColumn && model.columns[sortColumn]?.kind === "json") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["queries", queryName, "sort", "column"],
+          message: "json columns cannot be sorted",
+        });
       }
     }
   });
@@ -481,6 +855,7 @@ export type UserConfigField = z.infer<typeof UserConfigFieldSchema>;
 export type ModelDef = z.infer<typeof ModelDefSchema>;
 export type AppQueryDef = z.infer<typeof AppQueryDefSchema>;
 export type AppActionDef = z.infer<typeof AppActionDefSchema>;
+export type ActionParamDef = z.infer<typeof ActionParamDefSchema>;
 export type AppPageParam = z.infer<typeof AppPageParamSchema>;
 export type AppPage = z.infer<typeof AppPageSchema>;
 export type AppElementPropDef = z.infer<typeof ElementPropDefSchema>;
@@ -502,6 +877,9 @@ const APP_DEFINITION_TOP_LEVEL_KEYS = new Set([
   "defaultPage",
   "schemaVersion",
   "theme",
+  "icon",
+  "layout",
+  "state",
 ]);
 
 const TOP_LEVEL_KEY_SUGGESTIONS: Record<string, string> = {
@@ -510,6 +888,8 @@ const TOP_LEVEL_KEY_SUGGESTIONS: Record<string, string> = {
   themes: "theme",
   appearance: "theme",
   styling: "theme",
+  avatar: "icon",
+  emoji: "icon",
 };
 
 export type AppDefinitionPatchResult =
@@ -590,6 +970,21 @@ export function collectScriptReferences(definition: unknown): Map<string, string
     }
   }
   return references;
+}
+
+/**
+ * Advisory quickjs compatibility warnings for every script that the
+ * definition's actions and sync sources run. Never a validation issue.
+ */
+export async function scriptCompatWarnings(definition: unknown): Promise<string[]> {
+  const warnings: string[] = [];
+  for (const [scriptId, paths] of collectScriptReferences(definition)) {
+    const script = await getScriptById(scriptId);
+    if (!script) continue;
+    const report = checkQuickJSCompat(script.source, { fsMode: script.fsMode });
+    warnings.push(...quickJSCompatWarnings(report, paths.join(", ")));
+  }
+  return warnings;
 }
 
 /**
@@ -729,8 +1124,7 @@ async function modelSourceIssues(
       });
     }
     if (source.connection !== undefined) {
-      const reachable = listScriptConnections({ agentId: runAs });
-      if (!reachable.some((connection) => connection.slug === source.connection)) {
+      if (!(await isScriptConnectionReachable(source.connection, { agentId: runAs }))) {
         issues.push({
           path: `${path}.connection`,
           message: `connection "${source.connection}" not found or disabled for the sync run-as identity`,
@@ -820,6 +1214,56 @@ function syncActionIssues(
   return [{ path: `actions.${name}`, message: "no model declares a source to sync" }];
 }
 
+/**
+ * The serialized-size cap on json column defaults, applied on definition
+ * WRITES only. It lives outside `AppDefinitionSchema` on purpose: the schema
+ * also decodes persisted definitions (`decodeAppDefinition`, the row store's
+ * model lookup), and a cap lowered after an app was saved must not turn that
+ * app into one that "needs repair" on every read. Writing the definition
+ * again re-applies the current cap. An oversized default would otherwise be
+ * accepted only to fail every row create that relies on it.
+ */
+function jsonColumnDefaultSizeIssues(definition: AppDefinition): AppValidationIssue[] {
+  const issues: AppValidationIssue[] = [];
+  for (const [modelName, model] of Object.entries(definition.models)) {
+    for (const [columnName, column] of Object.entries(model.columns)) {
+      if (column.kind !== "json" || column.default === undefined) continue;
+      if (jsonColumnValueIssue(column.default) === "oversized") {
+        issues.push({
+          path: `models.${modelName}.columns.${columnName}.default`,
+          message: `json column default exceeds the ${jsonColumnSizeLabel()} size limit`,
+        });
+      }
+    }
+  }
+  return issues;
+}
+
+/**
+ * The configurable model / column / action caps (`appDefinitionLimits`),
+ * enforced on WRITES only for the same reason as `jsonColumnDefaultSizeIssues`:
+ * lowering a cap must not mark already-saved apps as needing repair.
+ */
+function definitionLimitIssues(definition: AppDefinition): AppValidationIssue[] {
+  const limits = appDefinitionLimits();
+  const issues: AppValidationIssue[] = [];
+  if (Object.keys(definition.models).length > limits.maxModels) {
+    issues.push({ path: "models", message: `must define at most ${limits.maxModels} models` });
+  }
+  for (const [modelName, model] of Object.entries(definition.models)) {
+    if (Object.keys(model.columns).length > limits.maxColumnsPerModel) {
+      issues.push({
+        path: `models.${modelName}.columns`,
+        message: `must define at most ${limits.maxColumnsPerModel} columns`,
+      });
+    }
+  }
+  if (Object.keys(definition.actions ?? {}).length > limits.maxActions) {
+    issues.push({ path: "actions", message: `must define at most ${limits.maxActions} actions` });
+  }
+  return issues;
+}
+
 export async function parseAppDefinition(
   input: unknown,
   elementContext: AppDefinitionParseContext = {},
@@ -855,10 +1299,13 @@ export async function parseAppDefinition(
   if (!parsed.success) return { success: false, issues: appDefinitionIssues(parsed.error) };
 
   const issues = [
+    ...definitionLimitIssues(parsed.data),
+    ...jsonColumnDefaultSizeIssues(parsed.data),
     ...Object.keys(parsed.data.pages).flatMap((pageName) =>
       validatePage(parsed.data, catalog, pageName),
     ),
     ...crossPageDefinitionIssues(parsed.data, catalog),
+    ...shellDefinitionIssues(parsed.data, catalog),
     ...(await elementDefinitionIssues(parsed.data, catalog, elementContext)),
   ];
   const grandfatheredScriptRefs = collectScriptReferencePathMap(elementContext.existingDefinition);
@@ -868,6 +1315,16 @@ export async function parseAppDefinition(
     );
   }
   for (const [name, action] of Object.entries(parsed.data.actions ?? {})) {
+    if (typeof action.validate === "string") {
+      try {
+        await compileStringFilter(action.validate);
+      } catch (err) {
+        issues.push({
+          path: `actions.${name}.validate`,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     if (action.kind === "sync") {
       issues.push(...syncActionIssues(name, action, parsed.data.models));
       continue;
@@ -882,18 +1339,31 @@ export async function parseAppDefinition(
       continue;
     }
     // Invoke-time runs the script with the OWNER's bindings, so a writer may
-    // only wire scripts it owns (or global ones). A reference the stored
+    // only wire scripts it owns (or owner-less global ones). A reference the stored
     // definition already carries at this exact path is grandfathered so
     // foreign-authored apps stay editable — the bare id is not, so an existing
     // foreign reference cannot seed a new one elsewhere.
-    if (
-      foreignScriptForWriter(elementContext, script) &&
-      grandfatheredScriptRefs.get(`actions.${name}`) !==
-        scriptRefKey(action.scriptId, action.args, undefined)
-    ) {
+    const grandfatheredRef =
+      grandfatheredScriptRefs.get(`actions.${name}`) ===
+      scriptRefKey(action.scriptId, action.args, undefined);
+    const owner = getSavedScriptOwnerAgentId(script);
+    if (foreignScriptForWriter(elementContext, script) && !grandfatheredRef) {
       issues.push({
         path: `actions.${name}.scriptId`,
         message: `script "${action.scriptId}" is agent-scoped to another agent — reference a script you own or a global script`,
+      });
+    } else if (
+      // A global script with an owning agent also runs as that owner, so the
+      // sync-source rule applies: only that agent or the operator may wire it.
+      script.scope !== "agent" &&
+      owner !== null &&
+      (elementContext.writerIsUser === true || typeof elementContext.writerAgentId === "string") &&
+      elementContext.writerAgentId !== owner &&
+      !grandfatheredRef
+    ) {
+      issues.push({
+        path: `actions.${name}.scriptId`,
+        message: `script "${action.scriptId}" runs with agent "${owner}"'s credentials — only that agent or the operator may wire or alter this action`,
       });
     }
   }
@@ -994,26 +1464,31 @@ function applyMergePatch(target: unknown, patch: unknown, path: string[]): unkno
     (path.length === 3 && path[0] === "models" && path[2] === "columns") ||
     (path.length === 3 && path[0] === "models" && path[2] === "sources") ||
     (path.length === 3 && path[0] === "elements" && path[2] === "elements") ||
-    (path.length === 3 && path[0] === "pages" && (path[2] === "elements" || path[2] === "params"));
+    (path.length === 3 &&
+      path[0] === "pages" &&
+      (path[2] === "elements" || path[2] === "params" || path[2] === "state"));
 
   for (const [key, value] of Object.entries(patch)) {
     if (value === null) {
       delete result[key];
       continue;
     }
-    defineMergePatchValue(
-      result,
-      key,
-      entriesAreAtomic &&
+    // A top-level `icon` is replaced whole so switching its `type` never
+    // leaves keys from the previous variant behind.
+    const replaceWhole =
+      (path.length === 0 && key === "icon") ||
+      (entriesAreAtomic &&
         !(
           path.length === 1 &&
           path[0] === "elements" &&
           isMergePatchObject(value) &&
           Object.keys(value).length === 1 &&
           isMergePatchObject(value.elements)
-        )
-        ? value
-        : applyMergePatch(result[key], value, [...path, key]),
+        ));
+    defineMergePatchValue(
+      result,
+      key,
+      replaceWhole ? value : applyMergePatch(result[key], value, [...path, key]),
     );
   }
   return result;
@@ -1037,4 +1512,123 @@ export function applyAppDefinitionPatch(
 
   const merged = applyMergePatch(structuredClone(stored), normalizedPatch, []);
   return { success: true, definition: structuredClone(merged) };
+}
+
+export const AppDefinitionOpSchema = z
+  .object({
+    op: z.enum(["add", "replace", "remove", "test"]),
+    path: z.string(),
+    value: z.unknown().optional(),
+  })
+  .strict();
+export type AppDefinitionOp = z.infer<typeof AppDefinitionOpSchema>;
+
+function parseJsonPointer(pointer: string): string[] | null {
+  if (pointer === "") return [];
+  if (!pointer.startsWith("/")) return null;
+  return pointer
+    .slice(1)
+    .split("/")
+    .map((token) => token.replaceAll("~1", "/").replaceAll("~0", "~"));
+}
+
+function arrayIndex(token: string, length: number, allowEnd: boolean): number | null {
+  if (allowEnd && token === "-") return length;
+  if (!/^(0|[1-9][0-9]*)$/.test(token)) return null;
+  const index = Number(token);
+  return index < length || (allowEnd && index === length) ? index : null;
+}
+
+function applyOneOp(root: unknown, op: AppDefinitionOp): { root: unknown } | { error: string } {
+  const tokens = parseJsonPointer(op.path);
+  if (tokens === null) return { error: `path "${op.path}" is not a JSON pointer (start with /)` };
+  const unsafe = tokens.find((token) => DANGEROUS_PATCH_KEYS.has(token));
+  if (unsafe) return { error: `unsafe key "${unsafe}" is not allowed` };
+  if (tokens.length === 0) {
+    if (op.op === "test") {
+      return Bun.deepEquals(root, op.value) ? { root } : { error: "test failed at the root" };
+    }
+    return { error: "ops cannot replace the whole definition; use app-upsert" };
+  }
+  if ((op.op === "add" || op.op === "replace" || op.op === "test") && !("value" in op)) {
+    return { error: `${op.op} needs a value` };
+  }
+  let parent: unknown = root;
+  for (const [depth, token] of tokens.slice(0, -1).entries()) {
+    const next = Array.isArray(parent)
+      ? parent[arrayIndex(token, parent.length, false) ?? -1]
+      : isMergePatchObject(parent) && Object.hasOwn(parent, token)
+        ? parent[token]
+        : undefined;
+    if (next === undefined) {
+      return { error: `path /${tokens.slice(0, depth + 1).join("/")} does not exist` };
+    }
+    parent = next;
+  }
+  const last = tokens.at(-1)!;
+  if (Array.isArray(parent)) {
+    const index = arrayIndex(last, parent.length, op.op === "add");
+    if (index === null) return { error: `index "${last}" is out of range at ${op.path}` };
+    if (op.op === "test") {
+      return Bun.deepEquals(parent[index], op.value)
+        ? { root }
+        : { error: `test failed at ${op.path}` };
+    }
+    if (op.op === "add") parent.splice(index, 0, structuredClone(op.value));
+    else if (op.op === "replace") parent[index] = structuredClone(op.value);
+    else parent.splice(index, 1);
+    return { root };
+  }
+  if (!isMergePatchObject(parent)) return { error: `parent of ${op.path} is not an object` };
+  const exists = Object.hasOwn(parent, last);
+  if (op.op === "test") {
+    return exists && Bun.deepEquals(parent[last], op.value)
+      ? { root }
+      : { error: `test failed at ${op.path}` };
+  }
+  if ((op.op === "replace" || op.op === "remove") && !exists) {
+    return { error: `path ${op.path} does not exist` };
+  }
+  if (op.op === "remove") delete parent[last];
+  else defineMergePatchValue(parent, last, structuredClone(op.value));
+  return { root };
+}
+
+/**
+ * Apply RFC 6902 `add` / `replace` / `remove` / `test` ops (JSON pointers) to
+ * an app definition without mutating it. The first failing op stops the patch
+ * and reports `ops[<index>]`, so a `test` op is a cheap precondition.
+ */
+export function applyAppDefinitionOps(
+  stored: AppDefinition,
+  ops: AppDefinitionOp[],
+): AppDefinitionPatchResult {
+  let next: unknown = structuredClone(stored);
+  for (const [index, op] of ops.entries()) {
+    const tokens = parseJsonPointer(op.path) ?? [];
+    if (tokens[0] === "page" || tokens[0] === "schemaVersion") {
+      return {
+        success: false,
+        issues: [{ path: `ops[${index}]`, message: `${op.path} cannot be patched` }],
+      };
+    }
+    if (
+      op.op === "remove" &&
+      tokens.length === 2 &&
+      tokens[0] === "pages" &&
+      isMergePatchObject(next) &&
+      tokens[1] === next.defaultPage
+    ) {
+      return {
+        success: false,
+        issues: [{ path: `ops[${index}]`, message: "cannot delete the default page" }],
+      };
+    }
+    const applied = applyOneOp(next, op);
+    if ("error" in applied) {
+      return { success: false, issues: [{ path: `ops[${index}]`, message: applied.error }] };
+    }
+    next = applied.root;
+  }
+  return { success: true, definition: next };
 }

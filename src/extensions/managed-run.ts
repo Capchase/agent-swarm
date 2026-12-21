@@ -1,0 +1,203 @@
+import type { ExtensionAssetRow } from "@desplega/storage";
+import { isPristine, trackedAssetLive } from "../be/extensions/assets";
+import { getStorage } from "../be/storage";
+import type { ExtensionPrincipal } from "../rbac/types";
+import type { Workflow } from "../types";
+import {
+  activeRunBinding,
+  type ExtensionRunBinding,
+  type PrincipalAssetOwner,
+  principalAssetOwner,
+  resolveExtensionPrincipal,
+} from "./principal";
+
+/**
+ * Runs that a principal-mode extension's package starts on its own (src/extensions/principal.ts):
+ * a scheduled script, a script node of its workflow, the agent task of its agent-task schedule,
+ * and the workflow run of its workflow-target schedule. The run acts as the extension only when
+ * the schedule or workflow, and the script it runs, are pristine package content of that
+ * installation, so the extension's identity never applies to content that a user changed.
+ *
+ * The scheduler and the script executor import this module lazily: the asset module already
+ * imports the scheduler.
+ */
+
+/**
+ * A run that may act as the extension: its binding, and the content hash of the pristine package
+ * script it checked. The caller runs the script only when the source it resolved has this hash:
+ * a second read by name can return another version (a write in between, or a pin).
+ */
+export type VerifiedScriptRun = { binding: ExtensionRunBinding; scriptContentHash: string };
+
+/**
+ * Throws unless `row` names a live asset that still holds the installed package content.
+ * Returns the content hash of the live asset.
+ */
+async function requirePristine(
+  row: ExtensionAssetRow,
+  refuse: (reason: string) => Error,
+): Promise<string | undefined> {
+  const live = await trackedAssetLive(row);
+  if (!live || !isPristine(row, live)) {
+    throw refuse(`the ${row.kind} "${row.name}" differs from the installed package`);
+  }
+  return live.contentHash;
+}
+
+async function verifiedScriptBinding(
+  owner: PrincipalAssetOwner,
+  asset: { kind: "schedule" | "workflow" | "script"; id: string },
+  scriptName: string | null | undefined,
+  refuse: (reason: string) => Error,
+): Promise<VerifiedScriptRun> {
+  if (!owner.record.enabled) throw refuse("the extension is disabled");
+  const rows = await getStorage().repos.extensions.listAssets(owner.extensionId);
+  const assetRow = rows.find((row) => row.kind === asset.kind && row.assetId === asset.id);
+  const scriptRow = rows.find(
+    (row) => row.kind === "script" && row.name === scriptName && row.state === "managed",
+  );
+  if (!assetRow || !scriptRow) {
+    throw refuse(`its script "${scriptName ?? ""}" is not a script of the extension`);
+  }
+  await requirePristine(assetRow, refuse);
+  const scriptContentHash = await requirePristine(scriptRow, refuse);
+  if (!scriptContentHash) throw refuse(`the script "${scriptRow.name}" has no content hash`);
+  const binding = await activeRunBinding(owner.record);
+  if (!binding) throw refuse(`version ${owner.record.activeVersion} was not found`);
+  return { binding, scriptContentHash };
+}
+
+/**
+ * The verified run of a scheduled script, or null when no principal-mode installation manages
+ * the schedule: then it runs as before. Throws when the run cannot be verified.
+ */
+export async function scheduledScriptBinding(schedule: {
+  id: string;
+  name: string;
+  scriptName?: string | null;
+}): Promise<VerifiedScriptRun | null> {
+  const owner = await principalAssetOwner("schedule", schedule.id);
+  if (!owner) return null;
+  return await verifiedScriptBinding(
+    owner,
+    { kind: "schedule", id: schedule.id },
+    schedule.scriptName,
+    (reason) =>
+      new Error(`Schedule "${schedule.name}" of extension "${owner.name}" did not run: ${reason}`),
+  );
+}
+
+/**
+ * The verified run of a script node of an extension's workflow. The run pinned the extension and
+ * version when it started: a disable, an upgrade or a lost ownership since then refuses the
+ * node, so a run never continues with another identity. Throws when the run cannot be verified.
+ */
+export async function workflowScriptBinding(
+  workflow: { id: string; name: string },
+  pinned: { extensionId: string; version: number },
+  scriptName: string,
+): Promise<VerifiedScriptRun> {
+  const owner = await principalAssetOwner("workflow", workflow.id);
+  const refuse = (reason: string) =>
+    new Error(`workflow "${workflow.name}" of an extension did not run its script: ${reason}`);
+  if (owner?.extensionId !== pinned.extensionId) {
+    throw refuse("the workflow no longer belongs to the extension that started the run");
+  }
+  if (owner.record.activeVersion !== pinned.version) {
+    throw refuse(
+      `the extension activated version ${owner.record.activeVersion} after the run started with version ${pinned.version}`,
+    );
+  }
+  return await verifiedScriptBinding(
+    owner,
+    { kind: "workflow", id: workflow.id },
+    scriptName,
+    refuse,
+  );
+}
+
+/**
+ * The principal-mode installation whose package manages this schedule, checked for a run as that
+ * installation: enabled, and the schedule is pristine package content. Null when no
+ * principal-mode installation manages it: then it runs as before.
+ */
+async function verifiedScheduleOwner(
+  schedule: { id: string; name: string },
+  refuse: (owner: PrincipalAssetOwner, reason: string) => Error,
+): Promise<PrincipalAssetOwner | null> {
+  const owner = await principalAssetOwner("schedule", schedule.id);
+  if (!owner) return null;
+  const fail = (reason: string) => refuse(owner, reason);
+  if (!owner.record.enabled) throw fail("the extension is disabled");
+  const row = (await getStorage().repos.extensions.listAssets(owner.extensionId)).find(
+    (asset) => asset.kind === "schedule" && asset.assetId === schedule.id,
+  );
+  if (!row) throw fail("the schedule is not an asset of the extension");
+  await requirePristine(row, fail);
+  return owner;
+}
+
+function scheduleRefusal(schedule: { name: string }) {
+  return (owner: PrincipalAssetOwner, reason: string) =>
+    new Error(`Schedule "${schedule.name}" of extension "${owner.name}" did not run: ${reason}`);
+}
+
+/**
+ * The extension principal that creates the task of an agent-task schedule, or null when no
+ * principal-mode installation manages the schedule: then the task is created as before. The
+ * task is created as that extension with the grants of its active version, never as the
+ * installer, the Lead or the operator key. Throws when the run cannot be verified.
+ */
+export async function scheduledTaskExtension(schedule: {
+  id: string;
+  name: string;
+}): Promise<ExtensionPrincipal | null> {
+  const refuse = scheduleRefusal(schedule);
+  const owner = await verifiedScheduleOwner(schedule, refuse);
+  if (!owner) return null;
+  const binding = await activeRunBinding(owner.record);
+  const principal = binding ? await resolveExtensionPrincipal(binding) : null;
+  if (!principal) throw refuse(owner, `version ${owner.record.activeVersion} is not active`);
+  return principal;
+}
+
+/**
+ * Checks the fire of a workflow-target schedule that a principal-mode installation manages:
+ * the schedule is pristine and its workflow is one that the same installation manages, so the
+ * run pins that extension and its active version (src/workflows/run-principal.ts). Returns the
+ * installation, or null when no principal-mode installation manages the schedule: then it fires
+ * as before. Throws when the fire cannot be verified, so the run never starts with another
+ * identity.
+ */
+export async function scheduledWorkflowExtension(
+  schedule: { id: string; name: string },
+  workflow: Pick<Workflow, "id" | "name">,
+): Promise<PrincipalAssetOwner | null> {
+  const refuse = scheduleRefusal(schedule);
+  const owner = await verifiedScheduleOwner(schedule, refuse);
+  if (!owner) return null;
+  const target = await principalAssetOwner("workflow", workflow.id);
+  if (target?.extensionId !== owner.extensionId) {
+    throw refuse(
+      owner,
+      `its workflow "${workflow.name}" is not a workflow that the extension manages. Detach the schedule too, or restore the workflow`,
+    );
+  }
+  return owner;
+}
+
+/**
+ * The verified run of a script that the extension's own code runs with `script-run`: a global
+ * script that the package of `extensionId` manages, unchanged since install. Throws otherwise.
+ */
+export async function ownScriptBinding(
+  extensionId: string,
+  script: { id: string; name: string },
+): Promise<VerifiedScriptRun> {
+  const owner = await principalAssetOwner("script", script.id);
+  const refuse = (reason: string) => new Error(`script "${script.name}" did not run: ${reason}`);
+  if (owner?.extensionId !== extensionId) {
+    throw refuse("it is not a script that this extension manages");
+  }
+  return await verifiedScriptBinding(owner, { kind: "script", id: script.id }, script.name, refuse);
+}

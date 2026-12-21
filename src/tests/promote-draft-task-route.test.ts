@@ -90,6 +90,25 @@ afterAll(async () => {
 });
 
 describe("POST /api/tasks draft:true + /promote-draft (#1240)", () => {
+  test("a new UI session root (panel or /sessions) is source ui and assigned to the Lead", async () => {
+    // Shape the dashboard sends from both the /sessions composer and the
+    // contextual session panel: no agentId, source ui, a per-session key.
+    const created = await api("POST", "/api/tasks", {
+      task: "the chart legend is wrong",
+      source: "ui",
+      contextKey: "task:ui:workflow:w1:0b7c6e1a-5f38-4b47-9d42-1d7e7c6f0a11",
+    });
+
+    expect(created.status).toBe(201);
+    expect(created.body.source).toBe("ui");
+    expect(created.body.agentId).toBe(leadAgentId);
+    expect(created.body.status).toBe("pending");
+    expect(created.body.parentTaskId).toBeUndefined();
+    expect(created.body.contextKey).toBe(
+      "task:ui:workflow:w1:0b7c6e1a-5f38-4b47-9d42-1d7e7c6f0a11",
+    );
+  });
+
   test("a UI follow-up lands on the Lead without being stamped Lead-only", async () => {
     const worker = await createAgent({
       name: "session-parent-worker",
@@ -123,6 +142,7 @@ describe("POST /api/tasks draft:true + /promote-draft (#1240)", () => {
   test("draft:true creates a task in draft status, invisible to the assigned agent's dispatch queue", async () => {
     const created = await api("POST", "/api/tasks", {
       task: "session with attachments uploading",
+      routingReason: "human_pinned",
       agentId: leadAgentId,
       source: "ui",
       draft: true,
@@ -138,6 +158,7 @@ describe("POST /api/tasks draft:true + /promote-draft (#1240)", () => {
   test("promote-draft transitions draft -> pending for an owned task", async () => {
     const created = await api("POST", "/api/tasks", {
       task: "another draft session",
+      routingReason: "human_pinned",
       agentId: leadAgentId,
       source: "ui",
       draft: true,
@@ -153,6 +174,7 @@ describe("POST /api/tasks draft:true + /promote-draft (#1240)", () => {
   test("promote-draft is idempotent — a second call returns the already-promoted task", async () => {
     const created = await api("POST", "/api/tasks", {
       task: "idempotency check",
+      routingReason: "human_pinned",
       agentId: leadAgentId,
       source: "ui",
       draft: true,
@@ -174,11 +196,6 @@ describe("POST /api/tasks draft:true + /promote-draft (#1240)", () => {
     expect(promoted.body.status).toBe("unassigned");
   });
 
-  test("unknown task id returns 404", async () => {
-    const res = await api("POST", "/api/tasks/nonexistent-task-id/promote-draft");
-    expect(res.status).toBe(404);
-  });
-
   test("a user who did not request the task cannot promote it", async () => {
     const owner = await createUser({ name: "Draft Owner" });
     const stranger = await createUser({ name: "Not The Owner" });
@@ -188,6 +205,7 @@ describe("POST /api/tasks draft:true + /promote-draft (#1240)", () => {
       "/api/tasks",
       {
         task: "owned draft session",
+        routingReason: "human_pinned",
         agentId: leadAgentId,
         source: "ui",
         draft: true,

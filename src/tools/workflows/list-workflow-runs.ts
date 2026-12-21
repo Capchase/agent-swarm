@@ -1,8 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { listWorkflowRunsPage } from "@/be/db";
+import { extensionManages, outOfScope } from "@/tools/extension-scope";
 import {
   createToolRegistrar,
+  requestExtension,
   type SwarmToolResult,
   swarmToolOutputSchema,
   toolErr,
@@ -48,7 +50,7 @@ function renderRuns(
     .join("\n");
 }
 
-export const listWorkflowRunsInputSchema = z.object({
+const listWorkflowRunsInputSchema = z.object({
   workflowId: z.string().uuid().describe("Workflow ID to list runs for"),
   status: WorkflowRunStatusSchema.optional().describe(
     "Filter by run status (running, waiting, completed, failed, skipped, cancelled)",
@@ -73,7 +75,7 @@ export const listWorkflowRunsInputSchema = z.object({
 
 type ListWorkflowRunsArgs = z.infer<typeof listWorkflowRunsInputSchema>;
 
-export async function listWorkflowRunsHandler({
+async function listWorkflowRunsHandler({
   workflowId,
   status,
   limit = DEFAULT_RUN_LIMIT,
@@ -85,6 +87,7 @@ export async function listWorkflowRunsHandler({
       status,
       limit,
       offset,
+      includeContext,
     });
     const resultRuns = includeContext ? runs : runs.map(slimRun);
     return toolOk(`Found ${runs.length} run(s) at offset ${page.offset} (${page.total} total).`, {
@@ -101,7 +104,7 @@ export const registerListWorkflowRunsTool = (server: McpServer) => {
     "list-workflow-runs",
     {
       title: "List Workflow Runs",
-      annotations: { destructiveHint: false },
+      annotations: { readOnlyHint: true },
       description:
         "List execution runs for a workflow with offset pagination (default 20, max 100), optionally filtered by status. Returns SLIM rows WITHOUT the full `context` or trigger data — each row carries a bounded `triggerDataSummary` instead. To inspect a run's context and steps, call `get-workflow-run` by id, or pass `includeContext: true` here.",
       inputSchema: listWorkflowRunsInputSchema,
@@ -118,6 +121,12 @@ export const registerListWorkflowRunsTool = (server: McpServer) => {
           .optional(),
       }),
     },
-    async (args) => await listWorkflowRunsHandler(args),
+    async (args, requestInfo) => {
+      const extension = requestExtension(requestInfo);
+      if (extension && !(await extensionManages(extension, "workflow", args.workflowId))) {
+        return outOfScope("workflow", args.workflowId);
+      }
+      return await listWorkflowRunsHandler(args);
+    },
   );
 };

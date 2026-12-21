@@ -9,10 +9,13 @@ import {
   type SpawnedProcess,
   type SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
+import { recordContextState } from "../hooks/context-bound-note";
 import type { RunStopHookSessionSummaryOpts } from "../hooks/hook";
 import { getContextWindowSize } from "../utils/context-window";
 import {
   parseStderrForErrors,
+  RATE_LIMIT_WINDOWS_EVENT,
+  redactRateLimitEvent,
   SessionErrorTracker,
   trackErrorFromJson,
 } from "../utils/error-tracker";
@@ -28,8 +31,11 @@ import {
   cleanupTaskFile,
   runClaudeSessionSummary,
 } from "./claude-adapter";
+import { ClaudeBackgroundKeepalive } from "./claude-background-keepalive";
+import type { ClaudeFlagSettings } from "./claude-flag-settings";
 import type { ClaudeProtocolMessage } from "./claude-session-events";
-import { normalizeClaudeMessage } from "./claude-session-events";
+import { ClaudeUsageAccumulator, normalizeClaudeMessage } from "./claude-session-events";
+import { stderrFlushLength } from "./dsh-adapter";
 import type {
   CostData,
   ProviderEvent,
@@ -97,12 +103,13 @@ export class ClaudeInputQueue implements AsyncIterable<SDKUserMessage> {
     return this.entries.length + this.inFlight;
   }
 
-  enqueue(text: string): Promise<void> {
+  enqueue(text: string, uuid = crypto.randomUUID()): Promise<void> {
     if (this.closed) return Promise.reject(new Error("Claude SDK input is closed"));
     return new Promise((accepted, rejected) => {
       this.entries.push({
         message: {
           type: "user",
+          uuid,
           message: { role: "user", content: text },
           parent_tool_use_id: null,
         },
@@ -177,7 +184,19 @@ export function spawnClaudeSdkProcess(
   const stderr = proc.stderr as ReadableStream<Uint8Array> | null;
   const stderrDone = stderr
     ? (async () => {
-        for await (const chunk of stderr) onStderr(new TextDecoder().decode(chunk));
+        // Forward whole lines, not raw chunks: the callback scrubs each call on
+        // its own, and a chunk boundary can split a token or a UTF-8 character.
+        const decoder = new TextDecoder();
+        let pending = "";
+        for await (const chunk of stderr) {
+          pending += decoder.decode(chunk, { stream: true });
+          const cut = stderrFlushLength(pending);
+          if (cut === 0) continue;
+          onStderr(pending.slice(0, cut));
+          pending = pending.slice(cut);
+        }
+        pending += decoder.decode();
+        if (pending) onStderr(pending);
       })().catch((error) => onStderr(`Claude SDK stderr read failed: ${String(error)}\n`))
     : Promise.resolve();
 
@@ -279,7 +298,10 @@ export type CreateClaudeSdkSessionOptions = {
   taskFilePath: string;
   taskFileKey: string;
   sessionMcpConfig: string | null;
+  /** Claude argv prefix with caller `--settings` already stripped. */
   claudeBinaryArgv: readonly string[];
+  /** Validated session settings, caller `--settings` merged in. */
+  settings: ClaudeFlagSettings;
   systemPromptFile: string | null;
   harnessVariant?: string;
   harnessVariantMeta?: Record<string, unknown>;
@@ -310,19 +332,34 @@ class ClaudeSdkSession implements ProviderSession {
   private contextWindowSize: number;
   private transcript: string[];
   private lastAssistantText = "";
+  /** Last value written to the context state file read by the context-bound note hook. */
+  private lastContextTokens: number | undefined;
   private lastCost: CostData | undefined;
+  /** Per-message usage, the cost fallback for a session aborted before its result. */
+  private usage = new ClaudeUsageAccumulator();
+  private readonly startedAt = Date.now();
   private aborted = false;
   private abortReason = "cancelled";
   private acceptingInput = true;
+  private deliveryTail: Promise<unknown> = Promise.resolve();
+  private pendingDeliveries = 0;
+  private turnActive = true;
+  private resultWaiters = new Set<() => void>();
+  private completionCandidate = false;
+  private unansweredInputs = new Set<string>();
+  private inputResultIdsSupported = false;
   private errorTracker = new SessionErrorTracker();
   private shutdownPromise: Promise<void> | undefined;
+  /** Keeps the session heartbeat fresh while Claude idles on background tasks. */
+  private backgroundKeepalive: ClaudeBackgroundKeepalive;
 
   constructor(private options: CreateClaudeSdkSessionOptions) {
+    this.backgroundKeepalive = new ClaudeBackgroundKeepalive(options.config);
     this.model = options.model;
     this.contextWindowSize = getContextWindowSize(options.model);
     this.transcript = [`User: ${scrubSecrets(options.config.prompt)}`];
     if (options.queueSteeringSupported) {
-      this.deliverSteering = (delivery) => this.deliverQueuedSteering(delivery);
+      this.deliverSteering = (delivery) => this.deliverLiveSteering(delivery);
     }
     this.completionPromise = this.run();
   }
@@ -343,11 +380,29 @@ class ClaudeSdkSession implements ProviderSession {
     return this.completionPromise;
   }
 
+  /** The result's cost, else per-message usage reported as estimated. */
+  private costOrEstimate(isError: boolean): CostData | undefined {
+    return (
+      this.lastCost ??
+      this.usage.toCost(
+        {
+          taskId: this.options.config.taskId,
+          agentId: this.options.config.agentId,
+          model: this.model,
+        },
+        { durationMs: Date.now() - this.startedAt, isError },
+      )
+    );
+  }
+
   async abort(reason?: string): Promise<void> {
     if (this.aborted) return;
     this.aborted = true;
     this.acceptingInput = false;
     this.abortReason = scrubSecrets(reason ?? "cancelled");
+    this.input.close(this.abortReason);
+    for (const resolve of this.resultWaiters) resolve();
+    this.resultWaiters.clear();
     const interrupt = this.query?.interrupt();
     if (interrupt) {
       await Promise.race([interrupt.catch(() => undefined), Bun.sleep(SDK_INTERRUPT_TIMEOUT_MS)]);
@@ -357,22 +412,80 @@ class ClaudeSdkSession implements ProviderSession {
     await this.shutdownAfterSdkGrace();
   }
 
-  private async deliverQueuedSteering({ mode, text }: SteerDelivery): Promise<SteerDeliveryResult> {
+  private deliverLiveSteering(delivery: SteerDelivery): Promise<SteerDeliveryResult> {
+    // Reserve before yielding: a result can arrive while an interrupt or an
+    // earlier delivery is awaiting its control response.
     if (!this.acceptingInput || this.aborted) {
-      return { delivered: false, reason: "Claude SDK session has completed" };
+      return Promise.resolve({ delivered: false, reason: "Claude SDK session has completed" });
     }
-    if (mode === "steer") {
-      return {
-        delivered: false,
-        reason: "Claude SDK transport currently supports queued input only",
-      };
+    this.pendingDeliveries++;
+    const operation = this.deliveryTail.then(async (): Promise<SteerDeliveryResult> => {
+      try {
+        if (!this.acceptingInput || this.aborted) {
+          throw new Error("Claude SDK session has completed");
+        }
+        if (delivery.mode === "steer" && this.turnActive && this.query) {
+          // The control receipt precedes the interrupted result. Wait for both
+          // before writing the redirect, so that result cannot close its input.
+          // interrupt() preserves messages already queued inside Claude.
+          let release!: () => void;
+          const result = new Promise<void>((resolve) => {
+            release = resolve;
+            this.resultWaiters.add(resolve);
+          });
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              Promise.all([this.query.interrupt(), result]),
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(
+                  () => reject(new Error("Claude SDK redirect timed out")),
+                  10_000,
+                );
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+            this.resultWaiters.delete(release);
+          }
+        }
+        if (!this.acceptingInput || this.aborted) {
+          throw new Error("Claude SDK session has completed");
+        }
+        this.completionCandidate = false;
+        this.turnActive = true;
+        const uuid = crypto.randomUUID();
+        this.unansweredInputs.add(uuid);
+        try {
+          await this.input.enqueue(delivery.text, uuid);
+        } catch (error) {
+          this.unansweredInputs.delete(uuid);
+          throw error;
+        }
+        this.transcript.push(`User: ${scrubSecrets(delivery.text)}`);
+        return { delivered: true, mode: delivery.mode };
+      } catch (error) {
+        return { delivered: false, reason: scrubSecrets(String(error)) };
+      } finally {
+        this.pendingDeliveries--;
+        this.maybeCloseInput();
+      }
+    });
+    this.deliveryTail = operation;
+    return operation;
+  }
+
+  private maybeCloseInput(): void {
+    if (
+      !this.completionCandidate ||
+      this.pendingDeliveries > 0 ||
+      this.input.pendingCount > 0 ||
+      this.unansweredInputs.size > 0
+    ) {
+      return;
     }
-    try {
-      this.transcript.push(`User: ${scrubSecrets(text)}`);
-      await this.input.enqueue(text);
-      return { delivered: true, mode: "queue" };
-    } catch (error) {
-      return { delivered: false, reason: scrubSecrets(String(error)) };
+    if (!this.backgroundKeepalive.holdInputForBackgroundWork(() => this.closeInput())) {
+      this.closeInput();
     }
   }
 
@@ -382,6 +495,11 @@ class ClaudeSdkSession implements ProviderSession {
     } else {
       this.eventQueue.push(event);
     }
+  }
+
+  private closeInput(): void {
+    this.acceptingInput = false;
+    this.input.close();
   }
 
   private shutdownAfterSdkGrace(): Promise<void> {
@@ -403,8 +521,51 @@ class ClaudeSdkSession implements ProviderSession {
     return this.shutdownPromise;
   }
 
+  /**
+   * A singular `user_message_uuid` names the last message merged into the turn.
+   * Every unanswered input enqueued at or before it was coalesced into that
+   * turn and is not echoed on its own. Inputs enqueued after it stay open.
+   */
+  private answerCoalescedThrough(lastUuid: string): void {
+    if (!this.unansweredInputs.has(lastUuid)) return;
+    for (const uuid of [...this.unansweredInputs]) {
+      this.unansweredInputs.delete(uuid);
+      if (uuid === lastUuid) return;
+    }
+  }
+
+  private noteAnsweredInputs(result: SDKResultMessage): void {
+    const listed = result.user_message_uuids;
+    if (listed && listed.length > 0) {
+      this.inputResultIdsSupported = true;
+      for (const uuid of listed) this.unansweredInputs.delete(uuid);
+      return;
+    }
+    if (result.user_message_uuid) {
+      this.inputResultIdsSupported = true;
+      this.answerCoalescedThrough(result.user_message_uuid);
+      return;
+    }
+    if (!this.inputResultIdsSupported) {
+      // Older executables do not echo input UUIDs. Preserve their existing
+      // queued_turn_count completion contract.
+      this.unansweredInputs.clear();
+    }
+  }
+
   private handleMessage(message: SDKMessage): boolean {
-    const json = message as unknown as ClaudeProtocolMessage;
+    const json = message as ClaudeProtocolMessage;
+    if (json.type === "result") {
+      const result = message as SDKResultMessage;
+      this.noteAnsweredInputs(result);
+      this.turnActive = (result.queued_turn_count ?? 0) > 0 || this.unansweredInputs.size > 0;
+      for (const resolve of this.resultWaiters) resolve();
+      this.resultWaiters.clear();
+    } else if (json.type === "assistant" && !json.parent_tool_use_id) {
+      this.turnActive = true;
+    }
+    this.backgroundKeepalive.observe(json);
+    this.usage.observe(json, this.model);
     const normalized = normalizeClaudeMessage(json, {
       taskId: this.options.config.taskId,
       agentId: this.options.config.agentId,
@@ -419,9 +580,20 @@ class ClaudeSdkSession implements ProviderSession {
     if (normalized.contextWindowSize) this.contextWindowSize = normalized.contextWindowSize;
     if (normalized.cost) this.lastCost = normalized.cost;
     if (normalized.assistantText) this.lastAssistantText = normalized.assistantText;
+    if (
+      normalized.requestContextTokens !== undefined &&
+      normalized.requestContextTokens !== this.lastContextTokens
+    ) {
+      this.lastContextTokens = normalized.requestContextTokens;
+      recordContextState(this.options.taskFilePath, normalized.requestContextTokens, this.model);
+    }
     this.transcript.push(...normalized.transcriptEntries);
     for (const event of normalized.events) this.emit(event);
     trackErrorFromJson(json, this.errorTracker);
+    if (json.type === "rate_limit_event") {
+      const windows = this.errorTracker.getRateLimitWindows();
+      if (windows) this.emit({ type: "custom", name: RATE_LIMIT_WINDOWS_EVENT, data: windows });
+    }
     return normalized.isResult;
   }
 
@@ -437,7 +609,9 @@ class ClaudeSdkSession implements ProviderSession {
     let terminalError: unknown;
     let stderrOutput = "";
 
-    void this.input.enqueue(config.prompt).catch(() => {});
+    const initialUuid = crypto.randomUUID();
+    this.unansweredInputs.add(initialUuid);
+    void this.input.enqueue(config.prompt, initialUuid).catch(() => {});
     try {
       const executable = resolveClaudeSdkExecutable(
         this.options.claudeBinaryArgv[0] ?? "claude",
@@ -464,6 +638,9 @@ class ClaudeSdkSession implements ProviderSession {
           pathToClaudeCodeExecutable: executable,
           systemPrompt: { type: "preset", preset: "claude_code" },
           settingSources: ["user", "project", "local"],
+          // createSession merged caller `--settings` into these; the SDK passes
+          // them as the spawned Claude's one `--settings` flag.
+          settings: this.options.settings,
           permissionMode: "bypassPermissions",
           allowDangerouslySkipPermissions: true,
           stderr: (text) => {
@@ -495,16 +672,14 @@ class ClaudeSdkSession implements ProviderSession {
       });
 
       for await (const message of this.query) {
-        const scrubbed = scrubSecrets(JSON.stringify(message));
+        const scrubbed = scrubSecrets(JSON.stringify(redactRateLimitEvent(message)));
         log.write(`${scrubbed}\n`);
         this.emit({ type: "raw_log", content: scrubbed });
         const isResult = this.handleMessage(message);
         if (!isResult) continue;
         terminalResult = message as SDKResultMessage;
-        if ((terminalResult.queued_turn_count ?? 0) === 0 && this.input.pendingCount === 0) {
-          this.acceptingInput = false;
-          this.input.close();
-        }
+        this.completionCandidate = (terminalResult.queued_turn_count ?? 0) === 0;
+        this.maybeCloseInput();
       }
     } catch (error) {
       terminalError = error;
@@ -513,6 +688,9 @@ class ClaudeSdkSession implements ProviderSession {
         this.emit({ type: "error", message, category: "sdk_transport" });
       }
     } finally {
+      for (const resolve of this.resultWaiters) resolve();
+      this.resultWaiters.clear();
+      this.backgroundKeepalive.stop();
       this.acceptingInput = false;
       this.input.close();
       if (this.aborted) {
@@ -541,7 +719,7 @@ class ClaudeSdkSession implements ProviderSession {
       return {
         exitCode: 130,
         sessionId: this._sessionId,
-        cost: this.lastCost,
+        cost: this.costOrEstimate(true),
         output: this.lastAssistantText || undefined,
         isError: true,
         errorCategory: "cancelled",
@@ -571,7 +749,7 @@ class ClaudeSdkSession implements ProviderSession {
     return {
       exitCode: resultIsError ? 1 : 0,
       sessionId: this._sessionId,
-      cost: this.lastCost,
+      cost: this.costOrEstimate(resultIsError),
       output:
         this.lastAssistantText ||
         (terminalResult && "result" in terminalResult ? terminalResult.result : undefined),
@@ -580,6 +758,8 @@ class ClaudeSdkSession implements ProviderSession {
       failureReason,
       rateLimitResetAt: this.errorTracker.getRateLimitResetAt(),
       rateLimitWindows: this.errorTracker.getRateLimitWindows(),
+      modelRateLimit: this.errorTracker.getModelRateLimit(),
+      creditsRequired: this.errorTracker.getCreditsRequired(),
       appliedReasoningEffort: sessionEnvironment.appliedReasoningEffort,
     };
   }

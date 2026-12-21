@@ -21,6 +21,12 @@ export interface ToolUse {
    * Undefined when no result was seen / the provider gives no error signal.
    */
   isError?: boolean;
+  /**
+   * Raw text of the matching tool RESULT (Claude/pi `tool_result.content`,
+   * Codex `mcp_tool_call.result`, opencode `tool_end.result` /
+   * `state.output`). Undefined when no result was seen.
+   */
+  result?: string;
 }
 
 /** Narrowed view of one parsed JSONL line — every field optional/unknown. */
@@ -77,7 +83,7 @@ export function parseToolUses(logRows: SessionLogRow[]): ToolUse[] {
     const taskId = row.taskId || undefined;
 
     try {
-      collectFromLine(parsed, taskId, uses, byCallId);
+      collectFromLine(parsed, taskId, `${row.taskId}|${row.sessionId}`, uses, byCallId);
     } catch {
       // Any unexpected shape inside a recognized envelope — skip this row.
     }
@@ -88,6 +94,8 @@ export function parseToolUses(logRows: SessionLogRow[]): ToolUse[] {
 function collectFromLine(
   parsed: Json,
   taskId: string | undefined,
+  /** task + session: Codex item ids (`item_0`, ...) restart per thread, so they are unique only within it. */
+  scope: string,
   uses: ToolUse[],
   byCallId: Map<string, number>,
 ): void {
@@ -114,7 +122,11 @@ function collectFromLine(
         const isError = block.is_error === true;
         if (callId && byCallId.has(callId)) {
           const idx = byCallId.get(callId);
-          if (idx !== undefined && uses[idx]) uses[idx].isError = isError;
+          if (idx !== undefined && uses[idx]) {
+            uses[idx].isError = isError;
+            const result = resultText(block.content);
+            if (result !== undefined) uses[idx].result = result;
+          }
         }
       }
     }
@@ -127,11 +139,29 @@ function collectFromLine(
     if (!item) return;
     const tool = codexToolFromItem(item);
     if (!tool) return;
+    // One call surfaces as item.started then item.completed with the same item id:
+    // keep ONE ToolUse per call. byCallId holds only OPEN codex calls, so a completed
+    // row upgrades its start in place and closes it; the same id again is a new call.
+    // shortcut: an item with no id cannot be paired, so it counts per row; upgrade if codex emits id-less tool items.
+    const key = typeof item.id === "string" ? `codex:${scope}:${item.id}` : undefined;
+    const openIdx = key !== undefined ? byCallId.get(key) : undefined;
     if (type === "item.started") {
-      uses.push({ taskId, toolName: tool.toolName, input: tool.input });
+      if (openIdx !== undefined) return;
+      const idx = uses.push({ taskId, toolName: tool.toolName, input: tool.input }) - 1;
+      if (key !== undefined) byCallId.set(key, idx);
     } else {
       // item.completed — record the terminal state, carrying its error signal.
-      uses.push({ taskId, toolName: tool.toolName, input: tool.input, isError: tool.isError });
+      const result = resultText(item.result);
+      const done: ToolUse = {
+        taskId,
+        toolName: tool.toolName,
+        input: tool.input,
+        isError: tool.isError,
+        ...(result !== undefined ? { result } : {}),
+      };
+      if (openIdx !== undefined) uses[openIdx] = done;
+      else uses.push(done);
+      if (key !== undefined) byCallId.delete(key);
     }
     return;
   }
@@ -161,6 +191,7 @@ function collectFromLine(
       { taskId, toolName, input: parsed.args },
       // tool_end may carry an explicit error field in a future build; default false.
       type === "tool_end" ? opencodeErrorFlag(parsed) : undefined,
+      type === "tool_end" ? resultText(parsed.result) : undefined,
     );
     return;
   }
@@ -192,7 +223,14 @@ function collectFromLine(
         : status === "completed"
           ? false
           : undefined;
-    upsertOpencodeTool(uses, byCallId, callId, { taskId, toolName, input: richInput }, isError);
+    upsertOpencodeTool(
+      uses,
+      byCallId,
+      callId,
+      { taskId, toolName, input: richInput },
+      isError,
+      state ? resultText(state.output) : undefined,
+    );
     return;
   }
 }
@@ -209,12 +247,14 @@ function upsertOpencodeTool(
   callId: string | undefined,
   seed: { taskId: string | undefined; toolName: string; input: unknown },
   isError: boolean | undefined,
+  result?: string,
 ): void {
   const existingIdx = callId !== undefined ? byCallId.get(callId) : undefined;
   if (existingIdx !== undefined && uses[existingIdx]) {
     const use = uses[existingIdx];
     if (hasInput(seed.input)) use.input = seed.input;
     if (isError !== undefined) use.isError = isError;
+    if (result !== undefined) use.result = result;
     return;
   }
   const idx =
@@ -223,8 +263,26 @@ function upsertOpencodeTool(
       toolName: seed.toolName,
       input: hasInput(seed.input) ? seed.input : {},
       ...(isError !== undefined ? { isError } : {}),
+      ...(result !== undefined ? { result } : {}),
     }) - 1;
   if (callId !== undefined) byCallId.set(callId, idx);
+}
+
+/**
+ * Normalize a tool result payload to text: strings pass through, Claude-style
+ * `[{type:"text", text}]` arrays join their text, anything else is JSON.
+ */
+function resultText(value: unknown): string | undefined {
+  if (value == null) return undefined;
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.every((b) => typeof asObject(b)?.text === "string")) {
+    return value.map((b) => asObject(b)?.text as string).join("\n");
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return undefined;
+  }
 }
 
 /** A tool input is "present" when it's a non-empty object (opencode `args` is `{}`). */

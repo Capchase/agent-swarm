@@ -13,21 +13,30 @@
  * could not be attached — never dropped silently. A download failure is
  * also flagged on that line; a storage failure happens after the text is
  * written, so it shows up only in the reply and in the missing attachment.
+ * Audio files (voice clips) a user shares get their transcript on the next
+ * line when transcription is configured, and keep the audio attached.
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WebClient } from "@slack/web-api";
 import { getTaskAttachments, getTaskById, promoteDraftTask, refreshDraftTaskLease } from "../be/db";
+import { createSlackTaskCarryingMessages } from "../be/db/tasks/slack-fold";
 import { MAX_TASK_ATTACHMENT_BYTES, recordTaskAttachmentUpload } from "../be/task-attachment-store";
+import type { TaskCreateEvent } from "../extensions/contract";
 import { providerPath } from "../fs/provider";
 import { getFileStorageProvider } from "../fs/registry";
 import { resolveTemplate } from "../prompts/resolver";
-import { createTaskWithSiblingAwareness } from "../tasks/sibling-awareness";
+import {
+  createTaskWithSiblingAwareness,
+  prepareTaskWithSiblingAwareness,
+} from "../tasks/sibling-awareness";
 import type { AgentTask, CreateTaskOptions, TaskAttachment } from "../types";
 import { scrubSecrets } from "../utils/secret-scrubber";
 import { taskAttachmentFetchCommand } from "../utils/task-attachment-links";
+import { transcribeAudioNotes } from "../utils/transcription";
 import { getFileInfo, type SlackFile } from "./files";
+import { noteSlackInboundSideEffect } from "./inbound-dispatch";
 // Side-effect import: registers all Slack event templates in the in-memory registry
 import "./templates";
 
@@ -72,6 +81,8 @@ export type InboundSlackFiles = {
   files: SlackFile[];
   fetched: FetchedSlackFile[];
   failed: SlackFileFailure[];
+  /** Task-text note per audio file id (a transcript), filled when fetched with `transcribe`. */
+  notes?: Map<string, string>;
   /** Deletes the downloaded copies; hold the batch with `await using`. */
   [Symbol.asyncDispose](): Promise<void>;
 };
@@ -95,9 +106,14 @@ export function formatFileSize(bytes: number): string {
  * Build a text representation of file attachments for inclusion in messages.
  * Each file is formatted as: [File: filename.ext (mimetype, size) id=FILE_ID],
  * followed by `(not attached: <reason>)` when the file never made it into the
- * task's attachments.
+ * task's attachments, and by the file's note (a voice-clip transcript) on the
+ * next line.
  */
-export function buildAttachmentText(files: SlackFile[], failed: SlackFileFailure[] = []): string {
+export function buildAttachmentText(
+  files: SlackFile[],
+  failed: SlackFileFailure[] = [],
+  notes: Map<string, string> = new Map(),
+): string {
   const reasons = new Map(failed.map((f) => [f.file.id, f.reason]));
   return files
     .map((f) => {
@@ -105,7 +121,8 @@ export function buildAttachmentText(files: SlackFile[], failed: SlackFileFailure
       const size = typeof f.size === "number" ? formatFileSize(f.size) : "unknown size";
       const line = `[File: ${f.name ?? f.id} (${f.mimetype ?? "unknown type"}, ${size}) id=${f.id}]`;
       const reason = reasons.get(f.id);
-      return reason ? `${line} (not attached: ${reason})` : line;
+      const note = notes.get(f.id);
+      return [reason ? `${line} (not attached: ${reason})` : line, note].filter(Boolean).join("\n");
     })
     .join("\n");
 }
@@ -120,23 +137,24 @@ export function buildEffectiveText(
   text: string | undefined,
   files?: SlackFile[],
   failed?: SlackFileFailure[],
+  notes?: Map<string, string>,
 ): string {
   const hasText = !!text?.trim();
   const hasFiles = files && files.length > 0;
 
   if (hasText && hasFiles) {
-    return `${text}\n\n${buildAttachmentText(files, failed)}`;
+    return `${text}\n\n${buildAttachmentText(files, failed, notes)}`;
   }
   if (hasFiles) {
-    return buildAttachmentText(files, failed);
+    return buildAttachmentText(files, failed, notes);
   }
   return text || "";
 }
 
 /**
- * The files of a follow-up that `ADDITIVE_SLACK` queues instead of turning into
- * a task right away: the queued text keeps their `[File: …]` lines, but they
- * are not attached, so they're reported like any other unattached file.
+ * Fallback when a buffered follow-up cannot fetch its files (for example,
+ * the Slack app is unavailable at flush). Keep their names in the task and
+ * mark them unattached. Normal flushes report specific download/storage failures.
  */
 export function bufferedFileFailures(files: SlackFile[] | undefined): SlackFileFailure[] {
   return (files ?? []).map((file) => ({ file, reason: BUFFERED_REASON }));
@@ -146,11 +164,14 @@ export function bufferedFileFailures(files: SlackFile[] | undefined): SlackFileF
  * Download every file on a Slack message with the bot token, each to its own
  * temp file. Never throws: a file that can't be fetched lands in `failed` with
  * a reason the user and the agent can read. Hold the result with `await using`
- * so the temp files go away with it.
+ * so the temp files go away with it. With `transcribe`, every downloaded audio
+ * file also gets a `notes` entry: its transcript, the failure, or a line saying
+ * no provider is configured.
  */
 export async function fetchSlackFiles(
   client: WebClient,
   files: SlackFile[] | undefined,
+  options: { transcribe?: boolean } = {},
 ): Promise<InboundSlackFiles> {
   let dir: string | undefined;
   const result: InboundSlackFiles = {
@@ -181,7 +202,25 @@ export async function fetchSlackFiles(
       result.fetched.push({ file, ...outcome });
     }
   }
+  if (options.transcribe) {
+    result.notes = await transcribeAudioNotes(
+      result.fetched
+        .filter(({ file }) => isSlackAudio(file))
+        .map(({ file, path }) => ({
+          key: file.id,
+          name: file.name ?? file.id,
+          data: Bun.file(path),
+          mimeType: file.mimetype,
+        })),
+      "[Slack]",
+    );
+  }
   return result;
+}
+
+/** An audio file, or a voice clip recorded in Slack (its MIME type can read `video/…`). */
+function isSlackAudio(file: SlackFile): boolean {
+  return file.subtype === "slack_audio" || Boolean(file.mimetype?.startsWith("audio/"));
 }
 
 /** Does the start of an HTML response read like Slack's sign-in page? */
@@ -280,36 +319,60 @@ async function downloadSlackFile(
  * has settled — success or not — so a worker can't start before its
  * attachments exist. `unattached` lists every file of the message that the
  * task ended up without: the ones that couldn't be downloaded plus the ones
- * that couldn't be stored.
+ * that couldn't be stored. `carriedMessageTs` names the messages besides the
+ * trigger that the task carries (a buffered burst); they commit with the task.
  */
 export async function createSlackTaskWithFiles(
   description: string,
   options: CreateTaskOptions,
   inbound: InboundSlackFiles,
+  slack?: TaskCreateEvent["slack"],
+  carriedMessageTs: readonly string[] = [],
 ): Promise<{ task: AgentTask; unattached: SlackFileFailure[] }> {
+  // Todos los callers son ingresos humanos: el hilo no impone el oficio del worker anterior.
+  options = { ...options, routingAffinity: options.routingAffinity ?? { capabilities: [] } };
+  noteSlackInboundSideEffect("task_created");
+  const context = { origin: "slack" as const, slack };
+  const create = async (createOptions: CreateTaskOptions) =>
+    carriedMessageTs.length === 0 || !createOptions.slackChannelId
+      ? await createTaskWithSiblingAwareness(description, createOptions, context)
+      : await createSlackTaskCarryingMessages(
+          await prepareTaskWithSiblingAwareness(description, createOptions, context),
+          { slackChannelId: createOptions.slackChannelId, messageTs: carriedMessageTs },
+        );
   if (inbound.fetched.length === 0) {
-    const task = await createTaskWithSiblingAwareness(description, options);
+    const task = await create(options);
     return { task, unattached: inbound.failed };
   }
 
-  const task = await createTaskWithSiblingAwareness(description, { ...options, status: "draft" });
-  const unattached = [...inbound.failed];
+  const task = await create({ ...options, status: "draft" });
+  const unattached = [...inbound.failed, ...(await attachSlackFilesToDraft(task.id, inbound))];
+  return { task, unattached };
+}
+
+/**
+ * Attach a user's fetched Slack files to a task held in `draft`, then promote
+ * it, whatever the uploads did. Returns the files that could not be stored.
+ */
+export async function attachSlackFilesToDraft(
+  taskId: string,
+  inbound: InboundSlackFiles,
+): Promise<SlackFileFailure[]> {
   // Uploads run one after another and can outlast the abandoned-draft sweep's
   // window; renewing the lease keeps the sweep from promoting a live batch.
   const lease = setInterval(() => {
-    void refreshDraftTaskLease(task.id).catch((error) =>
+    void refreshDraftTaskLease(taskId).catch((error) =>
       console.warn(
-        `[Slack] could not renew the draft lease of task ${task.id}: ${errorText(error)}`,
+        `[Slack] could not renew the draft lease of task ${taskId}: ${errorText(error)}`,
       ),
     );
   }, draftLeaseRefreshMs);
   try {
-    unattached.push(...(await attachSlackFilesToTask(task.id, inbound.fetched, null)).unattached);
+    return (await attachSlackFilesToTask(taskId, inbound.fetched, null)).unattached;
   } finally {
     clearInterval(lease);
-    await promoteDraftTask(task.id);
+    await promoteDraftTask(taskId);
   }
-  return { task, unattached };
 }
 
 /** Tests shorten the draft lease renewal to observe it; returns the previous interval. */
@@ -447,7 +510,7 @@ export async function notifySlackFileFailures(
   const failedFiles = [...byFile.values()]
     .map((f) => `\`${f.file.name}\` (${f.reason})`)
     .join(", ");
-  const { text } = resolveTemplate("slack.message.attachment_failed", {
+  const { text } = await resolveTemplate("slack.message.attachment_failed", {
     failed_files: failedFiles,
   });
   try {

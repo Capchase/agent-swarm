@@ -1,22 +1,11 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "src/**"
-      - "scripts/**"
-      - "package.json"
-      - "bun.lock*"
-      - "bunfig.toml"
-      - "apps/ui/package.json"
-      - "apps/templates-ui/package.json"
-      - "apps/evals/package.json"
-      - "konsistent.json"
-      - "tsconfig.json"
-      - "biome.json"
-      - ".github/workflows/ci.yml"
+  # No push trigger: "Merge Gate" is the only required check, with strict mode and a
+  # merge queue, so every commit on main is a tree a merge_group run already passed.
+  # The nightly run keeps main's bun-test-timings cache (restored by the gate's test
+  # shards) and the ci-timings main baseline fresh. An external scheduler
+  # dispatches it on main daily at 02:41 UTC.
   workflow_dispatch:
 
 jobs:
@@ -58,12 +47,17 @@ jobs:
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
 
+      - name: Run anti-slop rules (Oxlint)
+        run: bun run lint:slop
+
+      # tsc 5, like the merge gate, so the nightly `tsc:check` timing baseline
+      # stays comparable with PR runs.
       - name: Run TypeScript type check
         id: tsc
         run: |
           start=$(date +%s%3N)
           set +e
-          bun run tsc:check
+          bun run tsc:check:tsc
           code=$?
           set -e
           echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
@@ -130,6 +124,18 @@ jobs:
           start=$(date +%s%3N)
           set +e
           bash scripts/check-db-boundary.sh
+          code=$?
+          set -e
+          echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
+          echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Check Codex pins (default model + CODEX_VERSION)
+        id: codex-pins
+        run: |
+          start=$(date +%s%3N)
+          set +e
+          bash scripts/check-codex-default-model.sh
           code=$?
           set -e
           echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
@@ -220,6 +226,9 @@ jobs:
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
 
+      - name: Check resource writes (HTTP and MCP write through src/be/resources)
+        run: bun run check:resource-writes
+
       # Dockerfile `FROM oven/bun:<tag>` pins must equal package.json packageManager.
       - name: Check Bun version pins
         run: bun run check:bun-version
@@ -227,7 +236,7 @@ jobs:
       # Main must report the same series used as PR baselines.
       # See agent-fs docs/ci-timings.md; reporting is best-effort and never blocks CI.
       - name: Report check timings to ci-timings
-        if: always() && github.event_name == 'push'
+        if: always() && github.ref == 'refs/heads/main'
         continue-on-error: true
         env:
           TOKEN: ${{ secrets.SWARM_CI_TIMINGS_TOKEN }}
@@ -247,6 +256,8 @@ jobs:
           STRUCTURAL_LINT_STATUS: ${{ steps.structural-lint.outputs.status || 'skipped' }}
           DB_BOUNDARY_DURATION: ${{ steps.db-boundary.outputs.duration_ms || '0' }}
           DB_BOUNDARY_STATUS: ${{ steps.db-boundary.outputs.status || 'skipped' }}
+          CODEX_PINS_DURATION: ${{ steps.codex-pins.outputs.duration_ms || '0' }}
+          CODEX_PINS_STATUS: ${{ steps.codex-pins.outputs.status || 'skipped' }}
           TEST_SPAWN_SYNC_BOUNDARY_DURATION: ${{ steps.test-spawn-sync-boundary.outputs.duration_ms || '0' }}
           TEST_SPAWN_SYNC_BOUNDARY_STATUS: ${{ steps.test-spawn-sync-boundary.outputs.status || 'skipped' }}
           API_KEY_BOUNDARY_DURATION: ${{ steps.api-key-boundary.outputs.duration_ms || '0' }}
@@ -264,9 +275,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$TOKEN" ]; then echo "SWARM_CI_TIMINGS_TOKEN not available; skipping"; exit 0; fi
-          BOUNDARIES_DURATION=$((STRUCTURAL_LINT_DURATION + DB_BOUNDARY_DURATION + TEST_SPAWN_SYNC_BOUNDARY_DURATION + API_KEY_BOUNDARY_DURATION + RBAC_BOUNDARY_DURATION + DEPENDENCY_GRAPH_DURATION + AUDIT_COLUMNS_DURATION + SDK_TOOL_REGISTRATION_DURATION + RBAC_COVERAGE_DURATION))
+          BOUNDARIES_DURATION=$((STRUCTURAL_LINT_DURATION + DB_BOUNDARY_DURATION + CODEX_PINS_DURATION + TEST_SPAWN_SYNC_BOUNDARY_DURATION + API_KEY_BOUNDARY_DURATION + RBAC_BOUNDARY_DURATION + DEPENDENCY_GRAPH_DURATION + AUDIT_COLUMNS_DURATION + SDK_TOOL_REGISTRATION_DURATION + RBAC_COVERAGE_DURATION))
           BOUNDARIES_STATUS=success
-          for status in "$STRUCTURAL_LINT_STATUS" "$DB_BOUNDARY_STATUS" "$TEST_SPAWN_SYNC_BOUNDARY_STATUS" "$API_KEY_BOUNDARY_STATUS" "$RBAC_BOUNDARY_STATUS" "$DEPENDENCY_GRAPH_STATUS" "$AUDIT_COLUMNS_STATUS" "$SDK_TOOL_REGISTRATION_STATUS" "$RBAC_COVERAGE_STATUS"; do
+          for status in "$STRUCTURAL_LINT_STATUS" "$DB_BOUNDARY_STATUS" "$CODEX_PINS_STATUS" "$TEST_SPAWN_SYNC_BOUNDARY_STATUS" "$API_KEY_BOUNDARY_STATUS" "$RBAC_BOUNDARY_STATUS" "$DEPENDENCY_GRAPH_STATUS" "$AUDIT_COLUMNS_STATUS" "$SDK_TOOL_REGISTRATION_STATUS" "$RBAC_COVERAGE_STATUS"; do
             if [ "$status" = failure ]; then BOUNDARIES_STATUS=failure; break; fi
             if [ "$status" = skipped ]; then BOUNDARIES_STATUS=skipped; fi
           done
@@ -303,12 +314,12 @@ jobs:
             -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$BODY"
 
   # Resolve "the latest timings snapshot" ONCE per run and hand the same files
-  # to both shards as an artifact. The primary key never exists at restore time
+  # to every shard as an artifact. The primary key never exists at restore time
   # (save-timings creates it at the end of this run), so every restore goes
   # through the prefix fallback, and that resolves to the newest matching cache
   # at the moment of the call. If each shard restored on its own, a save landing
-  # between the two calls would give them different snapshots; --shard assigns
-  # files from the durations it is given, so the two shards would split two
+  # between two calls would give them different snapshots; --shard assigns
+  # files from the durations it is given, so two shards would split two
   # different lists (one file in both, another in neither) and the run would
   # stay green. Pattern from Bun's docs (docs/test/parallel, "Balancing with
   # --timings"); nothing on the very first run, when --shard splits by count.
@@ -336,8 +347,29 @@ jobs:
 
       # include-hidden-files: upload-artifact treats every path under a
       # dot-directory as hidden and would upload nothing from .bun-test-timings.
+      #
+      # Finalizing the artifact sometimes fails on GitHub's side ("Failed to
+      # FinalizeArtifact ... (404) check suite does not exist"), which used to
+      # fail this job and, through the gate's needs, the whole merge-queue entry.
+      # A failed finalize leaves no artifact behind, so one retry under the same
+      # name is safe; if it fails too, the job fails as before.
       - name: Hand the snapshot to the shards
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        id: handoff
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timings-snapshot
+          path: .bun-test-timings
+          include-hidden-files: true
+          retention-days: 1
+
+      - name: Wait before retrying the hand-off
+        if: steps.handoff.outcome == 'failure'
+        run: sleep 15
+
+      - name: Hand the snapshot to the shards (retry)
+        if: steps.handoff.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: timings-snapshot
           path: .bun-test-timings
@@ -345,7 +377,7 @@ jobs:
           retention-days: 1
 
   test:
-    name: Run Tests (${{ matrix.shard }}/2)
+    name: Run Tests (${{ matrix.shard }}/8)
     needs: restore-timings
     runs-on: ubuntu-latest
     # Checkout only. Cache + artifact steps use the runner token, and the
@@ -355,7 +387,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    # Real Postgres for the read-only checks in src/tests/script-connections-sql.test.ts.
+    # Without SQL_CONNECTION_TEST_URL those tests skip, so read-only would go unverified.
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
 
     steps:
       - name: Checkout repository
@@ -370,10 +416,30 @@ jobs:
         run: bun install --frozen-lockfile
 
       # The per-file durations resolved once by restore-timings (see that job for
-      # why both shards must read the SAME files). Each shard writes only its own
+      # why every shard must read the SAME files). Each shard writes only its own
       # durations to next/N.json; save-timings merges them into the next cache.
+      #
+      # The download sometimes dies on the runner's own network ("Failed to
+      # ListArtifacts: Unable to make request: ENOTFOUND"), which failed the shard
+      # and, through the gate's needs, the whole run. A shard must not run without
+      # the snapshot (the shards would split the files differently and some could
+      # be skipped or run twice), so one retry under the same name is the safe
+      # fix; if it fails too, the shard fails as before.
       - name: Download test timings
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        id: timings
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: timings-snapshot
+          path: .bun-test-timings
+
+      - name: Wait before retrying the timings download
+        if: steps.timings.outcome == 'failure'
+        run: sleep 15
+
+      - name: Download test timings (retry)
+        if: steps.timings.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: timings-snapshot
           path: .bun-test-timings
@@ -381,20 +447,23 @@ jobs:
       - name: Run tests
         id: tests
         # apps/evals/ excluded from the root run via bunfig.toml pathIgnorePatterns
-        # (separate bun package with its own deps + CI test step). 2 shards x
+        # (separate bun package with its own deps + CI test step). 8 shards x
         # --parallel=4 to match merge-gate.yml's partitioning so ci-timings
         # PR-vs-main wall-clock comparisons are apples-to-apples. --parallel runs
         # each test file in its own worker process (implies --isolate); the
         # restored per-file durations balance files across shards by total time.
         # Main's save-timings cache is what PR runs restore from.
+        env:
+          SQL_CONNECTION_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
         run: |
           start=$(date +%s%3N)
           set +e
-          mkdir -p .bun-test-timings/next
+          mkdir -p .bun-test-timings/next .bun-test-results
           echo "timings snapshot: $(cat .bun-test-timings/snapshot-key.txt 2>/dev/null || echo none)"
           # shellcheck disable=SC2046
-          bun run test:root -- --timeout 10000 --parallel=4 --shard=${{ matrix.shard }}/2 \
+          bun run test:root -- --timeout 10000 --parallel=4 --shard=${{ matrix.shard }}/8 \
             --update-timings --timings=.bun-test-timings/next/${{ matrix.shard }}.json \
+            --reporter=junit --reporter-outfile=.bun-test-results/junit-${{ matrix.shard }}.xml \
             $(ls .bun-test-timings/*.json 2>/dev/null | sed 's/^/--timings=/')
           code=$?
           set -e
@@ -402,19 +471,70 @@ jobs:
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
 
+      # Timings only balance the next run's shards, so an artifact-service
+      # outage here must never fail the gate; save-timings merges whatever landed.
       - name: Upload this shard's test timings
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-timings-${{ matrix.shard }}
           path: .bun-test-timings/next/${{ matrix.shard }}.json
           retention-days: 1
           if-no-files-found: ignore
 
+      # Per-test results for this shard (CI only: local `bun test` keeps the
+      # console reporter). The JUnit file is the full-fidelity record. No job
+      # downloads it, so an artifact-service outage here must not fail the gate.
+      - name: Upload this shard's test results
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-test-results-${{ matrix.shard }}
+          path: .bun-test-results/junit-${{ matrix.shard }}.xml
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # Per-test durations, pass/fail and flake detection via the ci-metrics swarm
+      # script (`action: "tests"`; flake rules in agent-fs docs/ci-metrics.md).
+      # The payload is built without the secret; only the curl step sees it.
+      # Skipped on forks (no secret); never blocks the gate, and never retries.
+      - name: Build unit test results payload
+        id: test-results
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          REPORT: .bun-test-results/junit-${{ matrix.shard }}.xml
+        run: |
+          set -euo pipefail
+          if [ ! -s "$REPORT" ]; then echo "no JUnit report; skipping"; exit 0; fi
+          bun scripts/ci-unit-test-report.ts --junit "$REPORT" --out .bun-test-results/payload.json \
+            --shard ${{ matrix.shard }}/8 --wall-ms "${{ steps.tests.outputs.duration_ms || '0' }}" \
+            --status "${{ steps.tests.outputs.status || 'unknown' }}"
+          echo "payload=.bun-test-results/payload.json" >> "$GITHUB_OUTPUT"
+
+      # main only: a manual dispatch can select any branch, and that branch's code
+      # must never run in a job step that holds the token.
+      - name: Report unit test results to ci-metrics
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.test-results.outputs.payload != '' }}
+        continue-on-error: true
+        env:
+          TOKEN: ${{ secrets.SWARM_CI_METRICS_TOKEN }}
+          PAYLOAD: ${{ steps.test-results.outputs.payload }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then echo "SWARM_CI_METRICS_TOKEN not available; skipping"; exit 0; fi
+          curl -sSf --max-time 60 -X POST https://api.desplega.agent-swarm.dev/api/x/script/JWCeFHIQUAQQ \
+            -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+            --data-binary "@$PAYLOAD" | jq -r '.result.markdown // empty' >> "$GITHUB_STEP_SUMMARY"
+
       # Each shard reports independently; main provides the baseline for PR
       # comparisons. See agent-fs docs/ci-timings.md.
       - name: Report test timing to ci-timings
-        if: always() && github.event_name == 'push'
+        if: always() && github.ref == 'refs/heads/main'
         continue-on-error: true
         env:
           TOKEN: ${{ secrets.SWARM_CI_TIMINGS_TOKEN }}
@@ -442,7 +562,7 @@ jobs:
               runId:$runId, runAttempt:$attempt, runUrl:$url, workflow:$wf,
               event:$event, actor:$actor,
               actions:[{name:"test:root", group:"tests", durationMs:$dur, status:$status,
-                        shard:{index:$idx, total:2}, job:("test (\($idx)/2)")}]}')
+                        shard:{index:$idx, total:8}, job:("test (\($idx)/8)")}]}')
           curl -sSf --max-time 60 -X POST https://api.desplega.agent-swarm.dev/api/x/script/MJlLzJEoRxWG \
             -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$BODY"
 
@@ -459,7 +579,7 @@ jobs:
     permissions: {}
     steps:
       - name: Download per-shard timings
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: test-timings-*
           path: .bun-test-timings

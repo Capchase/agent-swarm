@@ -1,10 +1,12 @@
 import type {
   ScriptApiConnectionDescriptor,
   ScriptApiCredentialDescriptor,
-  ScriptApiOperationDescriptor,
-  ScriptApiParameterDescriptor,
   ScriptApiRegistryClient,
+  ScriptApiRuntimeOperation,
+  ScriptApiRuntimeParameter,
 } from "./api-types";
+import { postSwarmJson } from "./mcp-client";
+import type { SwarmConfig } from "./swarm-config";
 
 type FetchResponse = Awaited<ReturnType<typeof fetch>>;
 type TextResponse = {
@@ -57,7 +59,7 @@ function applyCredential(
 // or misplaced key (e.g. `{ userIds: [...] }` instead of `{ query: { user_ids
 // } }`) gets a loud error instead of a silently-ignored filter (see
 // validateTopLevelArgs).
-function allowedTopLevelKeys(operation: ScriptApiOperationDescriptor): string[] {
+function allowedTopLevelKeys(operation: ScriptApiRuntimeOperation): string[] {
   const keys: string[] = [];
   if (operation.parameters.some((p) => p.in === "path")) keys.push("path");
   if (operation.parameters.some((p) => p.in === "query")) keys.push("query");
@@ -71,16 +73,16 @@ function normalizeArgKey(value: string): string {
 }
 
 function suggestParameterFor(
-  operation: ScriptApiOperationDescriptor,
+  operation: ScriptApiRuntimeOperation,
   unknownKey: string,
-): ScriptApiParameterDescriptor | undefined {
+): ScriptApiRuntimeParameter | undefined {
   const target = normalizeArgKey(unknownKey);
   return operation.parameters.find((param) => normalizeArgKey(param.name) === target);
 }
 
 function unknownTopLevelArgsError(
   slug: string,
-  operation: ScriptApiOperationDescriptor,
+  operation: ScriptApiRuntimeOperation,
   badKeys: string[],
 ): Error {
   const allowed = allowedTopLevelKeys(operation);
@@ -104,7 +106,7 @@ function unknownTopLevelArgsError(
 // indistinguishable at the call site from "the filter matched everything".
 function validateTopLevelArgs(
   slug: string,
-  operation: ScriptApiOperationDescriptor,
+  operation: ScriptApiRuntimeOperation,
   args: Record<string, unknown>,
 ): void {
   const allowed = new Set(allowedTopLevelKeys(operation));
@@ -114,7 +116,7 @@ function validateTopLevelArgs(
 
 function operationUrl(
   baseUrl: string,
-  operation: ScriptApiOperationDescriptor,
+  operation: ScriptApiRuntimeOperation,
   args: Record<string, unknown>,
 ) {
   const pathArgs = (args.path && typeof args.path === "object" ? args.path : {}) as Record<
@@ -219,12 +221,24 @@ async function throwApiResponseError(
 
 export function createApiRegistryClient(
   descriptors: ScriptApiConnectionDescriptor[] = [],
-  options: { fetch?: typeof fetch } = {},
+  options: { fetch?: typeof fetch; swarmConfig?: SwarmConfig } = {},
 ): ScriptApiRegistryClient {
   const fetchImpl = options.fetch ?? fetch;
   const registry: ScriptApiRegistryClient = {};
   for (const descriptor of descriptors) {
     const client: ScriptApiRegistryClient[string] = {};
+    if (descriptor.kind === "sql") {
+      const { slug, connectionId } = descriptor;
+      client.query = async (sql, params) => {
+        if (!options.swarmConfig) throw new Error(`ctx.api.${slug}.query needs swarm config`);
+        const path = `/api/script-connections/${encodeURIComponent(connectionId)}/sql-query`;
+        const body = { sql, params };
+        const data = await postSwarmJson(options.swarmConfig, path, body, `ctx.api.${slug}.query`);
+        return { rows: data.rows, rowCount: data.rowCount, truncated: data.truncated };
+      };
+      registry[slug] = client;
+      continue;
+    }
     if (descriptor.kind === "graphql") {
       client.graphql = async (query, variables) => {
         if (typeof query !== "string") {
@@ -244,7 +258,7 @@ export function createApiRegistryClient(
         const body = (await response.json()) as unknown;
         if (body && typeof body === "object") {
           const record = body as { data?: unknown; errors?: unknown };
-          if (Array.isArray(record.errors) && !("data" in record)) {
+          if (Array.isArray(record.errors) && record.errors.length > 0 && record.data == null) {
             throw new Error(
               `ctx.api.${descriptor.slug}.graphql failed: ${graphqlErrorMessage(record.errors)}`,
             );

@@ -4,7 +4,6 @@ import {
   contentSha256,
   fetchProfileSyncRejectionBanner,
   prependProfileSyncRejectionBanner,
-  renderProfileSyncRejectionBanner,
   TOOLS_MD_PATH,
   WORKSPACE_CLAUDE_MD_PATH,
 } from "../commands/profile-sync";
@@ -38,21 +37,6 @@ const reconciliationEvent: SwarmEvent = {
 };
 
 describe("profile sync rejection session warning", () => {
-  test("carries field, disk size, DB size, budget, delta, and recovery path", async () => {
-    const banner = await renderProfileSyncRejectionBanner(rejectionEvent);
-
-    expect(banner).toContain("/workspace/TOOLS.md");
-    expect(banner).toContain("Disk size: 84574");
-    expect(banner).toContain("DB size: 83679");
-    expect(banner).toContain("budget: 20000");
-    expect(banner).toContain("delta: +895");
-    expect(banner).toContain(".pre-boot-<timestamp>.bak");
-    expect(banner.indexOf("live /workspace/TOOLS.md")).toBeLessThan(
-      banner.indexOf("/workspace/TOOLS.md.pre-boot-<timestamp>.bak"),
-    );
-    expect(banner).toContain(rejectionEvent.id);
-  });
-
   test("queries the latest persisted event for the current agent", async () => {
     const requests: Request[] = [];
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -72,17 +56,21 @@ describe("profile sync rejection session warning", () => {
       "ORIGINAL TASK PROMPT",
       {
         apiUrl: "https://api.example.test",
-        apiKey: "secret-key",
+        apiKey: "example-secret-key",
         agentId: "agent-1",
       },
       fetchImpl,
     );
 
-    expect(requests[0]?.url).toContain("event=system.profile_sync_rejected");
-    expect(requests[0]?.url).toContain("agentId=agent-1");
-    expect(requests[0]?.url).toContain("limit=1");
-    expect(requests[0]?.url).toContain("dataField=soulMd");
+    // This mock predates latestPerDataField: the batched request is not
+    // confirmed, so the per-field lookups follow it.
+    expect(requests[0]?.url).toContain("latestPerDataField=true");
     expect(requests[0]?.headers.get("X-Agent-ID")).toBe("agent-1");
+    expect(requests[1]?.url).toContain("event=system.profile_sync_rejected");
+    expect(requests[1]?.url).toContain("agentId=agent-1");
+    expect(requests[1]?.url).toContain("limit=1");
+    expect(requests[1]?.url).toContain("dataField=soulMd");
+    expect(requests[1]?.headers.get("X-Agent-ID")).toBe("agent-1");
     expect(requests.at(-1)?.url).toBe("https://api.example.test/me");
     expect(result.injected).toBeTrue();
     expect(result.prompt).toContain("PERSISTED PROFILE SYNC REJECTION");
@@ -92,7 +80,7 @@ describe("profile sync rejection session warning", () => {
     const taskPrompt = "/work-on-task child-id\n\nTask: follow up";
     const followUp = await prependProfileSyncRejectionBanner(
       prependContextPreamble(taskPrompt, context),
-      { apiUrl: "https://api.example.test", apiKey: "secret-key", agentId: "agent-1" },
+      { apiUrl: "https://api.example.test", apiKey: "example-secret-key", agentId: "agent-1" },
       fetchImpl,
     );
     expect(followUp.prompt).toStartWith("/work-on-task child-id\n");
@@ -120,7 +108,7 @@ describe("profile sync rejection session warning", () => {
     const banner = await fetchProfileSyncRejectionBanner(
       {
         apiUrl: "https://api.example.test",
-        apiKey: "secret-key",
+        apiKey: "example-secret-key",
         agentId: "agent-1",
       },
       fetchImpl,
@@ -153,7 +141,7 @@ describe("profile sync rejection session warning", () => {
     const banner = await fetchProfileSyncRejectionBanner(
       {
         apiUrl: "https://api.example.test",
-        apiKey: "secret-key",
+        apiKey: "example-secret-key",
         agentId: "agent-1",
       },
       fetchImpl,
@@ -190,7 +178,7 @@ describe("profile sync rejection session warning", () => {
     const banner = await fetchProfileSyncRejectionBanner(
       {
         apiUrl: "https://api.example.test",
-        apiKey: "secret-key",
+        apiKey: "example-secret-key",
         agentId: "agent-1",
       },
       fetchImpl,
@@ -219,7 +207,7 @@ describe("profile sync rejection session warning", () => {
     }) as typeof fetch;
     const config = {
       apiUrl: "https://api.example.test",
-      apiKey: "secret-key",
+      apiKey: "example-secret-key",
       agentId: "agent-1",
       claudeMdPath: WORKSPACE_CLAUDE_MD_PATH,
     };
@@ -266,7 +254,7 @@ describe("profile sync rejection session warning", () => {
     const banner = await fetchProfileSyncRejectionBanner(
       {
         apiUrl: "https://api.example.test",
-        apiKey: "secret-key",
+        apiKey: "example-secret-key",
         agentId: "agent-1",
       },
       fetchImpl,
@@ -282,7 +270,7 @@ describe("profile sync rejection session warning", () => {
     const banner = await fetchProfileSyncRejectionBanner(
       {
         apiUrl: "https://api.example.test",
-        apiKey: "secret-key",
+        apiKey: "example-secret-key",
         agentId: "agent-1",
       },
       (async () => new Response("unavailable", { status: 503 })) as typeof fetch,

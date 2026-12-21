@@ -1,7 +1,9 @@
 import { AlertTriangle, ExternalLink, RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router-dom";
+import { isOnboardingOpen, useOnboarding } from "@/api/hooks/use-onboarding";
 import { useTestConnection } from "@/api/hooks/use-status";
+import { useResumeSetup } from "@/components/onboarding/use-resume-setup";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -14,6 +16,7 @@ import {
 import { useCurrentUser } from "@/contexts/current-user-context";
 import { useLeadCredentialIssue } from "@/hooks/use-lead-credential-issue";
 import { CONFIGURATION_KEYS } from "@/lib/configuration-catalog";
+import { useCan } from "@/lib/use-can";
 import { cn } from "@/lib/utils";
 
 const CREDENTIAL_DOCS_URL = "https://docs.agent-swarm.dev/docs/guides/harness-configuration";
@@ -23,8 +26,14 @@ export function LeadCredentialDialog() {
   const { issue, refetch } = useLeadCredentialIssue();
   const testConnection = useTestConnection();
   const [dismissed, setDismissed] = useState(false);
+  // While first-run setup is open, its AI Providers step is where keys go.
+  const { data: onboarding } = useOnboarding();
+  const setupOpen = isOnboardingOpen(onboarding);
+  const { resume } = useResumeSetup();
+  // Fixing a credential writes swarm config: only an admin can act on it.
+  const canFix = useCan("config.write.any");
 
-  if (!issue) return null;
+  if (!canFix || !issue) return null;
 
   const configurationKey = issue.missing.find((key) => CONFIGURATION_KEYS.includes(key));
   const configurationPath = configurationKey
@@ -111,11 +120,23 @@ export function LeadCredentialDialog() {
               {testConnection.isPending ? "Checking…" : "Re-check"}
             </Button>
           )}
-          <Button asChild onClick={() => setDismissed(true)}>
-            <Link to={configurationPath}>
-              {configurationKey ? "Open configuration" : "View credential details"}
-            </Link>
-          </Button>
+          {setupOpen ? (
+            <Button
+              type="button"
+              onClick={() => {
+                setDismissed(true);
+                void resume("ai");
+              }}
+            >
+              Set up AI providers
+            </Button>
+          ) : (
+            <Button asChild onClick={() => setDismissed(true)}>
+              <Link to={configurationPath}>
+                {configurationKey ? "Open configuration" : "View credential details"}
+              </Link>
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

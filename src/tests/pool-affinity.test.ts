@@ -15,6 +15,7 @@ import {
   isAgentEligibleForTask,
   updateAgentProfile,
 } from "../be/db";
+import { getEligibilityScanCap } from "../be/db/tasks/eligibility-scan";
 import { codeLevelTriage } from "../heartbeat/heartbeat";
 import { createPoolStarvationDecisionTask } from "../tasks/worker-follow-up";
 import type { RoutingAffinity } from "../types";
@@ -108,6 +109,19 @@ describe("Pool Affinity", () => {
       expect(await claimTask(task.id, lead.id)).not.toBeNull();
     });
 
+    test("issue #1601: an unassigned caller-declared capability task is claimable by an idle worker holding it", async () => {
+      const worker = await createAgent({ name: "devops-worker", isLead: false, status: "idle" });
+      await updateAgentProfile(worker.id, { role: "devops", capabilities: ["devops"] });
+      const other = await createAgent({ name: "coder-worker", isLead: false, status: "idle" });
+      await updateAgentProfile(other.id, { role: "coder", capabilities: ["coding"] });
+      const task = await createTaskExtended("Rotate the EKS node group", {
+        routingAffinity: affinity({ leadOnly: false, capabilities: ["devops"] }),
+      });
+
+      expect(await claimTask(task.id, other.id)).toBeNull();
+      expect(await claimTask(task.id, worker.id)).not.toBeNull();
+    });
+
     test("malformed and schema-invalid persisted affinities are quarantined", async () => {
       const worker = await createAgent({
         name: "quarantine-worker",
@@ -145,16 +159,6 @@ describe("Pool Affinity", () => {
         routingAffinity: affinity({ sourceAgentId: owner.id, role: "coder" }),
       });
       expect(isAgentEligibleForTask(ownerAgent, task)).toBe(true);
-    });
-
-    test("exact role match is eligible", async () => {
-      const agent = await createAgent({ name: "coder-1", isLead: false, status: "idle" });
-      await updateAgentProfile(agent.id, { role: "coder" });
-      const coderAgent = (await getAgentById(agent.id))!;
-      const task = await createTaskExtended("Coding task", {
-        routingAffinity: affinity({ role: "coder" }),
-      });
-      expect(isAgentEligibleForTask(coderAgent, task)).toBe(true);
     });
 
     test("role mismatch is ineligible", async () => {
@@ -286,18 +290,6 @@ describe("Pool Affinity", () => {
       expect([first, second].filter((r) => r !== null).length).toBe(1);
     });
 
-    test("own sourceAgentId can reclaim its own affinity-tagged task", async () => {
-      const agent = await createAgent({ name: "owner-2", isLead: false, status: "idle" });
-      await updateAgentProfile(agent.id, { role: "researcher" });
-      const task = await createTaskExtended("Own resumed work", {
-        routingAffinity: affinity({ sourceAgentId: agent.id, role: "coder" }),
-      });
-
-      const claimed = await claimTask(task.id, agent.id);
-      expect(claimed).not.toBeNull();
-      expect(claimed?.agentId).toBe(agent.id);
-    });
-
     test("a child cannot downgrade a lead-only parent's affinity or capabilities", async () => {
       const worker = await createAgent({ name: "child-worker", isLead: false, status: "idle" });
       const lead = await createAgent({ name: "child-lead", isLead: true, status: "idle" });
@@ -397,13 +389,24 @@ describe("Pool Affinity", () => {
         routingAffinity: affinity({ leadOnly: false, capabilities: ["rare-capability"] }),
       });
 
-      // Even an agent that DOES hold the required capability is ineligible
-      // here: a capability-only affinity (no `role`) is — by the documented
-      // "no fail-open" contract above (`isAgentEligibleForTask`) — only ever
-      // claimable by its own `sourceAgentId`, which a caller-declared
-      // requirement never has. The point of this test is that the gate stays
-      // ACTIVE on the continuation (throws), not that this specific agent is
-      // the reason it's rejected.
+      // The gate stays ACTIVE on the continuation: a worker lacking the
+      // declared capability is rejected...
+      const incapableWorker = await createAgent({
+        name: "incapable-worker",
+        isLead: false,
+        status: "idle",
+      });
+      await updateAgentProfile(incapableWorker.id, { role: "coder", capabilities: [] });
+      await expect(
+        createTaskExtended("Continue the rare-capability work", {
+          parentTaskId: parent.id,
+          agentId: incapableWorker.id,
+        }),
+      ).rejects.toThrow("Task routing affinity does not authorize assignment or offer");
+
+      // ...while a worker that holds it is accepted. A caller-declared
+      // capability requirement matches on capabilities, not on a role it
+      // never declared (issue #1601).
       const capableWorker = await createAgent({
         name: "capable-but-not-source-worker",
         isLead: false,
@@ -413,18 +416,11 @@ describe("Pool Affinity", () => {
         role: "coder",
         capabilities: ["rare-capability"],
       });
-
-      // The child declares no routingAffinity of its own, so it falls back to
-      // inheriting the parent's caller-declared requirement. Before the fix,
-      // `routingAffinityIsInheritedProvenance` was derived from `!leadOnly`
-      // alone, so this collapsed to "provenance" and the direct-assignment
-      // gate below was skipped entirely — silently dropping the requirement.
-      await expect(
-        createTaskExtended("Continue the rare-capability work", {
-          parentTaskId: parent.id,
-          agentId: capableWorker.id,
-        }),
-      ).rejects.toThrow("Task routing affinity does not authorize assignment or offer");
+      const child = await createTaskExtended("Continue the rare-capability work", {
+        parentTaskId: parent.id,
+        agentId: capableWorker.id,
+      });
+      expect(child.agentId).toBe(capableWorker.id);
     });
   });
 
@@ -620,13 +616,6 @@ describe("Pool Affinity", () => {
       expect(untaggedIdx).toBeLessThan(lowIdx);
     });
 
-    test("returns an empty list for an unknown agent", async () => {
-      await createTaskExtended("Untagged task");
-      expect(
-        await getUnassignedTaskIdsForAgent("00000000-0000-0000-0000-000000000000", 10),
-      ).toEqual([]);
-    });
-
     test("paginates past a wall of ineligible affinity tasks larger than the old fixed scan window", async () => {
       // PR #954 review: the old implementation fetched a single fixed window
       // (max(limit * 5, 25) = 50 rows for limit=10) and filtered in JS, so an
@@ -655,6 +644,41 @@ describe("Pool Affinity", () => {
       const ids = await getUnassignedTaskIdsForAgent(coder.id, 10);
 
       expect(ids).toContain(eligibleTask.id);
+    });
+
+    describe("ELIGIBILITY_SCAN_CAP", () => {
+      const originalCap = process.env.ELIGIBILITY_SCAN_CAP;
+
+      afterAll(() => {
+        if (originalCap === undefined) delete process.env.ELIGIBILITY_SCAN_CAP;
+        else process.env.ELIGIBILITY_SCAN_CAP = originalCap;
+      });
+
+      test("parses only a positive integer and falls back to 500 otherwise", () => {
+        const invalid = ["", "abc", "-1", "0", "1.5", "NaN", "Infinity", "-Infinity"];
+        // One assertion over the whole list, so a regression names every value that slips through.
+        expect(invalid.map((raw) => [raw, getEligibilityScanCap(raw)])).toEqual(
+          invalid.map((raw) => [raw, 500]),
+        );
+        expect(getEligibilityScanCap("30")).toBe(30);
+        expect(getEligibilityScanCap("1000")).toBe(1000);
+      });
+
+      test("keeps a positive configured cap", async () => {
+        process.env.ELIGIBILITY_SCAN_CAP = "30";
+        const coder = await createAgent({ name: "coder-scan-cap", isLead: false, status: "idle" });
+        await updateAgentProfile(coder.id, { role: "coder" });
+        for (let i = 0; i < 55; i++) {
+          await createTaskExtended(`Ineligible research task ${i}`, {
+            routingAffinity: affinity({ role: "researcher" }),
+            priority: 100,
+          });
+        }
+        await createTaskExtended("Eligible task past the configured cap", { priority: 1 });
+
+        // limit=1 scans 25-row pages: rows 0-49 cover the cap of 30, so row 55 stays unseen.
+        expect(await getUnassignedTaskIdsForAgent(coder.id, 1)).toEqual([]);
+      });
     });
   });
 

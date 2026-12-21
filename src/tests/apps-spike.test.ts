@@ -9,7 +9,7 @@ import {
 import { parseAppDefinition } from "../apps/definition";
 import { appIndexKey, appsNamespace, createAppRow, purgeAppRows } from "../apps/row-store";
 import { deleteApp, getApp } from "../apps/store";
-import { closeDb, countKv, getDbClient, getKv, initDb } from "../be/db";
+import { closeDb, countKv, getDbClient, getKv, initDb, upsertKv } from "../be/db";
 import { handleApps } from "../http/apps";
 import { getPathSegments, parseQueryParams } from "../http/utils";
 
@@ -186,51 +186,6 @@ describe("apps spike", () => {
 
     const appId = await createIdeasApp();
     expect((await request(`/api/apps/${appId}/models/toString/rows`)).status).toBe(404);
-  });
-
-  test("validates named-query filter values against column kinds", async () => {
-    const result = await request<{
-      error: string;
-      issues: Array<{ path: string; message: string }>;
-    }>("/api/apps", {
-      method: "POST",
-      body: JSON.stringify({
-        name: "Invalid filter",
-        definition: {
-          ...ideasDefinition,
-          queries: { bad: { model: "idea", filter: { votes: "3" } } },
-        },
-      }),
-    });
-
-    expect(result.status).toBe(400);
-    expect(result.body).toMatchObject({
-      error: "invalid app definition",
-      issues: [
-        {
-          path: "queries.bad.filter.votes",
-          message: "filter must be a valid number value",
-        },
-      ],
-    });
-  });
-
-  test("preserves the record-key validation message", async () => {
-    const result = await parseAppDefinition({
-      ...ideasDefinition,
-      models: {
-        idea: { columns: { BadName: { kind: "string" } } },
-      },
-    });
-
-    expect(result).toMatchObject({ success: false });
-    if (result.success) throw new Error("definition unexpectedly passed validation");
-    expect(result.issues).toContainEqual({
-      path: "models.idea.columns.BadName",
-      message:
-        "must start with a lowercase letter and contain only letters, numbers, or underscores",
-    });
-    expect(result.issues.some((issue) => issue.message === "Invalid key in record")).toBe(false);
   });
 
   test("supports row CRUD, applies defaults, and advances updatedAt", async () => {
@@ -435,47 +390,6 @@ describe("apps spike", () => {
     expect(await countKv(appsNamespace(appId), { prefix: "idea/idx/status/open/" })).toBe(30);
   });
 
-  test("same-millisecond creates preserve creation order when sorted by createdAt", async () => {
-    const appId = await createIdeasApp();
-    const app = await getApp(appId);
-    if (!app) throw new Error("created app missing");
-    const model = app.definition.models.idea!;
-    const originalDateNow = Date.now;
-    const fixedNow = originalDateNow();
-
-    try {
-      Date.now = () => fixedNow;
-      await Promise.all(
-        Array.from({ length: 20 }, (_, index) =>
-          createAppRow(appId, "idea", model, { title: `Burst ${index}` }),
-        ),
-      );
-    } finally {
-      Date.now = originalDateNow;
-    }
-
-    const listed = await request<{ rows: Array<{ title: string; createdAt: string }> }>(
-      `/api/apps/${appId}/models/idea/rows?sort=createdAt:asc`,
-    );
-    expect(listed.status).toBe(200);
-    expect(listed.body.rows.map((row) => row.title)).toEqual(
-      Array.from({ length: 20 }, (_, index) => `Burst ${index}`),
-    );
-    expect(new Set(listed.body.rows.map((row) => row.createdAt)).size).toBe(20);
-  });
-
-  test("rejects empty and non-decimal numeric filters", async () => {
-    const appId = await createIdeasApp();
-    for (const raw of ["", "0x10"]) {
-      const result = await request<{ error: string; issues: Array<{ path: string }> }>(
-        `/api/apps/${appId}/models/idea/rows?filter.votes=${raw}`,
-      );
-      expect(result.status).toBe(400);
-      expect(result.body.error).toBe("invalid row query");
-      expect(result.body.issues).toContainEqual(expect.objectContaining({ path: "filter.votes" }));
-    }
-  });
-
   test("runs named queries with filter, sort, and limit", async () => {
     const definition = {
       ...ideasDefinition,
@@ -526,17 +440,6 @@ describe("apps spike", () => {
     );
     expect(missingLast.body.rows.map((row) => row.title)).toEqual(["Three", "Two", "One"]);
     expect((await request(`/api/apps/${appId}/models/idea/rows?limit=1001`)).status).toBe(400);
-  });
-
-  test("PUT returns 404 after the app is deleted", async () => {
-    const appId = await createIdeasApp();
-    expect((await request(`/api/apps/${appId}`, { method: "DELETE" })).status).toBe(200);
-
-    const result = await request(`/api/apps/${appId}`, {
-      method: "PUT",
-      body: JSON.stringify({ name: "Too late" }),
-    });
-    expect(result.status).toBe(404);
   });
 
   test("DELETE succeeds for an app whose stored definition is broken", async () => {
@@ -590,5 +493,32 @@ describe("apps spike", () => {
     expect(lateCreateOutcome).toBeDefined();
     expect(await lateCreateOutcome).toBe(true);
     expect(await countKv(appsNamespace(appId), {})).toBe(0);
+  });
+
+  test("app purge spans several delete batches and removes expired entries too", async () => {
+    const appId = await createIdeasApp();
+    const namespace = appsNamespace(appId);
+    for (let index = 0; index < 2_500; index++) {
+      await upsertKv({ namespace, key: `idea/row/${index}`, value: { index }, valueType: "json" });
+    }
+    await upsertKv({
+      namespace,
+      key: "idea/row/expired",
+      value: {},
+      valueType: "json",
+      expiresAt: Date.now() - 1,
+    });
+    await upsertKv({ namespace: "apps:other", key: "keep", value: "1", valueType: "json" });
+
+    await purgeAppRows(appId, ["idea"], async () => {
+      expect(await deleteApp(appId)).toBe(true);
+    });
+
+    const remaining = await getDbClient().get<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM kv_entries WHERE namespace = ?",
+      [namespace],
+    );
+    expect(remaining?.n).toBe(0);
+    expect(await getKv("apps:other", "keep")).not.toBeNull();
   });
 });

@@ -1,3 +1,4 @@
+import { canarySuiteScenarioIds, SUITE_SCENARIO_VERSIONS } from "../scenarios/suite.ts";
 import type { ConfigPreset } from "../src/types.ts";
 
 /**
@@ -100,7 +101,103 @@ export const CONFIG_PRESETS: ConfigPreset[] = [
     description: "Cheap smoke set for quick sanity runs.",
     configIds: ["claude-haiku", "pi-deepseek-flash", "pi-gemini-flash", "codex-5.6-luna"],
   },
+  // Phase 3 (swarm-evals plan v2): the scheduled tiers. Pinned config ids, not
+  // `latest:` aliases, so a model change is a deliberate edit here. No config
+  // carries a default reasoning effort, so each runs at its harness default and
+  // the attempt records the effort the harness reported applying. The caps are
+  // enforced by the runner (see src/cost/billing.ts for what counts as metered).
+  {
+    id: "nightly-canary",
+    label: "Nightly canary",
+    description:
+      "Opus 5.5 + Codex 6 luna on the 9 public single-run scenarios and the 3 lead-rule scenarios, 3 repeats, $5.50 metered cap.",
+    // 72 attempts. Measured on run-202610101239-cf30b8 (2026-10-10, codex metered on
+    // the deploy): $0.0685 metered per attempt (E2B + judge + luna tokens), so the 54
+    // public attempts are ~$3.70. The 18 lead-rule attempts (no judge, subscription
+    // tokens) are E2B only: ~$0.41 per config measured on Opus 5.5 (2026-12-09 pilot;
+    // the busy-worker scenario holds 3 sandboxes ~8 min), ~$0.82 a night. Cap = that
+    // total plus ~20%. The old $2 cap stopped the 2026-10-10 run at 31/54.
+    configIds: ["claude-opus-5.5", "codex-6-luna"],
+    runDefaults: { attemptsPerCell: 3, maxMeteredUsd: 5.5 },
+    scenarioSet: "canary",
+  },
+  {
+    id: "weekly-matrix",
+    label: "Weekly matrix",
+    description:
+      "Canary configs + Sonnet 5.5 + Codex 6.2 sol + Codex 6.3 astra + DeepSeek V4.1 Flash 1017 on the whole suite (solo baselines and held-out included), 5 repeats, $32 metered cap.",
+    // Claude and Codex run on subscription, so the cap is mostly E2B time and the
+    // judge. Weekly metered $ per config (mean of the 2026-11-22 and 2026-11-29
+    // matrices; 6.2 sol taken as 6.1 sol, astra as sol x 1.04 from the 2026-10-25
+    // matrix that ran codex-6-astra; DeepSeek 1017 as V4.1 Flash with its ~0.6
+    // token share at the 1017 list price): opus 4.10, sonnet 2.71, sol 4.72, astra
+    // ~4.91, luna 4.83, DeepSeek ~5.55 (tokens included) = ~$26.8; the cap is that
+    // plus ~20%. With Codex metered (EVALS_SWARM_API_URL/KEY unset) Codex tokens
+    // alone exceed it and this cap stops the run early. Keep the pins on the
+    // newest snapshot release of each family: registry.test.ts fails otherwise.
+    configIds: [
+      "claude-opus-5.5",
+      "claude-sonnet-5.5",
+      "codex-6.2-sol",
+      "codex-6.3-astra",
+      "codex-6-luna",
+      "pi-deepseek-v4.1-flash-1017",
+    ],
+    runDefaults: { attemptsPerCell: 5, maxMeteredUsd: 32 },
+  },
+  {
+    id: "helmcode",
+    label: "Helmcode",
+    description:
+      "The five Helmcode-served models on the pi harness, reached direct (HELMCODE_API_KEY), whole suite, 3 repeats, $20 metered cap.",
+    configIds: [
+      "pi-helmcode-deepseek-v4-flash",
+      "pi-helmcode-glm5.3",
+      "pi-helmcode-glm5.3-flash",
+      "pi-helmcode-qwen3.6",
+      "pi-helmcode-gemma4",
+    ],
+    runDefaults: { attemptsPerCell: 3, maxMeteredUsd: 20 },
+  },
 ];
+
+/**
+ * Presets whose runs get the regression check and one Slack summary when they
+ * finish (Phase 9). A run started from any other preset is an ordinary run.
+ */
+export const SCHEDULED_PRESET_IDS: readonly string[] = ["nightly-canary", "weekly-matrix"];
+
+/** Scenario ids POST /api/runs runs for a preset when the caller names none. */
+export function presetScenarioIds(presetId: string): string[] {
+  const preset = CONFIG_PRESETS.find((p) => p.id === presetId);
+  if (!preset) throw new Error(`unknown preset "${presetId}"`);
+  return preset.scenarioSet === "canary"
+    ? canarySuiteScenarioIds()
+    : Object.keys(SUITE_SCENARIO_VERSIONS);
+}
+
+/**
+ * Run plan implied by the named presets: per field, the first preset (flag
+ * order) that sets it wins. Unknown ids throw, like expandPresetSelection.
+ */
+export function presetRunDefaults(presetIds: string[]): {
+  attemptsPerCell?: number;
+  maxMeteredUsd?: number;
+} {
+  const byId = new Map(CONFIG_PRESETS.map((p) => [p.id, p]));
+  const out: { attemptsPerCell?: number; maxMeteredUsd?: number } = {};
+  for (const id of presetIds) {
+    const preset = byId.get(id);
+    if (!preset) {
+      throw new Error(
+        `unknown preset "${id}" (available: ${CONFIG_PRESETS.map((p) => p.id).join(", ")})`,
+      );
+    }
+    out.attemptsPerCell ??= preset.runDefaults?.attemptsPerCell;
+    out.maxMeteredUsd ??= preset.runDefaults?.maxMeteredUsd;
+  }
+  return out;
+}
 
 /**
  * Frozen CLI expansion (v7.7 item 1): flag-order presets' config ids first

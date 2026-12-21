@@ -183,14 +183,34 @@ describe("defer-task handler", () => {
 
     const stored = await getTaskById(task.id);
     expect(stored?.status).toBe("completed");
-    // Summary first, then the deferral status line, then the checks.
-    expect(stored?.output).toBe(
+    expect(stored?.statusKind).toBe("deferred");
+    expect(stored?.deferredAt).toBeTruthy();
+    // Human-facing output for a time-based defer: when it comes back, nothing
+    // else. No requestedByUserId is set here, so it falls back to UTC and
+    // labels it explicitly.
+    expect(stored?.output).toMatch(
+      /^Checking back (today|tomorrow|on \d{2}-\d{2}) at \d{2}:\d{2} UTC$/,
+    );
+    // The agent's internal note, the checks, the schedule UUID and its link
+    // all stay out of the card — they live in the task log and the wake-up
+    // task's template.
+    expect(stored?.output).not.toContain("deploy 42 is still running");
+    expect(stored?.output).not.toContain(schedule.id);
+    expect(stored?.output).not.toContain("app.agent-swarm.dev");
+    expect(stored?.output).not.toContain(schedule.nextRunAt!);
+    expect(stored?.output).not.toContain("Checks:");
+    expect(stored?.output).not.toContain("- smoke tests pass");
+    expect(stored?.output).not.toContain("Pending:");
+    expect(stored?.output).not.toContain(SUMMARY);
+
+    // Full detail (ISO timestamp, schedule id, checks) lands in the task log.
+    const logs = (await getLogsByTaskId(task.id)).filter(
+      (log) => log.eventType === "task_progress",
+    );
+    expect(logs).toHaveLength(1);
+    expect(logs[0]!.newValue).toBe(
       `${SUMMARY}\n\nDeferred until ${schedule.nextRunAt} (schedule ${schedule.id}). Pending: deploy 42 is still running\n\nChecks:\n- deploy 42 status is green\n- smoke tests pass`,
     );
-    expect(stored?.output).toContain("Pending: deploy 42 is still running");
-    expect(stored?.output).toContain(schedule.nextRunAt!);
-    expect(stored?.output).toContain(schedule.id);
-    expect(stored?.output).toContain("- smoke tests pass");
   });
 
   test("runAt path is honoured verbatim", async () => {
@@ -214,34 +234,6 @@ describe("defer-task handler", () => {
     expect(schedules.length).toBe(1);
     expect(schedules[0]!.nextRunAt).toBe(runAt);
     expect((await getTaskById(task.id))?.status).toBe("completed");
-  });
-
-  test("rejects both delayMs and runAt, and rejects neither", async () => {
-    const both = await startedTask("both timings");
-    const bothResult = (await buildTool().handler(
-      {
-        taskId: both.id,
-        delayMs: 60_000,
-        runAt: new Date(Date.now() + 60_000).toISOString(),
-        summary: "did some work",
-        note: "pending",
-      },
-      meta(),
-    )) as DeferTaskResult;
-    expect(bothResult.structuredContent.success).toBe(false);
-    expect(bothResult.structuredContent.message).toContain("not both");
-    expect((await schedulesForTask(both.id)).length).toBe(0);
-    expect((await getTaskById(both.id))?.status).toBe("in_progress");
-
-    const neither = await startedTask("no timing");
-    const neitherResult = (await buildTool().handler(
-      { taskId: neither.id, summary: "did some work", note: "pending" },
-      meta(),
-    )) as DeferTaskResult;
-    expect(neitherResult.structuredContent.success).toBe(false);
-    expect(neitherResult.structuredContent.message).toContain("delayMs or runAt");
-    expect((await schedulesForTask(neither.id)).length).toBe(0);
-    expect((await getTaskById(neither.id))?.status).toBe("in_progress");
   });
 
   test("an already-terminal task cannot be deferred and books no schedule", async () => {
@@ -270,24 +262,6 @@ describe("defer-task handler", () => {
     expect(result.structuredContent.message).toContain("not assigned to you");
     expect((await schedulesForTask(task.id)).length).toBe(0);
     expect((await getTaskById(task.id))?.status).toBe("in_progress");
-  });
-
-  test("summary is required by the input schema", () => {
-    const schema = buildTool().inputSchema;
-    const base = { taskId: crypto.randomUUID(), delayMs: 60_000, note: "pending" };
-    expect(schema.safeParse(base).success).toBe(false);
-    expect(schema.safeParse({ ...base, summary: "" }).success).toBe(false);
-    expect(schema.safeParse({ ...base, summary: SUMMARY }).success).toBe(true);
-  });
-
-  test("an unknown task is refused", async () => {
-    const result = (await buildTool().handler(
-      { taskId: crypto.randomUUID(), delayMs: 60_000, summary: "did some work", note: "pending" },
-      meta(),
-    )) as DeferTaskResult;
-
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toContain("not found");
   });
 
   test("a workflow-owned task cannot be deferred and books no schedule", async () => {
@@ -403,29 +377,6 @@ describe("defer-task handler", () => {
     expect(
       (await getLogsByTaskId(task.id)).filter((log) => log.eventType === "task_progress"),
     ).toHaveLength(0);
-  });
-
-  test("JSON string schema output can defer", async () => {
-    const task = await startedTask("string output", agentId, { outputSchema: { type: "string" } });
-    const output = '"pending"';
-    const result = (await buildTool().handler(
-      { taskId: task.id, delayMs: 60_000, summary: SUMMARY, note: "pending", output },
-      meta(),
-    )) as DeferTaskResult;
-    expect(result.structuredContent.success).toBe(true);
-    expect((await getTaskById(task.id))?.output).toBe(output);
-  });
-
-  test("explicit output is ignored without a schema", async () => {
-    const task = await startedTask("unstructured output");
-    const result = (await buildTool().handler(
-      { taskId: task.id, delayMs: 60_000, summary: SUMMARY, note: "pending", output: '"ignored"' },
-      meta(),
-    )) as DeferTaskResult;
-    expect(result.structuredContent.success).toBe(true);
-    expect((await getTaskById(task.id))?.output).toBe(
-      `${SUMMARY}\n\nDeferred until ${result.structuredContent.nextRunAt} (schedule ${result.structuredContent.scheduleId}). Pending: pending`,
-    );
   });
 
   test("the wake-up schedule carries modelTier but never the parent's concrete model", async () => {

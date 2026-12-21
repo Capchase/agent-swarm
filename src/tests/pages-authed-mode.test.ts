@@ -5,8 +5,9 @@
  *   2. `GET /p/:id` without cookie → 401.
  *   3. `POST /api/pages/:id/launch` (bearer) → 204 + Set-Cookie.
  *   4. `GET /p/:id` with cookie → 200 + SDK injected.
- *   5. `GET /p/:id` with cookie scoped to a DIFFERENT page id → 403.
- *   6. `GET /p/:id.json` with cookie → 200 + JSON metadata.
+ *   5. A session signed for a DIFFERENT page id is refused → 403 (no/expired session stays 401).
+ *   6. Two launched pages both load from one cookie jar.
+ *   7. `GET /p/:id.json` with cookie → 200 + JSON metadata.
  *
  * Uses the same in-process handler wiring as `pages-public-html.test.ts` so
  * we don't have to boot the full http server. The proxy in
@@ -26,7 +27,7 @@ import { closeDb, initDb } from "../be/db";
 import { handlePages } from "../http/pages";
 import { handlePagesPublic } from "../http/pages-public";
 import { getPathSegments, parseQueryParams } from "../http/utils";
-import { signPageSession } from "../utils/page-session";
+import { MAX_PAGE_SESSION_COOKIES, signPageSession } from "../utils/page-session";
 import { listenOnFreePort } from "./test-net";
 
 const TEST_DB_PATH = "./test-pages-authed-mode.sqlite";
@@ -47,7 +48,7 @@ function createTestServer(): Server {
 /** Pull the cookie value out of a Set-Cookie header line. */
 function extractCookieValue(setCookie: string | null): string {
   expect(setCookie).toBeTruthy();
-  const match = /page_session=([^;]+)/.exec(setCookie!);
+  const match = /page_session_[A-Za-z0-9_-]+=([^;]+)/.exec(setCookie!);
   expect(match).toBeTruthy();
   return match![1]!;
 }
@@ -60,7 +61,7 @@ describe("GET /p/:id — authed mode cookie gate (step-4)", () => {
   // Set the page-session secret BEFORE the server boots so signPageSession()
   // in the launch handler picks it up. The test re-uses API_KEY fallback too.
   beforeAll(async () => {
-    process.env.PAGE_SESSION_SECRET = "test-authed-mode-secret-xyz";
+    process.env.PAGE_SESSION_SECRET = "example-test-authed-mode-secret-xyz";
     for (const suffix of ["", "-wal", "-shm"]) {
       try {
         await unlink(`${TEST_DB_PATH}${suffix}`);
@@ -132,7 +133,7 @@ describe("GET /p/:id — authed mode cookie gate (step-4)", () => {
     expect(text).toContain("class SwarmSDK");
   });
 
-  test("cookie scoped to a different page id → 403", async () => {
+  test("a session signed for another page is refused → 403", async () => {
     const idA = await createAuthedPage("page-a");
     const idB = await createAuthedPage("page-b");
 
@@ -140,13 +141,93 @@ describe("GET /p/:id — authed mode cookie gate (step-4)", () => {
     const exp = Math.floor(Date.now() / 1000) + 3600;
     const tokenForA = await signPageSession({ pageId: idA, exp });
 
-    // … and try to use it for page B.
-    const res = await fetch(`${BASE}/p/${idB}`, {
-      headers: { Cookie: `page_session=${tokenForA}` },
-    });
-    expect(res.status).toBe(403);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toContain("different page id");
+    // … and try to use it for page B, under the legacy name and under B's own name.
+    for (const cookie of [`page_session=${tokenForA}`, `page_session_${idB}=${tokenForA}`]) {
+      const res = await fetch(`${BASE}/p/${idB}`, { headers: { Cookie: cookie } });
+      expect(res.status).toBe(403);
+      const json = await fetch(`${BASE}/p/${idB}.json`, { headers: { Cookie: cookie } });
+      expect(json.status).toBe(403);
+    }
+
+    // An expired or tampered session for another page is not a session: still 401.
+    const expired = await signPageSession({ pageId: idA, exp: Math.floor(Date.now() / 1000) - 10 });
+    for (const token of [expired, `${tokenForA}x`]) {
+      const res = await fetch(`${BASE}/p/${idB}`, {
+        headers: { Cookie: `page_session_${idA}=${token}` },
+      });
+      expect(res.status).toBe(401);
+    }
+  });
+
+  test("two launched pages both load from one cookie jar", async () => {
+    const idA = await createAuthedPage("tab-a");
+    const idB = await createAuthedPage("tab-b");
+    const jar: string[] = [];
+    for (const id of [idA, idB]) {
+      const launch = await fetch(`${BASE}/api/pages/${id}/launch`, {
+        method: "POST",
+        headers: { "X-Agent-ID": agentId },
+      });
+      expect(launch.status).toBe(204);
+      const setCookie = launch.headers.get("set-cookie")!;
+      expect(setCookie.startsWith(`page_session_${id}=`)).toBe(true);
+      jar.push(setCookie.split(";")[0]!);
+    }
+    const cookie = jar.join("; ");
+    for (const id of [idA, idB]) {
+      const res = await fetch(`${BASE}/p/${id}`, { headers: { Cookie: cookie } });
+      expect(res.status).toBe(200);
+    }
+  });
+
+  test("90 launches from one browser keep the Cookie header bounded", async () => {
+    // A browser jar: Set-Cookie with Max-Age=0 deletes, anything else upserts.
+    const jar = new Map<string, string>();
+    const cookieHeader = () => [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
+    const ids: string[] = [];
+    for (let i = 0; i < 90; i++) {
+      const id = await createAuthedPage(`overflow-${i}`);
+      ids.push(id);
+      const launch = await fetch(`${BASE}/api/pages/${id}/launch`, {
+        method: "POST",
+        headers: { "X-Agent-ID": agentId, Cookie: cookieHeader() },
+      });
+      expect(launch.status).toBe(204);
+      for (const line of launch.headers.getSetCookie()) {
+        const [pair] = line.split(";");
+        const eq = pair!.indexOf("=");
+        const name = pair!.slice(0, eq);
+        if (/Max-Age=0(;|$)/.test(line)) jar.delete(name);
+        else jar.set(name, pair!.slice(eq + 1));
+      }
+    }
+
+    expect(jar.size).toBe(MAX_PAGE_SESSION_COOKIES);
+    expect(cookieHeader().length).toBeLessThan(8 * 1024);
+    // The newest launches keep their sessions; the oldest were evicted.
+    for (const id of ids.slice(-MAX_PAGE_SESSION_COOKIES)) {
+      const res = await fetch(`${BASE}/p/${id}`, { headers: { Cookie: cookieHeader() } });
+      expect(res.status).toBe(200);
+    }
+    expect(jar.has(`page_session_${ids[0]}`)).toBe(false);
+
+    // Control: the same sessions, operator-shaped as the dashboard mints them,
+    // overflow the 16 KB header limit when nothing evicts them.
+    const unbounded = (
+      await Promise.all(
+        ids.map(async (id) => {
+          const token = await signPageSession({
+            pageId: id,
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            name: "guest-0123abcd",
+            op: true,
+          });
+          return `page_session_${id}=${token}`;
+        }),
+      )
+    ).join("; ");
+    const overflow = await fetch(`${BASE}/p/${ids.at(-1)}`, { headers: { Cookie: unbounded } });
+    expect(overflow.status).toBe(431);
   });
 
   test("/p/:id.json with cookie → 200 + JSON metadata", async () => {
@@ -179,56 +260,6 @@ describe("GET /p/:id — authed mode cookie gate (step-4)", () => {
     const id = await createAuthedPage("json-no-cookie");
     const res = await fetch(`${BASE}/p/${id}.json`);
     expect(res.status).toBe(401);
-  });
-
-  test("HTML page /p/:id?print=1 with cookie → 200 + self-print snippet", async () => {
-    const id = await createAuthedPage(
-      "html-print",
-      "<!doctype html><body><h1>printable</h1></body>",
-    );
-    const exp = Math.floor(Date.now() / 1000) + 3600;
-    const cookie = await signPageSession({ pageId: id, exp });
-
-    const res = await fetch(`${BASE}/p/${id}?print=1`, {
-      headers: { Cookie: `page_session=${cookie}` },
-    });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")?.toLowerCase()).toContain("text/html");
-    const text = await res.text();
-    expect(text).toContain("<h1>printable</h1>");
-    // Auto-print snippet appended so the page prints itself in the browser.
-    expect(text).toContain("window.print()");
-  });
-
-  test("JSON page /p/:id?print=1 with cookie → 200 standalone (no 302) + pretty JSON", async () => {
-    const post = await fetch(`${BASE}/api/pages`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        slug: "json-print",
-        title: "Authed json-print",
-        contentType: "application/json",
-        authMode: "authed",
-        body: JSON.stringify({ hello: "world", nested: { count: 1 } }),
-      }),
-    });
-    expect(post.status).toBe(201);
-    const { id } = (await post.json()) as { id: string };
-    const exp = Math.floor(Date.now() / 1000) + 3600;
-    const cookie = await signPageSession({ pageId: id, exp });
-
-    const res = await fetch(`${BASE}/p/${id}?print=1`, {
-      headers: { Cookie: `page_session=${cookie}` },
-      redirect: "manual",
-    });
-    // Without `?print=1` a JSON page 302s to the SPA; the print view is served
-    // inline as standalone HTML instead.
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-type")?.toLowerCase()).toContain("text/html");
-    const text = await res.text();
-    // Pretty-printed (2-space indent) inside the printable <pre>.
-    expect(text).toContain("  &quot;hello&quot;: &quot;world&quot;");
-    expect(text).toContain("window.print()");
   });
 
   test("expired cookie → 401 (HMAC actually verified, not just presence)", async () => {

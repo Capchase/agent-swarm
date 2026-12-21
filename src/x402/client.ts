@@ -21,6 +21,7 @@
  *   console.log(client.getSpendingSummary());
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { x402Client } from "@x402/core/client";
 import type { ClientEvmSigner } from "@x402/evm";
 import { toClientEvmSigner } from "@x402/evm";
@@ -110,37 +111,84 @@ export async function createX402Client(
 
   // Create and configure x402 client
   const client = new x402Client();
+  // @x402/core >= 2.31 caps each payment at $1 by default. SpendingTracker below
+  // already enforces maxAutoApprove and the daily limit, so drop only the USD cap
+  // and keep the core's default-asset allowlist.
+  client.setSpendControls({ maxAmountPerPayment: false });
   registerExactEvmScheme(client, { signer });
 
   // Create spending tracker
   const spendingTracker = new SpendingTracker(config.maxAutoApprove, config.dailyLimit);
 
-  // Register a spending-limit hook that blocks over-budget payments.
-  // NOTE: This check has a TOCTOU race — concurrent requests could both pass the
-  // limit check before either records its payment. Acceptable for agent workloads
-  // (typically sequential), but not suitable for high-concurrency scenarios.
+  // Spending limits: reserve before the payment is created, then confirm it once
+  // created or release it if creation fails. `reserve()` checks the limits and
+  // holds the amount synchronously, so concurrent payments in this process can't
+  // all pass the daily check against the same remaining budget.
+  // NOTE: totals are still in memory, so they reset on restart and are not shared
+  // across processes.
+  //
+  // Each createPaymentPayload() call gets its own reservation slot. Settling the
+  // reservation around the whole call (rather than in the after/failure hooks)
+  // means a later before-hook that aborts or throws still releases it, and one
+  // call can never confirm or release another concurrent call's reservation.
+  const invocation = new AsyncLocalStorage<{ reservationId?: string }>();
+
   client.onBeforePaymentCreation(async (context) => {
-    const { selectedRequirements } = context;
+    // The hook is typed for v2, but x402 v1 requirements reach it too: v1 names the
+    // price `maxAmountRequired` (v2: `amount`) and carries `resource` as a URL string.
+    // Pick the field by protocol version: a v1 scheme signs `maxAmountRequired` and
+    // ignores any `amount` sent alongside it, so a fallback chain is bypassable.
+    const version = context.paymentRequired.x402Version;
+    const requirements = context.selectedRequirements as {
+      amount?: unknown;
+      maxAmountRequired?: unknown;
+      resource?: unknown;
+    };
+    const url =
+      context.paymentRequired.resource?.url ||
+      (typeof requirements.resource === "string" ? requirements.resource : "") ||
+      "unknown";
 
-    // V2 PaymentRequirements uses `amount` (smallest unit, e.g. "10000" for $0.01 USDC)
-    const rawValue = selectedRequirements.amount;
-    const amountUsd = usdcToUsd(rawValue);
+    const rawAmount =
+      version === 1
+        ? requirements.maxAmountRequired
+        : version === 2
+          ? requirements.amount
+          : undefined;
+    const amountUsd = usdcToUsd(rawAmount);
+    if (amountUsd === null) {
+      return {
+        abort: true,
+        reason: `Payment requirements (x402 v${version}) carry no parseable amount, refusing to pay. URL: ${url}`,
+      };
+    }
 
-    const url = context.paymentRequired.resource?.url || "unknown";
-    const blockReason = spendingTracker.checkSpendingLimit(amountUsd, url);
+    const result = spendingTracker.reserve(amountUsd, url);
 
-    if (blockReason) {
-      return { abort: true, reason: blockReason };
+    if (!result.ok) {
+      return { abort: true, reason: result.reason };
+    }
+    const slot = invocation.getStore();
+    if (slot) {
+      slot.reservationId = result.id;
+    } else {
+      // Not reached through createPaymentPayload below; count it rather than leak a hold
+      spendingTracker.confirm(result.id);
     }
   });
 
-  // Track successful payments
-  client.onAfterPaymentCreation(async (context) => {
-    const rawValue = context.selectedRequirements.amount;
-    const amountUsd = usdcToUsd(rawValue);
-    const url = context.paymentRequired.resource?.url || "unknown";
-    spendingTracker.recordPayment(amountUsd, url);
-  });
+  const createPaymentPayload = client.createPaymentPayload.bind(client);
+  client.createPaymentPayload = async (paymentRequired) => {
+    const slot: { reservationId?: string } = {};
+    try {
+      const payload = await invocation.run(slot, () => createPaymentPayload(paymentRequired));
+      if (slot.reservationId !== undefined) spendingTracker.confirm(slot.reservationId);
+      return payload;
+    } catch (error) {
+      if (slot.reservationId !== undefined) spendingTracker.release(slot.reservationId);
+      throw error;
+    }
+  };
 
   // Wrap fetch with payment handling
   const paidFetch = wrapFetchWithPayment(globalThis.fetch, client);
@@ -177,16 +225,11 @@ export async function createX402Fetch(
 }
 
 /**
- * Convert USDC raw value (6 decimals) to USD.
- * USDC uses 6 decimal places, so 1000000 = $1.00
+ * Convert a USDC raw value (smallest unit, 6 decimals) to USD: 1000000 = $1.00.
+ * Returns null unless the value is a non-negative integer string, so a missing or
+ * malformed amount blocks the payment instead of counting as $0.
  */
-function usdcToUsd(rawValue: string): number {
-  try {
-    return Number(BigInt(rawValue)) / 1_000_000;
-  } catch {
-    // If the value can't be parsed as BigInt, fall back to parseFloat
-    const parsed = Number.parseFloat(rawValue);
-    if (Number.isNaN(parsed)) return 0;
-    return parsed / 1_000_000;
-  }
+function usdcToUsd(rawValue: unknown): number | null {
+  if (typeof rawValue !== "string" || !/^\d+$/.test(rawValue)) return null;
+  return Number(BigInt(rawValue)) / 1_000_000;
 }

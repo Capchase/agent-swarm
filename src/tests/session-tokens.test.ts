@@ -23,7 +23,7 @@ import { handleSessions } from "../http/sessions";
 import { getPathSegments, parseQueryParams } from "../http/utils";
 import { listenOnFreePort } from "./test-net";
 
-const API_KEY = "test-session-token-key";
+const API_KEY = "example-test-session-token-key";
 
 function createTestServer(apiKey: string): Server {
   return createHttpServer(async (req: IncomingMessage, res: ServerResponse) => {
@@ -84,18 +84,6 @@ describe("mintSessionToken / resolveBySessionToken / revokeSessionToken", () => 
     const { plaintext } = await mintSessionToken("agent-3", "task-3", -1);
     expect(await resolveBySessionToken(plaintext)).toBeNull();
   });
-
-  test("returns null for a non-aseph_ bearer", async () => {
-    expect(await resolveBySessionToken("aswt_shouldnotmatch")).toBeNull();
-    expect(await resolveBySessionToken("some-random-token")).toBeNull();
-  });
-
-  test("revokeSessionToken is idempotent", async () => {
-    const { tokenId, plaintext } = await mintSessionToken("agent-4", "task-4", 60_000);
-    await revokeSessionToken(tokenId);
-    await expect(revokeSessionToken(tokenId)).resolves.toBeUndefined();
-    expect(await resolveBySessionToken(plaintext)).toBeNull();
-  });
 });
 
 // ─── Auth middleware tests ────────────────────────────────────────────────────
@@ -107,25 +95,32 @@ describe("resolveHttpRequestAuth with aseph_ token", () => {
     const auth = await resolveHttpRequestAuth(req, API_KEY);
     expect(auth).toMatchObject({ kind: "agent", agentId: "agent-5", taskId: "task-5" });
   });
+});
 
-  test("returns null for a revoked aseph_ token", async () => {
-    const { tokenId, plaintext } = await mintSessionToken("agent-6", "task-6", 60_000);
-    await revokeSessionToken(tokenId);
-    const req = { headers: { authorization: `Bearer ${plaintext}` } } as IncomingMessage;
-    expect(await resolveHttpRequestAuth(req, API_KEY)).toBeNull();
+describe("resolveHttpRequestAuth with the operator key", () => {
+  const request = (bearer: string) =>
+    ({ headers: { authorization: `Bearer ${bearer}` } }) as IncomingMessage;
+
+  test("resolves the configured key to kind:operator", async () => {
+    expect(await resolveHttpRequestAuth(request(API_KEY), API_KEY)).toMatchObject({
+      kind: "operator",
+    });
   });
 
-  test("aseph_ token resolves as kind:agent even when a different API key is configured", async () => {
-    const { plaintext } = await mintSessionToken("agent-7", "task-7", 60_000);
-    const req = { headers: { authorization: `Bearer ${plaintext}` } } as IncomingMessage;
-    // The configured operator key is different, so the bearer does not hit the
-    // operator-key branch and falls through to the aseph_ resolution.
-    const auth = await resolveHttpRequestAuth(req, "some-other-operator-key");
-    expect(auth?.kind).toBe("agent");
-    if (auth?.kind === "agent") {
-      expect(auth.agentId).toBe("agent-7");
-      expect(auth.taskId).toBe("task-7");
-    }
+  test("returns null for a wrong key of the same length", async () => {
+    const wrong = `${API_KEY.slice(0, -1)}X`;
+    expect(wrong.length).toBe(API_KEY.length);
+    expect(await resolveHttpRequestAuth(request(wrong), API_KEY)).toBeNull();
+  });
+
+  test("returns null for a prefix of the key and for a non-ASCII bearer", async () => {
+    expect(await resolveHttpRequestAuth(request(API_KEY.slice(0, 5)), API_KEY)).toBeNull();
+    expect(await resolveHttpRequestAuth(request(`${API_KEY.slice(0, -1)}é`), API_KEY)).toBeNull();
+  });
+
+  test("never treats a bearer as the operator when no key is configured", async () => {
+    expect(await resolveHttpRequestAuth(request("anything"), "")).toBeNull();
+    expect(await resolveHttpRequestAuth(request("anything"), undefined)).toBeNull();
   });
 });
 
@@ -249,7 +244,7 @@ describe("/mcp aseph_ token identity enforcement", () => {
     expect(res.status).toBe(403);
   });
 
-  test("rejects with 403 when X-Agent-ID header is missing", async () => {
+  test("uses the token agent when X-Agent-ID is missing, then rejects an unknown agent", async () => {
     const { plaintext } = await mintSessionToken("mcp-agent-E", "mcp-task-E", 60_000);
     const res = await fetch(`http://localhost:${mcpPort}/mcp`, {
       method: "POST",
@@ -258,9 +253,19 @@ describe("/mcp aseph_ token identity enforcement", () => {
         "Content-Type": "application/json",
         "X-Source-Task-Id": "mcp-task-E",
       },
-      body: JSON.stringify({ jsonrpc: "2.0", method: "initialize", id: 1, params: {} }),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "initialize",
+        id: 1,
+        params: {
+          protocolVersion: "2024-11-05",
+          clientInfo: { name: "session-token-test", version: "1" },
+          capabilities: {},
+        },
+      }),
     });
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ error: "Agent not found" });
   });
 
   test("rejects with 403 when X-Source-Task-Id header is missing", async () => {

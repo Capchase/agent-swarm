@@ -1,9 +1,15 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { RetentionSweep } from "@desplega/storage";
 import type { Attributes, DbRetentionSweepMetric, SpanStatus, SwarmSpan } from "../otel";
 import { recordDbRetentionStatement, recordDbRetentionSweep, startSpan, withSpan } from "../otel";
+import { TERMINAL_SCRIPT_RUN_STATUSES } from "../types";
 import { isEnvFlagEnabled } from "../utils/env-flag";
 import { scrubSecrets } from "../utils/secret-scrubber";
-import { getDbClient } from "./db";
+import { deleteWorkflowRunRetentionBatch } from "./db/workflow-run-retention";
+import { WORKFLOW_RUN_TREE_MAX_DEPTH } from "./db/workflow-runs";
+import { DbTransactionDeadlineError } from "./db-client";
+import { getStorage } from "./storage";
+import { type RetentionSweepStatements, retentionSweepStatements } from "./storage-root";
 import { DB_RETENTION_TUNING_BOUNDS, MAX_DB_RETENTION_DAYS } from "./swarm-config-guard";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -20,39 +26,132 @@ const YIELD_MS = 25;
  * This is deliberately a closed list. Neither table nor column names may come
  * from operator configuration: a retention policy must never target a table
  * that code review has not explicitly approved as safe to delete from.
+ *
+ * Three policies exist:
+ *  - `age`: the env value is a number of days; rows whose `timeColumn` is older
+ *    than that horizon are deleted. Optional narrowing: `terminalStatuses`
+ *    deletes only rows whose `statusColumn` is in that list, `keepWhenSet`
+ *    keeps every row where that column is non-NULL, and
+ *    `cutoffFormat: "sqliteDatetime"` compares against a `YYYY-MM-DD HH:MM:SS`
+ *    cutoff for a column that mixes that format with ISO strings.
+ *  - `keepLatest`: the env value is a count; within each `partitionBy` group,
+ *    only the newest `rankBy` rows are kept. The newest row of a group is
+ *    never deleted, because the smallest accepted count is 1.
+ *  - `workflowRuns`: days since completion, with parent/child protection and
+ *    transactional dependency cleanup in db/workflow-run-retention.ts.
+ *  - `sessionTokens`: days since a session token was revoked or expired.
  */
 export const DB_RETENTION_TABLES = [
   {
     table: "session_logs",
+    policy: "age",
     timeColumn: "createdAt",
     envKey: "SESSION_LOG_RETENTION_DAYS",
+    newInstallDefault: 30,
     metricsKey: "sessionLogs",
   },
   {
     table: "agent_log",
+    policy: "age",
     timeColumn: "createdAt",
     envKey: "AGENT_LOG_RETENTION_DAYS",
+    newInstallDefault: 90,
     metricsKey: "agentLog",
   },
   {
     table: "events",
+    policy: "age",
     timeColumn: "createdAt",
     envKey: "EVENTS_RETENTION_DAYS",
+    newInstallDefault: 90,
     metricsKey: "events",
   },
   {
-    table: "task_context_snapshots",
-    timeColumn: "createdAt",
-    envKey: "TASK_CONTEXT_SNAPSHOT_RETENTION_DAYS",
-    metricsKey: "taskContextSnapshots",
+    // Every profile self-edit stores a full copy of the field, so a large,
+    // frequently edited field grows this table without bound. Ranking runs on
+    // the covering idx_cv_agent_field index, so neither the COUNT nor the
+    // candidate scan reads `content`. Rows are large (a version can be
+    // hundreds of KB), so batches start and stay small.
+    table: "context_versions",
+    policy: "keepLatest",
+    partitionBy: "agentId, field",
+    rankBy: "version",
+    envKey: "CONTEXT_VERSIONS_KEEP_LATEST",
+    newInstallDefault: 100,
+    metricsKey: "contextVersions",
+    initialBatchSize: 50,
+    maxBatchSize: 100,
   },
-] as const satisfies ReadonlyArray<{
-  table: string;
-  timeColumn: string;
-  envKey: string;
-  metricsKey: string;
-  initialBatchSize?: number;
-}>;
+  {
+    // Inline runs store args and output; source is shared by content hash. Only
+    // terminal runs are eligible: a running or paused durable run must survive
+    // to be resumed. Runs with an idempotencyKey are kept, so a retried launch
+    // still gets its 409 instead of executing twice. The status filter, the
+    // time range and the key exclusion all resolve on indexes
+    // (idx_script_runs_status_startedAt, idx_script_runs_idempotencyKey).
+    // Workflow runs write `datetime('now')` (space separator) while inline runs
+    // write ISO strings, hence the sqliteDatetime cutoff. script_run_journal
+    // rows go with their run through ON DELETE CASCADE on idx_srj_runId.
+    // Rows average ~30 KB and reach ~1.3 MB, so batches stay small.
+    table: "script_runs",
+    policy: "age",
+    timeColumn: "startedAt",
+    cutoffFormat: "sqliteDatetime",
+    statusColumn: "status",
+    terminalStatuses: TERMINAL_SCRIPT_RUN_STATUSES,
+    keepWhenSet: "idempotencyKey",
+    envKey: "SCRIPT_RUNS_RETENTION_DAYS",
+    newInstallDefault: 30,
+    metricsKey: "scriptRuns",
+    initialBatchSize: 100,
+    maxBatchSize: 500,
+  },
+  {
+    table: "workflow_runs",
+    policy: "workflowRuns",
+    envKey: "WORKFLOW_RUNS_RETENTION_DAYS",
+    newInstallDefault: 30,
+    metricsKey: "workflowRuns",
+    initialBatchSize: 10,
+    minBatchSize: 1,
+    maxBatchSize: 100,
+  },
+  {
+    // Dead credentials: auth rejects a revoked or expired token, and no read
+    // lists them (no audit, refresh chain or token listing). Child tokens
+    // never outlive their parent, so a dead parent has only dead children.
+    // The grace period keeps a recently dead token's row for debugging a
+    // rejected request.
+    table: "session_tokens",
+    policy: "sessionTokens",
+    envKey: "SESSION_TOKENS_RETENTION_DAYS",
+    newInstallDefault: 7,
+    metricsKey: "sessionTokens",
+  },
+] as const satisfies ReadonlyArray<
+  {
+    table: string;
+    envKey: string;
+    /** Stored once as a global config row when the database is created; see db-retention-defaults.ts. */
+    newInstallDefault?: number;
+    metricsKey: string;
+    initialBatchSize?: number;
+    minBatchSize?: number;
+    maxBatchSize?: number;
+  } & (
+    | {
+        policy: "age";
+        timeColumn: string;
+        cutoffFormat?: "sqliteDatetime";
+        statusColumn?: string;
+        terminalStatuses?: readonly string[];
+        keepWhenSet?: string;
+      }
+    | { policy: "keepLatest"; partitionBy: string; rankBy: string }
+    | { policy: "workflowRuns" }
+    | { policy: "sessionTokens" }
+  )
+>;
 
 type RetentionTable = (typeof DB_RETENTION_TABLES)[number];
 type RetentionMetricsKey = RetentionTable["metricsKey"];
@@ -267,8 +366,75 @@ function yieldTick(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, YIELD_MS));
 }
 
-function retentionDays(table: RetentionTable): number | null {
+/** Days for an `age` table, kept-version count for a `keepLatest` table; null when disabled. */
+function retentionValue(table: RetentionTable): number | null {
   return readPositiveIntEnv(table.envKey);
+}
+
+function initialBatchSize(table: RetentionTable): number {
+  return "initialBatchSize" in table ? table.initialBatchSize : DEFAULT_BATCH_SIZE;
+}
+
+function maxBatchSize(table: RetentionTable): number {
+  return "maxBatchSize" in table ? table.maxBatchSize : MAX_BATCH_SIZE;
+}
+
+/** `YYYY-MM-DD HH:MM:SS`, the format `datetime('now')` writes. */
+function sqliteDatetimeCutoff(iso: string): string {
+  return `${iso.slice(0, 10)} ${iso.slice(11, 19)}`;
+}
+
+/** One table under its policy, with the cutoff (or kept count) computed for `now`. */
+function retentionSweep(table: RetentionTable, value: number, now: Date): RetentionSweep {
+  if (table.policy === "workflowRuns") {
+    const iso = new Date(now.getTime() - value * DAY_MS).toISOString();
+    return {
+      policy: "workflowRuns",
+      table: table.table,
+      cutoff: sqliteDatetimeCutoff(iso),
+      maxDepth: WORKFLOW_RUN_TREE_MAX_DEPTH,
+    };
+  }
+  if (table.policy === "sessionTokens") {
+    const cutoff = new Date(now.getTime() - value * DAY_MS).toISOString();
+    return { policy: "sessionTokens", table: table.table, cutoff };
+  }
+  if (table.policy === "keepLatest") {
+    return {
+      policy: "keepLatest",
+      table: table.table,
+      partitionBy: table.partitionBy,
+      rankBy: table.rankBy,
+      keep: value,
+    };
+  }
+  const iso = new Date(now.getTime() - value * DAY_MS).toISOString();
+  // Text comparison of the two formats: ' ' sorts before 'T', so against a
+  // space-separated cutoff an ISO row on the cutoff's own date is kept, never
+  // deleted early. It is swept on the next day's ticks instead.
+  const cutoff = "cutoffFormat" in table ? sqliteDatetimeCutoff(iso) : iso;
+  return {
+    policy: "age",
+    table: table.table,
+    timeColumn: table.timeColumn,
+    cutoff,
+    ...("terminalStatuses" in table
+      ? { statusColumn: table.statusColumn, terminalStatuses: table.terminalStatuses }
+      : {}),
+    ...("keepWhenSet" in table ? { keepWhenSet: table.keepWhenSet } : {}),
+  };
+}
+
+/**
+ * The backlog COUNT and the batched DELETE the retention repository runs for
+ * one table under its policy (the text lives in the SQLite storage package).
+ */
+export function sweepStatements(
+  table: RetentionTable,
+  value: number,
+  now: Date,
+): RetentionSweepStatements {
+  return retentionSweepStatements(retentionSweep(table, value, now));
 }
 
 function dryRunEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -277,52 +443,56 @@ function dryRunEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return isEnvFlagEnabled("DB_RETENTION_DRY_RUN", true, env);
 }
 
-async function indexedBacklogCount(table: RetentionTable, cutoff: string): Promise<number> {
-  const row = await getDbClient().get<{ n: number }>(
-    `SELECT COUNT(*) AS n FROM ${table.table} WHERE ${table.timeColumn} < ?`,
-    [cutoff],
-  );
-  return row?.n ?? 0;
+async function indexedBacklogCount(sweep: RetentionSweep): Promise<number> {
+  return await getStorage().repos.retention.countBacklog(sweep);
 }
 
 async function sweepTable(
   table: RetentionTable,
-  cutoff: string,
+  sweep: RetentionSweep,
   dryRun: boolean,
   deadline: number,
   signal: AbortSignal,
   maxStatementMs: number,
 ): Promise<SweepResult> {
-  const client = getDbClient();
-
   if (dryRun) {
-    const backlogRemaining = await indexedBacklogCount(table, cutoff);
+    const backlogRemaining = await indexedBacklogCount(sweep);
     return {
       rowsDeleted: 0,
       batches: 0,
       backlogRemaining,
       drained: backlogRemaining === 0,
       slowestStatementMs: 0,
-      batchSize: batchSizeByTable[table.metricsKey] ?? DEFAULT_BATCH_SIZE,
+      batchSize: batchSizeByTable[table.metricsKey] ?? initialBatchSize(table),
     };
   }
 
   let rowsDeleted = 0;
   let batches = 0;
   let slowestStatementMs = 0;
-  let size = batchSizeByTable[table.metricsKey] ?? DEFAULT_BATCH_SIZE;
+  let size = batchSizeByTable[table.metricsKey] ?? initialBatchSize(table);
+  const ceiling = maxBatchSize(table);
+  const floor = "minBatchSize" in table ? table.minBatchSize : MIN_BATCH_SIZE;
 
   try {
     while (!signal.aborted && Date.now() < deadline) {
       const limitUsed = size;
-      // Never wrap multiple batches in a transaction: one autocommit DELETE per
-      // batch, so the write lock and any event-loop stall end with each statement.
-      const result = await client.runTimed(
-        `DELETE FROM ${table.table} WHERE rowid IN (
-         SELECT rowid FROM ${table.table} WHERE ${table.timeColumn} < ? ORDER BY ${table.timeColumn} LIMIT ?
-       )`,
-        [cutoff, limitUsed],
-      );
+      // Release the write lock between batches. Workflow runs need a single
+      // transaction per batch to unlink tasks and reclaim their definitions.
+      let result: { changes: number; executionMs: number };
+      try {
+        result =
+          sweep.policy === "workflowRuns"
+            ? await deleteWorkflowRunRetentionBatch(sweep.cutoff, limitUsed, deadline)
+            : await getStorage().repos.retention.deleteBatch(sweep, limitUsed);
+      } catch (err) {
+        if (table.policy !== "workflowRuns" || !(err instanceof DbTransactionDeadlineError))
+          throw err;
+        // The entire batch rolled back. Retry smaller on the next pass/tick;
+        // reaching the budget is not a database failure.
+        size = Math.max(floor, Math.floor(size / 2));
+        break;
+      }
       // Execution time only. Wall time around the call also covers waiting for
       // the client's FIFO lock and its BUSY backoff sleeps, neither of which
       // this statement spent in the driver: charging those to the stall metric
@@ -335,9 +505,9 @@ async function sweepTable(
       batches += 1;
 
       if (elapsed > maxStatementMs) {
-        size = Math.max(MIN_BATCH_SIZE, Math.floor(size / 2));
+        size = Math.max(floor, Math.floor(size / 2));
       } else if (elapsed < maxStatementMs / 5) {
-        size = Math.min(MAX_BATCH_SIZE, size * 2);
+        size = Math.min(ceiling, size * 2);
       }
 
       // A DELETE that changed fewer rows than the LIMIT it used means the
@@ -345,7 +515,9 @@ async function sweepTable(
       // pass. It does NOT prove the table is drained: each DELETE autocommits,
       // so another process can commit an already-expired row before the count
       // below runs. Loop control only — `drained` comes from that count.
-      if (result.changes < limitUsed) break;
+      // Removing a tree root exposes its expired children to the next batch.
+      if (result.changes === 0 || (table.policy !== "workflowRuns" && result.changes < limitUsed))
+        break;
       if (signal.aborted || Date.now() >= deadline) break;
       await yieldTick();
     }
@@ -357,7 +529,7 @@ async function sweepTable(
     // backlogRemaining > 0 drops the table from `undrained`, leaves catch-up
     // unarmed, and publishes that contradiction on /api/metrics until the next
     // hourly tick.
-    const backlogRemaining = await indexedBacklogCount(table, cutoff);
+    const backlogRemaining = await indexedBacklogCount(sweep);
     return {
       rowsDeleted,
       batches,
@@ -415,7 +587,7 @@ export function runDbRetentionTick(options: DbRetentionTickOptions = {}): Promis
       const sweepAllTables = async (rawTickSpan: SwarmSpan): Promise<void> => {
         const tickSpan = bestEffortSpan(rawTickSpan);
         const tickDeadline = tickStartedAt + budget;
-        const enabled = DB_RETENTION_TABLES.filter((table) => retentionDays(table) !== null);
+        const enabled = DB_RETENTION_TABLES.filter((table) => retentionValue(table) !== null);
         if (enabled.length === 0) {
           lastSweepOrder = [];
           tickSpan.setAttributes({
@@ -437,18 +609,17 @@ export function runDbRetentionTick(options: DbRetentionTickOptions = {}): Promis
         const undrained = new Set<RetentionMetricsKey>();
 
         const sweepOne = async (table: RetentionTable, tableDeadline: number): Promise<void> => {
-          const days = retentionDays(table);
-          if (days === null) return;
+          const value = retentionValue(table);
+          if (value === null) return;
           const startedAt = Date.now();
           const previous = retentionStats[table.metricsKey];
           const tableSpan = bestEffortStartSpan("db.retention.table", {
             "agentswarm.retention.table": table.table,
           });
           try {
-            const cutoff = new Date(cutoffBase.getTime() - days * DAY_MS).toISOString();
             const result = await sweepTable(
               table,
-              cutoff,
+              retentionSweep(table, value, cutoffBase),
               dryRun,
               tableDeadline,
               abortController.signal,
@@ -535,7 +706,7 @@ export function runDbRetentionTick(options: DbRetentionTickOptions = {}): Promis
               partial?.progress.batchSize ??
               previous?.batchSize ??
               batchSizeByTable[table.metricsKey] ??
-              DEFAULT_BATCH_SIZE;
+              initialBatchSize(table);
             // Committed rows advance the running total and justify the vacuum,
             // exactly as they would have on the success path.
             const cumulative = (cumulativeRowsDeleted[table.metricsKey] ?? 0) + rowsDeleted;
@@ -602,7 +773,7 @@ export function runDbRetentionTick(options: DbRetentionTickOptions = {}): Promis
         if (deletedAny && !abortController.signal.aborted) {
           try {
             // Harmless when auto_vacuum is not INCREMENTAL; never run a blocking VACUUM here.
-            await getDbClient().run("PRAGMA incremental_vacuum(2000)");
+            await getStorage().repos.retention.incrementalVacuum(2000);
           } catch (err) {
             console.error("[db-retention] incremental vacuum failed:", normalizeError(err));
           }
@@ -676,7 +847,7 @@ export function _getLastSweepOrderForTests(): RetentionMetricsKey[] {
 export async function startDbRetention(intervalMs = RETENTION_INTERVAL_MS): Promise<void> {
   if (retentionTimer) return;
   const configured = DB_RETENTION_TABLES.map(
-    (table) => `${table.table}=${retentionDays(table) ?? "disabled"}`,
+    (table) => `${table.table}=${retentionValue(table) ?? "disabled"}`,
   ).join(", ");
   console.log(`[db-retention] starting (${configured}, dryRun=${dryRunEnabled()})`);
   retentionTimer = scheduleContextFree(() =>

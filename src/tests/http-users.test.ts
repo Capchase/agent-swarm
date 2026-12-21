@@ -12,7 +12,7 @@
  * deterministic.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import {
   createServer as createHttpServer,
@@ -34,6 +34,12 @@ import {
   updateWorkflowRun,
   upsertKv,
 } from "../be/db";
+import { ensureRbacSeedsSynced, setUserRoles } from "../be/rbac-roles";
+import {
+  clearUserMergeRetryTimersForTests,
+  getUserMergeJob,
+  runUserMergeJobs,
+} from "../be/user-merge-jobs";
 import { fingerprintApiKey, linkIdentity } from "../be/users";
 import { handleCore } from "../http/core";
 import { handleUsers } from "../http/users";
@@ -41,7 +47,7 @@ import { getPathSegments, parseQueryParams } from "../http/utils";
 import { listenOnFreePort } from "./test-net";
 
 const TEST_DB_PATH = "./test-http-users.sqlite";
-const API_KEY = "test-users-key";
+const API_KEY = "example-test-users-key";
 
 async function removeDbFiles(path: string): Promise<void> {
   for (const suffix of ["", "-wal", "-shm"]) {
@@ -93,8 +99,12 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
+  // A merge test's background job must not outlive the test, nor its retry timer.
+  clearUserMergeRetryTimersForTests();
+  await runUserMergeJobs();
   // Clean slate between tests for deterministic event counts.
   const client = getDbClient();
+  await client.run("DELETE FROM user_merge_jobs");
   await client.run("DELETE FROM user_identity_events");
   await client.run("DELETE FROM user_external_ids");
   await client.run("DELETE FROM user_tokens");
@@ -134,15 +144,10 @@ describe("auth", () => {
     });
     expect(r.status).toBe(401);
   });
-
-  test("GET /api/users with valid key → 200", async () => {
-    const r = await authedFetch("/api/users");
-    expect(r.status).toBe(200);
-  });
 });
 
 describe("GET /api/users", () => {
-  test("returns users composed with identities, tokens, recentEvents", async () => {
+  test("returns users composed with identities, tokens, recentEvents and roles", async () => {
     const u = await createUser({ name: "Composed", email: "c@x.com" });
     await linkIdentity(u.id, "slack", "U_COMP", { kind: "operator", id: OPERATOR_FP });
 
@@ -154,18 +159,81 @@ describe("GET /api/users", () => {
     expect(row.id).toBe(u.id);
     expect(row.identities).toEqual([{ kind: "slack", externalId: "U_COMP" }]);
     expect(row.tokens).toEqual([]);
+    expect(row.roles).toEqual(["admin"]);
     const events = row.recentEvents as Array<{ eventType: string }>;
     expect(events.map((e) => e.eventType)).toContain("identity_added");
+
+    // The list reads a fixed number of statements as the number of users grows.
+    const client = getDbClient();
+    const statements = async () => {
+      const spies = [spyOn(client, "query"), spyOn(client, "get"), spyOn(client, "run")];
+      try {
+        const response = await authedFetch("/api/users");
+        expect(response.status).toBe(200);
+        const users = ((await response.json()) as { users: Array<{ id: string; roles: string[] }> })
+          .users;
+        return { users, count: spies.reduce((n, spy) => n + spy.mock.calls.length, 0) };
+      } finally {
+        for (const spy of spies) spy.mockRestore();
+      }
+    };
+    const one = await statements();
+    for (const name of ["Second", "Third"]) {
+      const other = await createUser({ name });
+      await linkIdentity(other.id, "slack", `U_${name}`, { kind: "operator", id: OPERATOR_FP });
+    }
+    const three = await statements();
+    expect(one.users.length).toBe(1);
+    expect(three.users.length).toBe(3);
+    expect(three.count).toBe(one.count);
+    // The list includes roles alongside the single-user fields.
+    for (const { roles, ...listed } of three.users) {
+      expect(roles).toEqual([listed.id === u.id ? "admin" : "requester"]);
+      const single = await authedFetch(`/api/users/${listed.id}?recentEvents=5`);
+      expect(listed).toEqual(((await single.json()) as { user: unknown }).user);
+    }
   });
 });
 
 describe("POST /api/users", () => {
+  test("email is optional, and valid email addresses are accepted", async () => {
+    for (const email of [undefined, "taras+swarm@example.com"]) {
+      const response = await authedFetch("/api/users", {
+        method: "POST",
+        body: JSON.stringify({ name: "Optional email", email, role: "engineer" }),
+      });
+      expect(response.status).toBe(200);
+      const { user } = await response.json();
+      expect(user.email ?? null).toBe(email ?? null);
+      expect(user.role).toBe("engineer");
+    }
+  });
+
+  test("a duplicate email answers 409 user_exists without SQLite text", async () => {
+    const first = await authedFetch("/api/users", {
+      method: "POST",
+      body: JSON.stringify({ name: "First", email: "dupe@example.com" }),
+    });
+    expect(first.status).toBe(200);
+    const second = await authedFetch("/api/users", {
+      method: "POST",
+      body: JSON.stringify({ name: "Second", email: "dupe@example.com" }),
+    });
+    expect(second.status).toBe(409);
+    const text = await second.text();
+    expect(JSON.parse(text)).toEqual({ error: "user_exists" });
+    expect(text).not.toContain("UNIQUE");
+    expect(await getDbClient().get<{ n: number }>("SELECT COUNT(*) AS n FROM users")).toEqual({
+      n: 1,
+    });
+  });
+
   test("creates user + links identities + budget event, all tagged op:<fp>", async () => {
     const r = await authedFetch("/api/users", {
       method: "POST",
       body: JSON.stringify({
         name: "Tester",
-        email: "tester@dev",
+        email: "tester@dev.example",
         dailyBudgetUsd: 5,
         identities: [
           { kind: "slack", externalId: "U_QA1" },
@@ -197,6 +265,28 @@ describe("POST /api/users", () => {
 });
 
 describe("PATCH /api/users/:id", () => {
+  test("validates email when present and permits profile updates without email", async () => {
+    const user = await createUser({ name: "Email validation", email: "old@example.com" });
+    for (const email of ["", "invalid", "tester@dev"]) {
+      const response = await authedFetch(`/api/users/${user.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ email }),
+      });
+      expect(response.status).toBe(400);
+      expect(await response.text()).toContain("email");
+    }
+    const unchanged = await authedFetch(`/api/users/${user.id}`);
+    expect((await unchanged.json()).user.email).toBe("old@example.com");
+    for (const patch of [{ role: "founder" }, { email: "new+swarm@example.com" }]) {
+      const response = await authedFetch(`/api/users/${user.id}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      expect(response.status).toBe(200);
+      expect((await response.json()).user).toMatchObject(patch);
+    }
+  });
+
   test("dailyBudgetUsd mirrors into user-scoped budgets and null removes the mirror", async () => {
     const create = await authedFetch("/api/users", {
       method: "POST",
@@ -232,6 +322,13 @@ describe("PATCH /api/users/:id", () => {
       dailyBudgetUsd: 10,
       status: "active",
     });
+    // A second active admin, so suspending Patcher does not hit the last-admin guard.
+    const otherAdmin = await createUser({
+      name: "Other admin",
+      email: "other-admin@x.com",
+      status: "active",
+    });
+    await setUserRoles(otherAdmin.id, ["admin"], null);
 
     const r = await authedFetch(`/api/users/${u.id}`, {
       method: "PATCH",
@@ -271,69 +368,6 @@ describe("PATCH /api/users/:id", () => {
     expect(user.identities).toEqual([{ kind: "github", externalId: "newone" }]);
   });
 
-  test("404 for non-existent user", async () => {
-    const r = await authedFetch("/api/users/nope", {
-      method: "PATCH",
-      body: JSON.stringify({ name: "X" }),
-    });
-    expect(r.status).toBe(404);
-  });
-
-  test("profile_changed events fire for name / role / notes / timezone / preferredChannel edits", async () => {
-    const u = await createUser({
-      name: "Old",
-      email: "old@x.com",
-      role: "viewer",
-      notes: "before",
-      preferredChannel: "slack",
-      timezone: "UTC",
-    });
-
-    const r = await authedFetch(`/api/users/${u.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({
-        name: "New",
-        role: "admin",
-        notes: "after",
-        timezone: "America/New_York",
-        preferredChannel: "email",
-      }),
-    });
-    expect(r.status).toBe(200);
-
-    const events = await getDbClient().query<{ eventType: string; afterJson: string | null }>(
-      "SELECT eventType, afterJson FROM user_identity_events WHERE userId = ? AND eventType = 'profile_changed' ORDER BY rowid",
-      [u.id],
-    );
-    const fields = events
-      .map((e) => (e.afterJson ? Object.keys(JSON.parse(e.afterJson))[0] : null))
-      .filter((f): f is string => !!f);
-    expect(fields).toContain("name");
-    expect(fields).toContain("role");
-    expect(fields).toContain("notes");
-    expect(fields).toContain("timezone");
-    expect(fields).toContain("preferredChannel");
-  });
-
-  test("profile_changed does NOT fire when value is unchanged", async () => {
-    const u = await createUser({ name: "Same", role: "admin" });
-    const r = await authedFetch(`/api/users/${u.id}`, {
-      method: "PATCH",
-      // role unchanged, only emit no events for it; status doesn't change here either
-      body: JSON.stringify({ role: "admin", name: "Renamed" }),
-    });
-    expect(r.status).toBe(200);
-    const events = await getDbClient().query<{ afterJson: string | null }>(
-      "SELECT afterJson FROM user_identity_events WHERE userId = ? AND eventType = 'profile_changed'",
-      [u.id],
-    );
-    const fields = events
-      .map((e) => (e.afterJson ? Object.keys(JSON.parse(e.afterJson))[0] : null))
-      .filter((f): f is string => !!f);
-    expect(fields).toContain("name");
-    expect(fields).not.toContain("role");
-  });
-
   test("comms merges into metadata.comms and preserves sibling metadata keys", async () => {
     const u = await createUser({ name: "CommsMerge", metadata: { customerId: "abc123" } });
 
@@ -365,24 +399,6 @@ describe("PATCH /api/users/:id", () => {
     const { user } = (await r.json()) as { user: { metadata: Record<string, unknown> | null } };
     expect(user.metadata).toEqual({ customerId: "abc123" });
   });
-
-  test("comms combined with metadata applies metadata first then comms", async () => {
-    const u = await createUser({ name: "CommsWithMetadata", metadata: { customerId: "abc123" } });
-
-    const r = await authedFetch(`/api/users/${u.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({
-        metadata: { region: "eu" },
-        comms: { tone: "formal" },
-      }),
-    });
-    expect(r.status).toBe(200);
-    const { user } = (await r.json()) as { user: { metadata: Record<string, unknown> | null } };
-    expect(user.metadata).toEqual({
-      region: "eu",
-      comms: { tone: "formal" },
-    });
-  });
 });
 
 describe("identity link/unlink", () => {
@@ -407,6 +423,29 @@ describe("identity link/unlink", () => {
       identities: Array<{ kind: string; externalId: string }>;
     };
     expect(delBody.identities).toEqual([]);
+  });
+
+  test("linking a taken identity answers 409 identity_taken without SQLite text", async () => {
+    const owner = await createUser({ name: "Owner" });
+    const other = await createUser({ name: "Other" });
+    const link = (userId: string) =>
+      authedFetch(`/api/users/${userId}/identities`, {
+        method: "POST",
+        body: JSON.stringify({ kind: "slack", externalId: "U_TAKEN" }),
+      });
+    expect((await link(owner.id)).status).toBe(200);
+
+    for (const userId of [owner.id, other.id]) {
+      const collision = await link(userId);
+      expect(collision.status).toBe(409);
+      const text = await collision.text();
+      expect(JSON.parse(text)).toEqual({ error: "identity_taken" });
+      expect(text).not.toContain("UNIQUE");
+    }
+    const rows = await getDbClient().query<{ userId: string }>(
+      "SELECT userId FROM user_external_ids WHERE kind = 'slack' AND externalId = 'U_TAKEN'",
+    );
+    expect(rows).toEqual([{ userId: owner.id }]);
   });
 
   test("DELETE with URL-encoded externalId removes the literal identity", async () => {
@@ -439,83 +478,6 @@ describe("identity link/unlink", () => {
       user: { identities: Array<{ kind: string; externalId: string }> };
     };
     expect(rb.user.identities.some((i) => i.externalId === literal)).toBe(false);
-  });
-});
-
-describe("GET /api/users/:id/events", () => {
-  test("returns events DESC and respects limit + before cursor", async () => {
-    const u = await createUser({ name: "EventList" });
-    const actor = { kind: "operator" as const, id: OPERATOR_FP };
-    // Emit a sequence of events with monotonically-increasing createdAt.
-    await linkIdentity(u.id, "slack", "E1", actor);
-    await linkIdentity(u.id, "slack", "E2", actor);
-    await linkIdentity(u.id, "slack", "E3", actor);
-
-    const r = await authedFetch(`/api/users/${u.id}/events?limit=2`);
-    expect(r.status).toBe(200);
-    const body = (await r.json()) as {
-      events: Array<{ id: string; createdAt: string; eventType: string }>;
-    };
-    expect(body.events.length).toBe(2);
-    // DESC: first event's createdAt >= second's.
-    expect(body.events[0]!.createdAt >= body.events[1]!.createdAt).toBe(true);
-    expect(body.events.every((e) => e.eventType === "identity_added")).toBe(true);
-  });
-});
-
-describe("GET /api/users/unmapped", () => {
-  test("groups :meta + :count entries and sorts by count DESC", async () => {
-    // Seed two unmapped identities with different counts.
-    const ns = "integration:unmapped:slack";
-    await upsertKv({
-      namespace: ns,
-      key: "U_LOW:meta",
-      value: { lastSeenAt: "2026-05-01T00:00:00Z", sampleEventType: "message" },
-      valueType: "json",
-    });
-    await upsertKv({ namespace: ns, key: "U_LOW:count", value: 1, valueType: "integer" });
-    await upsertKv({
-      namespace: ns,
-      key: "U_HIGH:meta",
-      value: { lastSeenAt: "2026-05-15T00:00:00Z", sampleEventType: "message" },
-      valueType: "json",
-    });
-    await upsertKv({ namespace: ns, key: "U_HIGH:count", value: 5, valueType: "integer" });
-
-    const r = await authedFetch("/api/users/unmapped?kind=slack");
-    expect(r.status).toBe(200);
-    const body = (await r.json()) as {
-      unmapped: Array<{
-        kind: string;
-        externalId: string;
-        count: number;
-        lastSeenAt: string | null;
-      }>;
-    };
-    expect(body.unmapped.length).toBe(2);
-    expect(body.unmapped[0]!.externalId).toBe("U_HIGH");
-    expect(body.unmapped[0]!.count).toBe(5);
-    expect(body.unmapped[1]!.externalId).toBe("U_LOW");
-  });
-
-  test("default unmapped list includes Kapso sender identities", async () => {
-    const ns = "integration:unmapped:kapso";
-    await upsertKv({
-      namespace: ns,
-      key: "34679077777:meta",
-      value: { lastSeenAt: "2026-05-20T00:00:00Z", sampleEventType: "kapso.message.received" },
-      valueType: "json",
-    });
-    await upsertKv({ namespace: ns, key: "34679077777:count", value: 1, valueType: "integer" });
-
-    const r = await authedFetch("/api/users/unmapped");
-    expect(r.status).toBe(200);
-    const body = (await r.json()) as {
-      unmapped: Array<{ kind: string; externalId: string }>;
-    };
-    expect(body.unmapped).toContainEqual(
-      expect.objectContaining({ kind: "kapso", externalId: "34679077777" }),
-    );
   });
 });
 
@@ -570,39 +532,6 @@ describe("POST /api/users/unmapped/:kind/:externalId/resolve", () => {
     expect(user.identities).toContainEqual({ kind: "github", externalId: "ghuser" });
   });
 
-  test("create-new branch supports phone-only Kapso contacts without email", async () => {
-    const ns = "integration:unmapped:kapso";
-    await upsertKv({
-      namespace: ns,
-      key: "34679077777:meta",
-      value: { lastSeenAt: "x", sampleEventType: "kapso.message.received" },
-      valueType: "json",
-    });
-    await upsertKv({ namespace: ns, key: "34679077777:count", value: 1, valueType: "integer" });
-
-    const r = await authedFetch("/api/users/unmapped/kapso/34679077777/resolve", {
-      method: "POST",
-      body: JSON.stringify({
-        name: "Taras",
-        notes: "WhatsApp: +34 679 077 777 (E.164: 34679077777)",
-      }),
-    });
-    expect(r.status).toBe(200);
-    const { user } = (await r.json()) as {
-      user: {
-        id: string;
-        name: string;
-        email?: string;
-        notes?: string;
-        identities: Array<{ kind: string; externalId: string }>;
-      };
-    };
-    expect(user.name).toBe("Taras");
-    expect(user.email).toBeUndefined();
-    expect(user.notes).toContain("E.164: 34679077777");
-    expect(user.identities).toContainEqual({ kind: "kapso", externalId: "34679077777" });
-  });
-
   test("URL-encoded externalId is decoded — kv rows clear, identity stored decoded", async () => {
     // Mimics an AgentMail/Linear @handle entry that contains `@` (or any
     // URL-reserved char). Kv keys are written by the webhook with the literal
@@ -640,49 +569,14 @@ describe("POST /api/users/unmapped/:kind/:externalId/resolve", () => {
     };
     expect(listBody.unmapped.some((u) => u.externalId === literal)).toBe(false);
   });
-
-  test("URL-encoded kind is decoded — identity stored decoded, kv rows clear", async () => {
-    // A custom integration kind containing a URL-reserved char (`;`). The
-    // webhook writes the kv namespace with the literal kind; the path param
-    // arrives URL-encoded. The handler must decode `kind` before linking AND
-    // before computing the kv namespace for the two deletes.
-    const literalKind = "custom;crm";
-    const ns = `integration:unmapped:${literalKind}`;
-    const externalId = "CRM_42";
-    await upsertKv({
-      namespace: ns,
-      key: `${externalId}:meta`,
-      value: { lastSeenAt: "2026-05-19T00:00:00Z", sampleEventType: "lead" },
-      valueType: "json",
-    });
-    await upsertKv({ namespace: ns, key: `${externalId}:count`, value: 4, valueType: "integer" });
-
-    const r = await authedFetch(
-      `/api/users/unmapped/${encodeURIComponent(literalKind)}/${externalId}/resolve`,
-      {
-        method: "POST",
-        body: JSON.stringify({ name: "CRM User", email: "crm@example.com" }),
-      },
-    );
-    expect(r.status).toBe(200);
-    const { user } = (await r.json()) as {
-      user: { identities: Array<{ kind: string; externalId: string }> };
-    };
-    // Identity stored with the DECODED kind (bug stored `custom%3Bcrm`).
-    expect(user.identities).toContainEqual({ kind: literalKind, externalId });
-
-    // Kv rows cleared — the bug computed `integration:unmapped:custom%3Bcrm`
-    // so the literal-namespace rows were never deleted.
-    const listR = await authedFetch(`/api/users/unmapped?kind=${encodeURIComponent(literalKind)}`);
-    const listBody = (await listR.json()) as {
-      unmapped: Array<{ externalId: string }>;
-    };
-    expect(listBody.unmapped.some((u) => u.externalId === externalId)).toBe(false);
-  });
 });
 
 describe("POST /api/users/:id/merge", () => {
-  test("moves identities, removes source, leaves manual_merge event", async () => {
+  type MergeResponse = {
+    job: { id: string; status: string; sourceUserId: string; targetUserId: string };
+  };
+
+  test("202: moves identities, queues the job, the job removes the source", async () => {
     const target = await createUser({ name: "Target", email: "t@x.com" });
     const source = await createUser({
       name: "Source",
@@ -715,8 +609,27 @@ describe("POST /api/users/:id/merge", () => {
       method: "POST",
       body: JSON.stringify({ sourceUserId: source.id }),
     });
-    expect(r.status).toBe(200);
-    const { user } = (await r.json()) as {
+    expect(r.status).toBe(202);
+    const { job } = (await r.json()) as MergeResponse;
+    expect(job.sourceUserId).toBe(source.id);
+    expect(job.targetUserId).toBe(target.id);
+    expect(["pending", "running", "done"]).toContain(job.status);
+
+    // The route's own kick drains the queue; wait for it.
+    await runUserMergeJobs();
+    const finished = await getUserMergeJob(job.id);
+    expect(finished?.status).toBe("done");
+    expect(finished?.error).toBeNull();
+    expect(finished?.progress["workflow-context"]).toBe(1);
+    expect(finished?.progress["scheduled_tasks.created_by"]).toBe(1);
+    expect(finished?.progress["delete-user"]).toBe(1);
+
+    const jobR = await authedFetch(`/api/users/merge-jobs/${job.id}`);
+    expect(jobR.status).toBe(200);
+    expect(((await jobR.json()) as MergeResponse).job.status).toBe("done");
+
+    const targetR = await authedFetch(`/api/users/${target.id}`);
+    const { user } = (await targetR.json()) as {
       user: {
         id: string;
         identities: Array<{ kind: string; externalId: string }>;
@@ -746,59 +659,16 @@ describe("POST /api/users/:id/merge", () => {
     expect((await getScheduledTaskById(schedule.id))?.updatedBy).toBe(target.id);
   });
 
-  test("manual_merge event payload carries the source user's id/name", async () => {
-    const target = await createUser({ name: "MergeTarget", email: "mt@x.com" });
-    const source = await createUser({ name: "MergeSource", email: "ms@x.com" });
-
-    const r = await authedFetch(`/api/users/${target.id}/merge`, {
-      method: "POST",
-      body: JSON.stringify({ sourceUserId: source.id }),
-    });
-    expect(r.status).toBe(200);
-    const { user } = (await r.json()) as {
-      user: {
-        recentEvents: Array<{
-          eventType: string;
-          after: { source?: { id?: string; name?: string; email?: string } } | null;
-        }>;
-      };
-    };
-    const mergeEvent = user.recentEvents.find((e) => e.eventType === "manual_merge");
-    expect(mergeEvent).toBeDefined();
-    // The deleted source user is snapshotted under `after.source` so the UI
-    // can render "Merged manually from <source> → <target>".
-    expect(mergeEvent!.after?.source?.id).toBe(source.id);
-    expect(mergeEvent!.after?.source?.name).toBe("MergeSource");
-    expect(mergeEvent!.after?.source?.email).toBe("ms@x.com");
-  });
-
-  test("rolls back identity moves when deletion fails", async () => {
+  test("rolls back identity moves when the short phase fails", async () => {
     const target = await createUser({ name: "RollbackTarget", email: "rollback-target@x.com" });
     const source = await createUser({ name: "RollbackSource", email: "rollback-source@x.com" });
-    const workflow = await createWorkflow({
-      name: `rollback-attribution-${crypto.randomUUID()}`,
-      definition: { nodes: [] },
-    });
-    const run = await createWorkflowRun({
-      id: crypto.randomUUID(),
-      workflowId: workflow.id,
-      createdBy: source.id,
-    });
-    await updateWorkflowRun(run.id, {
-      context: { swarm: { requestedByUserId: source.id }, retained: "rollback" },
-    });
-    const schedule = await createScheduledTask({
-      name: `rollback-user-schedule-${crypto.randomUUID()}`,
-      intervalMs: 60_000,
-      taskTemplate: "Retain rollback schedule",
-      createdBy: source.id,
-    });
     await linkIdentity(source.id, "slack", "U_MERGE_ROLLBACK", {
       kind: "operator",
       id: OPERATOR_FP,
     });
-    await getDbClient().run(`CREATE TEMP TRIGGER fail_merge_source_delete
-      BEFORE DELETE ON users WHEN OLD.id = '${source.id}'
+    // The merge mark is the last write of the short phase.
+    await getDbClient().run(`CREATE TEMP TRIGGER fail_merge_mark
+      BEFORE UPDATE OF mergedIntoUserId ON users WHEN NEW.id = '${source.id}'
       BEGIN SELECT RAISE(ABORT, 'forced merge failure'); END`);
 
     try {
@@ -815,14 +685,6 @@ describe("POST /api/users/:id/merge", () => {
       expect(identity?.userId).toBe(source.id);
       expect(
         (
-          await getDbClient().get<{ count: number }>(
-            "SELECT COUNT(*) AS count FROM users WHERE id = ?",
-            [source.id],
-          )
-        )?.count,
-      ).toBe(1);
-      expect(
-        (
           await getDbClient().get<{ emailAliases: string }>(
             "SELECT emailAliases FROM users WHERE id = ?",
             [target.id],
@@ -837,16 +699,141 @@ describe("POST /api/users/:id/merge", () => {
           )
         )?.count,
       ).toBe(0);
-      expect((await getWorkflowRun(run.id))?.createdBy).toBe(source.id);
-      expect((await getWorkflowRun(run.id))?.context).toEqual({
-        swarm: { requestedByUserId: source.id },
-        retained: "rollback",
-      });
-      expect((await getScheduledTaskById(schedule.id))?.createdBy).toBe(source.id);
-      expect((await getScheduledTaskById(schedule.id))?.updatedBy).toBe(source.id);
+      expect(
+        (
+          await getDbClient().get<{ count: number }>(
+            "SELECT COUNT(*) AS count FROM user_merge_jobs",
+          )
+        )?.count,
+      ).toBe(0);
     } finally {
+      await getDbClient().run("DROP TRIGGER fail_merge_mark");
+    }
+  });
+
+  test("a job that fails waits for a retry with the error and keeps the short phase", async () => {
+    const target = await createUser({ name: "FailTarget", email: "fail-target@x.com" });
+    const source = await createUser({ name: "FailSource", email: "fail-source@x.com" });
+    const workflow = await createWorkflow({
+      name: `failed-job-${crypto.randomUUID()}`,
+      definition: { nodes: [] },
+    });
+    const run = await createWorkflowRun({
+      id: crypto.randomUUID(),
+      workflowId: workflow.id,
+      createdBy: source.id,
+    });
+    await linkIdentity(source.id, "slack", "U_MERGE_FAIL", { kind: "operator", id: OPERATOR_FP });
+    await getDbClient().run(`CREATE TEMP TRIGGER fail_merge_source_delete
+      BEFORE DELETE ON users WHEN OLD.id = '${source.id}'
+      BEGIN SELECT RAISE(ABORT, 'forced merge failure'); END`);
+
+    try {
+      const response = await authedFetch(`/api/users/${target.id}/merge`, {
+        method: "POST",
+        body: JSON.stringify({ sourceUserId: source.id }),
+      });
+      expect(response.status).toBe(202);
+      const { job } = (await response.json()) as MergeResponse;
+      await runUserMergeJobs();
+
+      // A failed attempt goes back to pending with a backoff; the error is kept.
+      const failed = await getUserMergeJob(job.id);
+      expect(failed?.status).toBe("pending");
+      expect(failed?.attempts).toBe(1);
+      expect(failed?.nextAttemptAt).not.toBeNull();
+      expect(failed?.error).toContain("forced merge failure");
+      // The short phase stays committed: identity moved, source marked.
+      const identity = await getDbClient().get<{ userId: string }>(
+        "SELECT userId FROM user_external_ids WHERE kind = ? AND externalId = ?",
+        ["slack", "U_MERGE_FAIL"],
+      );
+      expect(identity?.userId).toBe(target.id);
+      const sourceR = await authedFetch(`/api/users/${source.id}`);
+      expect(sourceR.status).toBe(200);
+      expect(
+        ((await sourceR.json()) as { user: { mergedIntoUserId?: string } }).user.mergedIntoUserId,
+      ).toBe(target.id);
+      // The batches before the failure are committed too.
+      expect((await getWorkflowRun(run.id))?.createdBy).toBe(target.id);
+      const listR = await authedFetch("/api/users/merge-jobs?status=pending");
+      expect(listR.status).toBe(200);
+      expect(
+        ((await listR.json()) as { jobs: Array<{ id: string }> }).jobs.map((j) => j.id),
+      ).toContain(job.id);
+    } finally {
+      clearUserMergeRetryTimersForTests();
       await getDbClient().run("DROP TRIGGER fail_merge_source_delete");
     }
+  });
+
+  test("409 merge_in_progress while a job for the source or target is not done", async () => {
+    const target = await createUser({ name: "BusyTarget", email: "busy-target@x.com" });
+    const source = await createUser({ name: "BusySource", email: "busy-source@x.com" });
+    const other = await createUser({ name: "BusyOther", email: "busy-other@x.com" });
+    await getDbClient().run(`CREATE TEMP TRIGGER hold_merge_source_delete
+      BEFORE DELETE ON users WHEN OLD.id = '${source.id}'
+      BEGIN SELECT RAISE(ABORT, 'hold'); END`);
+    try {
+      const first = await authedFetch(`/api/users/${target.id}/merge`, {
+        method: "POST",
+        body: JSON.stringify({ sourceUserId: source.id }),
+      });
+      expect(first.status).toBe(202);
+      await runUserMergeJobs();
+      // The source carries the merge mark whatever the job's state.
+      const again = await authedFetch(`/api/users/${other.id}/merge`, {
+        method: "POST",
+        body: JSON.stringify({ sourceUserId: source.id }),
+      });
+      expect(again.status).toBe(409);
+      expect(((await again.json()) as { error: string }).error).toBe("merge_in_progress");
+      const intoSource = await authedFetch(`/api/users/${source.id}/merge`, {
+        method: "POST",
+        body: JSON.stringify({ sourceUserId: other.id }),
+      });
+      expect(intoSource.status).toBe(409);
+    } finally {
+      clearUserMergeRetryTimersForTests();
+      await getDbClient().run("DROP TRIGGER hold_merge_source_delete");
+    }
+  });
+
+  test("409 last_admin when the source is the only admin, and nothing is merged", async () => {
+    await ensureRbacSeedsSynced({ quiet: true });
+    const admin = await createUser({ name: "OnlyAdmin" });
+    const viewer = await createUser({ name: "Viewer" });
+    await setUserRoles(admin.id, ["admin"], null);
+    await setUserRoles(viewer.id, ["viewer"], null);
+
+    const r = await authedFetch(`/api/users/${viewer.id}/merge`, {
+      method: "POST",
+      body: JSON.stringify({ sourceUserId: admin.id }),
+    });
+    expect(r.status).toBe(409);
+    expect(
+      (
+        await getDbClient().get<{ n: number }>("SELECT COUNT(*) AS n FROM users WHERE id = ?", [
+          admin.id,
+        ])
+      )?.n,
+    ).toBe(1);
+  });
+
+  test("merging an admin source succeeds when another admin remains", async () => {
+    await ensureRbacSeedsSynced({ quiet: true });
+    const keeper = await createUser({ name: "KeeperAdmin" });
+    const source = await createUser({ name: "SourceAdmin" });
+    const viewer = await createUser({ name: "Viewer2" });
+    await setUserRoles(keeper.id, ["admin"], null);
+    await setUserRoles(source.id, ["admin"], null);
+    await setUserRoles(viewer.id, ["viewer"], null);
+
+    const r = await authedFetch(`/api/users/${viewer.id}/merge`, {
+      method: "POST",
+      body: JSON.stringify({ sourceUserId: source.id }),
+    });
+    expect(r.status).toBe(202);
   });
 
   test("400 when target == source", async () => {

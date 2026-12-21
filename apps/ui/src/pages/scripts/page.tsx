@@ -2,12 +2,17 @@ import type { ColDef, RowClickedEvent } from "ag-grid-community";
 import { Search, SquareCode } from "lucide-react";
 import { useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
+import { useScriptsSavings } from "@/api/hooks/use-savings";
 import { useScriptRuns } from "@/api/hooks/use-script-runs";
 import { useScripts } from "@/api/hooks/use-scripts";
-import type { ScriptListItem, ScriptScope } from "@/api/types";
+import type { SavingsJobRow, ScriptListItem, ScriptScope } from "@/api/types";
+import { DurableBadge } from "@/components/scripts/durable-badge";
 import { ScriptRunsGrid, ScriptRunsStatusFilter } from "@/components/scripts/script-runs-grid";
-import { DataGrid } from "@/components/shared/data-grid";
+import { DataGridColumnsMenu } from "@/components/shared/columns-menu";
+import { DataGrid, HIDE_WHEN_COMPACT, useDataGridColumns } from "@/components/shared/data-grid";
 import { EmptyState } from "@/components/shared/empty-state";
+import { ManagedByBadge } from "@/components/shared/managed-by-badge";
+import { MobileList, MobileListRow } from "@/components/shared/mobile-list";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -21,8 +26,11 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useIsPhone } from "@/hooks/use-mobile";
 import { readBooleanParam, readStringParam, useUrlSearchState } from "@/hooks/use-url-search-state";
+import { isManaged } from "@/lib/managed-assets";
 import { cn, formatSmartTime } from "@/lib/utils";
+import { formatUsd } from "@/pages/usage/usage-format";
 
 const SCOPE_OPTIONS: Array<ScriptScope | "all"> = ["all", "agent", "global"];
 
@@ -31,6 +39,7 @@ const RUNS_FETCH_LIMIT = 500;
 
 export default function ScriptsPage() {
   const navigate = useNavigate();
+  const isPhone = useIsPhone();
   const { searchParams, setParam } = useUrlSearchState();
   const activeTab = readStringParam(searchParams, "tab", "scripts") === "runs" ? "runs" : "scripts";
   const search = readStringParam(searchParams, "search");
@@ -58,6 +67,23 @@ export default function ScriptsPage() {
     return counts;
   }, [runs]);
 
+  const { data: savings } = useScriptsSavings();
+  // One request for the whole list, joined by script name.
+  const savingsByName = useMemo(() => {
+    const m = new Map<string, SavingsJobRow>();
+    if (savings?.valid)
+      for (const row of savings.rows) if (row.scriptName) m.set(row.scriptName, row);
+    return m;
+  }, [savings]);
+  // Savings are keyed by name: scripts of one name in several scopes share a row.
+  const sharedNames = useMemo(() => {
+    const seen = new Set<string>();
+    const shared = new Set<string>();
+    for (const s of scripts ?? []) (seen.has(s.name) ? shared : seen).add(s.name);
+    return shared;
+  }, [scripts]);
+
+  const gridColumns = useDataGridColumns("scripts");
   const scriptColumns = useMemo<ColDef<ScriptListItem>[]>(
     () => [
       {
@@ -67,7 +93,9 @@ export default function ScriptsPage() {
         minWidth: 200,
         cellRenderer: (params: { value: string; data?: ScriptListItem }) => (
           <span className="flex min-w-0 items-center gap-2">
-            <span className="truncate font-semibold">{params.value}</span>
+            <span className="max-w-full shrink-0 truncate font-semibold">{params.value}</span>
+            <ManagedByBadge managedBy={params.data?.managedBy} />
+            {params.data?.kind === "durable" && <DurableBadge />}
             {params.data?.isScratch && (
               <Badge variant="outline" size="tag">
                 SCRATCH
@@ -90,6 +118,7 @@ export default function ScriptsPage() {
       {
         field: "description",
         headerName: "Description",
+        context: HIDE_WHEN_COMPACT,
         flex: 1,
         minWidth: 200,
         cellRenderer: (params: { value?: string }) => (
@@ -103,18 +132,50 @@ export default function ScriptsPage() {
         valueFormatter: (params) => (params.value != null ? `v${params.value}` : ""),
       },
       {
-        headerName: "Runs",
-        width: 90,
-        valueGetter: (params) => (params.data ? (runCounts.get(params.data.name) ?? 0) : 0),
+        colId: "runs",
+        headerName: "Runs (30d)",
+        context: HIDE_WHEN_COMPACT,
+        width: 110,
+        valueGetter: (params) => {
+          if (!params.data) return 0;
+          const serverRuns = savingsByName.get(params.data.name)?.runs;
+          return serverRuns ?? runCounts.get(params.data.name) ?? 0;
+        },
+        valueFormatter: (params) =>
+          params.value != null ? Number(params.value).toLocaleString("en-US") : "0",
+      },
+      {
+        colId: "saved30d",
+        headerName: "Saved (30d)",
+        context: HIDE_WHEN_COMPACT,
+        width: 130,
+        // Sorts by the p50; scripts without a saving sort below every amount.
+        valueGetter: (params) =>
+          params.data ? (savingsByName.get(params.data.name)?.savingUsd.p50 ?? null) : null,
+        cellRenderer: (params: { data?: ScriptListItem }) => {
+          const row = params.data ? savingsByName.get(params.data.name) : undefined;
+          if (!row || !params.data) return <span className="text-muted-foreground">—</span>;
+          const kind =
+            row.kind === "script-scheduled"
+              ? "scheduled"
+              : "called by agents (priced as extra turns)";
+          const title = `${formatUsd(row.savingUsd.p10)} to ${formatUsd(row.savingUsd.p90)} (80% range), ${kind}, ${row.substitutedRuns.toLocaleString("en-US")} of ${row.runs.toLocaleString("en-US")} runs${row.capApplied ? ", capped at 24 a day" : ""}${sharedNames.has(params.data.name) ? ". Shared with the script of the same name in the other scope" : ""}`;
+          return (
+            <span className="font-mono tabular-nums" title={title}>
+              {formatUsd(row.savingUsd.p50)}
+            </span>
+          );
+        },
       },
       {
         field: "updatedAt",
         headerName: "Updated",
+        context: HIDE_WHEN_COMPACT,
         width: 150,
         valueFormatter: (params) => (params.value ? formatSmartTime(params.value) : ""),
       },
     ],
-    [runCounts],
+    [runCounts, savingsByName, sharedNames],
   );
 
   const onScriptRowClicked = useCallback(
@@ -126,6 +187,15 @@ export default function ScriptsPage() {
     [navigate],
   );
 
+  const phoneRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const all = scripts ?? [];
+    if (!q) return all;
+    return all.filter((s) =>
+      `${s.name} ${s.description ?? ""} ${s.scope}`.toLowerCase().includes(q),
+    );
+  }, [scripts, search]);
+
   const hasFilters = !!search || scopeFilter !== "all" || includeScratch;
   const showEmptyState = !scriptsLoading && (scripts?.length ?? 0) === 0 && !hasFilters;
 
@@ -136,23 +206,32 @@ export default function ScriptsPage() {
       <Tabs
         value={activeTab}
         onValueChange={(value) => setParam("tab", value, { defaultValue: "scripts" })}
-        className="flex flex-col flex-1 min-h-0"
+        className="flex flex-col flex-1 min-h-0 max-md:flex-none"
       >
         {/* Shared toolbar (People pattern): the active tab's filters on the
             left, tabs pinned to the right. Filters hide over the first-run
             empty state (showEmptyState is false whenever a filter is active). */}
-        <div className="flex flex-wrap items-center gap-3">
+        {/* On a phone the tabs lead (sticky)
+            and the filters share one row: search, scope, scratch. The
+            Columns menu has no grid to act on there, so it hides. */}
+        {isPhone ? (
+          <TabsList sticky className="w-full">
+            <TabsTrigger value="scripts">Scripts</TabsTrigger>
+            <TabsTrigger value="runs">Runs</TabsTrigger>
+          </TabsList>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-3 max-md:flex-nowrap max-md:gap-2">
           {activeTab === "scripts" && (
             <div
               className={cn(
-                "flex flex-1 min-w-0 flex-wrap items-center gap-3",
+                "flex flex-1 min-w-0 flex-wrap items-center gap-3 max-md:flex-nowrap max-md:gap-2",
                 showEmptyState && "hidden",
               )}
             >
-              <div className="relative w-full max-w-sm">
+              <div className="relative w-full max-w-sm max-md:min-w-0 max-md:flex-1">
                 <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
-                  placeholder="Search scripts…"
+                  placeholder={isPhone ? "Search…" : "Search scripts…"}
                   value={search}
                   onChange={(e) => setParam("search", e.target.value, { reset: ["scriptsPage"] })}
                   className="pl-9"
@@ -164,13 +243,13 @@ export default function ScriptsPage() {
                   setParam("scope", value, { defaultValue: "all", reset: ["scriptsPage"] })
                 }
               >
-                <SelectTrigger className="w-[140px]">
+                <SelectTrigger className="w-[140px] max-md:w-[88px]">
                   <SelectValue placeholder="Scope" />
                 </SelectTrigger>
                 <SelectContent>
                   {SCOPE_OPTIONS.map((scope) => (
                     <SelectItem key={scope} value={scope}>
-                      {scope === "all" ? "All scopes" : scope}
+                      {scope === "all" ? (isPhone ? "All" : "All scopes") : scope}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -185,9 +264,14 @@ export default function ScriptsPage() {
                   }
                 />
                 <Label htmlFor="include-scratch" className="text-xs text-muted-foreground">
-                  Include scratch
+                  {isPhone ? "Scratch" : "Include scratch"}
                 </Label>
               </div>
+              {isPhone ? null : (
+                <div className="ml-auto">
+                  <DataGridColumnsMenu state={gridColumns} />
+                </div>
+              )}
             </div>
           )}
           {activeTab === "runs" && (
@@ -195,10 +279,12 @@ export default function ScriptsPage() {
               <ScriptRunsStatusFilter paginationQueryKey="scriptRuns" />
             </div>
           )}
-          <TabsList className="ml-auto shrink-0">
-            <TabsTrigger value="scripts">Scripts</TabsTrigger>
-            <TabsTrigger value="runs">Runs</TabsTrigger>
-          </TabsList>
+          {isPhone ? null : (
+            <TabsList className="ml-auto shrink-0">
+              <TabsTrigger value="scripts">Scripts</TabsTrigger>
+              <TabsTrigger value="runs">Runs</TabsTrigger>
+            </TabsList>
+          )}
         </div>
 
         <TabsContent value="scripts" className="flex flex-col flex-1 min-h-0 mt-2 gap-3">
@@ -210,10 +296,43 @@ export default function ScriptsPage() {
               entity="script"
               fullPage
             />
+          ) : isPhone ? (
+            <MobileList
+              label="Scripts"
+              loading={scriptsLoading}
+              emptyMessage="No scripts match the current filters"
+              className="flex-none overflow-visible"
+            >
+              {phoneRows.map((script) => (
+                <MobileListRow
+                  key={script.id}
+                  to={`/scripts/${script.id}`}
+                  title={script.name}
+                  titleLines={1}
+                  status={
+                    <span className="flex items-center gap-1">
+                      {script.kind === "durable" ? <DurableBadge /> : null}
+                      <Badge variant="outline" size="tag">
+                        {script.isScratch ? "scratch" : script.scope}
+                      </Badge>
+                    </span>
+                  }
+                  meta={[
+                    `v${script.version}`,
+                    `${(savingsByName.get(script.name)?.runs ?? runCounts.get(script.name) ?? 0).toLocaleString("en-US")} runs (30d)`,
+                    script.description || null,
+                    isManaged(script.managedBy) ? (
+                      <ManagedByBadge key="managed" managedBy={script.managedBy} asLink={false} />
+                    ) : null,
+                  ]}
+                />
+              ))}
+            </MobileList>
           ) : (
             <DataGrid
               rowData={scripts ?? []}
               columnDefs={scriptColumns}
+              columns={gridColumns}
               quickFilterText={search}
               onRowClicked={onScriptRowClicked}
               loading={scriptsLoading}

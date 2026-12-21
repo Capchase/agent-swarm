@@ -1,10 +1,20 @@
-import { failTask, findTaskByVcs, getAllAgents, getSwarmConfigs, incrKv, upsertKv } from "../be/db";
+import {
+  failTask,
+  findActiveTaskNamingPrHead,
+  findTaskByVcs,
+  getAllAgents,
+  getSwarmConfigs,
+  incrKv,
+  upsertKv,
+} from "../be/db";
 import { renderIdentity, resolveIdentity } from "../be/identity";
+import { isUnmappedIdentityDismissed } from "../be/unmapped-identities";
 import { findUserByExternalId } from "../be/users";
 import { resolveTemplate } from "../prompts/resolver";
 import { githubContextKey } from "../tasks/context-key";
 import { createTaskWithSiblingAwareness } from "../tasks/sibling-awareness";
-import { scrubSecrets } from "../utils/secret-scrubber";
+import { parseEnvFlag } from "../utils/env-flag";
+import { getGitHubGraphqlUrl, githubApiUrl } from "../utils/github-host";
 import { getInstallationToken } from "./app";
 import {
   detectMention,
@@ -13,7 +23,7 @@ import {
   isBotAssignee,
   isSwarmLabel,
 } from "./mentions";
-import { addIssueReaction, addReaction } from "./reactions";
+import { addEyesReactionToTaskSource } from "./task-reactions";
 // Side-effect import: registers all GitHub event templates in the in-memory registry
 import "./templates";
 import type {
@@ -51,12 +61,12 @@ function buildGithubContextKey(
 
 /**
  * Runtime-config guards for cancel-on-unassign and cancel-on-review-request-removed.
- * Absent key / any value other than "false" → true (cancel, current behavior).
- * Value "false" → false (skip cancel, leave task untouched).
+ * Values "false" / "0" (case-insensitive, trimmed) leave the task untouched.
+ * Absent, empty, or unrecognized values default to true (cancel).
  */
 async function cancelFlagEnabled(key: string): Promise<boolean> {
   const row = (await getSwarmConfigs({ scope: "global", key }))[0];
-  return row?.value !== "false";
+  return parseEnvFlag(row?.value, true);
 }
 const cancelOnUnassignEnabled = () => cancelFlagEnabled("github.cancelOnUnassign");
 const cancelOnReviewRequestRemovedEnabled = () =>
@@ -181,7 +191,8 @@ async function resolveGitHubSender(
   const existing = await findUserByExternalId("github", login);
   if (existing) return existing.id;
 
-  // No mapping → unmapped tracker.
+  // No mapping → unmapped tracker, unless an operator dismissed this login.
+  if (await isUnmappedIdentityDismissed("github", login)) return undefined;
   await upsertKv({
     namespace: UNMAPPED_NAMESPACE,
     key: `${login}:meta`,
@@ -195,6 +206,44 @@ async function resolveGitHubSender(
   });
   await incrKv(UNMAPPED_NAMESPACE, `${login}:count`, 1);
   return undefined;
+}
+
+const TRUSTED_AUTHOR_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+
+/**
+ * Whether a sender may open a lead task through content that any account able
+ * to read the repo can post (mentions, comments, reviews). Accepted: a linked
+ * swarm user, this bot, a login listed in GITHUB_ALLOWED_SENDERS
+ * (comma-separated), or the content's author when GitHub reports them as an
+ * owner, org member or collaborator. Assignment, label and review-request
+ * events already need write or triage access on GitHub, so they skip this.
+ */
+function isTrustedGitHubSender(
+  login: string,
+  requestedByUserId: string | undefined,
+  content: { user: { login: string }; author_association?: string },
+): boolean {
+  if (requestedByUserId || isBotAssignee(login)) return true;
+  const normalized = login.toLowerCase();
+  const allowed = (process.env.GITHUB_ALLOWED_SENDERS ?? "")
+    .split(",")
+    .map((name) => name.trim().toLowerCase())
+    .filter(Boolean);
+  if (allowed.includes(normalized)) return true;
+  // author_association describes the content's author, so it vouches only when the sender wrote it.
+  return (
+    content.user.login.toLowerCase() === normalized &&
+    TRUSTED_AUTHOR_ASSOCIATIONS.has(content.author_association ?? "")
+  );
+}
+
+const UNTRUSTED_SENDER_REASON =
+  "sender is not a linked user, an allowed sender, or a repo owner, member or collaborator";
+
+function logUntrustedSender(eventType: string, login: string, repo: string, number: number) {
+  console.log(
+    `[GitHub] Skipped ${eventType} by ${login} on ${repo}#${number}: ${UNTRUSTED_SENDER_REASON}`,
+  );
 }
 
 /**
@@ -235,7 +284,7 @@ export async function handlePullRequest(
 
     // Same task creation flow as mention-based handling
     const lead = await findLeadAgent();
-    const result = resolveTemplate(
+    const result = await resolveTemplate(
       "github.pull_request.assigned",
       {
         pr_number: pr.number,
@@ -255,20 +304,26 @@ export async function handlePullRequest(
       return { created: false };
     }
 
-    const task = await createTaskWithSiblingAwareness(result.text, {
-      agentId: lead?.id ?? "",
-      source: "github",
-      vcsProvider: "github",
-      taskType: "github-pr",
-      vcsRepo: repository.full_name,
-      vcsEventType: "pull_request",
-      vcsNumber: pr.number,
-      vcsAuthor: sender.login,
-      requestedByUserId,
-      vcsUrl: pr.html_url,
-      vcsInstallationId: installation?.id,
-      contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
-    });
+    const task = await createTaskWithSiblingAwareness(
+      result.text,
+      {
+        agentId: lead?.id ?? "",
+        routingReason: lead ? "skill" : undefined,
+        routingSource: lead ? "engine_default" : undefined,
+        source: "github",
+        vcsProvider: "github",
+        taskType: "github-pr",
+        vcsRepo: repository.full_name,
+        vcsEventType: "pull_request",
+        vcsNumber: pr.number,
+        vcsAuthor: sender.login,
+        requestedByUserId,
+        vcsUrl: pr.html_url,
+        vcsInstallationId: installation?.id,
+        contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
+      },
+      { origin: "webhook" },
+    );
 
     if (lead) {
       console.log(
@@ -280,14 +335,7 @@ export async function handlePullRequest(
       );
     }
 
-    if (installation?.id) {
-      addIssueReaction(repository.full_name, pr.number, "eyes", installation.id).catch((err) =>
-        console.error(
-          "[GitHub] failed to add issue reaction:",
-          scrubSecrets(err instanceof Error ? err.message : String(err)),
-        ),
-      );
-    }
+    addEyesReactionToTaskSource(task).catch(() => {});
 
     return { created: true, taskId: task.id };
   }
@@ -308,14 +356,16 @@ export async function handlePullRequest(
     }
 
     // Find the related task
-    const task = await findTaskByVcs(repository.full_name, pr.number);
+    const task = await findTaskByVcs(repository.full_name, pr.number, "github");
     if (!task) {
       console.log(`[GitHub] No active task found for PR #${pr.number} to cancel`);
       return { created: false };
     }
 
     // Cancel the task
-    const cancelledTask = await failTask(task.id, `Unassigned from GitHub PR #${pr.number}`);
+    const cancelledTask = await failTask(task.id, `Unassigned from GitHub PR #${pr.number}`, {
+      statusKind: "external",
+    });
     if (cancelledTask) {
       console.log(`[GitHub] Cancelled task ${task.id} for PR #${pr.number} (unassigned)`);
       return { created: false, taskId: task.id };
@@ -338,7 +388,7 @@ export async function handlePullRequest(
     }
 
     // Check if there's an existing active task for this PR — skip duplicate review tasks
-    const existingTask = await findTaskByVcs(repository.full_name, pr.number);
+    const existingTask = await findTaskByVcs(repository.full_name, pr.number, "github");
     if (existingTask) {
       console.log(
         `[GitHub] Skipping review task for PR #${pr.number} — active task ${existingTask.id} already exists`,
@@ -346,9 +396,24 @@ export async function handlePullRequest(
       return { created: false };
     }
 
+    // Workflow review tasks open their brief with the PR and its head but carry no
+    // vcsNumber, so the lookup above misses them. A live one on this exact head
+    // already covers the request; a new head still creates the lead task.
+    const headTask = await findActiveTaskNamingPrHead(
+      repository.full_name,
+      pr.number,
+      pr.head?.sha ?? "",
+    );
+    if (headTask) {
+      console.log(
+        `[GitHub] Skipping review task for PR #${pr.number} — active task ${headTask.id} already covers head ${pr.head.sha.slice(0, 7)}`,
+      );
+      return { created: false };
+    }
+
     // Create review task
     const lead = await findLeadAgent();
-    const result = resolveTemplate(
+    const result = await resolveTemplate(
       "github.pull_request.review_requested",
       {
         pr_number: pr.number,
@@ -368,20 +433,26 @@ export async function handlePullRequest(
       return { created: false };
     }
 
-    const task = await createTaskWithSiblingAwareness(result.text, {
-      agentId: lead?.id ?? "",
-      source: "github",
-      vcsProvider: "github",
-      taskType: "github-pr",
-      vcsRepo: repository.full_name,
-      vcsEventType: "pull_request",
-      vcsNumber: pr.number,
-      vcsAuthor: sender.login,
-      requestedByUserId,
-      vcsUrl: pr.html_url,
-      vcsInstallationId: installation?.id,
-      contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
-    });
+    const task = await createTaskWithSiblingAwareness(
+      result.text,
+      {
+        agentId: lead?.id ?? "",
+        routingReason: lead ? "skill" : undefined,
+        routingSource: lead ? "engine_default" : undefined,
+        source: "github",
+        vcsProvider: "github",
+        taskType: "github-pr",
+        vcsRepo: repository.full_name,
+        vcsEventType: "pull_request",
+        vcsNumber: pr.number,
+        vcsAuthor: sender.login,
+        requestedByUserId,
+        vcsUrl: pr.html_url,
+        vcsInstallationId: installation?.id,
+        contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
+      },
+      { origin: "webhook" },
+    );
 
     if (lead) {
       console.log(
@@ -393,14 +464,7 @@ export async function handlePullRequest(
       );
     }
 
-    if (installation?.id) {
-      addIssueReaction(repository.full_name, pr.number, "eyes", installation.id).catch((err) =>
-        console.error(
-          "[GitHub] failed to add issue reaction:",
-          scrubSecrets(err instanceof Error ? err.message : String(err)),
-        ),
-      );
-    }
+    addEyesReactionToTaskSource(task).catch(() => {});
 
     return { created: true, taskId: task.id };
   }
@@ -421,7 +485,7 @@ export async function handlePullRequest(
     }
 
     // Find the related task
-    const task = await findTaskByVcs(repository.full_name, pr.number);
+    const task = await findTaskByVcs(repository.full_name, pr.number, "github");
     if (!task) {
       console.log(`[GitHub] No active task found for PR #${pr.number} to cancel`);
       return { created: false };
@@ -431,6 +495,7 @@ export async function handlePullRequest(
     const cancelledTask = await failTask(
       task.id,
       `Review request removed from GitHub PR #${pr.number}`,
+      { statusKind: "external" },
     );
     if (cancelledTask) {
       console.log(
@@ -456,7 +521,7 @@ export async function handlePullRequest(
     }
 
     const lead = await findLeadAgent();
-    const result = resolveTemplate(
+    const result = await resolveTemplate(
       "github.pull_request.labeled",
       {
         pr_number: pr.number,
@@ -476,20 +541,26 @@ export async function handlePullRequest(
       return { created: false };
     }
 
-    const task = await createTaskWithSiblingAwareness(result.text, {
-      agentId: lead?.id ?? "",
-      source: "github",
-      vcsProvider: "github",
-      taskType: "github-pr",
-      vcsRepo: repository.full_name,
-      vcsEventType: "pull_request",
-      vcsNumber: pr.number,
-      vcsAuthor: sender.login,
-      requestedByUserId,
-      vcsUrl: pr.html_url,
-      vcsInstallationId: installation?.id,
-      contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
-    });
+    const task = await createTaskWithSiblingAwareness(
+      result.text,
+      {
+        agentId: lead?.id ?? "",
+        routingReason: lead ? "skill" : undefined,
+        routingSource: lead ? "engine_default" : undefined,
+        source: "github",
+        vcsProvider: "github",
+        taskType: "github-pr",
+        vcsRepo: repository.full_name,
+        vcsEventType: "pull_request",
+        vcsNumber: pr.number,
+        vcsAuthor: sender.login,
+        requestedByUserId,
+        vcsUrl: pr.html_url,
+        vcsInstallationId: installation?.id,
+        contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
+      },
+      { origin: "webhook" },
+    );
 
     if (lead) {
       console.log(
@@ -501,14 +572,7 @@ export async function handlePullRequest(
       );
     }
 
-    if (installation?.id) {
-      addIssueReaction(repository.full_name, pr.number, "eyes", installation.id).catch((err) =>
-        console.error(
-          "[GitHub] failed to add issue reaction:",
-          scrubSecrets(err instanceof Error ? err.message : String(err)),
-        ),
-      );
-    }
+    addEyesReactionToTaskSource(task).catch(() => {});
 
     return { created: true, taskId: task.id };
   }
@@ -540,6 +604,11 @@ export async function handlePullRequest(
     return { created: false };
   }
 
+  if (!isTrustedGitHubSender(sender.login, requestedByUserId, pr)) {
+    logUntrustedSender(`pull_request.${action}`, sender.login, repository.full_name, pr.number);
+    return { created: false };
+  }
+
   // Deduplicate
   const eventKey = `pr:${repository.full_name}:${pr.number}:${action}`;
   if (isDuplicate(eventKey)) {
@@ -551,7 +620,7 @@ export async function handlePullRequest(
 
   // Build task description
   const context = extractMentionContext(pr.body) || pr.title;
-  const result = resolveTemplate(
+  const result = await resolveTemplate(
     "github.pull_request.mentioned",
     {
       pr_number: pr.number,
@@ -571,20 +640,26 @@ export async function handlePullRequest(
   }
 
   // Create task (assigned to lead if available, otherwise unassigned)
-  const task = await createTaskWithSiblingAwareness(result.text, {
-    agentId: lead?.id ?? "",
-    source: "github",
-    vcsProvider: "github",
-    taskType: "github-pr",
-    vcsRepo: repository.full_name,
-    vcsEventType: "pull_request",
-    vcsNumber: pr.number,
-    vcsAuthor: sender.login,
-    vcsUrl: pr.html_url,
-    vcsInstallationId: installation?.id,
-    contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
-    requestedByUserId,
-  });
+  const task = await createTaskWithSiblingAwareness(
+    result.text,
+    {
+      agentId: lead?.id ?? "",
+      routingReason: lead ? "skill" : undefined,
+      routingSource: lead ? "engine_default" : undefined,
+      source: "github",
+      vcsProvider: "github",
+      taskType: "github-pr",
+      vcsRepo: repository.full_name,
+      vcsEventType: "pull_request",
+      vcsNumber: pr.number,
+      vcsAuthor: sender.login,
+      vcsUrl: pr.html_url,
+      vcsInstallationId: installation?.id,
+      contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
+      requestedByUserId,
+    },
+    { origin: "webhook" },
+  );
 
   if (lead) {
     console.log(`[GitHub] Created task ${task.id} for PR #${pr.number} -> ${lead.name}`);
@@ -595,14 +670,7 @@ export async function handlePullRequest(
   }
 
   // Add 👀 reaction to acknowledge the mention
-  if (installation?.id) {
-    addIssueReaction(repository.full_name, pr.number, "eyes", installation.id).catch((err) =>
-      console.error(
-        "[GitHub] failed to add issue reaction:",
-        scrubSecrets(err instanceof Error ? err.message : String(err)),
-      ),
-    );
-  }
+  addEyesReactionToTaskSource(task).catch(() => {});
 
   return { created: true, taskId: task.id };
 }
@@ -637,7 +705,7 @@ export async function handleIssue(
 
     // Same task creation flow as mention-based handling
     const lead = await findLeadAgent();
-    const result = resolveTemplate(
+    const result = await resolveTemplate(
       "github.issue.assigned",
       {
         issue_number: issue.number,
@@ -655,20 +723,26 @@ export async function handleIssue(
       return { created: false };
     }
 
-    const task = await createTaskWithSiblingAwareness(result.text, {
-      agentId: lead?.id ?? "",
-      source: "github",
-      vcsProvider: "github",
-      taskType: "github-issue",
-      vcsRepo: repository.full_name,
-      vcsEventType: "issues",
-      vcsNumber: issue.number,
-      vcsAuthor: sender.login,
-      requestedByUserId,
-      vcsUrl: issue.html_url,
-      vcsInstallationId: installation?.id,
-      contextKey: buildGithubContextKey(repository.full_name, "issue", issue.number),
-    });
+    const task = await createTaskWithSiblingAwareness(
+      result.text,
+      {
+        agentId: lead?.id ?? "",
+        routingReason: lead ? "skill" : undefined,
+        routingSource: lead ? "engine_default" : undefined,
+        source: "github",
+        vcsProvider: "github",
+        taskType: "github-issue",
+        vcsRepo: repository.full_name,
+        vcsEventType: "issues",
+        vcsNumber: issue.number,
+        vcsAuthor: sender.login,
+        requestedByUserId,
+        vcsUrl: issue.html_url,
+        vcsInstallationId: installation?.id,
+        contextKey: buildGithubContextKey(repository.full_name, "issue", issue.number),
+      },
+      { origin: "webhook" },
+    );
 
     if (lead) {
       console.log(
@@ -680,14 +754,7 @@ export async function handleIssue(
       );
     }
 
-    if (installation?.id) {
-      addIssueReaction(repository.full_name, issue.number, "eyes", installation.id).catch((err) =>
-        console.error(
-          "[GitHub] failed to add issue reaction:",
-          scrubSecrets(err instanceof Error ? err.message : String(err)),
-        ),
-      );
-    }
+    addEyesReactionToTaskSource(task).catch(() => {});
 
     return { created: true, taskId: task.id };
   }
@@ -708,14 +775,16 @@ export async function handleIssue(
     }
 
     // Find the related task
-    const task = await findTaskByVcs(repository.full_name, issue.number);
+    const task = await findTaskByVcs(repository.full_name, issue.number, "github");
     if (!task) {
       console.log(`[GitHub] No active task found for issue #${issue.number} to cancel`);
       return { created: false };
     }
 
     // Cancel the task
-    const cancelledTask = await failTask(task.id, `Unassigned from GitHub issue #${issue.number}`);
+    const cancelledTask = await failTask(task.id, `Unassigned from GitHub issue #${issue.number}`, {
+      statusKind: "external",
+    });
     if (cancelledTask) {
       console.log(`[GitHub] Cancelled task ${task.id} for issue #${issue.number} (unassigned)`);
       return { created: false, taskId: task.id };
@@ -738,7 +807,7 @@ export async function handleIssue(
     }
 
     const lead = await findLeadAgent();
-    const result = resolveTemplate(
+    const result = await resolveTemplate(
       "github.issue.labeled",
       {
         issue_number: issue.number,
@@ -756,20 +825,26 @@ export async function handleIssue(
       return { created: false };
     }
 
-    const task = await createTaskWithSiblingAwareness(result.text, {
-      agentId: lead?.id ?? "",
-      source: "github",
-      vcsProvider: "github",
-      taskType: "github-issue",
-      vcsRepo: repository.full_name,
-      vcsEventType: "issues",
-      vcsNumber: issue.number,
-      vcsAuthor: sender.login,
-      requestedByUserId,
-      vcsUrl: issue.html_url,
-      vcsInstallationId: installation?.id,
-      contextKey: buildGithubContextKey(repository.full_name, "issue", issue.number),
-    });
+    const task = await createTaskWithSiblingAwareness(
+      result.text,
+      {
+        agentId: lead?.id ?? "",
+        routingReason: lead ? "skill" : undefined,
+        routingSource: lead ? "engine_default" : undefined,
+        source: "github",
+        vcsProvider: "github",
+        taskType: "github-issue",
+        vcsRepo: repository.full_name,
+        vcsEventType: "issues",
+        vcsNumber: issue.number,
+        vcsAuthor: sender.login,
+        requestedByUserId,
+        vcsUrl: issue.html_url,
+        vcsInstallationId: installation?.id,
+        contextKey: buildGithubContextKey(repository.full_name, "issue", issue.number),
+      },
+      { origin: "webhook" },
+    );
 
     if (lead) {
       console.log(
@@ -781,14 +856,7 @@ export async function handleIssue(
       );
     }
 
-    if (installation?.id) {
-      addIssueReaction(repository.full_name, issue.number, "eyes", installation.id).catch((err) =>
-        console.error(
-          "[GitHub] failed to add issue reaction:",
-          scrubSecrets(err instanceof Error ? err.message : String(err)),
-        ),
-      );
-    }
+    addEyesReactionToTaskSource(task).catch(() => {});
 
     return { created: true, taskId: task.id };
   }
@@ -804,6 +872,11 @@ export async function handleIssue(
     return { created: false };
   }
 
+  if (!isTrustedGitHubSender(sender.login, requestedByUserId, issue)) {
+    logUntrustedSender(`issues.${action}`, sender.login, repository.full_name, issue.number);
+    return { created: false };
+  }
+
   // Deduplicate
   const eventKey = `issue:${repository.full_name}:${issue.number}:${action}`;
   if (isDuplicate(eventKey)) {
@@ -815,7 +888,7 @@ export async function handleIssue(
 
   // Build task description
   const context = extractMentionContext(issue.body) || issue.title;
-  const result = resolveTemplate(
+  const result = await resolveTemplate(
     "github.issue.mentioned",
     {
       issue_number: issue.number,
@@ -833,20 +906,26 @@ export async function handleIssue(
   }
 
   // Create task (assigned to lead if available, otherwise unassigned)
-  const task = await createTaskWithSiblingAwareness(result.text, {
-    agentId: lead?.id ?? "",
-    source: "github",
-    vcsProvider: "github",
-    taskType: "github-issue",
-    vcsRepo: repository.full_name,
-    vcsEventType: "issues",
-    vcsNumber: issue.number,
-    vcsAuthor: sender.login,
-    vcsUrl: issue.html_url,
-    vcsInstallationId: installation?.id,
-    contextKey: buildGithubContextKey(repository.full_name, "issue", issue.number),
-    requestedByUserId,
-  });
+  const task = await createTaskWithSiblingAwareness(
+    result.text,
+    {
+      agentId: lead?.id ?? "",
+      routingReason: lead ? "skill" : undefined,
+      routingSource: lead ? "engine_default" : undefined,
+      source: "github",
+      vcsProvider: "github",
+      taskType: "github-issue",
+      vcsRepo: repository.full_name,
+      vcsEventType: "issues",
+      vcsNumber: issue.number,
+      vcsAuthor: sender.login,
+      vcsUrl: issue.html_url,
+      vcsInstallationId: installation?.id,
+      contextKey: buildGithubContextKey(repository.full_name, "issue", issue.number),
+      requestedByUserId,
+    },
+    { origin: "webhook" },
+  );
 
   if (lead) {
     console.log(`[GitHub] Created task ${task.id} for issue #${issue.number} -> ${lead.name}`);
@@ -857,14 +936,7 @@ export async function handleIssue(
   }
 
   // Add 👀 reaction to acknowledge the mention
-  if (installation?.id) {
-    addIssueReaction(repository.full_name, issue.number, "eyes", installation.id).catch((err) =>
-      console.error(
-        "[GitHub] failed to add issue reaction:",
-        scrubSecrets(err instanceof Error ? err.message : String(err)),
-      ),
-    );
-  }
+  addEyesReactionToTaskSource(task).catch(() => {});
 
   return { created: true, taskId: task.id };
 }
@@ -885,20 +957,31 @@ export async function handleComment(
     comment.body.slice(0, 100),
   );
 
+  const skip = (reason: string) => {
+    console.log(
+      `[GitHub] Skipped ${eventType}.${action} by ${sender.login} on ${repository.full_name} comment ${comment.id}: ${reason}`,
+    );
+    return { created: false };
+  };
+
   // Only handle created action
   if (action !== "created") {
-    return { created: false };
+    return skip("action is not created");
   }
 
   // Check for @agent-swarm mention in comment
   if (!detectMention(comment.body)) {
-    return { created: false };
+    return skip("no bot mention");
+  }
+
+  if (!isTrustedGitHubSender(sender.login, requestedByUserId, comment)) {
+    return skip(UNTRUSTED_SENDER_REASON);
   }
 
   // Deduplicate
   const eventKey = `comment:${repository.full_name}:${comment.id}`;
   if (isDuplicate(eventKey)) {
-    return { created: false };
+    return skip("duplicate delivery");
   }
 
   // Find lead agent (may be null - task will be unassigned)
@@ -913,7 +996,7 @@ export async function handleComment(
 
   // Check if there's an existing task for this PR/Issue
   const existingTask = targetNumber
-    ? await findTaskByVcs(repository.full_name, targetNumber)
+    ? await findTaskByVcs(repository.full_name, targetNumber, "github")
     : null;
 
   // Build task description
@@ -923,7 +1006,7 @@ export async function handleComment(
     ? `Related task: ${existingTask.id}\n🔀 Consider routing to the same agent working on the related task.\n`
     : "";
 
-  const result = resolveTemplate(
+  const result = await resolveTemplate(
     "github.comment.mentioned",
     {
       target_type: targetType,
@@ -940,28 +1023,34 @@ export async function handleComment(
   );
 
   if (result.skipped) {
-    return { created: false };
+    return skip("github.comment.mentioned template is skipped");
   }
 
   // Create task (assigned to lead if available, otherwise unassigned)
-  const task = await createTaskWithSiblingAwareness(result.text, {
-    agentId: lead?.id ?? "",
-    source: "github",
-    vcsProvider: "github",
-    taskType: "github-comment",
-    vcsRepo: repository.full_name,
-    vcsEventType: eventType,
-    vcsNumber: targetNumber,
-    vcsCommentId: comment.id,
-    vcsAuthor: sender.login,
-    requestedByUserId,
-    vcsUrl: targetUrl,
-    vcsInstallationId: installation?.id,
-    vcsNodeId: comment.node_id,
-    contextKey: targetNumber
-      ? buildGithubContextKey(repository.full_name, pull_request ? "pr" : "issue", targetNumber)
-      : undefined,
-  });
+  const task = await createTaskWithSiblingAwareness(
+    result.text,
+    {
+      agentId: lead?.id ?? "",
+      routingReason: lead ? "skill" : undefined,
+      routingSource: lead ? "engine_default" : undefined,
+      source: "github",
+      vcsProvider: "github",
+      taskType: "github-comment",
+      vcsRepo: repository.full_name,
+      vcsEventType: eventType,
+      vcsNumber: targetNumber,
+      vcsCommentId: comment.id,
+      vcsAuthor: sender.login,
+      requestedByUserId,
+      vcsUrl: targetUrl,
+      vcsInstallationId: installation?.id,
+      vcsNodeId: comment.node_id,
+      contextKey: targetNumber
+        ? buildGithubContextKey(repository.full_name, pull_request ? "pr" : "issue", targetNumber)
+        : undefined,
+    },
+    { origin: "webhook" },
+  );
 
   if (lead) {
     console.log(`[GitHub] Created task ${task.id} for comment on #${targetNumber} -> ${lead.name}`);
@@ -972,14 +1061,7 @@ export async function handleComment(
   }
 
   // Add 👀 reaction to the comment to acknowledge the mention
-  if (installation?.id) {
-    addReaction(repository.full_name, comment.id, "eyes", installation.id).catch((err) =>
-      console.error(
-        "[GitHub] failed to add comment reaction:",
-        scrubSecrets(err instanceof Error ? err.message : String(err)),
-      ),
-    );
-  }
+  addEyesReactionToTaskSource(task).catch(() => {});
 
   return { created: true, taskId: task.id };
 }
@@ -1057,7 +1139,9 @@ async function fetchReviewScopedComments(
   reviewId: number,
   headers: Record<string, string>,
 ): Promise<FetchReviewCommentsResult> {
-  const url = `https://api.github.com/repos/${repo}/pulls/${prNumber}/reviews/${reviewId}/comments?per_page=100`;
+  const url = githubApiUrl(
+    `/repos/${repo}/pulls/${prNumber}/reviews/${reviewId}/comments?per_page=100`,
+  );
 
   let result = await fetchPaginatedReviewComments(url, headers);
   if (result.degraded || result.comments.length > 0) {
@@ -1081,7 +1165,7 @@ async function fetchPrLevelReviewComments(
   reviewId: number,
   headers: Record<string, string>,
 ): Promise<FetchReviewCommentsResult> {
-  const url = `https://api.github.com/repos/${repo}/pulls/${prNumber}/comments?per_page=100`;
+  const url = githubApiUrl(`/repos/${repo}/pulls/${prNumber}/comments?per_page=100`);
   const result = await fetchPaginatedReviewComments(url, headers);
   return {
     comments: result.comments.filter((comment) => comment.pull_request_review_id === reviewId),
@@ -1099,13 +1183,28 @@ function dedupeReviewComments(comments: ReviewInlineComment[]): ReviewInlineComm
   return [...byId.values()];
 }
 
+/**
+ * Credential for reading review state: the App installation token when the event
+ * carried an installation id, else `GITHUB_TOKEN`. Deployments on a plain repo
+ * webhook plus a PAT never get an installation id, so without the fallback every
+ * fetch below reported degraded and every review reached the lead with the
+ * "could NOT be auto-fetched" banner. Same order as reaction posting.
+ */
+async function resolveReviewReadToken(installationId?: number | null): Promise<string | null> {
+  if (installationId) {
+    const appToken = await getInstallationToken(installationId);
+    if (appToken) return appToken;
+  }
+  return process.env.GITHUB_TOKEN?.trim() || null;
+}
+
 async function fetchReviewComments(
   repo: string,
   prNumber: number,
   reviewId: number,
-  installationId: number,
+  installationId?: number | null,
 ): Promise<FetchReviewCommentsResult> {
-  const token = await getInstallationToken(installationId);
+  const token = await resolveReviewReadToken(installationId);
   if (!token) {
     return { comments: [], degraded: true };
   }
@@ -1149,6 +1248,123 @@ The automatic inline-comment fetch failed or was unverifiable while the reviewer
 Reply to and resolve EVERY unresolved inline thread. Do NOT dispatch off the review body alone.`;
 }
 
+interface PrReviewActionCounts {
+  unresolvedThreads: number;
+  outstandingChangeRequests: number;
+  /** Current PR head commit, or null when GitHub did not return one. */
+  headOid: string | null;
+  /**
+   * GitHub's mergeStateStatus (CLEAN, BLOCKED, DIRTY, UNSTABLE, UNKNOWN, ...), or null.
+   * CLEAN means no conflicts and passing required checks. The raw check rollup is not
+   * used: a superseded, cancelled workflow run turns it FAILURE on an otherwise green PR.
+   */
+  mergeState: string | null;
+}
+
+const PR_REVIEW_ACTION_ITEMS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      mergeStateStatus
+      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }
+      reviews(first: 100) { pageInfo { hasNextPage } nodes { state submittedAt author { login } } }
+      commits(last: 1) { nodes { commit { oid } } }
+    }
+  }
+}`;
+
+/** Approved reviews with nothing to act on skip the lead task by default. */
+function skipNoopApprovalsEnabled(): boolean {
+  return parseEnvFlag(process.env.GITHUB_SKIP_NOOP_APPROVALS, true);
+}
+
+/**
+ * Count the PR's open review action items: unresolved review threads (outdated included) plus
+ * CHANGES_REQUESTED reviews not superseded by a later APPROVED from the same reviewer.
+ * Returns null when the counts cannot be trusted (no token, API error, or more than one page),
+ * so callers fail open and still notify.
+ */
+async function fetchPrReviewActionCounts(
+  repo: string,
+  prNumber: number,
+  installationId?: number | null,
+): Promise<PrReviewActionCounts | null> {
+  const [owner, name] = repo.split("/");
+  const token = await resolveReviewReadToken(installationId);
+  if (!token || !owner || !name) return null;
+
+  try {
+    const response = await fetch(getGitHubGraphqlUrl(), {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: PR_REVIEW_ACTION_ITEMS_QUERY,
+        variables: { owner, name, number: prNumber },
+      }),
+    });
+    if (!response.ok) {
+      console.error(`[GitHub] Failed to fetch PR review action items: ${response.status}`);
+      return null;
+    }
+    const json = (await response.json()) as {
+      data?: {
+        repository?: {
+          pullRequest?: {
+            mergeStateStatus?: string | null;
+            reviewThreads: {
+              pageInfo: { hasNextPage: boolean };
+              nodes: { isResolved: boolean }[];
+            };
+            reviews: {
+              pageInfo: { hasNextPage: boolean };
+              nodes: {
+                state: string;
+                submittedAt: string | null;
+                author: { login: string } | null;
+              }[];
+            };
+            commits?: {
+              nodes: {
+                commit: { oid: string } | null;
+              }[];
+            };
+          } | null;
+        } | null;
+      };
+    };
+    const pull = json.data?.repository?.pullRequest;
+    if (!pull || pull.reviewThreads.pageInfo.hasNextPage || pull.reviews.pageInfo.hasNextPage) {
+      return null;
+    }
+
+    // Outdated threads still count: an unresolved thread whose lines moved can carry unaddressed feedback.
+    const unresolvedThreads = pull.reviewThreads.nodes.filter(
+      (thread) => !thread.isResolved,
+    ).length;
+
+    const reviews = pull.reviews.nodes.filter((r) => r.author?.login && r.submittedAt);
+    const outstandingChangeRequests = reviews.filter(
+      (r) =>
+        r.state === "CHANGES_REQUESTED" &&
+        !reviews.some(
+          (later) =>
+            later.state === "APPROVED" &&
+            later.author?.login === r.author?.login &&
+            String(later.submittedAt) > String(r.submittedAt),
+        ),
+    ).length;
+
+    return {
+      unresolvedThreads,
+      outstandingChangeRequests,
+      headOid: pull.commits?.nodes?.[0]?.commit?.oid ?? null,
+      mergeState: pull.mergeStateStatus ?? null,
+    };
+  } catch (error) {
+    console.error("[GitHub] Error fetching PR review action items:", error);
+    return null;
+  }
+}
+
 /**
  * Handle pull_request_review events (submitted, edited, dismissed)
  *
@@ -1183,15 +1399,23 @@ export async function handlePullRequestReview(
     return { created: false };
   }
 
+  if (!isTrustedGitHubSender(sender.login, requestedByUserId, review)) {
+    logUntrustedSender("pull_request_review", sender.login, repository.full_name, pr.number);
+    return { created: false };
+  }
+
   // Deduplicate before making any API calls
   const eventKey = `pr-review:${repository.full_name}:${pr.number}:${review.id}`;
   if (isDuplicate(eventKey)) {
     return { created: false };
   }
 
-  const { comments: inlineComments, degraded } = installation?.id
-    ? await fetchReviewComments(repository.full_name, pr.number, review.id, installation.id)
-    : { comments: [], degraded: true };
+  const { comments: inlineComments, degraded } = await fetchReviewComments(
+    repository.full_name,
+    pr.number,
+    review.id,
+    installation?.id,
+  );
 
   // Skip "commented" reviews only when there is neither an overall body nor any inline
   // comments — a body-less review with inline comments carries real reviewer feedback.
@@ -1199,8 +1423,39 @@ export async function handlePullRequestReview(
     return { created: false };
   }
 
+  // An approval with no body, no inline comments and no open review items, on the current
+  // head of a CLEAN PR, leaves the lead nothing to act on. A body is always forwarded: it
+  // can carry a live human ask. A stale-head, conflicting or not-yet-green approval notifies.
+  let approvalActionCounts: PrReviewActionCounts | null = null;
+  if (
+    review.state === "approved" &&
+    !review.body?.trim() &&
+    inlineComments.length === 0 &&
+    !degraded &&
+    skipNoopApprovalsEnabled()
+  ) {
+    approvalActionCounts = await fetchPrReviewActionCounts(
+      repository.full_name,
+      pr.number,
+      installation?.id,
+    );
+    if (
+      approvalActionCounts &&
+      approvalActionCounts.unresolvedThreads === 0 &&
+      approvalActionCounts.outstandingChangeRequests === 0 &&
+      !!review.commit_id &&
+      review.commit_id === approvalActionCounts.headOid &&
+      approvalActionCounts.mergeState === "CLEAN"
+    ) {
+      console.log(
+        `[GitHub] Skipped lead task for no-op approval of ${repository.full_name}#${pr.number} by ${sender.login} (review ${review.id})`,
+      );
+      return { created: false };
+    }
+  }
+
   // Find any existing task for this PR
-  const existingTask = await findTaskByVcs(repository.full_name, pr.number);
+  const existingTask = await findTaskByVcs(repository.full_name, pr.number, "github");
 
   // Only notify for PRs where bot is creator or already has a task
   const isBotCreator = isBotAssignee(pr.user.login);
@@ -1230,12 +1485,15 @@ export async function handlePullRequestReview(
       : review.state === "changes_requested"
         ? "💡 Suggested: Address the requested changes and update the PR"
         : "💡 Suggested: Review the feedback and respond if needed";
+  const openItemsSuggestion = approvalActionCounts
+    ? `\n📋 Still open on the PR: ${approvalActionCounts.unresolvedThreads} unresolved review thread(s), ${approvalActionCounts.outstandingChangeRequests} outstanding change request(s); head ${approvalActionCounts.headOid?.slice(0, 9) ?? "unknown"}${review.commit_id && review.commit_id !== approvalActionCounts.headOid ? ` (approved ${review.commit_id.slice(0, 9)})` : ""}, merge state ${approvalActionCounts.mergeState ?? "unknown"}`
+    : "";
   const reviewSuggestions =
-    hasInlineComments || degraded
+    (hasInlineComments || degraded
       ? `${baseReviewSuggestion}\n💬 Address EVERY inline comment. After pushing fixes, reply to and resolve each inline review thread on GitHub so the reviewer sees visible confirmation.`
-      : baseReviewSuggestion;
+      : baseReviewSuggestion) + openItemsSuggestion;
 
-  const result = resolveTemplate(
+  const result = await resolveTemplate(
     "github.pull_request.review_submitted",
     {
       review_emoji: emoji,
@@ -1258,21 +1516,27 @@ export async function handlePullRequestReview(
   }
 
   // Create task (assigned to lead if available, otherwise unassigned)
-  const task = await createTaskWithSiblingAwareness(result.text, {
-    agentId: lead?.id ?? "",
-    source: "github",
-    vcsProvider: "github",
-    taskType: "github-review",
-    vcsRepo: repository.full_name,
-    vcsEventType: "pull_request_review",
-    vcsNumber: pr.number,
-    vcsAuthor: sender.login,
-    requestedByUserId,
-    vcsUrl: review.html_url,
-    vcsInstallationId: installation?.id,
-    vcsNodeId: review.node_id,
-    contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
-  });
+  const task = await createTaskWithSiblingAwareness(
+    result.text,
+    {
+      agentId: lead?.id ?? "",
+      routingReason: lead ? "skill" : undefined,
+      routingSource: lead ? "engine_default" : undefined,
+      source: "github",
+      vcsProvider: "github",
+      taskType: "github-review",
+      vcsRepo: repository.full_name,
+      vcsEventType: "pull_request_review",
+      vcsNumber: pr.number,
+      vcsAuthor: sender.login,
+      requestedByUserId,
+      vcsUrl: review.html_url,
+      vcsInstallationId: installation?.id,
+      vcsNodeId: review.node_id,
+      contextKey: buildGithubContextKey(repository.full_name, "pr", pr.number),
+    },
+    { origin: "webhook" },
+  );
 
   if (lead) {
     console.log(
@@ -1285,14 +1549,7 @@ export async function handlePullRequestReview(
   }
 
   // Add reaction to acknowledge the review
-  if (installation?.id) {
-    addIssueReaction(repository.full_name, pr.number, "eyes", installation.id).catch((err) =>
-      console.error(
-        "[GitHub] failed to add issue reaction:",
-        scrubSecrets(err instanceof Error ? err.message : String(err)),
-      ),
-    );
-  }
+  addEyesReactionToTaskSource(task).catch(() => {});
 
   return { created: true, taskId: task.id };
 }

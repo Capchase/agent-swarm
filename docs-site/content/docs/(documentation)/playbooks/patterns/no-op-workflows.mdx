@@ -1,11 +1,13 @@
 ---
 title: 'Pattern: No-op When Nothing Changed'
 description: A scheduled workflow that first asks "did anything actually happen?" and skips silently if not — so it never produces empty reports, noise commits, or training-data-style "nothing to report" messages.
+agent:
+  when: "Someone wants a scheduled job that stays silent when nothing changed"
 ---
 
 A scheduled workflow that first asks "did anything actually happen?" and **skips silently** if not — so it never produces empty reports or noise commits.
 
-<Mermaid chart={`flowchart LR
+<Mermaid title="No-op workflow: a cron run asks whether anything changed. If not, it exits quietly with no post and no commit. If so, it does the work." chart={`flowchart LR
   C["Cron fires"] --> Q{"Did anything<br/>change?"}
   Q -- no --> NO["No-op: exit quietly<br/>(no post, no commit)"]
   Q -- yes --> WORK["Do the work<br/>(update / report / notify)"]
@@ -33,6 +35,8 @@ The first node of a recurring workflow is a cheap check: were there merged PRs, 
 - Make the no-op path genuinely silent — no Slack post, no empty PR, no timestamp-only commit.
 - Distinguish "nothing changed" (no-op) from "I failed to check" (real failure that *should* alert).
 - When something *does* change, make the output proportional — a one-line change gets a one-line note.
+
+An illustrative adaptation to an external policy page, where a silent run and a failed check must not look alike, is in [reviewing changes to external rules](https://www.agent-swarm.dev/blog/omnia/ai-external-policy-change-review).
 
 ## Used in
 

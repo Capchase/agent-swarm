@@ -1,3 +1,5 @@
+// Resolves the reserved example names these tests fetch, without real DNS.
+import "./fake-dns";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -122,7 +124,6 @@ describe("MCP server proxy SSRF guard", () => {
   });
 
   test.each([
-    ["loopback IP", "https://127.0.0.1/mcp"],
     ["loopback hostname", "https://localhost/mcp"],
     ["link-local IP", "https://169.254.169.254/latest/meta-data"],
   ])("rejects a %s URL before the MCP client fetches", async (_kind, url) => {

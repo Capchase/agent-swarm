@@ -17,6 +17,7 @@
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
+import { getStorage } from "@/be/storage";
 import {
   type AutomationSetupStates,
   automationIntegrationFixUrl,
@@ -26,14 +27,30 @@ import {
 } from "../be/automation-preflight";
 import {
   getAgentHarnessProviders,
-  getDbClient,
   getInstanceActivity,
   getLiveAgentCounts,
+  getReadyAgentCounts,
   hasFirstCompletedTask,
   listAgentsWithCredStatusByProvider,
 } from "../be/db";
+import { getInstanceFeedbackSignals } from "../be/db/instance-signals";
+import { getEmbeddingProvider } from "../be/memory";
+import { runtimeSupervisorStatus } from "../be/runtime-pools/supervisor";
+import { getCombServiceUserId } from "../comb/agent-fs";
+import { getCombConfig } from "../comb/config";
 import { getFileStorageProvider } from "../fs/registry";
+import { getSlackConfiguration } from "../slack/config";
+import { getSlackConnectionState } from "../slack/connection-state";
+import { isTelemetryEnabled } from "../telemetry";
 import { type AgentCredStatus, AutomationIntegrationIdSchema, ProviderNameSchema } from "../types";
+import { resolveGitHubHost } from "../utils/github-host";
+import {
+  INTERNAL_LLM_PROVIDER_ENV,
+  internalProviderOrder,
+  MEMORY_RATER_MODEL_ENV,
+} from "../utils/internal-ai/models";
+import { isRuntimePoolsEnabled } from "../utils/runtime-pools-flag";
+import { resolveAppUrl } from "./config-values";
 import { route } from "./route-def";
 import { json, jsonError } from "./utils";
 
@@ -105,21 +122,71 @@ export const StatusIdentitySchema = z.object({
    * cloud installs can be sliced server-side.
    */
   org_id: z.string().nullable(),
+  /**
+   * The swarm's public dashboard URL (`APP_URL`, then `DASHBOARD_URL`, with
+   * swarm_config precedence). Null when neither is set. The dashboard reads
+   * links to it in agent output as its own. Absent on older APIs.
+   */
+  dashboard_url: z.string().nullable().optional(),
 });
 export type StatusIdentity = z.infer<typeof StatusIdentitySchema>;
 
 export const StatusActivitySchema = z.object({
   agents_online: z.number().int().nonnegative(),
   leads_online: z.number().int().nonnegative(),
+  /**
+   * Leads that can take work now (status `idle` or `busy`). Unlike
+   * `leads_online`, this does not depend on a recent heartbeat: an idle lead
+   * stops updating its activity time.
+   */
+  leads_ready: z.number().int().nonnegative(),
   recent_tasks_count: z.number().int().nonnegative(),
 });
 export type StatusActivity = z.infer<typeof StatusActivitySchema>;
+
+export const StatusCombSchema = z.object({
+  enabled: z.boolean(),
+  /** Why Comb is off (no `AGENT_FS_API_URL`, `COMB_ENABLED=false`, or no browser agent-fs address). Null when on. */
+  reason: z.string().nullable(),
+  api_url: z.string().nullable(),
+  live_url: z.string(),
+  org_id: z.string().nullable(),
+  drive_id: z.string().nullable(),
+  review_follow_ups: z.boolean(),
+  /** agent-fs user id of the swarm service account, which writes Comb's "sent" replies. */
+  service_user_id: z.string().nullable(),
+});
+
+/**
+ * Effective telemetry opt-out state (`ANONYMIZED_TELEMETRY`, on by default).
+ * The dashboard reads it to stop its own browser-side notification events when
+ * the operator opted out.
+ */
+export const StatusTelemetrySchema = z.object({
+  enabled: z.boolean(),
+});
+export type StatusTelemetry = z.infer<typeof StatusTelemetrySchema>;
+
+/**
+ * Counts the dashboard's feedback pop-up decides on. `first_seen_at` is the
+ * oldest agent registration: the install-age anchor when telemetry is off
+ * and `telemetry_installed_at` does not exist.
+ */
+export const StatusInstanceSchema = z.object({
+  first_seen_at: z.string().nullable(),
+  tasks_completed: z.number().int().nonnegative(),
+  tasks_failed: z.number().int().nonnegative(),
+  workflow_runs_completed: z.number().int().nonnegative(),
+});
+export type StatusInstance = z.infer<typeof StatusInstanceSchema>;
 
 export const StatusAgentFsSchema = z.object({
   configured: z.boolean(),
   base_url: z.string().nullable(),
   provider_id: z.string(),
   capabilities: z.record(z.string(), z.unknown()),
+  /** Comb, the agent-fs review space in the dashboard. */
+  comb: StatusCombSchema,
 });
 export type StatusAgentFs = z.infer<typeof StatusAgentFsSchema>;
 
@@ -149,17 +216,46 @@ export type AutomationStatus = z.infer<typeof AutomationStatusSchema>;
 /**
  * Phase 2: Aggregate health derived from setup milestones.
  *
- * - `broken`  — harness or workers blocking (creds missing, no live workers ever).
- * - `degraded` — at least one optional integration `unverified`/`configured`
- *                 while another is configured, OR harness creds present but
- *                 never tested (`configured`).
- * - `ok`       — harness + workers `verified`; no integration left in
- *                 `configured` state.
+ * - `broken`: harness or workers blocking (creds missing, no live workers ever).
+ * - `degraded`: no lead can take work (none is `idle` or `busy`), OR at
+ *   least one optional integration `unverified`/`configured` while another
+ *   is configured, OR harness creds present but the latest live test failed
+ *   or never ran (`configured`).
+ * - `ok`: harness + workers `verified`, a lead can take work, and no
+ *   integration left in `configured` state.
  */
 export const StatusHealthSchema = z.enum(["ok", "degraded", "broken"]);
 export type StatusHealth = z.infer<typeof StatusHealthSchema>;
 
+/**
+ * The GitHub web base (`GITHUB_URL`, default https://github.com) the dashboard
+ * builds and recognizes PR, issue and repo links with. Deployment-env only.
+ */
+export const StatusGitHubSchema = z.object({
+  web_url: z.string(),
+  enterprise: z.boolean(),
+});
+export type StatusGitHub = z.infer<typeof StatusGitHubSchema>;
+
+export const StatusRuntimePoolsSchema = z.object({ enabled: z.boolean(), supervisor: z.string() });
+
+/**
+ * Provider policy for platform-internal LLM calls (task titles, session
+ * summaries, `llm` memory ratings), from this server's config. `order` is the
+ * credential kinds tried, first match wins; a pinned model moves its own kind
+ * first. Which credentials exist is per process (workers differ), so this
+ * reports the policy, not a probe.
+ */
+export const StatusInternalAiSchema = z.object({
+  provider: z.string(),
+  order: z.array(z.string()),
+  task_title_model: z.string().nullable(),
+  memory_rater_model: z.string().nullable(),
+});
+export type StatusInternalAi = z.infer<typeof StatusInternalAiSchema>;
+
 export const StatusResponseSchema = z.object({
+  runtime_pools: StatusRuntimePoolsSchema,
   identity: StatusIdentitySchema,
   setup: z.array(SetupMilestoneSchema),
   activity: StatusActivitySchema,
@@ -167,6 +263,14 @@ export const StatusResponseSchema = z.object({
   automations: z.array(AutomationStatusSchema),
   /** Phase 2: rolled-up health for the always-on header badge. */
   health: StatusHealthSchema,
+  /** Additive: absent on servers that predate it, so consumers treat missing as enabled. */
+  telemetry: StatusTelemetrySchema.optional(),
+  /** Additive: absent on servers that predate it. */
+  instance: StatusInstanceSchema.optional(),
+  /** Additive: absent on servers that predate it, or when `GITHUB_URL` is invalid. */
+  github: StatusGitHubSchema.optional(),
+  /** Additive: absent on servers that predate it. */
+  internal_ai: StatusInternalAiSchema.optional(),
 });
 export type StatusResponse = z.infer<typeof StatusResponseSchema>;
 
@@ -185,32 +289,25 @@ export const TestConnectionResponseSchema = z.object({
 /**
  * Read all worker reports for a given harness provider and reduce them to a
  * single milestone-grade rollup. Reports are joined from `agents.cred_status`
- * (migration 055) — no provider-adapter code runs here.
+ * (migration 055) — no provider-adapter code runs here. Offline agents are
+ * excluded: `workers` and `reports` count online agents only.
  *
- * `verified` ⇐ at least one worker has `liveTest.ok === true` and the test
- *   is fresher than `getCredVerifyTtlMs()`.
+ * `verified` ⇐ the provider's most recent live test passed, whatever its age.
  * `configured` ⇐ at least one worker has `ready: true` (presence check
- *   passed) but no fresh passing live test.
+ *   passed) but the latest live test failed or none ever ran.
  * `unverified` ⇐ no worker reported, or all reporting workers have
  *   `ready: false`.
  */
 type CredRollupState = "verified" | "configured" | "unverified";
 
-interface CredRollup {
+export interface CredRollup {
   state: CredRollupState;
   workers: number;
+  verifiedWorkers: number;
   reports: number;
   latestLiveTest: AgentCredStatus["liveTest"];
   latestMissing: string[];
   oldestReportAgeMs: number | null;
-}
-
-function getCredVerifyTtlMs(): number {
-  const raw = process.env.SWARM_VERIFY_TTL_MS;
-  if (!raw) return 3_600_000; // 1h default — matches pre-refactor behavior.
-  const parsed = Number.parseInt(raw, 10);
-  if (Number.isNaN(parsed) || parsed <= 0) return 3_600_000;
-  return parsed;
 }
 
 /**
@@ -222,14 +319,19 @@ export function _resetTestConnectionCache(): void {
   // intentionally empty
 }
 
-async function rollupCredStatusForProvider(provider: string): Promise<CredRollup> {
-  const agents = await listAgentsWithCredStatusByProvider(provider);
+export async function rollupCredStatusForProvider(provider: string): Promise<CredRollup> {
+  // An offline agent keeps its last cred_status after `/close`, so only online
+  // agents decide the rollup; a stale failure must not override a live pass.
+  const agents = (await listAgentsWithCredStatusByProvider(provider)).filter(
+    (a) => a.status !== "offline",
+  );
   const reports = agents.map((a) => a.credStatus).filter((s): s is AgentCredStatus => s != null);
 
   if (reports.length === 0) {
     return {
       state: "unverified",
       workers: agents.length,
+      verifiedWorkers: 0,
       reports: 0,
       latestLiveTest: null,
       latestMissing: [],
@@ -237,21 +339,19 @@ async function rollupCredStatusForProvider(provider: string): Promise<CredRollup
     };
   }
 
-  // Pick the most-recent passing live test, if any, then fall back to
-  // most-recent live test of any kind.
-  const ttl = getCredVerifyTtlMs();
+  // The provider's latest live test decides, whatever its age. Workers run the
+  // test at boot and re-run it only when credentials change, so an old pass is
+  // the normal state of a long-running worker, not a missing check.
   const now = Date.now();
-  const passing = reports
-    .filter((r) => r.liveTest?.ok === true && now - (r.liveTest?.testedAt ?? 0) < ttl)
-    .sort((a, b) => (b.liveTest?.testedAt ?? 0) - (a.liveTest?.testedAt ?? 0));
+  const passing = reports.filter((r) => r.liveTest?.ok === true);
   const anyLive = reports
     .filter((r) => r.liveTest != null)
     .sort((a, b) => (b.liveTest?.testedAt ?? 0) - (a.liveTest?.testedAt ?? 0));
-  const latestLiveTest = passing[0]?.liveTest ?? anyLive[0]?.liveTest ?? null;
+  const latestLiveTest = anyLive[0]?.liveTest ?? null;
 
   const anyReady = reports.some((r) => r.ready);
   const state: CredRollupState =
-    passing.length > 0 ? "verified" : anyReady ? "configured" : "unverified";
+    latestLiveTest?.ok === true ? "verified" : anyReady ? "configured" : "unverified";
 
   // For UI hints, pick the most-recent missing[] from a not-ready report.
   const latestNotReady = reports
@@ -265,6 +365,8 @@ async function rollupCredStatusForProvider(provider: string): Promise<CredRollup
   return {
     state,
     workers: agents.length,
+    // Every agent on the harness counts (leads too), same as `workers` and `state`.
+    verifiedWorkers: passing.length,
     reports: reports.length,
     latestLiveTest,
     latestMissing,
@@ -274,7 +376,7 @@ async function rollupCredStatusForProvider(provider: string): Promise<CredRollup
 
 // ─── Identity ────────────────────────────────────────────────────────────────
 
-function buildIdentity(): StatusIdentity {
+function buildIdentity(dashboardUrl: string | null): StatusIdentity {
   const cloudRaw = process.env.SWARM_CLOUD;
   const hideRaw = process.env.SWARM_HIDE_CLOUD_PROMO;
   return {
@@ -285,29 +387,26 @@ function buildIdentity(): StatusIdentity {
     marketing_url: process.env.SWARM_MARKETING_URL?.trim() || null,
     hide_cloud_promo: hideRaw === "true" || hideRaw === "1",
     org_id: process.env.SWARM_ORG_ID?.trim() || null,
+    dashboard_url: dashboardUrl,
   };
 }
 
 // ─── Setup milestones ────────────────────────────────────────────────────────
 
 /**
- * Compose a one-line, per-provider description for the milestone hint.
- * Examples:
- *   "1 worker · live test ok"
- *   "2 workers · presence ok, awaiting live test"
- *   "missing: OPENAI_API_KEY"
+ * One short phrase for a provider that needs attention, e.g. "live test
+ * failed" or "missing: OPENAI_API_KEY". A verified provider gets none.
  */
-function describeRoll(roll: CredRollup): string {
+function describeRoll(roll: CredRollup): string | null {
+  if (roll.state === "verified") return null;
   if (roll.workers === 0) return "no workers";
-  if (roll.reports === 0) {
-    return `${roll.workers} ${roll.workers === 1 ? "worker" : "workers"}, none reported`;
+  if (roll.reports === 0) return "no credential report";
+  if (roll.state === "configured") {
+    return roll.latestLiveTest?.ok === false ? "live test failed" : "not live-tested";
   }
-  const w = `${roll.workers} ${roll.workers === 1 ? "worker" : "workers"}`;
-  if (roll.state === "verified") return `${w} · live test ok`;
-  if (roll.state === "configured") return `${w} · presence ok, awaiting live test`;
   return roll.latestMissing.length > 0
     ? `missing: ${roll.latestMissing.join(", ")}`
-    : "creds blocked";
+    : "credentials blocked";
 }
 
 /**
@@ -317,7 +416,7 @@ function describeRoll(roll: CredRollup): string {
  * workers via migration 054/055), runs the cred-status rollup per provider,
  * and aggregates:
  *
- *   `verified`  — every provider in the fleet has a fresh passing live test.
+ *   `verified`  — every provider's latest live test passed.
  *   `configured` — every provider has at least `configured`, ≥1 not verified.
  *   `unverified` — any provider has `unverified` (no reports OR all-blocked).
  *
@@ -340,13 +439,25 @@ async function harnessMilestone(): Promise<SetupMilestone> {
   }
 
   const perProvider: { provider: z.infer<typeof ProviderNameSchema>; roll: CredRollup }[] = [];
+  let recognised = 0;
   for (const { provider } of fleet) {
     const parsed = ProviderNameSchema.safeParse(provider);
     if (!parsed.success) continue;
-    perProvider.push({
-      provider: parsed.data,
-      roll: await rollupCredStatusForProvider(parsed.data),
-    });
+    recognised++;
+    const roll = await rollupCredStatusForProvider(parsed.data);
+    // A provider whose agents are all offline has nothing live to judge.
+    if (roll.workers === 0) continue;
+    perProvider.push({ provider: parsed.data, roll });
+  }
+
+  if (recognised > 0 && perProvider.length === 0) {
+    return {
+      id: "harness",
+      label: "Harness configured",
+      state: "unverified",
+      hint: "No agents online. Start a worker to run a live credential test.",
+      action_url: "/agents",
+    };
   }
 
   if (perProvider.length === 0) {
@@ -366,7 +477,13 @@ async function harnessMilestone(): Promise<SetupMilestone> {
       ? "configured"
       : "unverified";
 
-  const hint = perProvider.map((p) => `${p.provider}: ${describeRoll(p.roll)}`).join(" · ");
+  const hint =
+    perProvider
+      .flatMap((p) => {
+        const phrase = describeRoll(p.roll);
+        return phrase ? [`${p.provider}: ${phrase}`] : [];
+      })
+      .join(" · ") || undefined;
   const singleProvider = perProvider.length === 1 ? perProvider[0]?.provider : undefined;
 
   return {
@@ -385,10 +502,11 @@ async function harnessMilestone(): Promise<SetupMilestone> {
 }
 
 function embeddingsMilestone(): SetupMilestone {
-  // Keep this precedence identical to OpenAIEmbeddingProvider: an explicitly
-  // empty EMBEDDING_API_KEY disables the OPENAI_API_KEY fallback.
-  const embeddingKey = process.env.EMBEDDING_API_KEY ?? process.env.OPENAI_API_KEY;
-  if (embeddingKey) {
+  // Ask the live provider rather than re-deriving key precedence here — it
+  // reflects whatever the last config reload (or boot) resolved, including
+  // an explicitly empty EMBEDDING_API_KEY disabling the OPENAI_API_KEY
+  // fallback. See OpenAIEmbeddingProvider.isConfigured().
+  if (getEmbeddingProvider().isConfigured()) {
     return {
       id: "embeddings",
       label: "Memory search",
@@ -405,26 +523,43 @@ function embeddingsMilestone(): SetupMilestone {
 }
 
 function slackMilestone(state: AutomationSetupStates["slack"]): SetupMilestone {
-  const disable = process.env.SLACK_DISABLE;
-  const disabled = disable === "true" || disable === "1";
+  const config = getSlackConfiguration();
 
   if (state === "unverified") {
+    let hint: string;
+    if (config.disabled) {
+      hint = "Slack is explicitly disabled (SLACK_DISABLE=true).";
+    } else if (!config.mode) {
+      hint = "Invalid SLACK_MODE. Use socket or http.";
+    } else {
+      hint = `Set ${config.missingCredentials.join(" + ")} for Slack ${config.mode} mode.`;
+    }
     return {
       id: "slack",
-      label: "Slack connected",
+      label: "Slack configured",
       state: "unverified",
-      hint: disabled
-        ? "Slack is explicitly disabled (SLACK_DISABLE=true)."
-        : "Set SLACK_BOT_TOKEN + SLACK_APP_TOKEN to connect Slack.",
+      hint,
       action_url: automationIntegrationFixUrl("slack"),
     };
   }
-  // Socket Mode connection state isn't surfaced today — Phase 2+ enhancement.
-  // For now treat env-present as `verified` so the UX matches the brainstorm.
+
+  if (getSlackConnectionState() === "connected") {
+    return {
+      id: "slack",
+      label: "Slack configured",
+      state: "verified",
+      action_url: automationIntegrationFixUrl("slack"),
+    };
+  }
+
   return {
     id: "slack",
-    label: "Slack connected",
-    state: "verified",
+    label: "Slack configured",
+    state: "configured",
+    hint:
+      config.mode === "http"
+        ? "HTTP credentials are configured, but the receiver is not ready (workspace not verified yet)."
+        : "Socket Mode credentials are configured, but the bot is not connected to Slack.",
     action_url: automationIntegrationFixUrl("slack"),
   };
 }
@@ -524,10 +659,7 @@ function agentfsMilestone(state: AutomationSetupStates["agentfs"]): SetupMilesto
 async function workersMilestone(): Promise<SetupMilestone> {
   // `configured` if ≥1 row in agents; `verified` if both lead+worker alive
   // within the last 5 minutes.
-  const totalRow = await getDbClient().get<{ count: number }>(
-    `SELECT COUNT(*) AS count FROM agents`,
-  );
-  const totalAgents = totalRow?.count ?? 0;
+  const totalAgents = await getStorage().repos.agents.countNonExtensionAgents();
 
   const { leads_alive, workers_alive } = await getLiveAgentCounts(5);
   if (leads_alive > 0 && workers_alive > 0) {
@@ -607,19 +739,23 @@ export async function buildSetup(
  * Decision matrix:
  * - Harness `unverified` (no creds at all) → `broken` — the swarm cannot run a task.
  * - Workers `unverified` (no agents ever) → `broken` — same reason.
+ * - No lead can take work (`readyLeads` is 0) → `degraded`. Tasks wait until a lead is online.
  * - Harness `configured` (creds present, never live-tested) → `degraded`.
  * - Any of {slack, github, linear, jira} `configured` (i.e. half-set-up) → `degraded`.
  * - Otherwise → `ok`.
  *
  * Notes:
+ * - `readyLeads` counts leads with status `idle` or `busy`
+ *   (`getReadyAgentCounts`). It does not use the heartbeat time: an agent
+ *   updates `lastActivityAt` only while a session runs, so an idle, healthy
+ *   lead looks stale.
  * - Worker `configured` (fleet exists but missed recent heartbeats) does NOT
- *   degrade the rollup. Heartbeat drift is a runtime concern surfaced on the
- *   /agents page and the dashboard canvas — not a setup health signal.
+ *   degrade the rollup on its own, for the same reason.
  * - Integrations in `unverified` are NOT degrading on their own — most
  *   deployments don't connect every integration. They only nudge the rollup if
  *   paired with another integration in `configured` (the brainstorm contract).
  */
-export function computeHealth(setup: SetupMilestone[]): StatusHealth {
+export function computeHealth(setup: SetupMilestone[], readyLeads: number): StatusHealth {
   const byId = new Map(setup.map((m) => [m.id, m] as const));
   const harness = byId.get("harness");
   const workers = byId.get("workers");
@@ -629,6 +765,7 @@ export function computeHealth(setup: SetupMilestone[]): StatusHealth {
   if (!workers || workers.state === "unverified") return "broken";
 
   // `degraded` rules.
+  if (readyLeads === 0) return "degraded";
   if (harness.state === "configured") return "degraded";
 
   for (const id of ["slack", "github", "linear", "jira"] as const) {
@@ -642,6 +779,10 @@ export function computeHealth(setup: SetupMilestone[]): StatusHealth {
 // ─── Public payload builder (also exported for tests) ────────────────────────
 
 export async function buildStatusPayload(): Promise<StatusResponse> {
+  // step-9: the agent-fs identity lookup (at most 2 s) runs while the DB work below does.
+  const combServiceUserId = getCombConfig().enabled
+    ? getCombServiceUserId()
+    : Promise.resolve(null);
   const automationSetup = await getAutomationSetupStates();
   const setup = await buildSetup(automationSetup);
   const automationInputs = await listEnabledAutomationPreflightInputs();
@@ -650,17 +791,56 @@ export async function buildStatusPayload(): Promise<StatusResponse> {
   const automations: AutomationStatus[] = automationInputs
     .map((automation) => toStatus(preflightAutomation(automation, automationSetup)))
     .sort((a, b) => a.name.localeCompare(b.name) || a.kind.localeCompare(b.kind));
+  const activity = await getInstanceActivity();
+  const readyLeads = (await getReadyAgentCounts()).leads;
+  const instance = await getInstanceFeedbackSignals();
   return {
-    identity: buildIdentity(),
+    runtime_pools: { enabled: isRuntimePoolsEnabled(), supervisor: runtimeSupervisorStatus() },
+    identity: buildIdentity(await resolveAppUrl()),
     setup,
-    activity: await getInstanceActivity(),
+    activity: { ...activity, leads_ready: readyLeads },
     agent_fs: {
       configured: !!process.env.AGENT_FS_API_URL,
       base_url: process.env.AGENT_FS_API_URL ?? null,
       ...getAgentFsStatusProvider(),
+      comb: getCombStatus(await combServiceUserId),
     },
     automations,
-    health: computeHealth(setup),
+    health: computeHealth(setup, readyLeads),
+    telemetry: { enabled: isTelemetryEnabled() },
+    instance,
+    ...githubStatus(),
+    internal_ai: internalAiStatus(),
+  };
+}
+
+function internalAiStatus(env: NodeJS.ProcessEnv = process.env): StatusInternalAi {
+  return {
+    provider: env[INTERNAL_LLM_PROVIDER_ENV]?.trim().toLowerCase() || "auto",
+    order: internalProviderOrder(env),
+    task_title_model: env.TASK_AUTO_TITLE_MODEL?.trim() || null,
+    memory_rater_model: env[MEMORY_RATER_MODEL_ENV]?.trim() || null,
+  };
+}
+
+/** Left out on an invalid host config: the GitHub integration logs that error and stays off. */
+function githubStatus(): { github?: StatusGitHub } {
+  const host = resolveGitHubHost();
+  if (!host.ok) return {};
+  return { github: { web_url: host.config.webUrl, enterprise: host.config.enterprise } };
+}
+
+function getCombStatus(serviceUserId: string | null): StatusAgentFs["comb"] {
+  const comb = getCombConfig();
+  return {
+    enabled: comb.enabled,
+    reason: comb.reason,
+    api_url: comb.apiUrl,
+    live_url: comb.liveUrl,
+    org_id: comb.orgId,
+    drive_id: comb.driveId,
+    review_follow_ups: comb.enabled,
+    service_user_id: comb.enabled ? serviceUserId : null,
   };
 }
 
@@ -690,7 +870,7 @@ const getStatus = route({
   pattern: ["status"],
   summary: "Identity + setup readiness + live activity for the swarm dashboard",
   description:
-    "Single source of truth consumed by the UI home page. Identity comes from SWARM_* envs; setup milestones each emit `unverified | configured | verified`; automations report `running | needs_setup` from the same runtime preflight used at dispatch; activity counts agents alive in the last 5 min and tasks created in the last 24h; agent_fs reports whether AGENT_FS_API_URL is set.",
+    "Single source of truth consumed by the UI home page. Identity comes from SWARM_* envs; setup milestones each emit `unverified | configured | verified`; automations report `running | needs_setup` from the same runtime preflight used at dispatch; activity counts agents alive in the last 5 min, leads that can take work (status idle or busy), and tasks created in the last 24h; agent_fs reports whether AGENT_FS_API_URL is set, plus the Comb settings (whether Files is on and, when off, what is missing; the browser-facing agent-fs URL, the shared org and drive ids, and the agent-fs user id of the swarm service account); telemetry reports the effective ANONYMIZED_TELEMETRY opt-out state; internal_ai reports the provider policy for task titles, session summaries and llm memory ratings (INTERNAL_LLM_PROVIDER, the credential kinds tried in order, and the TASK_AUTO_TITLE_MODEL and MEMORY_RATER_MODEL pins); github reports the GitHub web base (GITHUB_URL) for PR and repo links.",
   tags: ["Status"],
   responses: {
     200: { description: "Status payload", schema: StatusResponseSchema },
@@ -703,9 +883,9 @@ const postTestConnection = route({
   method: "post",
   path: "/status/test-connection",
   pattern: ["status", "test-connection"],
-  summary: "Live-test the harness provider's credentials",
+  summary: "Read worker-reported harness credential status",
   description:
-    "Issues a real upstream call (Anthropic /v1/models, OpenAI /v1/models, etc.) for the given provider. Updates an in-memory cache so the next GET /status reports `harness.state = 'verified'` for SWARM_VERIFY_TTL_MS (default 1h).",
+    "Reads worker-reported credential checks from agent rows. This route makes no upstream request and returns a reported live-test result when one exists.",
   tags: ["Status"],
   body: TestConnectionRequestSchema,
   responses: {
@@ -714,6 +894,7 @@ const postTestConnection = route({
     401: { description: "Unauthorized" },
   },
   auth: { apiKey: true },
+  rbac: { ungated: "reads worker-reported credential status over POST; writes nothing" },
 });
 
 // ─── Handler ─────────────────────────────────────────────────────────────────
@@ -727,7 +908,7 @@ export async function handleStatus(
   if (getStatus.match(req.method, pathSegments)) {
     try {
       const payload = await buildStatusPayload();
-      json(res, payload);
+      getStatus.respond(res, 200, payload);
     } catch (err) {
       jsonError(res, err instanceof Error ? err.message : "Failed to build status", 500);
     }
@@ -747,7 +928,7 @@ export async function handleStatus(
     if (roll.workers === 0) {
       json(res, {
         ok: false,
-        error: `No workers registered with HARNESS_PROVIDER=${provider}. Start a worker — its boot loop will run a live test and report it here.`,
+        error: `No online workers with HARNESS_PROVIDER=${provider}. Start a worker — its boot loop will run a live test and report it here.`,
         latency_ms: 0,
       });
       return true;

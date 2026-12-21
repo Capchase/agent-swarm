@@ -4,22 +4,43 @@ import * as z from "zod";
 import { authorizeAssetKeyWrite } from "@/be/asset-key-auth";
 import { resolveTaskAuditUserId } from "@/be/audit-user";
 import {
+  extensionAgentAssignmentError,
   getAgentById,
   getScheduledTaskById,
   getScheduledTaskByName,
   getWorkflow,
-  updateScheduledTask,
+  isExtensionAgent,
 } from "@/be/db";
+import {
+  modelGroupRefError,
+  modelProfileRefError,
+  scheduleProfileUpdate,
+} from "@/be/db/model-profiles";
+import { explicitModelErrorForAgent } from "@/be/model-validation";
+import { assertCanUpdateSchedule, updateSchedule } from "@/be/resources/schedules";
 import { mergeScheduleTiming, validateRecurringTiming } from "@/be/schedules/validate";
 import { getScript } from "@/be/scripts/db";
+import { workerWritesRestricted } from "@/be/worker-write-restriction";
+import { writePrincipal } from "@/http/request-principal";
+import type { RbacPrincipal } from "@/rbac";
 import { calculateNextRun } from "@/scheduler";
-import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
+import {
+  createToolRegistrar,
+  modelTierDeprecatedOutputSchema,
+  modelTierDeprecation,
+  resourceErrorToToolErr,
+  swarmToolOutputSchema,
+  toolErr,
+  toolOk,
+} from "@/tools/utils";
+import { getCurrentRequestAuth } from "@/utils/request-auth-context";
 import {
   AssetKeySchema,
   ModelTierSchema,
   ScheduledTaskTargetTypeSchema,
   splitLegacyModelAlias,
 } from "../../types";
+import { scheduleToolChanges } from "./schedule-changes";
 
 export const patchScheduleInputSchema = z.object({
   key: AssetKeySchema.optional().describe("Move to a logical namespace."),
@@ -61,16 +82,51 @@ export const patchScheduleInputSchema = z.object({
   targetAgentId: z.string().nullable().optional().describe("New target agent ID"),
   timezone: z.string().optional().describe("New timezone"),
   enabled: z.boolean().optional().describe("Enable or disable the schedule"),
+  nextRunAt: z
+    .string()
+    .datetime({ offset: true })
+    .optional()
+    .describe(
+      "Replacement deadline for a pending one-time schedule. May be set while enabling it.",
+    ),
   model: z
     .string()
     .trim()
     .min(1)
     .nullable()
     .optional()
-    .describe("Concrete model override for tasks created by this schedule. Set to null to clear."),
+    .describe(
+      "Concrete model override for tasks created by this schedule. Set to null to clear. The model must run on the assignee's harness (an Anthropic model on a Claude agent, an OpenAI model on a Codex agent); a mismatch is rejected.",
+    ),
   modelTier: ModelTierSchema.nullable()
     .optional()
-    .describe("Portable model tier for tasks created by this schedule. Set to null to clear."),
+    .describe(
+      'Deprecated: pass modelGroup "<tier>" (the group of that tier) or profile "<harness>-<tier>" (same model) instead. Portable model tier for tasks created by this schedule, resolved at claim time through the model group named after the tier, else the seeded <harness>-<tier> profile. Set to null to clear.',
+    ),
+  profile: z
+    .string()
+    .trim()
+    .min(1)
+    .nullable()
+    .optional()
+    .describe(
+      "Model profile name for tasks created by this schedule (see list-model-profiles). Must run on the target agent. Exclusive with model and modelTier: setting a profile clears them, and setting either clears the profile. Set to null to clear.",
+    ),
+  modelGroup: z
+    .string()
+    .trim()
+    .min(1)
+    .nullable()
+    .optional()
+    .describe(
+      "Model group name for tasks created by this schedule (GET /api/model-groups): an ordered list of profiles that may span harnesses. Each fired task runs the first member that runs on the claiming agent and hops to the next one on a provider error. With a target agent, one member must run there. Exclusive with model, modelTier and profile: setting a group clears them, and setting any of them clears the group. Set to null to clear.",
+    ),
+  allowCustomModel: z
+    .boolean()
+    .optional()
+    .describe(
+      "Accept a `model` the model catalog does not list. Without it an unknown model id is rejected. Only for ids the catalog cannot know yet.",
+    ),
 });
 
 const scheduleDataShape = {
@@ -93,6 +149,8 @@ const scheduleDataShape = {
   timezone: z.string().optional(),
   model: z.string().optional(),
   modelTier: ModelTierSchema.optional(),
+  profile: z.string().optional(),
+  modelGroup: z.string().optional(),
   scheduleType: z.string().optional(),
   targetType: ScheduledTaskTargetTypeSchema.optional(),
   workflowId: z.string().optional(),
@@ -114,10 +172,11 @@ export const registerPatchScheduleTool = (server: McpServer) => {
       outputSchema: swarmToolOutputSchema({
         yourAgentId: z.string().optional(),
         schedule: z.looseObject(scheduleDataShape).optional(),
+        modelTierDeprecated: modelTierDeprecatedOutputSchema.optional(),
       }),
     },
-    async (
-      {
+    async (args, requestInfo, _meta) => {
+      const {
         key,
         scheduleId,
         name,
@@ -126,26 +185,22 @@ export const registerPatchScheduleTool = (server: McpServer) => {
         targetType,
         workflowId,
         scriptName,
-        scriptArgs,
         cronExpression,
         intervalMs,
-        description,
-        taskType,
-        tags,
-        priority,
         targetAgentId,
         timezone,
         enabled,
+        nextRunAt,
         model,
         modelTier,
-      },
-      requestInfo,
-      _meta,
-    ) => {
-      if (!requestInfo.agentId) {
+        profile,
+        modelGroup,
+        allowCustomModel,
+      } = args;
+      const restricted = workerWritesRestricted();
+      if (!restricted && !requestInfo.agentId) {
         return toolErr('Agent ID not found. Set the "X-Agent-ID" header.');
       }
-
       // Find the schedule
       const schedule = scheduleId
         ? await getScheduledTaskById(scheduleId)
@@ -157,9 +212,25 @@ export const registerPatchScheduleTool = (server: McpServer) => {
         return toolErr("Schedule not found.");
       }
 
-      const caller = await getAgentById(requestInfo.agentId);
-      if (!caller) {
+      const caller =
+        !restricted && requestInfo.agentId ? await getAgentById(requestInfo.agentId) : null;
+      if (!restricted && !caller) {
         return toolErr("Agent not found.");
+      }
+
+      // With the setting off, the caller is the registered agent, as before.
+      const principal: RbacPrincipal =
+        restricted || !caller
+          ? await writePrincipal(getCurrentRequestAuth(), requestInfo.agentId, "anonymous-agent")
+          : { kind: "agent", agentId: caller.id, isLead: caller.isLead };
+
+      const changes = scheduleToolChanges(args);
+      try {
+        assertCanUpdateSchedule(principal, schedule, changes, "mcp");
+      } catch (error) {
+        const refused = resourceErrorToToolErr(error);
+        if (refused) return refused;
+        throw error;
       }
 
       // Reject updates on completed one-time schedules
@@ -186,6 +257,9 @@ export const registerPatchScheduleTool = (server: McpServer) => {
         const agent = await getAgentById(targetAgentId);
         if (!agent) {
           return toolErr(`Target agent not found: ${targetAgentId}`);
+        }
+        if (isExtensionAgent(agent)) {
+          return toolErr(extensionAgentAssignmentError(agent));
         }
       }
 
@@ -224,39 +298,57 @@ export const registerPatchScheduleTool = (server: McpServer) => {
       }
 
       try {
-        // Build update data
-        const updateData: Parameters<typeof updateScheduledTask>[1] = {};
-
-        if (newName !== undefined) updateData.name = newName;
-        if (taskTemplate !== undefined) updateData.taskTemplate = taskTemplate;
-        if (targetType !== undefined) updateData.targetType = targetType;
-        if (workflowId !== undefined) updateData.workflowId = workflowId;
-        if (scriptName !== undefined) updateData.scriptName = scriptName;
-        if (scriptArgs !== undefined) updateData.scriptArgs = scriptArgs;
-        if (cronExpression !== undefined) updateData.cronExpression = cronExpression;
-        if (intervalMs !== undefined) updateData.intervalMs = intervalMs;
-        if (description !== undefined) updateData.description = description;
-        if (taskType !== undefined) updateData.taskType = taskType;
-        if (tags !== undefined) updateData.tags = tags;
-        if (priority !== undefined) updateData.priority = priority;
-        if (targetAgentId !== undefined) updateData.targetAgentId = targetAgentId;
-        if (timezone !== undefined) updateData.timezone = timezone;
-        if (enabled !== undefined) updateData.enabled = enabled;
+        const updateData = { ...changes };
+        // A move to another agent re-judges the stored model against the new harness.
+        const agentChanged =
+          targetAgentId !== undefined && targetAgentId !== schedule.targetAgentId;
+        const profileUpdate = await scheduleProfileUpdate(schedule, {
+          profile,
+          modelGroup,
+          model,
+          modelTier,
+          targetAgentId,
+        });
+        if (profileUpdate.error !== undefined) return toolErr(profileUpdate.error);
         if (model !== undefined || modelTier !== undefined) {
           const normalizedModel = splitLegacyModelAlias({ model, modelTier });
+          // A model the schedule already stores is not re-judged, so an unrelated edit still saves.
+          if (normalizedModel.model !== schedule.model || agentChanged) {
+            const modelError = await explicitModelErrorForAgent({
+              model: normalizedModel.model,
+              allowCustomModel: allowCustomModel || normalizedModel.model === schedule.model,
+              agentId: targetAgentId ?? schedule.targetAgentId,
+            });
+            if (modelError) return toolErr(modelError);
+          }
           if (model !== undefined) updateData.model = normalizedModel.model ?? null;
           if (modelTier !== undefined || normalizedModel.modelTier) {
             updateData.modelTier = normalizedModel.modelTier ?? null;
           }
+        } else if (
+          agentChanged &&
+          schedule.model &&
+          !profileUpdate.fields.profile &&
+          !profileUpdate.fields.modelGroup
+        ) {
+          // Harness only: the stored id already passed the catalog check when it was written.
+          const modelError = await explicitModelErrorForAgent({
+            model: schedule.model,
+            allowCustomModel: true,
+            agentId: targetAgentId ?? schedule.targetAgentId,
+          });
+          if (modelError) return toolErr(modelError);
         }
+        Object.assign(updateData, profileUpdate.fields);
 
         // Recalculate nextRunAt based on schedule type
         if (schedule.scheduleType === "one_time") {
-          // One-time schedules: no recalculation of nextRunAt via cron/interval
-          if (enabled === false) {
-            updateData.nextRunAt = null;
+          if (enabled === true && !(nextRunAt ?? schedule.nextRunAt)) {
+            return toolErr("Set nextRunAt to enable a one-time schedule without a deadline.");
           }
+          if (nextRunAt !== undefined) updateData.nextRunAt = nextRunAt;
         } else {
+          if (nextRunAt !== undefined) return toolErr("nextRunAt is only for one-time schedules.");
           // Validate merged timing before recalc — runs BEFORE the enabled===false
           // skip-recalc branch so disabling cannot bypass the invariant.
           const timing = mergeScheduleTiming(
@@ -295,22 +387,55 @@ export const registerPatchScheduleTool = (server: McpServer) => {
         }
 
         const updatedBy =
-          (await resolveTaskAuditUserId(requestInfo.sourceTaskId, requestInfo.agentId)) ??
+          (await resolveTaskAuditUserId(requestInfo.auditSourceTaskId, requestInfo.agentId)) ??
           undefined;
-        if (key !== undefined) updateData.key = await authorizeAssetKeyWrite(key, updatedBy);
-        const updated = await updateScheduledTask(schedule.id, { ...updateData, updatedBy });
-
-        if (!updated) {
-          return toolErr("Failed to update schedule.");
+        if (key !== undefined) {
+          updateData.key = await authorizeAssetKeyWrite(
+            key,
+            await resolveTaskAuditUserId(requestInfo.sourceTaskId, requestInfo.agentId),
+          );
         }
+        const updated = await updateSchedule(
+          principal,
+          schedule.id,
+          {
+            ...updateData,
+            updatedBy: updatedBy ?? null,
+            updatedByAgentId: requestInfo.agentId || null,
+          },
+          { source: "mcp" },
+        );
 
+        const modelTierDeprecated = modelTierDeprecation(
+          modelTier,
+          updated.targetAgentId
+            ? (await getAgentById(updated.targetAgentId))?.harnessProvider
+            : null,
+        );
         return toolOk(
           `Patched schedule "${updated.name}". Next run: ${updated.nextRunAt || "disabled"}`,
           {
-            data: { yourAgentId: requestInfo.agentId, schedule: updated },
+            data: {
+              yourAgentId: requestInfo.agentId,
+              schedule: updated,
+              ...(modelTierDeprecated ? { modelTierDeprecated } : {}),
+            },
           },
         );
       } catch (error) {
+        const refused = resourceErrorToToolErr(error);
+        if (refused) return refused;
+        // The profile or group was deleted between scheduleProfileUpdate and the write.
+        if (modelGroupRefError(error)) {
+          return toolErr(`Unknown model group "${modelGroup}".`, {
+            data: { yourAgentId: requestInfo.agentId },
+          });
+        }
+        if (modelProfileRefError(error) === "missing") {
+          return toolErr(`Unknown model profile "${profile}".`, {
+            data: { yourAgentId: requestInfo.agentId },
+          });
+        }
         const message = error instanceof Error ? error.message : "Unknown error";
         return toolErr(`Failed to update schedule: ${message}`, {
           data: { yourAgentId: requestInfo.agentId },

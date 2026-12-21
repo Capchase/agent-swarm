@@ -1,24 +1,38 @@
 import type { LiveModelsCatalog } from "@/lib/agent-runtime-models";
-import { getConfig } from "@/lib/config";
+import { type Config, getActiveConnection, getConfig } from "@/lib/config";
+import type { CompositionManifest } from "@/lib/request-composition";
+import { reportedUseCase, reportedUserFunction } from "../../../../src/utils/company-profile";
+import type { TaskUiSpec } from "../../../../src/utils/task-ui-spec";
+import { allUsersScopeEnabled, SESSION_SCOPE_HEADER } from "../lib/all-users-scope";
+import { DASHBOARD_USER_HEADER, dashboardUserIdFor } from "../lib/dashboard-user";
+import { withAddressSpace } from "../lib/local-network";
+import type { VcsRef } from "../lib/swarm-links";
+import { trackWrite } from "../lib/writes-in-flight";
+import { type AccessConnection, noteForbidden, noteUnauthorized } from "./access-rejection";
 import type {
   AcpRuntimeConfig,
+  Agent,
   AgentAvatar,
   AgentMcpServersResponse,
   AgentRuntimeInstancesResponse,
   AgentRuntimeResponse,
   AgentSkillsResponse,
+  AgentSlackIcon,
   AgentsResponse,
   AgentTask,
   AgentWithTasks,
   ApiKeyStatusResponse,
   AppActionResponse,
   AppDetail,
+  AppIcon,
   AppListItem,
   AppRow,
   ApprovalRequest,
+  ApprovalRequestSummariesResponse,
   ApprovalRequestsResponse,
   AppUserConfigResponse,
   AppUserConfigValue,
+  AssetDetachResult,
   AssetEntityType,
   AssetKeyAuditResult,
   AssetKeyMapping,
@@ -28,21 +42,48 @@ import type {
   BudgetRefusalsResponse,
   BudgetScope,
   BudgetsResponse,
-  ChannelMessage,
-  ChannelsResponse,
+  ChatSdkStatusResponse,
+  ChatSdkTelegramWebhookResponse,
+  ChecklistAddRequest,
+  ChecklistItem,
+  ChecklistResponse,
+  ChecklistUpdateRequest,
   ClaudeRuntimeConfig,
+  CombReviewBatchInput,
+  CombReviewBatchResult,
+  CombSkippedComment,
+  CreateInviteInput,
+  CreateInviteResponse,
   CreateUserInput,
   CredentialMissingAgent,
   CredentialMissingAgentsResponse,
   DashboardCostResponse,
+  DurableObjectEntry,
   EventDefinition,
+  Extension,
+  ExtensionActivateResult,
+  ExtensionAssetKind,
+  ExtensionBundle,
+  ExtensionCatalogItem,
+  ExtensionDeleteResult,
+  ExtensionInstallInput,
+  ExtensionInstallResult,
+  ExtensionPatchInput,
+  ExtensionRun,
+  ExtensionRuntimeGrants,
+  ExtensionRuntimeGrantsChange,
+  ExtensionVersion,
   FavoriteItemType,
   FavoriteSetResponse,
   FavoritesResponse,
   FeedbackInput,
+  FleetBenchmarkResponse,
+  FsMeResponse,
   IdentitiesResponse,
   IdentityEvent,
   IdentityEventsResponse,
+  Improvement,
+  ImprovementsResponse,
   InboxItemState,
   InboxItemStatus,
   InboxItemType,
@@ -50,23 +91,31 @@ import type {
   InboxStateUpsertResponse,
   IntegrationsCatalogResponse,
   IntegrationsSurfaceResponse,
+  LinkPreview,
   LogsResponse,
   McpOAuthMetadataResponse,
   McpOAuthStatusResponse,
   McpServer,
   McpServersResponse,
   McpUserConfigResponse,
-  MessagesResponse,
   Metric,
   MetricRunResult,
   MetricSaveInput,
   MetricSaveResponse,
   MetricsListResponse,
+  MintedFsKey,
   MintTokenResponse,
+  ModelProfile,
+  ModelProfileCheckResult,
+  ModelProfileCreateInput,
+  ModelProfileUpdateInput,
+  ModelTierPreview,
   OAuthAppDiscoveryResult,
   OAuthAuthorization,
   OAuthAuthorizeUrlResult,
   OAuthPreset,
+  PageFeedbackPayload,
+  PageFeedbackResult,
   PageListItem,
   PageMetadata,
   PagesListResponse,
@@ -77,8 +126,25 @@ import type {
   PricingTokenClass,
   PromptTemplate,
   PromptTemplateHistory,
+  RbacRole,
+  RbacRoleCreateInput,
+  RbacRoleInput,
+  RbacRolesResponse,
   ReasoningEffortLevel,
   ResolveUnmappedInput,
+  RuntimeController,
+  RuntimeControllerInput,
+  RuntimeControllerToken,
+  RuntimePool,
+  RuntimePoolCreateAgentInput,
+  RuntimePoolInput,
+  RuntimePoolRuntime,
+  SavingsDailyResponse,
+  SavingsJobsResponse,
+  SavingsScheduleResponse,
+  SavingsSummaryResponse,
+  SavingsTarget,
+  SavingsTier,
   ScheduledTask,
   ScheduledTasksResponse,
   ScriptApiAuthMode,
@@ -97,33 +163,49 @@ import type {
   ScriptsResponse,
   ScriptTypeDefs,
   ScriptVersion,
-  ServicesResponse,
   SessionCostsResponse,
   SessionDetailResponse,
-  SessionListItem,
   SessionLog,
   SessionLogsResponse,
+  SessionMoveResult,
+  SessionPrefixMoveResult,
+  SessionShares,
+  SessionSharesInput,
+  SessionStatusFilter,
   SessionsListResponse,
+  SessionTreeResponse,
+  SessionTriageFilter,
   Skill,
   SkillFile,
   SkillFilesResponse,
   SkillsResponse,
+  SkillUsageDetail,
+  SkillUsageSummary,
+  SkillUsageWindow,
   Stats,
   SteeringMessage,
   SteeringMessagesResponse,
+  SteeringSource,
   SteerMode,
   SteerResult,
+  SubmitImprovementInput,
+  SubscriptionPlansResponse,
   SwarmConfig,
   SwarmConfigsResponse,
+  SwarmModelGroup,
   SwarmRepo,
   SwarmReposResponse,
+  TaskAttachment,
   TaskContextResponse,
+  TaskLineageResponse,
   TasksResponse,
   TaskTemplate,
   TaskTemplateKind,
   TaskTemplatesResponse,
   TaskWithLogs,
+  TelemetryEnableVia,
   UnmappedIdentity,
+  UnmappedIdentityRef,
   UnmappedResponse,
   UpdateUserInput,
   UpsertCredentialBindingInput,
@@ -132,19 +214,76 @@ import type {
   UpsertPromptTemplateInput,
   UpsertScriptConnectionInput,
   UsageSummaryResponse,
+  UsedByConsentInput,
   User,
   UserIdentity,
+  UserMergeJob,
+  UserMergeJobResponse,
+  UserRbacRoles,
   UserResponse,
   UsersResponse,
+  VcsLinkState,
   WhoamiResponse,
   Workflow,
   WorkflowRun,
+  WorkflowRunParent,
+  WorkflowRunSlimWithSteps,
+  WorkflowRunStatus,
   WorkflowRunStep,
+  WorkflowRunStepSlim,
+  WorkflowRunSummary,
+  WorkflowRunsPage,
   WorkflowRunWithSteps,
   WorkflowSummary,
   WorkflowsResponse,
   WorkflowVersion,
 } from "./types";
+
+/**
+ * Every request in this file goes through this `fetch`, not the global one.
+ * With no stored connection it fails without a request: a request to the
+ * default address would open the browser's local network prompt before the
+ * `/setup` connect step explains it. A request to a local API gets the Local
+ * Network Access hint (`lib/local-network.ts`). A 401 from the swarm API goes
+ * to `noteUnauthorized`: the app shell then checks if the saved key still works.
+ * A 403 goes to `noteForbidden` with a copy of its body: on an admission
+ * refusal the app shell refetches whoami, so the tab follows a role change.
+ */
+const fetch = (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> =>
+  fetchAs(getConfig(), input, init);
+
+/**
+ * `fetch` for a request that `connection` issues. The 401 and 403 reports name
+ * this connection, the one the request was built for, even when the tab
+ * switched connections while it ran.
+ */
+async function fetchAs(
+  connection: Config,
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+): Promise<Response> {
+  if (!getActiveConnection()) throw new Error("Not connected to an API yet");
+  const url = input instanceof Request ? input.url : String(input);
+  // A write counts as in flight until it answers: a pending dashboard update
+  // never full-loads the page under it (`lib/writes-in-flight.ts`).
+  const method = init.method ?? (input instanceof Request ? input.method : undefined);
+  const res = await trackWrite(method, () => globalThis.fetch(input, withAddressSpace(url, init)));
+  if (res.status === 401 || res.status === 403) {
+    const headers = init.headers ?? (input instanceof Request ? input.headers : undefined);
+    const origin = globalThis.location?.origin ?? "http://localhost";
+    if (res.status === 401) {
+      noteUnauthorized(url, headers, connection, origin);
+    } else {
+      // A copy: the caller still reads the body.
+      void res
+        .clone()
+        .json()
+        .then((body: unknown) => noteForbidden(url, headers, connection, origin, body))
+        .catch(() => undefined);
+    }
+  }
+  return res;
+}
 
 /**
  * Thrown by `api.triggerWorkflow` when the server returns the frozen
@@ -154,6 +293,43 @@ import type {
  * (e.g. `'pr: missing required property "number"'`). UI surfaces render it
  * as a bulleted list — see `TriggersDetailPanel` payload tester.
  */
+
+/** `GET /api/ranking` (src/http/ranking.ts). */
+export interface RankingListing {
+  v: 1;
+  name: string;
+  domain: string;
+  category: string;
+  subcategory: string | null;
+  description: string | null;
+  sourceCodeUrl: string | null;
+  updatedAt: string;
+}
+
+export interface RankingState {
+  eligible: boolean;
+  missing: Array<"SWARM_ORG_NAME" | "SWARM_ORG_WEBSITE">;
+  telemetryOn: boolean;
+  enabled: boolean;
+  name: string | null;
+  domain: string | null;
+  listing: RankingListing | null;
+  listingMatchesDomain: boolean;
+  verifyUrl: string | null;
+}
+
+export interface RankingForm {
+  category: string;
+  subcategory: string | null;
+  description: string | null;
+}
+
+export interface RankingOptIn {
+  domain: string;
+  listing: RankingListing;
+  verifyUrl: string;
+}
+
 export class TriggerSchemaApiError extends Error {
   readonly details: string[];
   readonly validationMessage: string;
@@ -179,6 +355,45 @@ export class AppApiError extends Error {
     this.name = "AppApiError";
     this.status = status;
     this.issues = issues;
+  }
+}
+
+/** A failed onboarding write. `status` tells a 403 (a non-admin cannot write onboarding). */
+export class OnboardingApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "OnboardingApiError";
+    this.status = status;
+  }
+}
+
+/**
+ * A failed `POST /api/invites`. `code` is the server's error string, so the
+ * dialog can tell `user_exists` (409) from other failures.
+ */
+export class InviteApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+  constructor(message: string, status: number, code: string | null) {
+    super(message);
+    this.name = "InviteApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/**
+ * A refused answer to an approval request. `message` is the server's reason;
+ * `status` tells a 403 (this credential may not answer) from a 409 (already
+ * resolved, or this responder already answered).
+ */
+class ApprovalRespondError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApprovalRespondError";
+    this.status = status;
   }
 }
 
@@ -215,36 +430,443 @@ async function throwTriggerSchemaErrorIfMatch(res: Response, genericLabel: strin
   throw new Error(`${genericLabel}: ${res.status}`);
 }
 
+/**
+ * A failed `/api/fs/*` call (`GET /api/fs/me`, `POST /api/fs/keys`,
+ * `POST /api/fs/continue`). `status` picks the message: a 501 (agent-fs too
+ * old for named keys), a 409 (account pending), a 400, and the rest.
+ */
+export class FsApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "FsApiError";
+    this.status = status;
+  }
+}
+
+/**
+ * "Send to swarm" failed. A 409 or 503 carries why each comment was left out
+ * (an "already-sent" entry names its task when known).
+ */
+export class CombSendError extends Error {
+  readonly status: number;
+  readonly skipped: CombSkippedComment[];
+
+  constructor(message: string, status: number, skipped: CombSkippedComment[] = []) {
+    super(message);
+    this.name = "CombSendError";
+    this.status = status;
+    this.skipped = skipped;
+  }
+}
+
+/**
+ * A rejected extension install. `POST /api/extensions/install` answers 400 with
+ * `{ error: "extension_validation_failed", diagnostics: string[] }` when the
+ * catalog bundle fails validation, and 404 for an unknown template; the catalog
+ * page renders `diagnostics` inline, one line per finding.
+ */
+export class ExtensionInstallError extends Error {
+  readonly diagnostics: string[];
+  constructor(message: string, diagnostics: string[]) {
+    super(message);
+    this.name = "ExtensionInstallError";
+    this.diagnostics = diagnostics;
+  }
+}
+
+/**
+ * A failed runtime pool or controller request. `status` lets the pool delete
+ * dialog offer a forced delete on 409 (the pool still has bound agents).
+ */
+export class RuntimePoolApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "RuntimePoolApiError";
+    this.status = status;
+  }
+}
+
+/**
+ * A failed model profile or model group request. `status` tells a 403 (the
+ * dashboard key may not write profiles) from a 409 (the profile is in use).
+ */
+export class ModelsApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ModelsApiError";
+    this.status = status;
+  }
+}
+
+/** Parse a model profile or group route response or throw a `ModelsApiError`. */
+async function modelsResponse<T>(res: Response, label: string): Promise<T> {
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    throw new ModelsApiError(body.error || body.message || `${label} (${res.status})`, res.status);
+  }
+  return (await res.json()) as T;
+}
+
+/** Parse a runtime pool route response or throw a `RuntimePoolApiError`. */
+async function runtimePoolResponse<T>(res: Response, label: string): Promise<T> {
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    throw new RuntimePoolApiError(
+      body.error || body.message || `${label} (${res.status})`,
+      res.status,
+    );
+  }
+  return (await res.json()) as T;
+}
+
+/**
+ * A failed credential pool or Codex account request. `message` is the
+ * server's `error` text. A 422 from `POST /api/config/pool-keys` (a key was
+ * rejected, nothing was saved) also carries the per-key `checks`.
+ */
+export class CredentialApiError extends Error {
+  readonly status: number;
+  readonly checks: import("./types").PoolKeyCheck[];
+  constructor(message: string, status: number, checks: import("./types").PoolKeyCheck[] = []) {
+    super(message);
+    this.name = "CredentialApiError";
+    this.status = status;
+    this.checks = checks;
+  }
+}
+
+/** Parse a credential route response or throw a `CredentialApiError`. */
+async function credentialResponse<T>(res: Response, label: string): Promise<T> {
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      checks?: import("./types").PoolKeyCheck[];
+    };
+    throw new CredentialApiError(
+      body.error || `${label} (HTTP ${res.status}).`,
+      res.status,
+      Array.isArray(body.checks) ? body.checks : [],
+    );
+  }
+  return (await res.json()) as T;
+}
+
+/**
+ * A write that the managed lock refused (409 `managed_by_extension`): an extension
+ * manages the asset, and the write changes a package field or deletes it. Detach
+ * the asset (`api.detachAsset`) to change it.
+ */
+export class ManagedAssetError extends Error {
+  readonly kind: ExtensionAssetKind;
+  readonly assetId: string;
+  readonly extensionId: string;
+  readonly extensionName: string;
+  /** The package fields the write changes. Empty for a delete. */
+  readonly fields: string[];
+  constructor(body: {
+    error: string;
+    kind: ExtensionAssetKind;
+    id: string;
+    extensionId: string;
+    extensionName: string;
+    fields?: string[];
+  }) {
+    super(body.error);
+    this.name = "ManagedAssetError";
+    this.kind = body.kind;
+    this.assetId = body.id;
+    this.extensionId = body.extensionId;
+    this.extensionName = body.extensionName;
+    this.fields = body.fields ?? [];
+  }
+}
+
+/**
+ * The error of a refused asset write: `ManagedAssetError` for the managed lock,
+ * otherwise an Error with the server's `error` text, or `label` and the status.
+ */
+async function assetWriteError(res: Response, label: string): Promise<Error> {
+  const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (res.status === 409 && body.code === "managed_by_extension") {
+    return new ManagedAssetError(
+      body as unknown as ConstructorParameters<typeof ManagedAssetError>[0],
+    );
+  }
+  return new Error(
+    typeof body.error === "string" && body.error ? body.error : `${label}: ${res.status}`,
+  );
+}
+
+/**
+ * `POST /api/extensions/{id}/activate-version` answered 409
+ * `runtime_grants_missing`: the version would run as the extension without a
+ * grant for `operations`, after the grants of the call. Nothing changed.
+ * `granted` is the grant list that the version has now: only to show it and to
+ * check the grant limit, never to build a replace. `ungranted` is what its code
+ * uses without a grant now. A forced activation grants none of it.
+ */
+export class RuntimeGrantsMissingError extends Error {
+  readonly version: number;
+  readonly operations: string[];
+  readonly granted: string[];
+  readonly ungranted: string[];
+  constructor(
+    message: string,
+    version: number,
+    operations: string[],
+    granted: string[],
+    ungranted: string[],
+  ) {
+    super(message);
+    this.name = "RuntimeGrantsMissingError";
+    this.version = version;
+    this.operations = operations;
+    this.granted = granted;
+    this.ungranted = ungranted;
+  }
+}
+
+/** Unwrap the `{ extension }` envelope every extension lifecycle route answers with. */
+async function extractExtension(res: Response, label: string): Promise<Extension> {
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error || `${label} (${res.status})`);
+  }
+  const data = (await res.json()) as { extension: Extension };
+  return data.extension;
+}
+
 export interface ModelsCatalogResponse {
   source: "live" | "snapshot";
   updatedAt: number | null;
   providers: LiveModelsCatalog;
 }
 
+/**
+ * The page-meta contract: the list-row fields only. The full read also carries the body,
+ * `passwordHash` and design fields, and page-meta is persisted to localStorage.
+ */
+function toPageMeta(page: Omit<PageListItem, "body">): Omit<PageListItem, "body"> {
+  const {
+    id,
+    key,
+    agentId,
+    slug,
+    title,
+    description,
+    contentType,
+    authMode,
+    needsCredentials,
+    viewCount,
+    createdAt,
+    updatedAt,
+    app_url,
+    api_url,
+    favorite,
+  } = page;
+  return {
+    id,
+    key,
+    agentId,
+    slug,
+    title,
+    description,
+    contentType,
+    authMode,
+    needsCredentials,
+    viewCount,
+    createdAt,
+    updatedAt,
+    app_url,
+    api_url,
+    favorite,
+  };
+}
+
+/** Runs fetched per workflow for the all-workflows Runs tab. */
+export const ALL_WORKFLOW_RUNS_PER_WORKFLOW = 50;
+/** Per-workflow run reads in flight at once for the Runs tab. */
+export const ALL_WORKFLOW_RUNS_CONCURRENCY = 6;
+
 class ApiClient {
-  private getHeaders(): HeadersInit {
-    const config = getConfig();
+  private getHeaders(config: Config = getConfig()): HeadersInit {
     const headers: HeadersInit = {
       "Content-Type": "application/json",
     };
     if (config.apiKey) {
       headers.Authorization = `Bearer ${config.apiKey}`;
     }
+    // Per-user state (favorites) needs the picked dashboard user: the
+    // operator key alone names no person.
+    const dashboardUserId = dashboardUserIdFor(config);
+    if (dashboardUserId) {
+      headers[DASHBOARD_USER_HEADER] = dashboardUserId;
+    }
+    // The admin "All users" read scope. The server ignores it for anyone it
+    // does not let read every session.
+    if (allUsersScopeEnabled(config)) {
+      headers[SESSION_SCOPE_HEADER] = "all";
+    }
     return headers;
   }
 
-  private getBaseUrl(): string {
-    const config = getConfig();
+  private getBaseUrl(config: Config = getConfig()): string {
     if (import.meta.env.DEV && config.apiUrl === "http://localhost:3013") {
       return "";
     }
     return config.apiUrl;
   }
 
+  /**
+   * A fetch with the dashboard's base URL and headers, for hosts that inject
+   * one (ObjectEmbed) and for signed calls outside this class. Its 401 and 403
+   * reach the access checks. A header in `init` wins (an upload's Content-Type).
+   */
+  fetchApi = (path: string, init: RequestInit = {}): Promise<Response> => {
+    const headers = new Headers(this.getHeaders());
+    for (const [name, value] of new Headers(init.headers)) headers.set(name, value);
+    return fetch(`${this.getBaseUrl()}${path}`, { ...init, headers });
+  };
+
+  /** This file's `fetch` for a caller that builds its own URL and headers (json-render actions). */
+  fetchUrl = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> =>
+    fetch(input, init);
+
+  /**
+   * GET a list endpoint with query params. Cmd+K search uses it: `signal`
+   * aborts the request a newer keystroke made stale.
+   */
+  async getList<T>(
+    path: string,
+    params: Record<string, string | number | undefined>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const search = new URLSearchParams();
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== "") search.set(key, String(value));
+    }
+    const qs = search.toString();
+    const res = await fetch(`${this.getBaseUrl()}${path}${qs ? `?${qs}` : ""}`, {
+      headers: this.getHeaders(),
+      signal,
+    });
+    if (!res.ok) {
+      throw Object.assign(new Error(`Failed to fetch ${path}: ${res.status}`), {
+        status: res.status,
+      });
+    }
+    return res.json();
+  }
+
   async fetchModelsCatalog(): Promise<ModelsCatalogResponse> {
     const url = `${this.getBaseUrl()}/api/models-catalog`;
     const res = await fetch(url, { headers: this.getHeaders() });
     if (!res.ok) throw new Error(`Failed to fetch models catalog: ${res.status}`);
+    return res.json();
+  }
+
+  async fetchModelTiers(): Promise<{ tiers: ModelTierPreview[] }> {
+    const url = `${this.getBaseUrl()}/api/models-catalog/tiers`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch model tiers: ${res.status}`);
+    return res.json();
+  }
+
+  /** Model profiles, ordered by harness then name; `harness` keeps one harness's. */
+  async fetchModelProfiles(harness?: string): Promise<{ profiles: ModelProfile[] }> {
+    const query = harness ? `?${new URLSearchParams({ harness })}` : "";
+    const url = `${this.getBaseUrl()}/api/model-profiles${query}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch model profiles: ${res.status}`);
+    return res.json();
+  }
+
+  async createModelProfile(input: ModelProfileCreateInput): Promise<ModelProfile> {
+    const res = await fetch(`${this.getBaseUrl()}/api/model-profiles`, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    return modelsResponse<ModelProfile>(res, "Failed to create model profile");
+  }
+
+  async updateModelProfile(name: string, input: ModelProfileUpdateInput): Promise<ModelProfile> {
+    const res = await fetch(`${this.getBaseUrl()}/api/model-profiles/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    return modelsResponse<ModelProfile>(res, "Failed to update model profile");
+  }
+
+  async deleteModelProfile(name: string): Promise<void> {
+    const res = await fetch(`${this.getBaseUrl()}/api/model-profiles/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+      headers: this.getHeaders(),
+    });
+    await modelsResponse<{ deleted: true }>(res, "Failed to delete model profile");
+  }
+
+  /** Model groups (`GET /api/model-groups`), each an ordered list of profile names. */
+  async fetchSwarmModelGroups(): Promise<{ groups: SwarmModelGroup[] }> {
+    const res = await fetch(`${this.getBaseUrl()}/api/model-groups`, {
+      headers: this.getHeaders(),
+    });
+    return modelsResponse<{ groups: SwarmModelGroup[] }>(res, "Failed to fetch model groups");
+  }
+
+  async createModelGroup(input: {
+    name: string;
+    description: string | null;
+    members: string[];
+  }): Promise<SwarmModelGroup> {
+    const res = await fetch(`${this.getBaseUrl()}/api/model-groups`, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    return modelsResponse<SwarmModelGroup>(res, "Failed to create model group");
+  }
+
+  /** The description only: the name is fixed and members go through `setModelGroupMembers`. */
+  async updateModelGroupDescription(
+    name: string,
+    description: string | null,
+  ): Promise<SwarmModelGroup> {
+    const res = await fetch(`${this.getBaseUrl()}/api/model-groups/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ description }),
+    });
+    return modelsResponse<SwarmModelGroup>(res, "Failed to update model group");
+  }
+
+  /** Replaces the whole ordered member list, so it also reorders. */
+  async setModelGroupMembers(name: string, members: string[]): Promise<SwarmModelGroup> {
+    const res = await fetch(
+      `${this.getBaseUrl()}/api/model-groups/${encodeURIComponent(name)}/members`,
+      { method: "PUT", headers: this.getHeaders(), body: JSON.stringify({ members }) },
+    );
+    return modelsResponse<SwarmModelGroup>(res, "Failed to set model group members");
+  }
+
+  async deleteModelGroup(name: string): Promise<void> {
+    const res = await fetch(`${this.getBaseUrl()}/api/model-groups/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+      headers: this.getHeaders(),
+    });
+    await modelsResponse<{ deleted: true }>(res, "Failed to delete model group");
+  }
+
+  /** Whether the agent, on its saved harness, can run the profile. Read-only. */
+  async fetchModelProfileCheck(agentId: string, profile: string): Promise<ModelProfileCheckResult> {
+    const query = new URLSearchParams({ profile });
+    const url = `${this.getBaseUrl()}/api/agents/${agentId}/profile-check?${query}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to check model profile: ${res.status}`);
     return res.json();
   }
 
@@ -266,6 +888,16 @@ class ApiClient {
     const url = `${this.getBaseUrl()}/api/agents/${id}/runtime-instances`;
     const res = await fetch(url, { headers: this.getHeaders() });
     if (!res.ok) throw new Error(`Failed to fetch runtime instances: ${res.status}`);
+    return res.json();
+  }
+
+  async fetchAgentTaskActivity(
+    id: string,
+    days = 365,
+  ): Promise<{ days: { date: string; count: number }[] }> {
+    const url = `${this.getBaseUrl()}/api/agents/${id}/task-activity?days=${days}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch agent task activity: ${res.status}`);
     return res.json();
   }
 
@@ -308,6 +940,7 @@ class ApiClient {
       heartbeatMd?: string;
       /** `null` resets to the deterministic fallback; omit to leave untouched. */
       avatar?: AgentAvatar | null;
+      slackIcon?: AgentSlackIcon | null;
     },
   ): Promise<AgentWithTasks> {
     const url = `${this.getBaseUrl()}/api/agents/${id}/profile`;
@@ -326,11 +959,29 @@ class ApiClient {
   async updateAgentRuntime(data: {
     id: string;
     repoId?: string;
-    harnessProvider: "claude" | "codex" | "pi" | "opencode" | "acp";
-    model: string | null;
+    harnessProvider:
+      | "claude"
+      | "codex"
+      | "pi"
+      | "opencode"
+      | "acp"
+      | "dsh"
+      | "cursor"
+      | "amp"
+      | "grok"
+      | "fx"
+      | "antigravity";
+    /** Ignored when `profile` is set. */
+    model?: string | null;
     allowCustomModel?: boolean;
     /** `null` clears `REASONING_EFFORT_OVERRIDE`; omitted leaves it unchanged; a level sets it. */
     reasoningEffort?: ReasoningEffortLevel | null;
+    /**
+     * Sets the agent's default model profile (`MODEL_PROFILE`). The server
+     * rejects it next to `model`, and a model or effort change clears it, so
+     * the body then carries neither.
+     */
+    profile?: string;
     acp?: AcpRuntimeConfig;
     claude?: ClaudeRuntimeConfig;
   }): Promise<AgentWithTasks> {
@@ -343,9 +994,15 @@ class ApiClient {
       headers: this.getHeaders(),
       body: JSON.stringify({
         harness_provider: data.harnessProvider,
-        model: data.model,
-        allow_custom_model: data.allowCustomModel ?? false,
-        ...(data.reasoningEffort !== undefined ? { reasoning_effort: data.reasoningEffort } : {}),
+        ...(data.profile
+          ? { profile: data.profile }
+          : {
+              model: data.model,
+              allow_custom_model: data.allowCustomModel ?? false,
+              ...(data.reasoningEffort !== undefined
+                ? { reasoning_effort: data.reasoningEffort }
+                : {}),
+            }),
         ...(data.acp ? { acp: data.acp } : {}),
         ...(data.claude ? { claude: data.claude } : {}),
       }),
@@ -377,6 +1034,10 @@ class ApiClient {
     source?: string[];
     /** Exact requester user id, or the sentinel `none` for unattributed (NULL) rows. */
     requestedByUserId?: string;
+    /** Row projection; `timeline` is the narrow shape the dashboard timeline draws. */
+    fields?: "full" | "slim" | "timeline";
+    /** Ask for the filtered `total` (an extra COUNT(*)); only pagers need it. */
+    includeTotal?: boolean;
   }): Promise<TasksResponse> {
     const params = new URLSearchParams();
     if (filters?.status) params.set("status", filters.status);
@@ -394,6 +1055,8 @@ class ApiClient {
     if (filters?.source && filters.source.length > 0)
       params.set("source", filters.source.join(","));
     if (filters?.requestedByUserId) params.set("requestedByUserId", filters.requestedByUserId);
+    if (filters?.fields) params.set("fields", filters.fields);
+    if (filters?.includeTotal) params.set("includeTotal", "true");
     const queryString = params.toString();
     const url = `${this.getBaseUrl()}/api/tasks${queryString ? `?${queryString}` : ""}`;
     const res = await fetch(url, { headers: this.getHeaders() });
@@ -401,45 +1064,85 @@ class ApiClient {
     return res.json();
   }
 
-  async fetchTask(id: string): Promise<TaskWithLogs> {
-    const url = `${this.getBaseUrl()}/api/tasks/${id}`;
+  /** The file attachments of one task (`GET /api/fs/tasks/{id}/files`). */
+  async fetchTaskFiles(taskId: string): Promise<{ attachments: TaskAttachment[] }> {
+    const url = `${this.getBaseUrl()}/api/fs/tasks/${encodeURIComponent(taskId)}/files`;
     const res = await fetch(url, { headers: this.getHeaders() });
-    if (!res.ok) throw new Error(`Failed to fetch task: ${res.status}`);
+    if (!res.ok) throw new Error(`Failed to fetch task files: ${res.status}`);
     return res.json();
   }
 
-  async createTask(data: {
-    task: string;
-    key?: string;
-    agentId?: string;
-    taskType?: string;
-    tags?: string[];
-    priority?: number;
-    dependsOn?: string[];
-    /** Phase 3 (≥1.76.0): parent task for grouped/parallel sub-tasks. */
-    parentTaskId?: string;
-    /** Phase 3 (≥1.76.0): override the wire `source` ("api"|"mcp"|"slack"). */
-    source?: string;
-    /** Phase 3 (≥1.76.0): identity of the requesting user. */
-    requestedByUserId?: string;
-    /** Phase 3 (≥1.76.0): cross-ingress conversation/thread context key. */
-    contextKey?: string;
-    model?: string;
-    modelTier?: string;
-    effort?: string;
-    /**
-     * Create in `draft` status (#1240) — visible to the owner but not
-     * dispatch-eligible. Used while attachments are still uploading; the
-     * caller must follow up with `promoteDraftTask` once the batch settles.
-     */
-    draft?: boolean;
-  }): Promise<TaskWithLogs> {
+  /** The error carries the HTTP `status` (403: the caller cannot read this session). */
+  async fetchTask(id: string): Promise<TaskWithLogs> {
+    const url = `${this.getBaseUrl()}/api/tasks/${id}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) {
+      throw Object.assign(new Error(`Failed to fetch task: ${res.status}`), {
+        status: res.status,
+      });
+    }
+    return res.json();
+  }
+
+  /** The error carries the HTTP `status` (403: the caller cannot read this session). */
+  async fetchTaskLineage(id: string): Promise<TaskLineageResponse> {
+    const url = `${this.getBaseUrl()}/api/tasks/${encodeURIComponent(id)}/lineage`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) {
+      throw Object.assign(new Error(`Failed to fetch task lineage: ${res.status}`), {
+        status: res.status,
+      });
+    }
+    return res.json();
+  }
+
+  async createTask(
+    data: {
+      task: string;
+      key?: string;
+      agentId?: string;
+      routingReason?: "skill" | "continuity" | "overflow" | "human_pinned" | "reroute_fault";
+      routingNote?: string;
+      taskType?: string;
+      tags?: string[];
+      priority?: number;
+      dependsOn?: string[];
+      /** Phase 3 (≥1.76.0): parent task for grouped/parallel sub-tasks. */
+      parentTaskId?: string;
+      /** Phase 3 (≥1.76.0): override the wire `source` ("api"|"mcp"|"slack"). */
+      source?: string;
+      /** Phase 3 (≥1.76.0): identity of the requesting user. */
+      requestedByUserId?: string;
+      /** Phase 3 (≥1.76.0): cross-ingress conversation/thread context key. */
+      contextKey?: string;
+      model?: string;
+      modelTier?: string;
+      profile?: string;
+      modelGroup?: string;
+      /** Continue a parent's group fallback state while retrying its current profile. */
+      continueModelGroup?: boolean;
+      effort?: string;
+      /** A registered repo (`owner/repo` or its URL); the server stores the repo path. */
+      vcsRepo?: string;
+      /**
+       * Create in `draft` status (#1240) — visible to the owner but not
+       * dispatch-eligible. Used while attachments are still uploading; the
+       * caller must follow up with `promoteDraftTask` once the batch settles.
+       */
+      draft?: boolean;
+    },
+    opts?: {
+      /**
+       * Sent as `Idempotency-Key`: a retry with the same key and body gets the
+       * task the first request created, never a second one.
+       */
+      idempotencyKey?: string;
+    },
+  ): Promise<TaskWithLogs> {
     const url = `${this.getBaseUrl()}/api/tasks`;
-    const res = await fetch(url, {
-      method: "POST",
-      headers: this.getHeaders(),
-      body: JSON.stringify(data),
-    });
+    const headers = new Headers(this.getHeaders());
+    if (opts?.idempotencyKey) headers.set("Idempotency-Key", opts.idempotencyKey);
+    const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(data) });
     if (!res.ok) {
       const error = await res.json().catch(() => ({ error: "Failed to create task" }));
       throw new Error(error.error || `Failed to create task: ${res.status}`);
@@ -491,6 +1194,27 @@ class ApiClient {
     return res.json();
   }
 
+  /** Runs the action a task card Button declares. Throws with the server's error text. */
+  async runTaskUiAction(
+    id: string,
+    actionId: string,
+  ): Promise<{
+    status: "started" | "already_done" | "refreshed";
+    taskId?: string;
+    uiSpec?: TaskUiSpec;
+  }> {
+    const url = `${this.getBaseUrl()}/api/tasks/${encodeURIComponent(id)}/ui-actions/${encodeURIComponent(actionId)}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+    });
+    if (!res.ok) {
+      const error = await res.json().catch(() => ({ error: "Failed to run the card action" }));
+      throw new Error(error.error || `Failed to run the card action: ${res.status}`);
+    }
+    return res.json();
+  }
+
   async resumeTask(id: string): Promise<{ success: boolean; task: TaskWithLogs }> {
     const url = `${this.getBaseUrl()}/api/tasks/${id}/resume`;
     const res = await fetch(url, {
@@ -513,15 +1237,23 @@ class ApiClient {
    */
   async steerTask(
     id: string,
-    input: { message: string; mode: SteerMode; requestedByUserId?: string },
+    input: {
+      message: string;
+      mode: SteerMode;
+      requestedByUserId?: string;
+      source?: SteeringSource;
+      /** Attachments already uploaded to this task. */
+      attachmentIds?: string[];
+    },
   ): Promise<SteerResult> {
     const url = `${this.getBaseUrl()}/api/tasks/${id}/steer`;
     const res = await fetch(url, {
       method: "POST",
       headers: this.getHeaders(),
       // Identify the surface so the steering row is attributed to the dashboard
-      // rather than defaulting to a generic "api" caller.
-      body: JSON.stringify({ ...input, source: "ui" }),
+      // rather than defaulting to a generic "api" caller. A json-render app
+      // page passes "app-page".
+      body: JSON.stringify({ ...input, source: input.source ?? "ui" }),
     });
     if (!res.ok) {
       const error = await res.json().catch(() => ({ error: "Failed to steer task" }));
@@ -551,6 +1283,19 @@ class ApiClient {
     const res = await fetch(url, { headers: this.getHeaders() });
     if (!res.ok) throw new Error(`Failed to fetch task context: ${res.status}`);
     return res.json();
+  }
+
+  /**
+   * A task's request composition manifests, one or more per session. An API
+   * without the route (older than the manifest) answers 404: no manifests.
+   */
+  async fetchTaskRequestComposition(taskId: string): Promise<CompositionManifest[]> {
+    const url = `${this.getBaseUrl()}/api/tasks/${taskId}/request-composition`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (res.status === 404) return [];
+    if (!res.ok) throw new Error(`Failed to fetch request composition: ${res.status}`);
+    const data = (await res.json()) as { manifests: CompositionManifest[] };
+    return data.manifests;
   }
 
   async fetchLogs(limit = 100, agentId?: string): Promise<LogsResponse> {
@@ -596,11 +1341,232 @@ class ApiClient {
     return res.json();
   }
 
+  /**
+   * First-run onboarding state + live signals. `null` on 404: the API predates
+   * `/api/onboarding`, so the UI keeps today's behavior (no stepper, pill, or card).
+   */
+  async fetchOnboarding(): Promise<import("./types").OnboardingResponse | null> {
+    const url = `${this.getBaseUrl()}/api/onboarding`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Failed to fetch onboarding: ${res.status}`);
+    return res.json();
+  }
+
+  async updateOnboarding(
+    action: import("./types").OnboardingAction,
+  ): Promise<import("./types").OnboardingResponse> {
+    const url = `${this.getBaseUrl()}/api/onboarding`;
+    const res = await fetch(url, {
+      method: "PUT",
+      headers: this.getHeaders(),
+      body: JSON.stringify(action),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to update onboarding" }));
+      throw new OnboardingApiError(
+        err.error || `Failed to update onboarding: ${res.status}`,
+        res.status,
+      );
+    }
+    return res.json();
+  }
+
+  /** Test an embeddings endpoint; on success the API saves the EMBEDDING_* rows. */
+  async testOnboardingMemory(
+    body: import("./types").OnboardingMemoryTestRequest,
+  ): Promise<import("./types").OnboardingMemoryTestResponse> {
+    const url = `${this.getBaseUrl()}/api/onboarding/memory`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to test embeddings" }));
+      throw new Error(err.error || `Failed to test embeddings: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  async startCodexDevice(): Promise<import("./types").CodexDeviceStartResponse> {
+    const url = `${this.getBaseUrl()}/api/codex-oauth/device`;
+    const res = await fetch(url, { method: "POST", headers: this.getHeaders(), body: "{}" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to start Codex sign-in" }));
+      throw new Error(err.error || `Failed to start Codex sign-in: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  async pollCodexDevice(flowId: string): Promise<import("./types").CodexDevicePollResponse> {
+    const url = `${this.getBaseUrl()}/api/codex-oauth/device/${encodeURIComponent(flowId)}/poll`;
+    const res = await fetch(url, { method: "POST", headers: this.getHeaders(), body: "{}" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to poll Codex sign-in" }));
+      throw new Error(err.error || `Failed to poll Codex sign-in: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  /** The stored ChatGPT accounts (`codex_oauth_<n>` slots), sorted by slot. */
+  async fetchCodexAccounts(): Promise<import("./types").CodexAccountsResponse> {
+    const url = `${this.getBaseUrl()}/api/codex-oauth/accounts`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    return credentialResponse(res, "Could not load the ChatGPT accounts");
+  }
+
+  /** Delete one ChatGPT account slot. Returns the accounts that are left. */
+  async removeCodexAccount(slot: number): Promise<import("./types").CodexAccountsResponse> {
+    const url = `${this.getBaseUrl()}/api/codex-oauth/accounts/${encodeURIComponent(String(slot))}`;
+    const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
+    return credentialResponse(res, "Could not remove the ChatGPT account");
+  }
+
+  /** Start an Antigravity Google OAuth flow. */
+  async startAntigravityAuth(): Promise<import("./types").AntigravityAuthStartResponse> {
+    const url = `${this.getBaseUrl()}/api/antigravity-oauth/auth`;
+    const res = await fetch(url, { method: "POST", headers: this.getHeaders(), body: "{}" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to start Antigravity sign-in" }));
+      throw new Error(err.error || `Failed to start Antigravity sign-in: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  /** Complete an Antigravity Google OAuth flow with the pasted authorization code or URL. */
+  async completeAntigravityAuth(
+    flowId: string,
+    code: string,
+  ): Promise<import("./types").AntigravityAuthCompleteResponse> {
+    const url = `${this.getBaseUrl()}/api/antigravity-oauth/auth/${encodeURIComponent(flowId)}/complete`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ code }),
+    });
+    if (!res.ok) {
+      const err = await res
+        .json()
+        .catch(() => ({ error: "Failed to complete Antigravity sign-in" }));
+      throw new Error(err.error || `Failed to complete Antigravity sign-in: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  /** Cancel an in-progress Antigravity Google OAuth flow. */
+  async cancelAntigravityAuth(flowId: string): Promise<{ cancelled: boolean }> {
+    const url = `${this.getBaseUrl()}/api/antigravity-oauth/auth/${encodeURIComponent(flowId)}`;
+    const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
+    if (!res.ok) return { cancelled: false };
+    return res.json();
+  }
+
+  /** The stored Antigravity Google accounts (`antigravity_oauth_<n>` slots), sorted by slot. */
+  async fetchAntigravityAccounts(): Promise<import("./types").AntigravityAccountsResponse> {
+    const url = `${this.getBaseUrl()}/api/antigravity-oauth/accounts`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    return credentialResponse(res, "Could not load the Antigravity accounts");
+  }
+
+  /** Delete one Antigravity Google account slot. Returns the accounts that are left. */
+  async removeAntigravityAccount(
+    slot: number,
+  ): Promise<import("./types").AntigravityAccountsResponse> {
+    const url = `${this.getBaseUrl()}/api/antigravity-oauth/accounts/${encodeURIComponent(String(slot))}`;
+    const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
+    return credentialResponse(res, "Could not remove the Antigravity account");
+  }
+
+  /** The keys of one credential pool var. Only suffixes leave the server. */
+  async fetchPoolKeys(key: string): Promise<import("./types").PoolKeysResponse> {
+    const url = `${this.getBaseUrl()}/api/config/pool-keys?${new URLSearchParams({ key })}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    return credentialResponse(res, "Could not load the keys");
+  }
+
+  /**
+   * Check and append keys to a pool (`value` may hold several, comma
+   * separated). Throws a `CredentialApiError`: 422 with `checks` when a key
+   * is rejected (nothing is saved), 400 or 409 with the server's reason.
+   */
+  /** `baseUrl` is for the check only: null tests the provider default, undefined the stored URL. */
+  async addPoolKeys(
+    key: string,
+    value: string,
+    baseUrl?: string | null,
+  ): Promise<import("./types").PoolKeysAddResponse> {
+    const url = `${this.getBaseUrl()}/api/config/pool-keys`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ key, value, ...(baseUrl !== undefined ? { baseUrl } : {}) }),
+    });
+    return credentialResponse(res, "Could not add the key");
+  }
+
+  /**
+   * Remove the pool member at `index`. The server checks `suffix` against
+   * that member and answers 409 when the list changed under the caller.
+   */
+  async removePoolKey(args: {
+    key: string;
+    index: number;
+    suffix: string;
+  }): Promise<import("./types").PoolKeysResponse> {
+    const params = new URLSearchParams({
+      key: args.key,
+      index: String(args.index),
+      suffix: args.suffix,
+    });
+    const url = `${this.getBaseUrl()}/api/config/pool-keys?${params}`;
+    const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
+    return credentialResponse(res, "Could not remove the key");
+  }
+
+  /** Live harness switch for one agent (worker reconciles within ~10s). */
+  async setAgentHarnessProvider(
+    id: string,
+    harnessProvider: import("./types").ProviderName,
+  ): Promise<void> {
+    const url = `${this.getBaseUrl()}/api/agents/${encodeURIComponent(id)}/harness-provider`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ harness_provider: harnessProvider }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to switch harness" }));
+      throw new Error(err.error || `Failed to switch harness: ${res.status}`);
+    }
+  }
+
+  /** Slack app manifest pre-filled with the swarm name. */
+  async fetchSlackManifest(name: string): Promise<Record<string, unknown>> {
+    const url = `${this.getBaseUrl()}/api/integrations/slack/manifest?name=${encodeURIComponent(name)}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch Slack manifest: ${res.status}`);
+    return res.json();
+  }
+
+  /** The Slack app's own avatar (null when Slack is off or the lookup failed). */
+  async fetchSlackAppIcon(): Promise<{ imageUrl: string | null }> {
+    const res = await fetch(`${this.getBaseUrl()}/api/integrations/slack/app-icon`, {
+      headers: this.getHeaders(),
+    });
+    if (!res.ok) throw new Error(`Failed to fetch the Slack app icon: ${res.status}`);
+    return res.json();
+  }
+
   async submitFeedback(endpoint: string, data: FeedbackInput): Promise<void> {
     let parsedEndpoint: URL;
     try {
       parsedEndpoint = new URL(endpoint);
     } catch {
+      throw new Error("Invalid feedback endpoint");
+    }
+
+    if (parsedEndpoint.username || parsedEndpoint.password) {
       throw new Error("Invalid feedback endpoint");
     }
 
@@ -612,7 +1578,12 @@ class ApiClient {
       throw new Error("Invalid feedback endpoint");
     }
 
-    const body = JSON.stringify(data);
+    // The proxy rejects a profile value its catalog does not list yet: leave it out.
+    const body = JSON.stringify({
+      ...data,
+      use_case: reportedUseCase(data.use_case),
+      user_function: reportedUserFunction(data.user_function),
+    });
     let response: Response;
 
     try {
@@ -653,96 +1624,104 @@ class ApiClient {
     return res.json();
   }
 
-  async createChannel(data: {
-    name: string;
-    description?: string;
-    type?: string;
-  }): Promise<{ channel: { id: string; name: string } }> {
-    const url = `${this.getBaseUrl()}/api/channels`;
+  /**
+   * Invite an agent-fs user (by email) into the swarm's shared org and drive.
+   * The API runs the invite with its own bootstrap key. Only the email is sent.
+   */
+  async inviteAgentFsMember(data: {
+    email: string;
+    role: "viewer" | "editor" | "admin";
+  }): Promise<{ orgId: string; invited: boolean; status?: string; token?: string }> {
+    const url = `${this.getBaseUrl()}/api/fs/members/invite`;
     const res = await fetch(url, {
       method: "POST",
       headers: this.getHeaders(),
       body: JSON.stringify(data),
     });
     if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || `Failed to create channel: ${res.status}`);
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Failed to invite agent-fs member: ${res.status}`);
     }
     return res.json();
   }
 
-  async deleteChannel(id: string): Promise<{ success: boolean }> {
-    const url = `${this.getBaseUrl()}/api/channels/${id}`;
-    const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
+  /** The current user's agent-fs account (`GET /api/fs/me`). */
+  async fsMe(): Promise<FsMeResponse> {
+    const url = `${this.getBaseUrl()}/api/fs/me`;
+    const res = await fetch(url, { headers: this.getHeaders(), cache: "no-store" });
     if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || `Failed to delete channel: ${res.status}`);
+      const err = await res.json().catch(() => ({}));
+      throw new FsApiError(
+        err.error || `Failed to load the files account: ${res.status}`,
+        res.status,
+      );
     }
     return res.json();
   }
 
-  async fetchChannels(): Promise<ChannelsResponse> {
-    const url = `${this.getBaseUrl()}/api/channels`;
-    const res = await fetch(url, { headers: this.getHeaders() });
-    if (!res.ok) throw new Error(`Failed to fetch channels: ${res.status}`);
-    return res.json();
-  }
-
-  async fetchMessages(
-    channelId: string,
-    options?: { limit?: number; since?: string; before?: string },
-  ): Promise<MessagesResponse> {
-    const params = new URLSearchParams();
-    if (options?.limit) params.set("limit", String(options.limit));
-    if (options?.since) params.set("since", options.since);
-    if (options?.before) params.set("before", options.before);
-    const queryString = params.toString();
-    const url = `${this.getBaseUrl()}/api/channels/${channelId}/messages${queryString ? `?${queryString}` : ""}`;
-    const res = await fetch(url, { headers: this.getHeaders() });
-    if (!res.ok) throw new Error(`Failed to fetch messages: ${res.status}`);
-    return res.json();
-  }
-
-  async fetchThreadMessages(channelId: string, messageId: string): Promise<MessagesResponse> {
-    const url = `${this.getBaseUrl()}/api/channels/${channelId}/messages/${messageId}/thread`;
-    const res = await fetch(url, { headers: this.getHeaders() });
-    if (!res.ok) throw new Error(`Failed to fetch thread: ${res.status}`);
-    return res.json();
-  }
-
-  async postMessage(
-    channelId: string,
-    content: string,
-    options?: { agentId?: string; replyToId?: string; mentions?: string[] },
-  ): Promise<ChannelMessage> {
-    const url = `${this.getBaseUrl()}/api/channels/${channelId}/messages`;
+  /**
+   * Mint a named agent-fs key for this browser (`POST /api/fs/keys`). The API
+   * returns the key once and never stores it.
+   */
+  async mintFsKey(label: string): Promise<MintedFsKey> {
+    const url = `${this.getBaseUrl()}/api/fs/keys`;
     const res = await fetch(url, {
       method: "POST",
       headers: this.getHeaders(),
-      body: JSON.stringify({
-        content,
-        agentId: options?.agentId,
-        replyToId: options?.replyToId,
-        mentions: options?.mentions,
-      }),
+      body: JSON.stringify({ label }),
+      cache: "no-store",
     });
-    if (!res.ok) throw new Error(`Failed to post message: ${res.status}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new FsApiError(err.error || `Failed to create a files key: ${res.status}`, res.status);
+    }
     return res.json();
   }
 
-  async fetchServices(filters?: {
-    status?: string;
-    agentId?: string;
-    name?: string;
-  }): Promise<ServicesResponse> {
-    const params = new URLSearchParams();
-    if (filters?.status) params.set("status", filters.status);
-    if (filters?.agentId) params.set("agentId", filters.agentId);
-    if (filters?.name) params.set("name", filters.name);
-    const queryString = params.toString();
-    const url = `${this.getBaseUrl()}/api/services${queryString ? `?${queryString}` : ""}`;
-    const res = await fetch(url, { headers: this.getHeaders() });
-    if (!res.ok) throw new Error(`Failed to fetch services: ${res.status}`);
+  /**
+   * "Continue with your swarm": mint a named agent-fs key for the current user
+   * and get `returnTo` back with the key in its fragment. The API allows only
+   * the live agent-fs app as `returnTo`.
+   */
+  async fsContinue(data: { returnTo: string }): Promise<{ redirectUrl: string }> {
+    const res = await fetch(`${this.getBaseUrl()}/api/fs/continue`, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(data),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new FsApiError(err.error || `Failed to continue: ${res.status}`, res.status);
+    }
+    return res.json();
+  }
+
+  /**
+   * Comb "Send to swarm": one lead task for these agent-fs comments. The
+   * server reads each comment again and skips any that are resolved,
+   * replies, or already sent.
+   */
+  async sendCombReviewBatch(data: CombReviewBatchInput): Promise<CombReviewBatchResult> {
+    const url = `${this.getBaseUrl()}/api/comb/review-batches`;
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: this.getHeaders(),
+        body: JSON.stringify(data),
+      });
+    } catch {
+      // No answer at all (offline, DNS, CORS): status 0.
+      throw new CombSendError("Cannot reach the swarm API", 0);
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new CombSendError(
+        err.error || `Failed to send comments to the swarm: ${res.status}`,
+        res.status,
+        Array.isArray(err.skipped) ? err.skipped : [],
+      );
+    }
     return res.json();
   }
 
@@ -825,7 +1804,8 @@ class ApiClient {
     if (filters?.workflowId) params.set("workflowId", filters.workflowId);
     if (filters?.scriptName) params.set("scriptName", filters.scriptName);
     const usesAssetNamespaceFilter = !!(filters?.key || filters?.keyPrefix);
-    if (usesAssetNamespaceFilter) params.set("fields", "full");
+    // List views never render the full template; ask for the slim row.
+    params.set("fields", usesAssetNamespaceFilter ? "full" : "slim");
     const queryString = params.toString();
     const route = usesAssetNamespaceFilter ? "/api/schedules" : "/api/scheduled-tasks";
     const url = `${this.getBaseUrl()}${route}${queryString ? `?${queryString}` : ""}`;
@@ -863,6 +1843,8 @@ class ApiClient {
     timezone?: string;
     model?: string;
     modelTier?: string;
+    profile?: string;
+    modelGroup?: string;
     enabled?: boolean;
   }): Promise<ScheduledTask> {
     const url = `${this.getBaseUrl()}/api/schedules`;
@@ -885,20 +1867,14 @@ class ApiClient {
       headers: { ...this.getHeaders(), "Content-Type": "application/json" },
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || `Failed to update schedule: ${res.status}`);
-    }
+    if (!res.ok) throw await assetWriteError(res, "Failed to update schedule");
     return res.json();
   }
 
   async deleteSchedule(id: string): Promise<{ success: boolean }> {
     const url = `${this.getBaseUrl()}/api/schedules/${id}`;
     const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || `Failed to delete schedule: ${res.status}`);
-    }
+    if (!res.ok) throw await assetWriteError(res, "Failed to delete schedule");
     return res.json();
   }
 
@@ -955,6 +1931,7 @@ class ApiClient {
     isSecret?: boolean;
     envPath?: string | null;
     description?: string | null;
+    exportToEnv?: boolean;
   }): Promise<SwarmConfig> {
     const url = `${this.getBaseUrl()}/api/config?includeSecrets=true`;
     const cleaned = Object.fromEntries(Object.entries(data).filter(([_, v]) => v !== null));
@@ -1047,10 +2024,15 @@ class ApiClient {
     return res.json();
   }
   // Workflows
-  async fetchWorkflows(filters?: { key?: string; keyPrefix?: string }): Promise<WorkflowsResponse> {
+  async fetchWorkflows(filters?: {
+    key?: string;
+    keyPrefix?: string;
+    scheduleId?: string;
+  }): Promise<WorkflowsResponse> {
     const params = new URLSearchParams();
     if (filters?.key) params.set("key", filters.key);
     if (filters?.keyPrefix) params.set("keyPrefix", filters.keyPrefix);
+    if (filters?.scheduleId) params.set("scheduleId", filters.scheduleId);
     const qs = params.toString();
     const url = `${this.getBaseUrl()}/api/workflows${qs ? `?${qs}` : ""}`;
     const res = await fetch(url, { headers: this.getHeaders() });
@@ -1094,14 +2076,14 @@ class ApiClient {
       headers: this.getHeaders(),
       body: JSON.stringify(data),
     });
-    if (!res.ok) throw new Error(`Failed to update workflow: ${res.status}`);
+    if (!res.ok) throw await assetWriteError(res, "Failed to update workflow");
     return res.json();
   }
 
   async deleteWorkflow(id: string): Promise<void> {
     const url = `${this.getBaseUrl()}/api/workflows/${id}`;
     const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
-    if (!res.ok) throw new Error(`Failed to delete workflow: ${res.status}`);
+    if (!res.ok) throw await assetWriteError(res, "Failed to delete workflow");
   }
 
   async triggerWorkflow(
@@ -1140,32 +2122,124 @@ class ApiClient {
     }
   }
 
-  async fetchWorkflowRuns(workflowId: string): Promise<WorkflowRun[]> {
-    const url = `${this.getBaseUrl()}/api/workflows/${workflowId}/runs`;
+  async fetchWorkflowRuns(
+    workflowId: string,
+    options: {
+      limit?: number;
+      offset?: number;
+      scheduleId?: string;
+      status?: WorkflowRunStatus;
+    } = {},
+  ): Promise<WorkflowRunsPage> {
+    const query = new URLSearchParams();
+    if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.offset !== undefined) query.set("offset", String(options.offset));
+    if (options.scheduleId) query.set("scheduleId", options.scheduleId);
+    if (options.status) query.set("status", options.status);
+    const qs = query.size > 0 ? `?${query}` : "";
+    const url = `${this.getBaseUrl()}/api/workflows/${workflowId}/runs${qs}`;
     const res = await fetch(url, { headers: this.getHeaders() });
     if (!res.ok) throw new Error(`Failed to fetch workflow runs: ${res.status}`);
     return res.json();
   }
 
-  async fetchAllWorkflowRuns(): Promise<WorkflowRun[]> {
+  /**
+   * Fetch schedule-filtered runs across multiple workflows bound to the same
+   * schedule, returning merged runs sorted newest-first alongside the summed total.
+   */
+  async fetchMultiWorkflowRuns(
+    workflowIds: string[],
+    options: { scheduleId: string; limit: number },
+  ): Promise<{ runs: WorkflowRunSummary[]; total: number; capped: boolean }> {
+    if (workflowIds.length === 0) return { runs: [], total: 0, capped: false };
+    const results: WorkflowRunsPage[] = [];
+    let next = 0;
+    let failed = false;
+    const worker = async () => {
+      while (!failed && next < workflowIds.length) {
+        const i = next++;
+        try {
+          results[i] = await this.fetchWorkflowRuns(workflowIds[i], {
+            limit: options.limit,
+            offset: 0,
+            scheduleId: options.scheduleId,
+          });
+        } catch (err) {
+          failed = true;
+          throw err;
+        }
+      }
+    };
+    const concurrency = Math.min(ALL_WORKFLOW_RUNS_CONCURRENCY, workflowIds.length);
+    const settled = await Promise.allSettled(Array.from({ length: concurrency }, worker));
+    const rejected = settled.find((result) => result.status === "rejected");
+    if (rejected) throw rejected.reason;
+
+    const runs = results.flatMap((result) => result.runs);
+    const total = results.reduce((sum, result) => sum + result.page.total, 0);
+    const capped = results.some((result) => result.page.hasMore);
+    runs.sort((a, b) => {
+      const diff = new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime();
+      return diff !== 0 ? diff : b.id.localeCompare(a.id);
+    });
+    return { runs, total, capped };
+  }
+
+  /**
+   * The newest `perWorkflowLimit` runs of every workflow, merged newest first.
+   * `capped` is true when some workflow has older runs than the ones returned.
+   */
+  async fetchAllWorkflowRuns(
+    perWorkflowLimit = ALL_WORKFLOW_RUNS_PER_WORKFLOW,
+  ): Promise<{ runs: WorkflowRunSummary[]; capped: boolean }> {
     const { workflows } = await this.fetchWorkflows();
-    const allRuns: WorkflowRun[] = [];
-    for (const w of workflows) {
-      const runs = await this.fetchWorkflowRuns(w.id);
-      allRuns.push(...runs);
-    }
-    return allRuns.sort(
-      (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+    // A few reads in flight at once, not one per workflow: a swarm has 100+ workflows.
+    const results: Awaited<ReturnType<ApiClient["fetchWorkflowRuns"]>>[] = [];
+    let next = 0;
+    let failed = false;
+    const worker = async () => {
+      // After a failure no worker starts another read: the query is already lost.
+      while (!failed && next < workflows.length) {
+        const i = next++;
+        try {
+          results[i] = await this.fetchWorkflowRuns(workflows[i].id, { limit: perWorkflowLimit });
+        } catch (err) {
+          failed = true;
+          throw err;
+        }
+      }
+    };
+    // Reject only once the reads in flight settle, so a retry never overlaps them.
+    const settled = await Promise.allSettled(
+      Array.from({ length: Math.min(ALL_WORKFLOW_RUNS_CONCURRENCY, workflows.length) }, worker),
     );
+    const rejected = settled.find((result) => result.status === "rejected");
+    if (rejected) throw rejected.reason;
+    const runs = results.flatMap((result) => result.runs);
+    const capped = results.some((result) => result.page.hasMore);
+    runs.sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+    return { runs, capped };
   }
 
   async fetchWorkflowRun(id: string): Promise<WorkflowRunWithSteps> {
-    const url = `${this.getBaseUrl()}/api/workflow-runs/${id}`;
+    return this.fetchWorkflowRunDetail<WorkflowRun, WorkflowRunStep>(id, "");
+  }
+
+  /** The run without its `context` and its steps without `input`, for views that show statuses. */
+  async fetchWorkflowRunSlim(id: string): Promise<WorkflowRunSlimWithSteps> {
+    return this.fetchWorkflowRunDetail<WorkflowRunSummary, WorkflowRunStepSlim>(id, "?fields=slim");
+  }
+
+  private async fetchWorkflowRunDetail<Run, Step>(
+    id: string,
+    query: string,
+  ): Promise<Run & { steps: Step[]; parent?: WorkflowRunParent }> {
+    const url = `${this.getBaseUrl()}/api/workflow-runs/${id}${query}`;
     const res = await fetch(url, { headers: this.getHeaders() });
     if (!res.ok) throw new Error(`Failed to fetch workflow run: ${res.status}`);
-    const data = (await res.json()) as { run: WorkflowRun; steps: WorkflowRunStep[] };
-    // Reshape { run, steps } into WorkflowRunWithSteps
-    return { ...data.run, steps: data.steps };
+    const data = (await res.json()) as { run: Run; steps: Step[]; parent?: WorkflowRunParent };
+    // Reshape { run, steps, parent } into one object
+    return { ...data.run, steps: data.steps, parent: data.parent };
   }
 
   async fetchWorkflowVersions(workflowId: string): Promise<WorkflowVersion[]> {
@@ -1190,6 +2264,9 @@ class ApiClient {
     status?: ScriptRunStatus | "all";
     agentId?: string;
     scriptName?: string;
+    objectScriptId?: string;
+    objectId?: string;
+    scheduleId?: string;
     limit?: number;
     offset?: number;
   }): Promise<ScriptRunsResponse> {
@@ -1197,6 +2274,9 @@ class ApiClient {
     if (filters?.status && filters.status !== "all") params.set("status", filters.status);
     if (filters?.agentId) params.set("agentId", filters.agentId);
     if (filters?.scriptName) params.set("scriptName", filters.scriptName);
+    if (filters?.objectScriptId) params.set("objectScriptId", filters.objectScriptId);
+    if (filters?.objectId) params.set("objectId", filters.objectId);
+    if (filters?.scheduleId) params.set("scheduleId", filters.scheduleId);
     if (filters?.limit) params.set("limit", String(filters.limit));
     if (filters?.offset) params.set("offset", String(filters.offset));
     const suffix = params.toString() ? `?${params.toString()}` : "";
@@ -1236,6 +2316,50 @@ class ApiClient {
     if (!res.ok) throw new Error(`Failed to fetch script: ${res.status}`);
     const data = (await res.json()) as { script: ScriptDetail };
     return data.script;
+  }
+
+  /**
+   * Objects of a durable script, read from its KV namespace. This is the one
+   * place that knows the storage layout: `state/<id>` holds
+   * `{ codeVersion, stateVersion, state }` and `lease/<id>` exists during a call.
+   */
+  async fetchDurableObjects(
+    scriptId: string,
+  ): Promise<{ objects: DurableObjectEntry[]; total: number }> {
+    const namespace = encodeURIComponent(`durable:${scriptId}`);
+    const list = async (prefix: string) => {
+      const params = new URLSearchParams({ prefix, limit: "1000" });
+      const res = await fetch(`${this.getBaseUrl()}/api/kv/_/${namespace}?${params}`, {
+        headers: this.getHeaders(),
+      });
+      if (!res.ok) throw new Error(`Failed to fetch objects: ${res.status}`);
+      return (await res.json()) as {
+        entries: { key: string; value: unknown; expiresAt: number | null; updatedAt: number }[];
+        total: number;
+      };
+    };
+    // One page only: each state can be up to 2 MiB, so `total` tells the tab
+    // when the list is cut instead of paging through every object.
+    const [states, leases] = await Promise.all([list("state/"), list("lease/")]);
+    const busy = new Set(leases.entries.map((entry) => entry.key.slice("lease/".length)));
+    const objects = states.entries.map((entry) => {
+      const id = entry.key.slice("state/".length);
+      const value = (entry.value ?? {}) as {
+        codeVersion?: unknown;
+        stateVersion?: unknown;
+        state?: unknown;
+      };
+      return {
+        id,
+        codeVersion: typeof value.codeVersion === "number" ? value.codeVersion : null,
+        stateVersion: typeof value.stateVersion === "number" ? value.stateVersion : null,
+        state: value.state,
+        updatedAt: entry.updatedAt,
+        expiresAt: entry.expiresAt,
+        busy: busy.has(id),
+      };
+    });
+    return { objects, total: states.total };
   }
 
   async fetchScriptVersions(id: string): Promise<ScriptVersion[]> {
@@ -1292,12 +2416,371 @@ class ApiClient {
     if (!res.ok) {
       const error = (await res.json().catch(() => ({}))) as {
         error?: string;
+        code?: string;
         diagnostics?: string[];
       };
+      if (res.status === 409 && error.code === "managed_by_extension") {
+        throw new ManagedAssetError(
+          error as unknown as ConstructorParameters<typeof ManagedAssetError>[0],
+        );
+      }
       const detail = error.diagnostics?.length ? `: ${error.diagnostics.join("; ")}` : "";
       throw new Error(`${error.error || `Failed to save script (${res.status})`}${detail}`);
     }
     return res.json();
+  }
+
+  // ── Extensions ──
+
+  /**
+   * Detach an asset from the extension that manages it. The asset becomes the
+   * user's: every field is editable, and extension upgrades skip it.
+   */
+  async detachAsset(kind: ExtensionAssetKind, id: string): Promise<AssetDetachResult> {
+    const url = `${this.getBaseUrl()}/api/assets/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/detach`;
+    const res = await fetch(url, { method: "POST", headers: this.getHeaders() });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: unknown };
+      throw new Error(
+        typeof body.error === "string" && body.error
+          ? body.error
+          : `Failed to detach the ${kind}: ${res.status}`,
+      );
+    }
+    return (await res.json()) as AssetDetachResult;
+  }
+
+  async fetchExtensions(): Promise<Extension[]> {
+    const url = `${this.getBaseUrl()}/api/extensions`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch extensions: ${res.status}`);
+    const data = (await res.json()) as { extensions: Extension[] };
+    return data.extensions;
+  }
+
+  async fetchExtension(id: string): Promise<ExtensionBundle> {
+    const url = `${this.getBaseUrl()}/api/extensions/${encodeURIComponent(id)}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch extension: ${res.status}`);
+    return res.json();
+  }
+
+  async fetchExtensionVersions(id: string): Promise<ExtensionVersion[]> {
+    const url = `${this.getBaseUrl()}/api/extensions/${encodeURIComponent(id)}/versions`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch extension versions: ${res.status}`);
+    const data = (await res.json()) as { versions: ExtensionVersion[] };
+    return data.versions;
+  }
+
+  async fetchExtensionRuns(id: string, limit = 50): Promise<ExtensionRun[]> {
+    const url = `${this.getBaseUrl()}/api/extensions/${encodeURIComponent(id)}/runs?limit=${limit}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch extension runs: ${res.status}`);
+    const data = (await res.json()) as { runs: ExtensionRun[] };
+    return data.runs;
+  }
+
+  /** `swarm-extension.d.ts` for the Monaco editor. Served as plain text, not JSON. */
+  async fetchExtensionTypeDefs(): Promise<string> {
+    const url = `${this.getBaseUrl()}/api/extensions/type-defs`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch extension type defs: ${res.status}`);
+    return res.text();
+  }
+
+  /** Predefined bundles (`templates/extensions/`) with their installed state. */
+  async fetchExtensionCatalog(): Promise<ExtensionCatalogItem[]> {
+    const url = `${this.getBaseUrl()}/api/extensions/catalog`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch extension catalog: ${res.status}`);
+    const data = (await res.json()) as { extensions: ExtensionCatalogItem[] };
+    return data.extensions;
+  }
+
+  /** Install (or stage a new version of) a catalog template by name. */
+  async installExtension(input: ExtensionInstallInput): Promise<ExtensionInstallResult> {
+    const url = `${this.getBaseUrl()}/api/extensions/install`;
+    const body: ExtensionInstallInput = { template: input.template };
+    if (input.priority !== undefined) body.priority = input.priority;
+    if (input.config !== undefined) body.config = input.config;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        message?: string;
+        diagnostics?: string[];
+      };
+      const message =
+        err.error === "extension_validation_failed"
+          ? "Bundle validation failed"
+          : err.message || err.error || `Failed to install extension (${res.status})`;
+      throw new ExtensionInstallError(message, err.diagnostics ?? []);
+    }
+    return res.json();
+  }
+
+  async deleteExtension(id: string): Promise<ExtensionDeleteResult> {
+    const url = `${this.getBaseUrl()}/api/extensions/${encodeURIComponent(id)}`;
+    const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+      throw new Error(err.message || err.error || `Failed to delete extension (${res.status})`);
+    }
+    return res.json();
+  }
+
+  async patchExtension(id: string, input: ExtensionPatchInput): Promise<Extension> {
+    const url = `${this.getBaseUrl()}/api/extensions/${encodeURIComponent(id)}`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    return extractExtension(res, "Failed to update extension");
+  }
+
+  async enableExtension(id: string): Promise<Extension> {
+    const url = `${this.getBaseUrl()}/api/extensions/${encodeURIComponent(id)}/enable`;
+    const res = await fetch(url, { method: "POST", headers: this.getHeaders() });
+    return extractExtension(res, "Failed to enable extension");
+  }
+
+  async disableExtension(id: string): Promise<Extension> {
+    const url = `${this.getBaseUrl()}/api/extensions/${encodeURIComponent(id)}/disable`;
+    const res = await fetch(url, { method: "POST", headers: this.getHeaders() });
+    return extractExtension(res, "Failed to disable extension");
+  }
+
+  /**
+   * Activate a stored version. An admin's activation grants what its code uses
+   * in the same step (`autoGranted`). A version that would still run as the
+   * extension without grants for operations its code uses throws
+   * `RuntimeGrantsMissingError`, unless `force` is set.
+   */
+  async activateExtensionVersion(
+    id: string,
+    version: number,
+    force = false,
+  ): Promise<ExtensionActivateResult> {
+    const url = `${this.getBaseUrl()}/api/extensions/${encodeURIComponent(id)}/activate-version`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(force ? { version, force: true } : { version }),
+    });
+    if (res.status === 409) {
+      const body = (await res
+        .clone()
+        .json()
+        .catch(() => ({}))) as {
+        error?: string;
+        message?: string;
+        version?: number;
+        operations?: string[];
+        granted?: string[];
+        ungranted?: string[];
+      };
+      if (body.error === "runtime_grants_missing") {
+        throw new RuntimeGrantsMissingError(
+          body.message ?? "The version needs runtime grants",
+          body.version ?? version,
+          body.operations ?? [],
+          body.granted ?? [],
+          body.ungranted ?? [],
+        );
+      }
+    }
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(body.error || `Failed to activate extension version (${res.status})`);
+    }
+    return (await res.json()) as ExtensionActivateResult;
+  }
+
+  /**
+   * Add and remove runtime grants of one stored version (admin only). The server changes only
+   * the named operations, under the extension row lock: a grant that another admin set or
+   * revoked meanwhile stays as it is.
+   */
+  async changeExtensionRuntimeGrants(
+    id: string,
+    input: ExtensionRuntimeGrantsChange,
+  ): Promise<ExtensionRuntimeGrants> {
+    const url = `${this.getBaseUrl()}/api/extensions/${encodeURIComponent(id)}/runtime-grants`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(body.error || `Failed to save runtime grants (${res.status})`);
+    }
+    return (await res.json()) as ExtensionRuntimeGrants;
+  }
+
+  // ── Runtime pools ──
+
+  async fetchRuntimePools(): Promise<RuntimePool[]> {
+    const url = `${this.getBaseUrl()}/api/runtime-pools`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    const data = await runtimePoolResponse<{ pools: RuntimePool[] }>(
+      res,
+      "Failed to fetch runtime pools",
+    );
+    return data.pools;
+  }
+
+  async fetchRuntimePool(id: string): Promise<RuntimePool> {
+    const url = `${this.getBaseUrl()}/api/runtime-pools/${encodeURIComponent(id)}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    const data = await runtimePoolResponse<{ pool: RuntimePool }>(
+      res,
+      "Failed to fetch runtime pool",
+    );
+    return data.pool;
+  }
+
+  async createRuntimePool(input: RuntimePoolInput): Promise<RuntimePool> {
+    const url = `${this.getBaseUrl()}/api/runtime-pools`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    const data = await runtimePoolResponse<{ pool: RuntimePool }>(
+      res,
+      "Failed to create runtime pool",
+    );
+    return data.pool;
+  }
+
+  async updateRuntimePool(id: string, input: Partial<RuntimePoolInput>): Promise<RuntimePool> {
+    const url = `${this.getBaseUrl()}/api/runtime-pools/${encodeURIComponent(id)}`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    const data = await runtimePoolResponse<{ pool: RuntimePool }>(
+      res,
+      "Failed to update runtime pool",
+    );
+    return data.pool;
+  }
+
+  /** `force` unbinds the pool's agents first; without it a bound pool answers 409. */
+  async deleteRuntimePool(id: string, force = false): Promise<void> {
+    const suffix = force ? "?force=true" : "";
+    const url = `${this.getBaseUrl()}/api/runtime-pools/${encodeURIComponent(id)}${suffix}`;
+    const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
+    await runtimePoolResponse<{ deleted: true }>(res, "Failed to delete runtime pool");
+  }
+
+  async fetchRuntimePoolRuntimes(id: string): Promise<RuntimePoolRuntime[]> {
+    const url = `${this.getBaseUrl()}/api/runtime-pools/${encodeURIComponent(id)}/runtimes`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    const data = await runtimePoolResponse<{ runtimes: RuntimePoolRuntime[] }>(
+      res,
+      "Failed to fetch pool runtimes",
+    );
+    return data.runtimes;
+  }
+
+  /** Create an offline agent that is already bound to the pool. */
+  async createRuntimePoolAgent(id: string, input: RuntimePoolCreateAgentInput): Promise<Agent> {
+    const url = `${this.getBaseUrl()}/api/runtime-pools/${encodeURIComponent(id)}/agents`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    const data = await runtimePoolResponse<{ agent: Agent }>(res, "Failed to create agent");
+    return data.agent;
+  }
+
+  /** Bind an agent to a pool, or unbind it with `poolId: null`. */
+  async bindAgentRuntimePool(agentId: string, poolId: string | null): Promise<Agent> {
+    const url = `${this.getBaseUrl()}/api/agents/${encodeURIComponent(agentId)}/runtime-pool`;
+    const res = await fetch(url, {
+      method: "PUT",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ poolId }),
+    });
+    const data = await runtimePoolResponse<{ agent: Agent }>(res, "Failed to bind agent");
+    return data.agent;
+  }
+
+  async fetchRuntimeControllers(): Promise<RuntimeController[]> {
+    const url = `${this.getBaseUrl()}/api/runtime-controllers`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    const data = await runtimePoolResponse<{ controllers: RuntimeController[] }>(
+      res,
+      "Failed to fetch runtime controllers",
+    );
+    return data.controllers;
+  }
+
+  async fetchRuntimeController(id: string): Promise<RuntimeController> {
+    const url = `${this.getBaseUrl()}/api/runtime-controllers/${encodeURIComponent(id)}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    const data = await runtimePoolResponse<{ controller: RuntimeController }>(
+      res,
+      "Failed to fetch runtime controller",
+    );
+    return data.controller;
+  }
+
+  async createRuntimeController(input: RuntimeControllerInput): Promise<RuntimeController> {
+    const url = `${this.getBaseUrl()}/api/runtime-controllers`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    const data = await runtimePoolResponse<{ controller: RuntimeController }>(
+      res,
+      "Failed to create runtime controller",
+    );
+    return data.controller;
+  }
+
+  async updateRuntimeController(
+    id: string,
+    input: RuntimeControllerInput,
+  ): Promise<RuntimeController> {
+    const url = `${this.getBaseUrl()}/api/runtime-controllers/${encodeURIComponent(id)}`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    const data = await runtimePoolResponse<{ controller: RuntimeController }>(
+      res,
+      "Failed to update runtime controller",
+    );
+    return data.controller;
+  }
+
+  async deleteRuntimeController(id: string): Promise<void> {
+    const url = `${this.getBaseUrl()}/api/runtime-controllers/${encodeURIComponent(id)}`;
+    const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
+    await runtimePoolResponse<{ deleted: true }>(res, "Failed to delete runtime controller");
+  }
+
+  /** Mint a remote controller token. Revokes the previous token. The plaintext comes back once. */
+  async mintRuntimeControllerToken(id: string): Promise<RuntimeControllerToken> {
+    const url = `${this.getBaseUrl()}/api/runtime-controllers/${encodeURIComponent(id)}/token`;
+    const res = await fetch(url, { method: "POST", headers: this.getHeaders() });
+    return await runtimePoolResponse<RuntimeControllerToken>(
+      res,
+      "Failed to mint controller token",
+    );
   }
 
   // ── Script connections ──
@@ -1359,6 +2842,16 @@ class ApiClient {
     if (!res.ok) {
       const error = await res.json().catch(() => ({ error: "Failed to update connection" }));
       throw new Error(error.error || `Failed to update connection: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  async deleteScriptConnection(id: string): Promise<{ deleted: true; id: string }> {
+    const url = `${this.getBaseUrl()}/api/script-connections/${encodeURIComponent(id)}`;
+    const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
+    if (!res.ok) {
+      const error = await res.json().catch(() => ({ error: "Failed to delete connection" }));
+      throw new Error(error.error || `Failed to delete connection: ${res.status}`);
     }
     return res.json();
   }
@@ -1632,7 +3125,16 @@ class ApiClient {
       headers: this.getHeaders(),
       body: JSON.stringify({ sql, params }),
     });
-    if (!res.ok) throw new Error(`Failed to execute query: ${res.status}`);
+    if (!res.ok) {
+      // 400 answers { error: <text> }; 408 and 429 answer { error: <code>, message: <text> }.
+      const body = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+      const detail = body.message || body.error;
+      throw new Error(
+        detail
+          ? `Query failed (${res.status}): ${detail}`
+          : `Failed to execute query: ${res.status}`,
+      );
+    }
     return res.json();
   }
 
@@ -1775,6 +3277,20 @@ class ApiClient {
     return res.json();
   }
 
+  /** List-view rows (`fields=slim`): no question bodies or answers, plus `questionCount`. */
+  async fetchApprovalRequestSummaries(filters?: {
+    status?: string;
+    limit?: number;
+  }): Promise<ApprovalRequestSummariesResponse> {
+    const params = new URLSearchParams({ fields: "slim" });
+    if (filters?.status) params.set("status", filters.status);
+    if (filters?.limit != null) params.set("limit", String(filters.limit));
+    const url = `${this.getBaseUrl()}/api/approval-requests?${params.toString()}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch approval requests: ${res.status}`);
+    return res.json();
+  }
+
   async fetchApprovalRequest(id: string): Promise<{ approvalRequest: ApprovalRequest }> {
     const url = `${this.getBaseUrl()}/api/approval-requests/${id}`;
     const res = await fetch(url, { headers: this.getHeaders() });
@@ -1782,16 +3298,22 @@ class ApiClient {
     return res.json();
   }
 
+  /**
+   * The server records the responder from the credential (a user token's user,
+   * or `operator` for the shared key). `claimedRespondedBy` travels as the
+   * body's `respondedBy` and is stored only as an unverified display name.
+   * A 200 can leave the request `pending` while its policy needs more approvals.
+   */
   async respondToApprovalRequest(
     id: string,
     responses: Record<string, unknown>,
-    respondedBy?: string,
+    claimedRespondedBy?: string,
   ): Promise<{ approvalRequest: ApprovalRequest }> {
     const url = `${this.getBaseUrl()}/api/approval-requests/${id}/respond`;
     const res = await fetch(url, {
       method: "POST",
       headers: this.getHeaders(),
-      body: JSON.stringify({ responses, respondedBy }),
+      body: JSON.stringify({ responses, respondedBy: claimedRespondedBy }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => null);
@@ -1801,8 +3323,26 @@ class ApiClient {
         typeof (body as { error?: unknown }).error === "string"
           ? (body as { error: string }).error
           : `Failed to respond to approval request: ${res.status}`;
-      throw new Error(message);
+      throw new ApprovalRespondError(message, res.status);
     }
+    return res.json();
+  }
+
+  async cancelApprovalRequest(
+    id: string,
+    reason?: string,
+  ): Promise<{
+    approvalRequest: ApprovalRequest;
+    alreadyCancelled: boolean;
+    runCancelled: boolean;
+  }> {
+    const url = `${this.getBaseUrl()}/api/approval-requests/${id}/cancel`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ reason }),
+    });
+    if (!res.ok) throw new Error(`Failed to cancel approval request: ${res.status}`);
     return res.json();
   }
 
@@ -1831,6 +3371,26 @@ class ApiClient {
     const url = `${this.getBaseUrl()}/api/skills/${id}`;
     const res = await fetch(url, { headers: this.getHeaders() });
     if (!res.ok) throw new Error(`Failed to fetch skill: ${res.status}`);
+    return res.json();
+  }
+
+  async fetchSkillUsage(window: SkillUsageWindow, tzOffset: number): Promise<SkillUsageSummary> {
+    const params = new URLSearchParams({ window, tzOffset: String(tzOffset) });
+    const url = `${this.getBaseUrl()}/api/skills/usage?${params}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch skill usage: ${res.status}`);
+    return res.json();
+  }
+
+  async fetchSkillUsageDetail(
+    id: string,
+    window: SkillUsageWindow,
+    tzOffset: number,
+  ): Promise<SkillUsageDetail> {
+    const params = new URLSearchParams({ window, tzOffset: String(tzOffset) });
+    const url = `${this.getBaseUrl()}/api/skills/${id}/usage?${params}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch skill usage: ${res.status}`);
     return res.json();
   }
 
@@ -1878,17 +3438,14 @@ class ApiClient {
       headers: this.getHeaders(),
       body: JSON.stringify(data),
     });
-    if (!res.ok) {
-      const error = await res.json().catch(() => ({ error: "Failed to update skill" }));
-      throw new Error(error.error || `Failed to update skill: ${res.status}`);
-    }
+    if (!res.ok) throw await assetWriteError(res, "Failed to update skill");
     return res.json();
   }
 
   async deleteSkill(id: string): Promise<{ success: boolean }> {
     const url = `${this.getBaseUrl()}/api/skills/${id}`;
     const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
-    if (!res.ok) throw new Error(`Failed to delete skill: ${res.status}`);
+    if (!res.ok) throw await assetWriteError(res, "Failed to delete skill");
     return res.json();
   }
 
@@ -2060,6 +3617,17 @@ class ApiClient {
     return res.json();
   }
 
+  async fetchKeyWindowUsage(filter: {
+    keyType: string;
+    keySuffix: string;
+  }): Promise<import("./types").KeyWindowUsageResponse> {
+    const params = new URLSearchParams(filter);
+    const url = `${this.getBaseUrl()}/api/keys/window-usage?${params.toString()}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch window usage: ${res.status}`);
+    return res.json();
+  }
+
   async fetchApiKeyCosts(keyType?: string): Promise<import("./types").KeyCostResponse> {
     const params = new URLSearchParams();
     if (keyType) params.set("keyType", keyType);
@@ -2086,6 +3654,32 @@ class ApiClient {
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: "Failed to set key name" }));
       throw new Error(err.error || `Failed to set key name: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  async fetchSubscriptionPlans(): Promise<SubscriptionPlansResponse> {
+    const url = `${this.getBaseUrl()}/api/keys/plans`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch subscription plans: ${res.status}`);
+    return res.json();
+  }
+
+  /** Set a credential's subscription plan. `plan: null` goes back to the detected plan. */
+  async setApiKeyPlan(args: {
+    keyType: string;
+    keySuffix: string;
+    plan: string | null;
+  }): Promise<{ success: boolean; keyType: string; keySuffix: string; plan: string | null }> {
+    const url = `${this.getBaseUrl()}/api/keys/plan`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify(args),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to set key plan" }));
+      throw new Error(err.error || `Failed to set key plan: ${res.status}`);
     }
     return res.json();
   }
@@ -2316,6 +3910,26 @@ class ApiClient {
     return res.json();
   }
 
+  async listMemoryKeys(prefix: string): Promise<import("./types").MemoryKeysResponse> {
+    const url = `${this.getBaseUrl()}/api/memory/keys?prefix=${encodeURIComponent(prefix)}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to list memory keys" }));
+      throw new Error(err.error || `Failed to list memory keys: ${res.status}`);
+    }
+    return res.json();
+  }
+
+  async getMemoryChunks(memoryId: string): Promise<import("./types").MemoryChunksResponse> {
+    const url = `${this.getBaseUrl()}/api/memory/chunks?memoryId=${encodeURIComponent(memoryId)}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to load memory" }));
+      throw new Error(err.error || `Failed to load memory: ${res.status}`);
+    }
+    return res.json();
+  }
+
   async deleteMemory(id: string): Promise<{ deleted: boolean }> {
     const url = `${this.getBaseUrl()}/api/memory/${id}`;
     const res = await fetch(url, { method: "DELETE", headers: this.getHeaders() });
@@ -2345,11 +3959,61 @@ class ApiClient {
    * react-query retries and refetches on focus/reconnect instead of the
    * caller mistaking a transient blip for an unsupported server.
    */
-  async whoami(): Promise<WhoamiResponse | null> {
-    const res = await fetch(`${this.getBaseUrl()}/api/whoami`, { headers: this.getHeaders() });
+  /**
+   * `connection` pins the request to the connection its query key names, so
+   * an answer is never cached under another connection's key. Default: the
+   * active connection.
+   */
+  async whoami(connection: Config = getConfig()): Promise<WhoamiResponse | null> {
+    const res = await fetchAs(connection, `${this.getBaseUrl(connection)}/api/whoami`, {
+      headers: this.getHeaders(connection),
+    });
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`Failed to resolve whoami: ${res.status}`);
     return (await res.json()) as WhoamiResponse;
+  }
+
+  /**
+   * Does the API still accept `connection`'s key? `rejected` only on a 401.
+   * Any other answer is `accepted`: the server checks the key before it
+   * routes, so an older API without `/api/whoami` answers 404. Throws on a
+   * network failure. It bypasses this file's `fetch`, so the check never
+   * reports itself as a rejection.
+   */
+  async checkAccess(connection: AccessConnection): Promise<"accepted" | "rejected"> {
+    const base =
+      import.meta.env.DEV && connection.apiUrl === "http://localhost:3013" ? "" : connection.apiUrl;
+    const url = `${base.replace(/\/+$/, "")}/api/whoami`;
+    const res = await globalThis.fetch(
+      url,
+      withAddressSpace(url, { headers: { Authorization: `Bearer ${connection.apiKey}` } }),
+    );
+    return res.status === 401 ? "rejected" : "accepted";
+  }
+
+  /**
+   * A one-shot ticket for the realtime socket (a browser WebSocket cannot send
+   * `Authorization`). Single use, 60 s. The error carries the HTTP `status`.
+   */
+  async fetchRealtimeTicket(): Promise<string> {
+    const res = await fetch(`${this.getBaseUrl()}/api/realtime/ticket`, {
+      method: "POST",
+      headers: this.getHeaders(),
+    });
+    if (!res.ok) {
+      throw Object.assign(new Error(`Failed to get a realtime ticket: ${res.status}`), {
+        status: res.status,
+      });
+    }
+    return ((await res.json()) as { ticket: string }).ticket;
+  }
+
+  /** The realtime socket URL for a ticket. The dev proxy forwards `/api` upgrades. */
+  realtimeSocketUrl(ticket: string): string {
+    const url = new URL(`${this.getBaseUrl() || window.location.origin}/api/realtime`);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    url.searchParams.set("ticket", ticket);
+    return url.toString();
   }
 
   async listUsers(opts?: { recentEvents?: number }): Promise<User[]> {
@@ -2418,6 +4082,74 @@ class ApiClient {
     return (await res.json()) as MintTokenResponse;
   }
 
+  /** Invite a teammate. The response's `inviteUrl` carries a one-time code: never log it. */
+  async createInvite(data: CreateInviteInput): Promise<CreateInviteResponse> {
+    const url = `${this.getBaseUrl()}/api/invites`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(data),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: unknown } | null;
+      const code = typeof body?.error === "string" ? body.error : null;
+      throw new InviteApiError(code ?? `Failed to create invite: ${res.status}`, res.status, code);
+    }
+    return (await res.json()) as CreateInviteResponse;
+  }
+
+  async fetchRbacRoles(): Promise<RbacRolesResponse> {
+    return this.rbacRequest("GET", "/api/rbac/roles", "Failed to fetch roles");
+  }
+
+  async createRbacRole(input: RbacRoleCreateInput): Promise<RbacRole> {
+    return this.rbacRequest("POST", "/api/rbac/roles", "Failed to create role", input);
+  }
+
+  async updateRbacRole(id: string, input: RbacRoleInput): Promise<RbacRole> {
+    const path = `/api/rbac/roles/${encodeURIComponent(id)}`;
+    return this.rbacRequest("PATCH", path, "Failed to save role", input);
+  }
+
+  async deleteRbacRole(id: string): Promise<void> {
+    const path = `/api/rbac/roles/${encodeURIComponent(id)}`;
+    await this.rbacRequest("DELETE", path, "Failed to delete role");
+  }
+
+  async fetchUserRoles(userId: string): Promise<UserRbacRoles> {
+    const path = `/api/users/${encodeURIComponent(userId)}/roles`;
+    return this.rbacRequest("GET", path, "Failed to fetch the person's roles");
+  }
+
+  /**
+   * Replaces the person's roles: exactly one main role plus any extras, by name.
+   * Fails with `roles_changed` when the person no longer holds `expected`.
+   */
+  async setUserRoles(userId: string, roles: string[], expected: string[]): Promise<UserRbacRoles> {
+    const path = `/api/users/${encodeURIComponent(userId)}/roles`;
+    const body = { roles, expected };
+    return this.rbacRequest("PUT", path, "Failed to save the person's roles", body);
+  }
+
+  /** The thrown message is the server's own when it sends one. */
+  private async rbacRequest<T>(
+    method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE",
+    path: string,
+    failure: string,
+    body?: unknown,
+  ): Promise<T> {
+    const res = await fetch(`${this.getBaseUrl()}${path}`, {
+      method,
+      headers: this.getHeaders(),
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const error = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(error?.error ?? `${failure}: ${res.status}`);
+    }
+    return (await res.json()) as T;
+  }
+
   async revokeUserToken(id: string, tokenId: string): Promise<User> {
     const url = `${this.getBaseUrl()}/api/users/${encodeURIComponent(
       id,
@@ -2477,7 +4209,8 @@ class ApiClient {
     return body.events;
   }
 
-  async mergeUsers(targetId: string, sourceUserId: string): Promise<User> {
+  /** Queues the merge (202). Poll `getUserMergeJob` until `status` is done or failed. */
+  async mergeUsers(targetId: string, sourceUserId: string): Promise<UserMergeJob> {
     const url = `${this.getBaseUrl()}/api/users/${encodeURIComponent(targetId)}/merge`;
     const res = await fetch(url, {
       method: "POST",
@@ -2488,20 +4221,51 @@ class ApiClient {
       const err = await res.json().catch(() => ({ error: "Failed to merge users" }));
       throw new Error(err.error || `Failed to merge users: ${res.status}`);
     }
-    const body = (await res.json()) as UserResponse;
-    return body.user;
+    const body = (await res.json()) as UserMergeJobResponse;
+    return body.job;
   }
 
-  async listUnmapped(opts?: { kind?: string; limit?: number }): Promise<UnmappedIdentity[]> {
+  async getUserMergeJob(jobId: string): Promise<UserMergeJob> {
+    const url = `${this.getBaseUrl()}/api/users/merge-jobs/${encodeURIComponent(jobId)}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch merge job: ${res.status}`);
+    const body = (await res.json()) as UserMergeJobResponse;
+    return body.job;
+  }
+
+  async listUnmapped(opts?: {
+    kind?: string;
+    limit?: number;
+    dismissed?: boolean;
+    includeBots?: boolean;
+  }): Promise<UnmappedIdentity[]> {
     const qs = new URLSearchParams();
     if (opts?.kind) qs.set("kind", opts.kind);
     if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+    if (opts?.dismissed) qs.set("dismissed", "true");
+    if (opts?.includeBots) qs.set("includeBots", "true");
     const q = qs.toString();
     const url = `${this.getBaseUrl()}/api/users/unmapped${q ? `?${q}` : ""}`;
     const res = await fetch(url, { headers: this.getHeaders() });
     if (!res.ok) throw new Error(`Failed to fetch unmapped identities: ${res.status}`);
     const body = (await res.json()) as UnmappedResponse;
     return body.unmapped;
+  }
+
+  /** `action` is `dismiss` (hide and stop recording, links nothing) or `restore` (undo). */
+  async setUnmappedDismissed(
+    action: "dismiss" | "restore",
+    identities: UnmappedIdentityRef[],
+  ): Promise<void> {
+    const res = await fetch(`${this.getBaseUrl()}/api/users/unmapped/${action}`, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ identities }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Failed to ${action} unmapped identities: ${res.status}`);
+    }
   }
 
   async resolveUnmapped(
@@ -2525,6 +4289,23 @@ class ApiClient {
     return data.user;
   }
 
+  async getChatSdkStatus(): Promise<ChatSdkStatusResponse> {
+    const url = `${this.getBaseUrl()}/api/integrations/chat/status`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to fetch Chat SDK status: ${res.status}`);
+    return (await res.json()) as ChatSdkStatusResponse;
+  }
+
+  async registerChatSdkTelegramWebhook(): Promise<ChatSdkTelegramWebhookResponse> {
+    const url = `${this.getBaseUrl()}/api/integrations/chat/telegram/register-webhook`;
+    const res = await fetch(url, { method: "POST", headers: this.getHeaders(), body: "{}" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "" }));
+      throw new Error(err.error || `Failed to register the Telegram webhook: ${res.status}`);
+    }
+    return (await res.json()) as ChatSdkTelegramWebhookResponse;
+  }
+
   async getMcpUserConfig(): Promise<McpUserConfigResponse> {
     const url = `${this.getBaseUrl()}/api/integrations/mcp-user/config`;
     const res = await fetch(url, { headers: this.getHeaders() });
@@ -2543,26 +4324,175 @@ class ApiClient {
     q?: string;
     /** When set, restrict results to sessions owned by this user. NULL rows are excluded. */
     requestedByUserId?: string;
-  }): Promise<SessionListItem[]> {
+    /** Root tasks whose `contextKey` starts with this prefix (≥1.157.1). */
+    contextKeyPrefix?: string;
+    /**
+     * `mine`: sessions the caller owns. `shared`: someone else's sessions
+     * shared with the caller or everyone. `tree`: the sessions that
+     * `GET /api/session-tree` counts (mine plus shared with me, no ownerless
+     * roots), so list totals match the tree. Omit for every session the
+     * caller can open. Session sharing servers only (`SESSION_SHARING_MIN_VERSION`).
+     */
+    scope?: "mine" | "shared" | "tree";
+    /** With `scope=tree`: `all` adds machine-started runs to the Mine default (sessions v2). */
+    show?: "all";
+    /** With `scope=tree`: comma-joined root sources to keep, empty for none (sessions v2). */
+    showSource?: string;
+    /** Asset key prefix, subgroups included (sessions v2). */
+    keyPrefix?: string;
+    /** Exactly this group, not its subgroups (sessions v2). */
+    groupKey?: string;
+    /** Only these root task ids, in any read state (the sidebar's starred sessions). */
+    ids?: string[];
+    /** Sessions in no group: `shared/` or the viewer's `personal/<id>/` (sessions v2). */
+    noGroup?: boolean;
+    /** Read-state section (sessions v2). */
+    triage?: SessionTriageFilter;
+    /** Latest chain status, or `needs` for "Needs you" (sessions v2). */
+    status?: SessionStatusFilter;
+    /** A requester anywhere in the chain, or a share user (sessions v2). */
+    withUserId?: string;
+  }): Promise<SessionsListResponse> {
     const params = new URLSearchParams();
     if (opts?.limit != null) params.set("limit", String(opts.limit));
     if (opts?.offset != null) params.set("offset", String(opts.offset));
     if (opts?.source && opts.source.length > 0) params.set("source", opts.source.join(","));
     if (opts?.q && opts.q.length > 0) params.set("q", opts.q);
     if (opts?.requestedByUserId) params.set("requestedByUserId", opts.requestedByUserId);
+    if (opts?.contextKeyPrefix) params.set("contextKeyPrefix", opts.contextKeyPrefix);
+    if (opts?.scope) params.set("scope", opts.scope);
+    if (opts?.show) params.set("show", opts.show);
+    if (opts?.showSource !== undefined) params.set("showSource", opts.showSource);
+    if (opts?.keyPrefix) params.set("keyPrefix", opts.keyPrefix);
+    if (opts?.groupKey) params.set("groupKey", opts.groupKey);
+    if (opts?.ids) params.set("ids", opts.ids.join(","));
+    if (opts?.noGroup) params.set("noGroup", "true");
+    if (opts?.triage) params.set("triage", opts.triage);
+    if (opts?.status) params.set("status", opts.status);
+    if (opts?.withUserId) params.set("withUserId", opts.withUserId);
     const qs = params.toString();
     const url = `${this.getBaseUrl()}/api/sessions${qs ? `?${qs}` : ""}`;
     const res = await fetch(url, { headers: this.getHeaders() });
     if (!res.ok) throw new Error(`Failed to list sessions: ${res.status}`);
-    const data = (await res.json()) as SessionsListResponse;
-    return data.sessions;
+    return (await res.json()) as SessionsListResponse;
   }
 
+  /** Every visible session group with its counts, plus the Inbox, Later, Done, and No group counts. */
+  async getSessionTree(opts?: { show?: "all"; showSource?: string }): Promise<SessionTreeResponse> {
+    const params = new URLSearchParams();
+    if (opts?.show) params.set("show", opts.show);
+    if (opts?.showSource !== undefined) params.set("showSource", opts.showSource);
+    const qs = params.toString();
+    const url = `${this.getBaseUrl()}/api/session-tree${qs ? `?${qs}` : ""}`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to load the session tree: ${res.status}`);
+    return (await res.json()) as SessionTreeResponse;
+  }
+
+  /**
+   * "Select all N": Done, back to the Inbox, read, or unread for every
+   * session of one sidebar list (Inbox, Later, Done, No group, or a group),
+   * with the same filter as the list. Needs a picked user.
+   */
+  async triageSessionList(body: {
+    action: "done" | "inbox" | "read" | "unread";
+    triage?: "inbox" | "working" | "later" | "done";
+    noGroup?: boolean;
+    groupKey?: string;
+    /** A source group with its nested threads. */
+    keyPrefix?: string;
+    show?: "all";
+    showSource?: string[];
+    /** Sessions to leave out: rows unchecked after "Select all N". */
+    exceptIds?: string[];
+  }): Promise<{ updated: number }> {
+    const url = `${this.getBaseUrl()}/api/session-triage`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const error = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(error?.error ?? `Failed to update the sessions: ${res.status}`);
+    }
+    return (await res.json()) as { updated: number };
+  }
+
+  /**
+   * Move up to 200 sessions (each with its whole chain) into a group, or to
+   * no group with `groupKey: null`. Sessions the caller may not move come
+   * back in `skipped`. The error carries the server's message (403, 409).
+   */
+  async moveSessions(rootTaskIds: string[], groupKey: string | null): Promise<SessionMoveResult> {
+    const url = `${this.getBaseUrl()}/api/session-moves`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ rootTaskIds, groupKey }),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? `Failed to move sessions: ${res.status}`);
+    }
+    return (await res.json()) as SessionMoveResult;
+  }
+
+  /**
+   * Rename (`to` = new prefix) or delete (`to: null`) a group. One call moves
+   * up to 200 sessions. Repeat it while `remaining > 0`.
+   */
+  async moveSessionPrefix(from: string, to: string | null): Promise<SessionPrefixMoveResult> {
+    const url = `${this.getBaseUrl()}/api/session-moves/prefix`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ from, to }),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? `Failed to move the group: ${res.status}`);
+    }
+    return (await res.json()) as SessionPrefixMoveResult;
+  }
+
+  /** The error carries the HTTP `status` (403: the caller has no access to this session). */
   async getSession(rootTaskId: string): Promise<SessionDetailResponse> {
     const url = `${this.getBaseUrl()}/api/sessions/${encodeURIComponent(rootTaskId)}`;
     const res = await fetch(url, { headers: this.getHeaders() });
-    if (!res.ok) throw new Error(`Failed to fetch session: ${res.status}`);
+    if (!res.ok) {
+      throw Object.assign(new Error(`Failed to fetch session: ${res.status}`), {
+        status: res.status,
+      });
+    }
     return res.json();
+  }
+
+  /**
+   * Active shares of a session. `null` on 404: the API predates session
+   * sharing, so the UI hides the Share button.
+   */
+  async getSessionShares(rootTaskId: string): Promise<SessionShares | null> {
+    const url = `${this.getBaseUrl()}/api/sessions/${encodeURIComponent(rootTaskId)}/shares`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Failed to fetch session shares: ${res.status}`);
+    return (await res.json()) as SessionShares;
+  }
+
+  /** Replace a session's shares (owner only). Users left out are revoked. */
+  async putSessionShares(rootTaskId: string, input: SessionSharesInput): Promise<SessionShares> {
+    const url = `${this.getBaseUrl()}/api/sessions/${encodeURIComponent(rootTaskId)}/shares`;
+    const res = await fetch(url, {
+      method: "PUT",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(body?.error ?? `Failed to update session shares: ${res.status}`);
+    }
+    return (await res.json()) as SessionShares;
   }
 
   /** Set (non-empty string) or clear (`null`) a session's custom display title. */
@@ -2574,6 +4504,22 @@ class ApiClient {
       body: JSON.stringify({ title }),
     });
     if (!res.ok) throw new Error(`Failed to update task title: ${res.status}`);
+    const data = (await res.json()) as { task: AgentTask };
+    return data.task;
+  }
+
+  /** Add and remove task tags. A tag in both lists is removed. */
+  async updateTaskTags(
+    id: string,
+    change: { add?: string[]; remove?: string[] },
+  ): Promise<AgentTask> {
+    const url = `${this.getBaseUrl()}/api/tasks/${encodeURIComponent(id)}/tags`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify(change),
+    });
+    if (!res.ok) throw new Error(`Failed to update task tags: ${res.status}`);
     const data = (await res.json()) as { task: AgentTask };
     return data.task;
   }
@@ -2623,6 +4569,10 @@ class ApiClient {
     status: InboxItemStatus;
     /** ISO 8601 datetime; required when status === "snoozed". */
     snoozeUntil?: string;
+    /** ISO 8601 datetime; first-viewed marker, sticky server-side. */
+    readAt?: string;
+    /** ISO 8601 read cursor. Omit to keep it, `null` clears it. */
+    lastReadAt?: string | null;
   }): Promise<InboxItemState> {
     const url = `${this.getBaseUrl()}/api/inbox-state`;
     const res = await fetch(url, {
@@ -2636,6 +4586,207 @@ class ApiClient {
     }
     const data = (await res.json()) as InboxStateUpsertResponse;
     return data.item;
+  }
+
+  /** Upsert 1 to 200 rows for one user in one transaction (`PATCH /api/inbox-state/bulk`). */
+  async patchInboxStateBulk(body: {
+    userId: string;
+    items: Array<{
+      itemType: InboxItemType;
+      itemId: string;
+      status: InboxItemStatus;
+      snoozeUntil?: string;
+      readAt?: string;
+      lastReadAt?: string | null;
+    }>;
+  }): Promise<InboxItemState[]> {
+    const url = `${this.getBaseUrl()}/api/inbox-state/bulk`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: this.getHeaders(),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Failed to update inbox state" }));
+      throw new Error(err.error || `Failed to update inbox state: ${res.status}`);
+    }
+    const data = (await res.json()) as InboxStateResponse;
+    return data.items;
+  }
+
+  // ─── Dashboard telemetry ──────────────────────────────────────────────────
+
+  /** Relay one catalogued dashboard event. The API drops it when telemetry is off. */
+  async sendUiEvent(event: string, properties: Record<string, unknown>): Promise<void> {
+    const url = `${this.getBaseUrl()}/api/telemetry/ui-event`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ event, properties }),
+    });
+    if (!res.ok) throw new Error(`Failed to send telemetry event: ${res.status}`);
+  }
+
+  /** Turn telemetry on and apply it to the running server. */
+  async enableTelemetry(via: TelemetryEnableVia): Promise<{ enabled: boolean }> {
+    const url = `${this.getBaseUrl()}/api/telemetry/enable`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify({ via }),
+    });
+    if (!res.ok) throw new Error(`Failed to turn telemetry on: ${res.status}`);
+    return (await res.json()) as { enabled: boolean };
+  }
+
+  /** Grant (with a contact email) or revoke the "used by" logo consent. */
+  async setUsedByConsent(
+    input: UsedByConsentInput,
+  ): Promise<{ granted: boolean; changedAt: string }> {
+    const url = `${this.getBaseUrl()}/api/used-by`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "" }));
+      throw new Error(err.error || `Failed to update the consent: ${res.status}`);
+    }
+    return (await res.json()) as { granted: boolean; changedAt: string };
+  }
+
+  async fetchImprovements(): Promise<ImprovementsResponse> {
+    const res = await fetch(`${this.getBaseUrl()}/api/improvements`, {
+      headers: this.getHeaders(),
+    });
+    if (!res.ok) throw new Error(`Failed to load improvements: ${res.status}`);
+    return (await res.json()) as ImprovementsResponse;
+  }
+
+  private async improvementWrite(path: string, body: unknown): Promise<Improvement> {
+    const res = await fetch(`${this.getBaseUrl()}${path}`, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(body ?? {}),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "" }));
+      throw new Error(err.error || `Improvement request failed: ${res.status}`);
+    }
+    return ((await res.json()) as { improvement: Improvement }).improvement;
+  }
+
+  /** Draft an improvement, or approve and send it in one call with `sendNow`. */
+  submitImprovement(input: SubmitImprovementInput): Promise<Improvement> {
+    return this.improvementWrite("/api/improvements", input);
+  }
+
+  approveImprovement(id: string, email: string): Promise<Improvement> {
+    return this.improvementWrite(`/api/improvements/${encodeURIComponent(id)}/approve`, { email });
+  }
+
+  discardImprovement(id: string): Promise<Improvement> {
+    return this.improvementWrite(`/api/improvements/${encodeURIComponent(id)}/discard`, {});
+  }
+
+  /** Whether this install can join, or is in, the public agent-swarm.dev ranking. */
+  async getRanking(): Promise<RankingState> {
+    const url = `${this.getBaseUrl()}/api/ranking`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to load the ranking state: ${res.status}`);
+    return (await res.json()) as RankingState;
+  }
+
+  /** Opt into the public ranking. Returns the stored listing. */
+  async rankingOptIn(form: RankingForm): Promise<RankingOptIn> {
+    const url = `${this.getBaseUrl()}/api/ranking/opt-in`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(form),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "" }));
+      throw new Error(err.message || err.error || `Failed to opt in: ${res.status}`);
+    }
+    return (await res.json()) as RankingOptIn;
+  }
+
+  /** Leave the public ranking. */
+  async rankingOptOut(): Promise<{ enabled: false }> {
+    const url = `${this.getBaseUrl()}/api/ranking/opt-out`;
+    const res = await fetch(url, { method: "POST", headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to leave the ranking: ${res.status}`);
+    return (await res.json()) as { enabled: false };
+  }
+
+  /**
+   * Modelled saving of one workflow or script (`target`), or of every workflow
+   * or script with runs in the window (`{ kind }`), from the hourly rollup.
+   */
+  async getSavingsJobs(
+    target: SavingsTarget | { kind: "workflow" | "script" },
+    opts: { days?: 7 | 30 | 90; tier?: SavingsTier; components?: boolean } = {},
+  ): Promise<SavingsJobsResponse> {
+    const res = await fetch(
+      `${this.getBaseUrl()}/api/savings/jobs?${savingsParams(target, opts)}`,
+      { headers: this.getHeaders() },
+    );
+    if (!res.ok) throw new Error(`Failed to load savings: ${res.status}`);
+    return (await res.json()) as SavingsJobsResponse;
+  }
+
+  /**
+   * The saving of one schedule (`{ scheduleId }`) or of every schedule
+   * (`{ kind: "schedule" }`): its workflow or script target's row, or the
+   * measured spend of an agent-task schedule.
+   */
+  async getSavingsSchedules(
+    target: { scheduleId: string } | { kind: "schedule" },
+    opts: { days?: 7 | 30 | 90; tier?: SavingsTier } = {},
+  ): Promise<SavingsScheduleResponse> {
+    const res = await fetch(
+      `${this.getBaseUrl()}/api/savings/jobs?${savingsParams(target, opts)}`,
+      { headers: this.getHeaders() },
+    );
+    if (!res.ok) throw new Error(`Failed to load schedule savings: ${res.status}`);
+    return (await res.json()) as SavingsScheduleResponse;
+  }
+
+  /**
+   * The modelled saving of one workflow or script per UTC day, from the same
+   * rollup as `getSavingsJobs`; with no target, of the whole fleet.
+   */
+  async getSavingsDaily(
+    target: SavingsTarget | undefined,
+    opts: { days?: 7 | 30 | 90; tier?: SavingsTier } = {},
+  ): Promise<SavingsDailyResponse> {
+    const res = await fetch(
+      `${this.getBaseUrl()}/api/savings/daily?${savingsParams(target ?? {}, opts)}`,
+      { headers: this.getHeaders() },
+    );
+    if (!res.ok) throw new Error(`Failed to load daily savings: ${res.status}`);
+    return (await res.json()) as SavingsDailyResponse;
+  }
+
+  /** The fleet's modelled saving, spend and assumptions, from the savings rollup. */
+  async getSavingsSummary(
+    opts: { days?: 7 | 30 | 90; tier?: SavingsTier } = {},
+  ): Promise<SavingsSummaryResponse> {
+    const res = await fetch(`${this.getBaseUrl()}/api/savings/summary?${savingsParams({}, opts)}`, {
+      headers: this.getHeaders(),
+    });
+    if (!res.ok) throw new Error(`Failed to load the savings summary: ${res.status}`);
+    return (await res.json()) as SavingsSummaryResponse;
+  }
+
+  /** This swarm against similar swarms (fleet percentiles from the telemetry proxy). */
+  async getFleetBenchmark(): Promise<FleetBenchmarkResponse> {
+    const url = `${this.getBaseUrl()}/api/fleet-benchmark`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`Failed to load the fleet benchmark: ${res.status}`);
+    return (await res.json()) as FleetBenchmarkResponse;
   }
 
   // ─── Credential-Missing Agents (Phase 6 ≥1.76.0) ──────────────────────────
@@ -2665,7 +4816,7 @@ class ApiClient {
   /**
    * Fetch the current head metadata for a page from `GET /p/:id.json`. The
    * call uses `credentials: 'include'` so that a previously-minted
-   * `page_session` cookie (from `launchPage` or the password flow) travels
+   * `page_session_<id>` cookie (from `launchPage` or the password flow) travels
    * cross-origin. The bearer header is harmless for `public` pages and
    * required by nothing on this route — but we include it for parity with
    * the rest of the client and to avoid blank-creds edge cases in browser
@@ -2705,7 +4856,7 @@ class ApiClient {
   }
 
   /**
-   * Mint a `page_session` cookie via `POST /api/pages/:id/launch`. Requires
+   * Mint a `page_session_<id>` cookie via `POST /api/pages/:id/launch`. Requires
    * the API bearer (auth lives in the global gate) AND `credentials:
    * 'include'` so the browser commits the returned `Set-Cookie` header to
    * the API origin. The endpoint returns 204 on success.
@@ -2727,6 +4878,30 @@ class ApiClient {
   }
 
   /**
+   * Send the feedback overlay's element comments for a page (bearer-authed).
+   * The page iframe hands the comments to the SPA over postMessage, so the
+   * page itself never needs a viewer session to submit them.
+   */
+  async sendPageFeedback(id: string, payload: PageFeedbackPayload): Promise<PageFeedbackResult> {
+    const url = `${this.getBaseUrl()}/api/pages/${encodeURIComponent(id)}/feedback`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: this.getHeaders(),
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let detail = "";
+      try {
+        detail = ((await res.json()) as { error?: string }).error ?? "";
+      } catch {
+        /* ignore */
+      }
+      throw new Error(`sendPageFeedback ${id}: ${res.status}${detail ? ` (${detail})` : ""}`);
+    }
+    return res.json();
+  }
+
+  /**
    * List DB-backed pages. Bearer-authed (uses the standard `getHeaders()`,
    * no cookie required). Supplying `agentId` narrows to a single creator —
    * used by the SPA's "My pages only" toggle. `limit` defaults to 50 server-
@@ -2743,6 +4918,38 @@ class ApiClient {
     const res = await fetch(url, { headers: this.getHeaders() });
     if (!res.ok) throw new Error(`getPage ${id}: ${res.status}`);
     return res.json();
+  }
+
+  /**
+   * A page's list row without its body (`/api/pages/:id/meta`), for views that show its title.
+   * An API older than that route answers 404 for every id, so a 404 falls back to the full read.
+   */
+  async getPageMeta(id: string): Promise<Omit<PageListItem, "body">> {
+    const url = `${this.getBaseUrl()}/api/pages/${encodeURIComponent(id)}/meta`;
+    const res = await fetch(url, { headers: this.getHeaders() });
+    if (res.status === 404) return toPageMeta(await this.getPage(id));
+    if (!res.ok) throw new Error(`getPageMeta ${id}: ${res.status}`);
+    return toPageMeta(await res.json());
+  }
+
+  /** The Open Graph preview of an external link, fetched and cached by the API. */
+  async getLinkPreview(url: string): Promise<LinkPreview> {
+    const res = await fetch(
+      `${this.getBaseUrl()}/api/link-preview?url=${encodeURIComponent(url)}`,
+      { headers: this.getHeaders() },
+    );
+    if (!res.ok) throw new Error(`getLinkPreview: ${res.status}`);
+    return res.json();
+  }
+
+  /** `POST /api/vcs/link-states`: one state per ref, in order. */
+  async getVcsLinkStates(refs: VcsRef[]): Promise<VcsLinkState[]> {
+    const res = await this.fetchApi("/api/vcs/link-states", {
+      method: "POST",
+      body: JSON.stringify({ refs }),
+    });
+    if (!res.ok) throw new Error(`getVcsLinkStates: ${res.status}`);
+    return ((await res.json()) as { states: VcsLinkState[] }).states;
   }
 
   async resolvePage(slug: string): Promise<PageListItem & { body: string }> {
@@ -2826,6 +5033,38 @@ class ApiClient {
     });
     if (!res.ok) throw new Error(`registerAssetMapping: ${res.status}`);
     return res.json();
+  }
+
+  /** The post-onboarding checklist for the picked user (swarm items plus their own). */
+  async getChecklist(): Promise<ChecklistResponse> {
+    const res = await fetch(`${this.getBaseUrl()}/api/checklist`, { headers: this.getHeaders() });
+    if (!res.ok) throw new Error(`getChecklist: ${res.status}`);
+    return res.json();
+  }
+
+  private async checklistWrite(
+    method: "POST" | "PATCH",
+    path: string,
+    body: unknown,
+  ): Promise<ChecklistItem> {
+    const res = await fetch(`${this.getBaseUrl()}${path}`, {
+      method,
+      headers: this.getHeaders(),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "" }));
+      throw new Error(err.error || `Checklist update failed: ${res.status}`);
+    }
+    return ((await res.json()) as { item: ChecklistItem }).item;
+  }
+
+  addChecklistItem(body: ChecklistAddRequest): Promise<ChecklistItem> {
+    return this.checklistWrite("POST", "/api/checklist/items", body);
+  }
+
+  updateChecklistItem(id: string, body: ChecklistUpdateRequest): Promise<ChecklistItem> {
+    return this.checklistWrite("PATCH", `/api/checklist/items/${encodeURIComponent(id)}`, body);
   }
 
   async listFavorites(opts?: {
@@ -2986,6 +5225,26 @@ class ApiClient {
   }
 
   /**
+   * RFC 7396 merge patch of an app (`app.manage`). `definition` merges into the
+   * stored definition; a `null` value removes that key. `definition.icon` is
+   * replaced whole, so switching icon types leaves no stale keys.
+   */
+  async patchApp(
+    id: string,
+    patch: {
+      name?: string;
+      description?: string | null;
+      definition?: Record<string, unknown> & { icon?: AppIcon | null };
+    },
+  ): Promise<{ app: AppDetail }> {
+    return this.appRequest(
+      `/api/apps/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+      "Failed to update app",
+    );
+  }
+
+  /**
    * Resolve a named query from the app definition. `params` feed the query's
    * `{ "$param": "<name>" }` filters and ride as repeatable `param.<name>=`
    * keys (same idiom as the row-list `filter.<col>=`).
@@ -3046,10 +5305,32 @@ class ApiClient {
     appId: string,
     name: string,
     input?: Record<string, unknown>,
+    parentTaskId?: string,
+    /**
+     * Task-kind actions only. `followUp: false` skips the Lead follow-up
+     * (review) of the created task; `requestedByUserId` names the picked
+     * identity, which the server honors only for a shared operator key.
+     * `session` puts the task in a SessionThread session.
+     */
+    options: {
+      followUp?: boolean;
+      requestedByUserId?: string;
+      /** A SessionThread session: the server keys the task by app, key and requester. */
+      session?: { key: string; scope?: "user" | "shared" };
+    } = {},
   ): Promise<AppActionResponse> {
     return this.appRequest(
       `/api/apps/${encodeURIComponent(appId)}/actions/${encodeURIComponent(name)}`,
-      { method: "POST", body: JSON.stringify({ input: input ?? {} }) },
+      {
+        method: "POST",
+        body: JSON.stringify({
+          input: input ?? {},
+          ...(parentTaskId ? { parentTaskId } : {}),
+          ...(options.followUp === undefined ? {} : { followUp: options.followUp }),
+          ...(options.requestedByUserId ? { requestedByUserId: options.requestedByUserId } : {}),
+          ...(options.session ? { session: options.session } : {}),
+        }),
+      },
       `Failed to run action ${name}`,
     );
   }
@@ -3102,3 +5383,14 @@ export interface ExecutorTypeInfo {
 }
 
 export const api = new ApiClient();
+
+function savingsParams(
+  target: Record<string, string>,
+  opts: { days?: 7 | 30 | 90; tier?: SavingsTier; components?: boolean },
+): URLSearchParams {
+  const params = new URLSearchParams(target);
+  if (opts.days) params.set("days", String(opts.days));
+  if (opts.tier) params.set("tier", opts.tier);
+  if (opts.components) params.set("components", "true");
+  return params;
+}

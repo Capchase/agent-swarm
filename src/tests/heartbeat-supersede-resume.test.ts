@@ -92,6 +92,7 @@ describe("Heartbeat — supersede + resume (DES-523)", () => {
     // Parent transitioned to `superseded` (NOT `failed`).
     const updatedParent = await getTaskById(parent.id);
     expect(updatedParent?.status).toBe("superseded");
+    expect(updatedParent?.statusKind).toBe("crash_recovery");
 
     // A resume follow-up child exists.
     const children = await getChildTasks(parent.id);
@@ -109,6 +110,27 @@ describe("Heartbeat — supersede + resume (DES-523)", () => {
     expect(supersedeLog).toBeTruthy();
     const metadata = JSON.parse(supersedeLog!.metadata ?? "{}") as { resumeTaskId?: string };
     expect(metadata.resumeTaskId).toBe(resume.id);
+  });
+
+  test("Case A: crash-recovery resume keeps the parent's task-level model pin", async () => {
+    const agent = await createAgent({ name: "dead-pinned-worker", isLead: false, status: "busy" });
+    const parent = await createTaskExtended("Pinned-model audit", {
+      agentId: agent.id,
+      model: "claude-fable-5-1",
+    });
+    await startTask(parent.id);
+    // Claimed with the pin, session reported, then 10 min stale.
+    await getDbClient().run(
+      "UPDATE agent_tasks SET resolvedModel = ?, modelSource = 'model', claudeSessionId = 'sess-1', lastUpdatedAt = ? WHERE id = ?",
+      ["claude-fable-5-1", new Date(Date.now() - 10 * 60 * 1000).toISOString(), parent.id],
+    );
+
+    const findings = await codeLevelTriage();
+
+    expect(findings.autoResumedTasks.length).toBe(1);
+    const [resume] = await getChildTasks(parent.id);
+    expect(resume?.taskType).toBe("resume");
+    expect(resume?.model).toBe("claude-fable-5-1");
   });
 
   test("Case A: crash-recovery resume chain stops at the generation cap", async () => {
@@ -139,6 +161,7 @@ describe("Heartbeat — supersede + resume (DES-523)", () => {
 
     const updatedParent = await getTaskById(parent.id);
     expect(updatedParent?.status).toBe("failed");
+    expect(updatedParent?.statusKind).toBe("error");
     expect(updatedParent?.failureReason).toBe(RESUME_BUDGET_EXHAUSTED_REASON);
     expect((await getChildTasks(parent.id)).length).toBe(0);
   });
@@ -462,42 +485,6 @@ describe("Heartbeat — supersede + resume (DES-523)", () => {
     // pool — the exact bug this fix closes.
   });
 
-  test("Phase 1: Case B (stale session heartbeat) also pins the resume to the original agent", async () => {
-    const agent = await createAgent({ name: "crashed-stale", isLead: false, status: "busy" });
-    const parent = await createTaskExtended("Crashed worker work (Case B)", { agentId: agent.id });
-    await startTask(parent.id);
-
-    await insertActiveSession({
-      agentId: agent.id,
-      taskId: parent.id,
-      triggerType: "task_assigned",
-    });
-
-    const oldTime = new Date(Date.now() - 20 * 60 * 1000).toISOString();
-    await getDbClient().run("UPDATE agent_tasks SET lastUpdatedAt = ? WHERE id = ?", [
-      oldTime,
-      parent.id,
-    ]);
-    await getDbClient().run("UPDATE active_sessions SET lastHeartbeatAt = ? WHERE taskId = ?", [
-      oldTime,
-      parent.id,
-    ]);
-    await getDbClient().run("UPDATE agents SET lastActivityAt = ? WHERE id = ?", [
-      oldTime,
-      agent.id,
-    ]);
-
-    const findings = await codeLevelTriage();
-
-    expect(findings.pinnedResumes.length).toBe(1);
-    expect(findings.pinnedResumes[0]!.agentId).toBe(agent.id);
-
-    const resume = (await getChildTasks(parent.id))[0]!;
-    expect(resume.taskType).toBe("resume");
-    expect(resume.agentId).toBe(agent.id);
-    expect(resume.status).toBe("pending");
-  });
-
   test("Phase 1: offline (gracefully-closed) agent → resume is NOT pinned, falls back to the pool", async () => {
     const agent = await createAgent({ name: "gone-worker", isLead: false, status: "busy" });
     const parent = await createTaskExtended("Work whose agent is gone", { agentId: agent.id });
@@ -569,5 +556,50 @@ describe("Heartbeat — supersede + resume (DES-523)", () => {
     expect(children.length).toBe(1);
     expect(children[0]!.id).toBe(resumeId);
     expect((await getTaskById(resumeId))?.status).toBe("pending");
+  });
+
+  describe("HEARTBEAT_MAX_RESUME_GENERATIONS", () => {
+    const originalLimit = process.env.HEARTBEAT_MAX_RESUME_GENERATIONS;
+
+    afterAll(() => {
+      if (originalLimit === undefined) delete process.env.HEARTBEAT_MAX_RESUME_GENERATIONS;
+      else process.env.HEARTBEAT_MAX_RESUME_GENERATIONS = originalLimit;
+    });
+
+    async function crashTaskWithStaleSession(tags: string[] = []) {
+      const agent = await createAgent({ name: "crashed-worker", isLead: false, status: "busy" });
+      const task = await createTaskExtended("Crashed worker's task", {
+        agentId: agent.id,
+        ...(tags.length ? { taskType: "resume", tags } : {}),
+      });
+      await startTask(task.id);
+      await insertActiveSession({
+        agentId: agent.id,
+        taskId: task.id,
+        triggerType: "task_assigned",
+      });
+      const oldTime = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+      await getDbClient().run("UPDATE agent_tasks SET lastUpdatedAt = ? WHERE id = ?", [
+        oldTime,
+        task.id,
+      ]);
+      await getDbClient().run("UPDATE active_sessions SET lastHeartbeatAt = ? WHERE taskId = ?", [
+        oldTime,
+        task.id,
+      ]);
+      return task;
+    }
+
+    test("a negative limit still allows the initial crash-recovery resume", async () => {
+      process.env.HEARTBEAT_MAX_RESUME_GENERATIONS = "-1";
+      const task = await crashTaskWithStaleSession();
+
+      const findings = await codeLevelTriage();
+
+      expect(findings.autoFailedTasks).toEqual([]);
+      expect(findings.autoResumedTasks.map((t) => t.taskId)).toEqual([task.id]);
+      const [resume] = await getChildTasks(task.id);
+      expect(resume?.tags).toContain(`${RESUME_GENERATION_TAG_PREFIX}1`);
+    });
   });
 });

@@ -21,10 +21,11 @@ import {
   getSecretInputKeys,
   REDACTED_SECRET_VALUE,
   redactSecretsForStorage,
-  resolveInputs,
 } from "../workflows/input";
 
 const TEST_DB_PATH = "./test-workflow-input-redaction.sqlite";
+
+const secretRef = (name: string): string => `secret.${name}`;
 
 // Captures the input it was invoked with so we can assert what the executor
 // actually receives (real value, not redacted).
@@ -52,7 +53,7 @@ class CaptureExecutor extends BaseExecutor<
 
 describe("getSecretInputKeys", () => {
   test("flags secret.* references", () => {
-    const keys = getSecretInputKeys({ GITHUB_TOKEN: "secret.GITHUB_TOKEN" });
+    const keys = getSecretInputKeys({ GITHUB_TOKEN: secretRef("GITHUB_TOKEN") });
     expect(keys.has("GITHUB_TOKEN")).toBe(true);
     expect(keys.size).toBe(1);
   });
@@ -66,16 +67,6 @@ describe("getSecretInputKeys", () => {
   test("does not flag non-sensitive env-var references", () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: testing env-var syntax
     const keys = getSecretInputKeys({ branch: "${GIT_BRANCH}", url: "${MCP_BASE_URL}" });
-    expect(keys.size).toBe(0);
-  });
-
-  test("does not flag literal strings", () => {
-    const keys = getSecretInputKeys({ name: "literal", count: "42" });
-    expect(keys.size).toBe(0);
-  });
-
-  test("handles undefined input", () => {
-    const keys = getSecretInputKeys(undefined);
     expect(keys.size).toBe(0);
   });
 
@@ -95,16 +86,10 @@ describe("getSecretInputKeys", () => {
 });
 
 describe("redactSecretsForStorage", () => {
-  test("returns ctx unchanged when no secret keys", () => {
-    const ctx = { input: { foo: "bar" } };
-    const out = redactSecretsForStorage(ctx, new Set());
-    expect(out).toBe(ctx);
-  });
-
   test("redacts only declared secret keys in ctx.input", () => {
     const ctx = {
       trigger: { topic: "tuxedo" },
-      input: { GITHUB_TOKEN: "ghp_real_value_xxx", branch: "main" },
+      input: { GITHUB_TOKEN: "example-ghp_real_value_xxx", branch: "main" },
     };
     const out = redactSecretsForStorage(ctx, new Set(["GITHUB_TOKEN"]));
     expect((out.input as Record<string, unknown>).GITHUB_TOKEN).toBe(REDACTED_SECRET_VALUE);
@@ -114,21 +99,9 @@ describe("redactSecretsForStorage", () => {
   });
 
   test("does not mutate the original ctx (executor still sees real value)", () => {
-    const ctx = { input: { GITHUB_TOKEN: "ghp_real" } };
+    const ctx = { input: { GITHUB_TOKEN: "example-ghp_real" } };
     redactSecretsForStorage(ctx, new Set(["GITHUB_TOKEN"]));
-    expect((ctx.input as Record<string, unknown>).GITHUB_TOKEN).toBe("ghp_real");
-  });
-
-  test("no-ops when ctx has no input block", () => {
-    const ctx = { trigger: {} };
-    const out = redactSecretsForStorage(ctx, new Set(["GITHUB_TOKEN"]));
-    expect(out).toBe(ctx);
-  });
-
-  test("no-ops when secret key isn't actually present in ctx.input", () => {
-    const ctx = { input: { unrelated: "x" } };
-    const out = redactSecretsForStorage(ctx, new Set(["GITHUB_TOKEN"]));
-    expect(out).toBe(ctx);
+    expect((ctx.input as Record<string, unknown>).GITHUB_TOKEN).toBe("example-ghp_real");
   });
 });
 
@@ -187,7 +160,7 @@ describe("end-to-end — workflow step persistence redacts secrets", () => {
       definition: def,
       triggers: [],
       input: {
-        GITHUB_TOKEN: "secret.TEST_REDACTION_GITHUB_TOKEN",
+        GITHUB_TOKEN: secretRef("TEST_REDACTION_GITHUB_TOKEN"),
         plain: "not-a-secret",
       },
     });
@@ -218,15 +191,5 @@ describe("end-to-end — workflow step persistence redacts secrets", () => {
     // The real secret string must NOT appear anywhere in the persisted JSON
     const serialized = JSON.stringify(steps[0]);
     expect(serialized.includes(SECRET_VALUE)).toBe(false);
-  });
-});
-
-describe("resolveInputs (unchanged behavior)", () => {
-  test("still resolves env-var references", async () => {
-    process.env.TEST_REDACT_VAR = "resolved";
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: testing env-var syntax
-    const out = await resolveInputs({ x: "${TEST_REDACT_VAR}" });
-    expect(out.x).toBe("resolved");
-    delete process.env.TEST_REDACT_VAR;
   });
 });

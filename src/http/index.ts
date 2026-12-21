@@ -4,17 +4,28 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import { ensure, initialize } from "@desplega.ai/business-use";
 import type { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { getEnabledCapabilities, hasCapability } from "@/server";
 import { initAgentMail } from "../agentmail";
+import { initAzureDevOps, initAzureDevOpsOutbound } from "../azure-devops";
+import { drainApi, isApiDraining } from "../be/api-drain";
 import {
-  closeDb,
+  closeDatabase,
   emitBuiltInIntegrationConnectedOnce,
   getSwarmConfigs,
+  isPostgresEngine,
+  startPostgres,
   upsertSwarmConfig,
 } from "../be/db";
+import { startTaskSearchBackfill, stopTaskSearchBackfill } from "../be/db/tasks/search-index";
 import { startDbRetention, stopDbRetention } from "../be/db-retention";
+import { seedDbRetentionDefaults } from "../be/db-retention-defaults";
+import { startupEnvValue } from "../be/deployment-env";
+import { startEventLoopLagProbe, stopEventLoopLagProbe, withLoopPath } from "../be/event-loop-lag";
+import { startHumanFreeDrain, stopHumanFreeDrain } from "../be/human-free-drain";
+import { initMcpEventsDispatcher } from "../be/mcp-events/dispatcher";
+import { startMcpOverflowSweep, stopMcpOverflowSweep } from "../be/mcp-overflow-sweep";
+import { setDeploymentEnvReader } from "../be/memory";
 import {
   enqueueAuditRow,
   flushAuditBuffer,
@@ -23,17 +34,41 @@ import {
   stopAuditGc,
   stopAuditWriter,
 } from "../be/rbac-audit";
+import { withRequestMemo } from "../be/request-memo";
+import { startPoolRouting, stopPoolRouting } from "../be/runtime-pools/routing";
+import { seedRuntimePools } from "../be/runtime-pools/seed";
+import { startRuntimeSupervisor, stopRuntimeSupervisor } from "../be/runtime-pools/supervisor";
+import { startSavingsRollup, stopSavingsRollup } from "../be/savings/rollup";
 import { startScratchScriptGc, stopScratchScriptGc } from "../be/scripts/retention";
+import { loadSecretRegistry } from "../be/secret-registry";
 import { seedLegacyCapabilitiesConfig } from "../be/seed-capabilities";
+import { getStorage } from "../be/storage";
+import { readEngineStats } from "../be/storage-root";
+import { readSwarmStateStats } from "../be/swarm-state-stats";
+import { startTaskAutoTitleListener } from "../be/task-auto-title-listener";
+import { initApiTelemetry } from "../be/telemetry-enable";
+import { startWorkerNudgeListener } from "../be/worker-nudge-listener";
+import { withRequestWriteScope } from "../be/write-stats";
+import { initBitbucket } from "../bitbucket";
+import {
+  loadEnabledExtensions,
+  setExtensionLoopbackBaseUrl,
+  stopExtensionRuntime,
+} from "../extensions/lifecycle";
 import { initGitHub } from "../github";
 import { initGitLab } from "../gitlab";
 import { stopHeartbeat } from "../heartbeat";
+import { startChatSdk, stopChatSdk } from "../integrations/chat-sdk/runtime";
 import { initJira } from "../jira";
 import { initLinear } from "../linear";
 import {
   initOtel,
+  isPgMetricsEnabled,
   isPollTracingEnabled,
+  isSwarmMetricsEnabled,
+  startPostgresStatsMetrics,
   startSpan,
+  startSwarmStateMetrics,
   withRemoteContext,
   withSpanContext,
 } from "../otel";
@@ -45,32 +80,55 @@ import { attachRealtimeTransport } from "../realtime/transport";
 import { startScriptRunSupervisor, stopScriptRunSupervisor } from "../script-workflows/supervisor";
 import { getServerSessionsProcessed } from "../server-runtime-counters";
 import { startSlackApp, stopSlackApp } from "../slack";
-import { initTelemetry, telemetry } from "../telemetry";
+import { setTelemetryDbEngine, telemetry } from "../telemetry";
+import { flushOrgActivity } from "../telemetry-activity";
+import { startTelemetryTicker } from "../telemetry-snapshot";
+import { API_DRAINING_HEADER } from "../utils/api-drain";
 import { getApiKey } from "../utils/api-key";
-import { getMcpBaseUrl } from "../utils/constants";
+import { ensure, initialize } from "../utils/business-use";
+import {
+  getConfiguredAppUrls,
+  getScriptApiBaseUrl,
+  setApiLoopbackBaseUrl,
+} from "../utils/constants";
 import { isEnvFlagEnabled } from "../utils/env-flag";
 import { scrubSecrets } from "../utils/secret-scrubber";
 import { initWorkflows } from "../workflows";
 import { handleActiveSessions } from "./active-sessions";
+import { handleAgentLifecycle } from "./agent-lifecycle";
+import { handleAgentProfiles } from "./agent-profiles";
+import { handleAgentFsProxy } from "./agentfs-proxy";
 import { handleAgentRegister, handleAgentsRest } from "./agents";
+import { handleAntigravityOAuthAccounts } from "./antigravity-oauth-accounts";
+import { handleAntigravityOAuthAuth } from "./antigravity-oauth-auth";
 import { handleApiKeys } from "./api-keys";
 import { handleApprovalRequests } from "./approval-requests";
 import { handleApps } from "./apps";
 import { handleAssets } from "./assets";
 import { handleBudgets } from "./budgets";
+import { handleChecklist } from "./checklist";
+import { handleCodexOAuthAccounts } from "./codex-oauth-accounts";
+import { handleCodexOAuthDevice } from "./codex-oauth-device";
 import { handleCodexOAuthKeepWarm } from "./codex-oauth-keep-warm";
+import { handleCodexOAuthSlots } from "./codex-oauth-slots";
+import { handleComb } from "./comb";
 import { handleConfig } from "./config";
 import { handleContext } from "./context";
 import { handleCore, loadGlobalConfigsIntoEnv } from "./core";
 import { handleDbQuery } from "./db-query";
-import { handleEcosystem } from "./ecosystem";
+import { handleDesignSystem } from "./design-system";
 import { handleEvents } from "./events";
+import { handleExtensions } from "./extensions";
 import { handleFavorites } from "./favorites";
+import { handleFleetBenchmark } from "./fleet-benchmark";
 import { handleFs } from "./fs";
+import { handleGitHubToken } from "./github-token";
 import { handleHeartbeat } from "./heartbeat";
+import { handleImprovements } from "./improvements";
 import { handleInboxState } from "./inbox-state";
 import { handleIntegrations } from "./integrations";
 import { handleKv } from "./kv";
+import { handleLinkPreview } from "./link-preview";
 import {
   closeIdleMcpTransports,
   DEFAULT_MCP_TRANSPORT_IDLE_TIMEOUT_MS,
@@ -84,20 +142,31 @@ import { handleMcpServers } from "./mcp-servers";
 import { closeIdleMcpUserTransports, handleMcpUser } from "./mcp-user";
 import { handleMemory, startMemoryGc, stopMemoryGc } from "./memory";
 import { handleMetrics } from "./metrics";
+import { handleModelGroups } from "./model-groups";
+import { handleModelProfiles } from "./model-profiles";
 import { handleModelsCatalog } from "./models-catalog";
 import { handleOAuthCallback, startOAuthPendingGc, stopOAuthPendingGc } from "./oauth-callback";
 import { handleGenericOAuth } from "./oauth-generic";
 import { handleOAuthLocks } from "./oauth-locks";
+import { handleObjectWebhooks } from "./object-webhooks";
+import { handleObjects } from "./objects";
+import { handleOnboarding } from "./onboarding";
 import { handlePageProxy } from "./page-proxy";
 import { handlePages } from "./pages";
 import { handlePagesPublic } from "./pages-public";
 import { handlePoll } from "./poll";
+import { handlePoolKeys } from "./pool-keys";
 import { handlePricing } from "./pricing";
 import { handlePromptTemplates } from "./prompt-templates";
-import { handleRealtimeAsset } from "./realtime";
+import { handleRanking } from "./ranking";
+import { handleRealtimeAsset, handleRealtimeTicket } from "./realtime";
 import { handleRepos } from "./repos";
+import { handleRequestComposition } from "./request-composition";
 import { handleRooms } from "./rooms";
 import { describeRequestRoute } from "./route-def";
+import { handleRuntimePools } from "./runtime-pools";
+import { handleSavings, savingsRollupSql } from "./savings";
+import { handleSavingsCalibration } from "./savings-calibration";
 import { handleSchedules } from "./schedules";
 import { handleScriptConnectionProxy } from "./script-connection-proxy";
 import { handleScriptConnections } from "./script-connections";
@@ -106,21 +175,31 @@ import { handleScripts } from "./scripts";
 import { handleSessionData } from "./session-data";
 import { handleSessions } from "./sessions";
 import { handleSkills } from "./skills";
+import { handleSlackEvents } from "./slack-events";
+import { handleSlackInbound } from "./slack-inbound";
 import { handleStats } from "./stats";
 import { handleStatus } from "./status";
 import { handleTaskTemplates } from "./task-templates";
 import { handleTasks } from "./tasks";
+import { handleTelemetryUi } from "./telemetry-ui";
+import { handleToolHooks } from "./tool-hooks";
 import { handleTrackers } from "./trackers";
+import { handleUsedBy } from "./used-by";
+import { handleUserRoles } from "./user-roles";
 import { handleUsers } from "./users";
 import {
   getPathSegments,
   httpServerSemconvAttributes,
+  loopPathForRequest,
   parseQueryParams,
+  redactShareTokenInPath,
   safeRequestUrlForLog,
   setCorsHeaders,
   warnIfCorsAllowsAnyOrigin,
   wireHttpSpanLifecycle,
+  writeUnhandledError,
 } from "./utils";
+import { handleVcsLinkStates } from "./vcs-link-states";
 import { handleWebhooks } from "./webhooks";
 import { handleWorkflowEvents } from "./workflow-events";
 import { handleWorkflows } from "./workflows";
@@ -151,6 +230,9 @@ const globalState = globalThis as typeof globalThis & {
   __apiGcInterval?: ReturnType<typeof setInterval>;
   __runId?: string;
   __closeRealtime?: () => void;
+  __stopExtensions?: () => Promise<void>;
+  /** Closes the Postgres engine of the previous module instance (pool and lock watcher). */
+  __closeDatabase?: () => Promise<void>;
 };
 
 const API_GC_INTERVAL_MS = 5 * 60 * 1000;
@@ -186,7 +268,8 @@ function startApiGcInterval() {
   }
 
   const interval = setInterval(() => {
-    void sweepRooms().catch((error) =>
+    // The rooms sweep is the DB work of this tick; name it for the stall line.
+    void withLoopPath("http.gc-interval", () => sweepRooms()).catch((error) =>
       console.error("[rooms] Sweep failed:", scrubSecrets(String(error))),
     );
     const closedOwnerTransports = closeIdleMcpTransports(transports, transportActivity, {
@@ -216,8 +299,19 @@ function startApiGcInterval() {
 // Clean up previous server on hot reload
 if (globalState.__httpServer) {
   globalState.__closeRealtime?.();
+  await globalState.__stopExtensions?.();
   console.log("[HTTP] Hot reload detected, closing previous server...");
   globalState.__httpServer.close();
+  // A reload re-evaluates the db module, so its Postgres engine would leak its
+  // pool and ownership lock. Retire it before the new start below.
+  const closePrevious = globalState.__closeDatabase;
+  globalState.__closeDatabase = undefined;
+  await closePrevious?.().catch((err) =>
+    console.error(
+      "[HTTP] Closing the previous Postgres engine failed:",
+      scrubSecrets(err instanceof Error ? err.message : String(err)),
+    ),
+  );
 }
 
 const transports: Record<string, StreamableHTTPServerTransport> = globalState.__transports ?? {};
@@ -285,7 +379,7 @@ const httpServer = createHttpServer(async (req, res) => {
           spanName,
           {
             "http.request.method": req.method ?? "",
-            "url.path": reqPath,
+            "url.path": redactShareTokenInPath(reqPath),
             "url.scheme": semconv["url.scheme"],
             "http.route": httpRoute,
             "server.address": semconv["server.address"],
@@ -306,25 +400,36 @@ const httpServer = createHttpServer(async (req, res) => {
     // nest under it instead of attaching to the root with no parent.
     const handleRequest = async () => {
       setCorsHeaders(req, res);
+      // Tells polling workers to hand off in-flight tasks while this API still serves.
+      if (isApiDraining()) res.setHeader(API_DRAINING_HEADER, "1");
 
       const queryParams = parseQueryParams(req.url || "");
-      const myAgentId = req.headers["x-agent-id"] as string | undefined;
+      let myAgentId = req.headers["x-agent-id"] as string | undefined;
 
       // ── Route handlers (order matters — first match wins) ──
       const handlers: (() => Promise<boolean>)[] = [
         () => handleAgentRegister(req, res, pathSegments, myAgentId),
         () => handlePoll(req, res, pathSegments, queryParams, myAgentId),
         () => handleSessionData(req, res, pathSegments, queryParams, myAgentId),
-        () => handleEcosystem(req, res, pathSegments, myAgentId),
         () => handleTrackers(req, res, pathSegments),
         () => handleWebhooks(req, res, pathSegments),
+        () => handleObjectWebhooks(req, res, pathSegments),
+        () => handleObjects(req, res, pathSegments, queryParams, myAgentId),
+        () => handleAgentLifecycle(req, res, pathSegments, queryParams, myAgentId),
         () => handleAgentsRest(req, res, pathSegments, queryParams, myAgentId),
         () => handleBudgets(req, res, pathSegments, queryParams, myAgentId),
         () => handleContext(req, res, pathSegments, queryParams, myAgentId),
+        () => handleRequestComposition(req, res, pathSegments, queryParams, myAgentId),
         () => handleAssets(req, res, pathSegments, queryParams, myAgentId),
         () => handleTasks(req, res, pathSegments, queryParams, myAgentId),
         () => handleStats(req, res, pathSegments, queryParams, myAgentId),
         () => handleStatus(req, res, pathSegments, queryParams),
+        () => handleOnboarding(req, res, pathSegments, queryParams),
+        () => handleCodexOAuthDevice(req, res, pathSegments, queryParams),
+        () => handleCodexOAuthAccounts(req, res, pathSegments, queryParams),
+        () => handleCodexOAuthSlots(req, res, pathSegments, queryParams),
+        () => handleAntigravityOAuthAuth(req, res, pathSegments, queryParams),
+        () => handleAntigravityOAuthAccounts(req, res, pathSegments, queryParams),
         () => handleActiveSessions(req, res, pathSegments, queryParams, myAgentId),
         () => handlePricing(req, res, pathSegments, queryParams, myAgentId),
         () => handleSchedules(req, res, pathSegments, queryParams, myAgentId),
@@ -332,17 +437,26 @@ const httpServer = createHttpServer(async (req, res) => {
         () => handleWorkflowEvents(req, res, pathSegments, queryParams),
         () => handleApprovalRequests(req, res, pathSegments, queryParams),
         () => handleApps(req, res, pathSegments, queryParams, myAgentId),
+        () => handlePoolKeys(req, res, pathSegments, queryParams),
         () => handleConfig(req, res, pathSegments, queryParams),
         () => handleFs(req, res, pathSegments, queryParams, myAgentId),
+        () => handleGitHubToken(req, res, pathSegments, myAgentId),
+        () => handleAgentFsProxy(req, res),
+        () => handleComb(req, res, pathSegments, queryParams, myAgentId),
         () => handleKv(req, res, pathSegments, queryParams),
         () => handleRooms(req, res, pathSegments, queryParams),
+        () => handleRealtimeTicket(req, res, pathSegments, queryParams),
         () => handleRealtimeAsset(req, res),
-        () => handleIntegrations(req, res, pathSegments),
+        () => handleIntegrations(req, res, pathSegments, queryParams),
+        () => handleSlackEvents(req, res, pathSegments),
+        () => handleSlackInbound(req, res, pathSegments),
         () => handlePromptTemplates(req, res, pathSegments, queryParams),
         () => handleDbQuery(req, res, pathSegments, queryParams),
         () => handleMetrics(req, res, pathSegments, queryParams, myAgentId),
         () => handleModelsCatalog(req, res, pathSegments, queryParams),
-        () => handleRepos(req, res, pathSegments, queryParams),
+        () => handleModelProfiles(req, res, pathSegments, queryParams, myAgentId),
+        () => handleModelGroups(req, res, pathSegments, queryParams, myAgentId),
+        () => handleRepos(req, res, pathSegments, queryParams, myAgentId),
         () => handleSkills(req, res, pathSegments, queryParams, myAgentId),
         () => handleScriptConnections(req, res, pathSegments, queryParams, myAgentId),
         () => handleScriptConnectionProxy(req, res, pathSegments, queryParams, myAgentId),
@@ -360,13 +474,29 @@ const httpServer = createHttpServer(async (req, res) => {
         () => handlePagesPublic(req, res, pathSegments, queryParams),
         () => handlePageProxy(req, res),
         () => handlePages(req, res, pathSegments, queryParams, myAgentId),
+        () => handleDesignSystem(req, res, pathSegments, queryParams, myAgentId),
+        () => handleLinkPreview(req, res, pathSegments, queryParams),
+        () => handleVcsLinkStates(req, res, pathSegments, queryParams),
         () => handleApiKeys(req, res, pathSegments, queryParams),
         () => handleHeartbeat(req, res, pathSegments),
         () => handleEvents(req, res, pathSegments, queryParams, myAgentId),
+        () => handleRuntimePools(req, res, pathSegments, queryParams, myAgentId),
+        () => handleAgentProfiles(req, res, pathSegments, queryParams, myAgentId),
+        () => handleExtensions(req, res, pathSegments, queryParams, myAgentId),
+        () => handleToolHooks(req, res, pathSegments, queryParams, myAgentId),
+        () => handleChecklist(req, res, pathSegments, queryParams, myAgentId),
         () => handleFavorites(req, res, pathSegments, queryParams, myAgentId),
+        () => handleUserRoles(req, res, pathSegments, queryParams),
         () => handleUsers(req, res, pathSegments, queryParams),
-        () => handleSessions(req, res, pathSegments, queryParams),
+        () => handleSessions(req, res, pathSegments, queryParams, myAgentId),
         () => handleInboxState(req, res, pathSegments, queryParams),
+        () => handleTelemetryUi(req, res, pathSegments, queryParams, myAgentId),
+        () => handleUsedBy(req, res, pathSegments, queryParams, myAgentId),
+        () => handleImprovements(req, res, pathSegments, queryParams),
+        () => handleRanking(req, res, pathSegments, queryParams),
+        () => handleFleetBenchmark(req, res, pathSegments, queryParams),
+        () => handleSavings(req, res, pathSegments, queryParams),
+        () => handleSavingsCalibration(req, res, pathSegments, queryParams),
         () => handleTaskTemplates(req, res, pathSegments, queryParams),
         () => handleMcp(req, res, transports, transportActivity, mcpSessionAgents),
         () => handleMcpUser(req, res, transportsUser, sessionUsers, transportActivityUser),
@@ -379,6 +509,7 @@ const httpServer = createHttpServer(async (req, res) => {
         // the async listener as an unhandled rejection and the client got a
         // dropped connection instead of a 500.
         if (await handleCore(req, res, myAgentId, apiKey)) return;
+        myAgentId = req.headers["x-agent-id"] as string | undefined;
 
         for (const handler of handlers) {
           if (await handler()) return;
@@ -392,29 +523,26 @@ const httpServer = createHttpServer(async (req, res) => {
           span.recordException(err);
           span.setStatus({ code: 2, message: err instanceof Error ? err.message : String(err) });
         }
-        const message = err instanceof Error ? err.message : String(err);
-        console.error(
-          `[HTTP] ❌ ${req.method} ${safeRequestUrlForLog(req.url)} → ${scrubSecrets(message)}`,
-        );
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: message }));
-        } else if (!res.writableEnded) {
-          res.end();
-        }
+        writeUnhandledError(res, err, req);
       }
     };
 
-    if (span) {
-      await withSpanContext(span, handleRequest);
-    } else {
-      await handleRequest();
-    }
+    // Name the entry point for the event-loop stall line (and the e2e commit budget).
+    const loopPath = loopPathForRequest(req.method, pathSegments);
+    await withLoopPath(loopPath, () =>
+      withRequestWriteScope(loopPath, () =>
+        withRequestMemo(() => (span ? withSpanContext(span, handleRequest) : handleRequest())),
+      ),
+    );
   });
 });
 
 // Store references in globalThis for hot reload persistence
 const detachRealtime = attachRealtimeTransport(httpServer);
+const { attachControllerTransport } = await import("./controllers-connect");
+const detachControllers = attachControllerTransport(httpServer);
+const stopWorkerNudges = startWorkerNudgeListener();
+const taskAutoTitles = startTaskAutoTitleListener();
 const stopRoomDeletion = realtimeBus.subscribe("room:namespace-deleted", (namespace) => {
   void Promise.resolve(removeNamespaceRooms(String(namespace))).catch((error) =>
     console.error("[rooms] Deletion failed:", scrubSecrets(String(error))),
@@ -422,6 +550,9 @@ const stopRoomDeletion = realtimeBus.subscribe("room:namespace-deleted", (namesp
 });
 globalState.__closeRealtime = () => {
   detachRealtime();
+  detachControllers();
+  stopWorkerNudges();
+  taskAutoTitles.stop();
   stopRoomDeletion();
 };
 globalState.__httpServer = httpServer;
@@ -431,10 +562,12 @@ globalState.__mcpSessionAgents = mcpSessionAgents;
 globalState.__sessionUsers = sessionUsers;
 globalState.__transportActivity = transportActivity;
 globalState.__transportActivityUser = transportActivityUser;
+globalState.__stopExtensions = stopExtensionRuntime;
 
 async function shutdown() {
   globalState.__closeRealtime?.();
   console.log("Shutting down HTTP server...");
+  flushOrgActivity();
   telemetry.server("shutdown", {
     signal: shutdownSignal,
     uptimeMs: Date.now() - serverStartedAt,
@@ -449,9 +582,15 @@ async function shutdown() {
 
   // Stop heartbeat triage
   stopHeartbeat();
+  stopPoolRouting();
+  await stopRuntimeSupervisor();
 
   // Stop the out-of-band queue alarm before disconnecting its Slack notifier.
   stopQueueStallAlarm();
+
+  // Dispatch has stopped. Keep serving, bounded, while workers hand off their
+  // in-flight tasks; new work waits for the next API (see src/be/api-drain.ts).
+  await drainApi();
 
   // Stop durable script workflow subprocesses
   await stopScriptRunSupervisor();
@@ -459,8 +598,11 @@ async function shutdown() {
   // Stop Slack bot
   await stopSlackApp();
 
+  // Stop Chat SDK adapters and drain their background handlers before the DB closes
+  await stopChatSdk();
+
   // Stop OAuth keepalive
-  if (process.env.OAUTH_KEEPALIVE_DISABLE !== "true") {
+  if (!isEnvFlagEnabled("OAUTH_KEEPALIVE_DISABLE", false)) {
     const { stopOAuthKeepalive } = await import("../oauth/keepalive");
     await stopOAuthKeepalive();
   }
@@ -468,14 +610,28 @@ async function shutdown() {
   // Stop the unified OAuth pending-session garbage collector (all flows)
   stopOAuthPendingGc();
 
+  // Stop the expired MCP overflow sweep
+  stopMcpOverflowSweep();
+
   // Stop memory expired-row garbage collector
   stopMemoryGc();
 
   // Stop opt-in session, agent-log, and event retention before closing SQLite.
   await stopDbRetention();
 
+  // Stop the automation-savings rollup before closing SQLite.
+  await stopSavingsRollup();
+
+  // Stop the human-free reclassification drain before closing SQLite.
+  stopHumanFreeDrain();
+
+  // Stop the task search index backfill after its current batch.
+  await stopTaskSearchBackfill();
+
   // Stop scratch-script retention garbage collector
   stopScratchScriptGc();
+
+  await stopExtensionRuntime();
 
   // Stop RBAC audit: retention GC, flush interval, final drain, detach sink
   stopAuditGc();
@@ -487,6 +643,7 @@ async function shutdown() {
     clearInterval(globalState.__apiGcInterval);
     delete globalState.__apiGcInterval;
   }
+  stopEventLoopLagProbe();
 
   // Close all active transports (SSE connections, etc.)
   for (const [id, transport] of Object.entries(transports)) {
@@ -506,11 +663,19 @@ async function shutdown() {
   }
 
   // Drain accepted requests before flushing rooms and closing their database.
-  await new Promise<void>((resolve, reject) => {
-    httpServer.close((error) => (error ? reject(error) : resolve()));
-  });
+  // Bun's `close()` drops only the connections idle at that moment: a keep-alive
+  // socket mid-request stays open and keeps serving a polling worker, so the
+  // close never resolves. Drop each such socket once its request ends.
+  const closeIdle = setInterval(() => httpServer.closeIdleConnections(), 100);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      httpServer.close((error) => (error ? reject(error) : resolve()));
+    });
+  } finally {
+    clearInterval(closeIdle);
+  }
   await closeRooms();
-  closeDb();
+  await closeDatabase();
   console.log("MCP HTTP server closed, and database connection closed");
   process.exit(0);
 }
@@ -546,18 +711,81 @@ if (!globalState.__runId) {
 }
 
 startApiGcInterval();
+startEventLoopLagProbe();
 
 // Load global swarm configs before the server starts listening so decrypt/key
 // failures fail closed instead of leaving the runtime half-initialized.
+// override=true: a value saved in the dashboard wins over the deployment env
+// at boot, matching the reload path and `createServer`. Otherwise a rotated
+// credential saved only in swarm_config silently reverts to the stale env
+// value on the next deploy (2026-09-16 prod Slack outage). Reserved keys
+// (API_KEY, SECRETS_ENCRYPTION_KEY, ...) stay env-only regardless.
+// DATABASE_URL with a postgres:// scheme selects the Postgres engine (decision D1).
+// Its start is asynchronous, so it runs here, before the first database access.
+// The SQLite engine opens lazily on first use, as before.
+if (isPostgresEngine()) {
+  try {
+    await startPostgres();
+    globalState.__closeDatabase = closeDatabase;
+  } catch (err) {
+    console.error(
+      "[startup] Postgres start failed:",
+      scrubSecrets(err instanceof Error ? err.message : String(err)),
+    );
+    process.exit(1);
+  }
+}
+
+// New-install seed: a database created by this boot gets the default
+// retention values as global config rows. Runs before the load below so the
+// rows are injected. Non-fatal: a failed seed leaves retention off.
+try {
+  await seedDbRetentionDefaults();
+} catch (err) {
+  console.warn(
+    "[startup] Retention defaults seed failed (non-fatal):",
+    scrubSecrets(err instanceof Error ? err.message : String(err)),
+  );
+}
+
 let startupConfigsInjected: string[] = [];
 try {
-  startupConfigsInjected = await loadGlobalConfigsIntoEnv(false);
+  startupConfigsInjected = await loadGlobalConfigsIntoEnv(true);
 } catch (err) {
   console.error("[startup] Failed to load global swarm configs before listen:", err);
   process.exitCode = 1;
   throw err;
 }
 warnIfCorsAllowsAnyOrigin();
+// Before any embed: the provider exempts only the deployment env's base URL
+// from the SSRF check, and it fixes that choice when it builds its client.
+// The startup copy, not the live env: stored config and seeders write the live env.
+setDeploymentEnvReader(startupEnvValue);
+
+// Register every stored secret (config secrets of all scopes, OAuth and MCP
+// OAuth credentials, script API tokens) with the scrubber before listen, so
+// egress and the boot retro-sweep below can redact values not touched since
+// the last restart. Non-fatal: a decrypt failure only loses redaction coverage.
+try {
+  const loaded = await loadSecretRegistry();
+  console.log(
+    `[secret-registry] registered config=${loaded.config} oauth=${loaded.oauth} scriptApi=${loaded.scriptApi} runtimeController=${loaded.runtimeController} failed=${loaded.failed}`,
+  );
+} catch (err) {
+  console.error(
+    "[secret-registry] load failed (non-fatal):",
+    scrubSecrets(err instanceof Error ? err.message : String(err)),
+  );
+}
+
+try {
+  await seedRuntimePools();
+} catch (err) {
+  console.error(
+    "[startup] Failed to seed runtime pools:",
+    scrubSecrets(err instanceof Error ? err.message : String(err)),
+  );
+}
 
 // Upgrade seed: explicit CAPABILITIES env values that predate capability
 // gating get the previously always-registered groups backfilled into a
@@ -574,8 +802,10 @@ try {
 // here surfaces the count in the boot log and makes the API ready to recompute
 // USD before the first POST /api/session-costs lands.
 try {
-  const { seedPricingFromModelsDev } = await import("../be/seed-pricing");
-  seedPricingFromModelsDev();
+  // Guarded per DB handle: `createServer()` (one per MCP session) calls the
+  // same helper, so seeding here is what keeps session init off this path.
+  const { ensurePricingSeeded } = await import("../be/boot-seeds");
+  await ensurePricingSeeded();
   const { startPricingRefreshLoop } = await import("../be/pricing-refresh");
   startPricingRefreshLoop();
 } catch (err) {
@@ -583,13 +813,28 @@ try {
 }
 
 try {
-  const { ensureRbacSeedsSynced } = await import("../be/rbac-roles");
-  ensureRbacSeedsSynced();
+  const { ensureModelProfilesSeeded } = await import("../be/boot-seeds");
+  await ensureModelProfilesSeeded();
+} catch (err) {
+  console.error("[startup] Failed to seed model profiles:", err);
+}
+
+try {
+  const { ensureRbacSeeded } = await import("../be/boot-seeds");
+  await ensureRbacSeeded();
 } catch (err) {
   console.error("[startup] Failed to sync RBAC seed rows:", err);
   // RBAC flag-on must fail closed; flag-off deployments should not be bricked
   // by role-catalog drift for a disabled security feature.
   if (isRbacEnabled()) throw err;
+}
+
+// Classify every extension asset once (managed or replaced) on package-content hashes,
+// before seeders, imports, extension loading and the first request. A failure is logged
+// and changes nothing; upgrades still read the old format and the next boot tries again.
+{
+  const { upgradeExtensionAssetHashes } = await import("../be/extensions/asset-hash-upgrade");
+  await upgradeExtensionAssetHashes();
 }
 
 // Seed the built-in entity catalog (scripts today; more kinds later) so
@@ -603,6 +848,26 @@ try {
   await runAllSeeders({ scriptEmbeddingMode: "skip" });
 } catch (err) {
   console.error("[startup] Failed to seed built-in entities:", err);
+}
+
+// Opt-in file import (SWARM_IMPORT_SOURCES[_FILE]); a no-op when unset. See src/be/import.
+try {
+  const { runImports } = await import("../be/import");
+  await runImports();
+} catch (err) {
+  console.error(
+    "[startup] File import failed:",
+    scrubSecrets(err instanceof Error ? err.message : String(err)),
+  );
+}
+
+try {
+  await loadEnabledExtensions();
+} catch (err) {
+  console.error(
+    "[startup] Failed to initialize extensions:",
+    scrubSecrets(err instanceof Error ? err.message : String(err)),
+  );
 }
 
 // Wire the RBAC permission-audit sink into can() and start the batched writer
@@ -619,10 +884,33 @@ startScratchScriptGc();
 initialize();
 
 await initOtel("api");
+// Postgres server gauges (pg_stat_*), read once per metric export over the engine pool.
+if (isPostgresEngine() && isPgMetricsEnabled()) startPostgresStatsMetrics(readEngineStats);
+// Swarm state gauges (failed tasks, approvals, queue) on any engine.
+if (isSwarmMetricsEnabled()) startSwarmStateMetrics(() => readSwarmStateStats());
 
 httpServer
   .listen(port, async () => {
+    const boundAddress = httpServer.address();
+    if (boundAddress && typeof boundAddress === "object") {
+      setExtensionLoopbackBaseUrl(`http://127.0.0.1:${boundAddress.port}`);
+      setApiLoopbackBaseUrl(`http://127.0.0.1:${boundAddress.port}`);
+    }
     console.log(`MCP HTTP server running on http://localhost:${port}/mcp`);
+
+    // Webhook signature handlers (if configured), before the first await below:
+    // /health answers as soon as the server listens, and a delivery that lands
+    // before its handler holds the secret gets a 401 (GitHub does not redeliver).
+    // On Postgres the awaited startup reads below take long enough for that to
+    // happen (github-emulate-flows, ledger part 10). Each init is synchronous.
+    initGitHub();
+    initGitLab();
+    initAzureDevOps();
+    initBitbucket();
+    // Started here, awaited below: the authorize route waits for this run, so a request that
+    // lands before the awaited reads finish does not read an empty oauth_apps table.
+    const linearInit = initLinear();
+    linearInit.catch(() => {});
 
     ensure({
       id: "listen",
@@ -643,36 +931,80 @@ httpServer
     // The api-server is the sole authority for the install identity — pass
     // generateIfMissing so it mints a new install ID on first boot. Workers
     // must NOT mint (see src/commands/runner.ts).
-    await initTelemetry(
-      "api-server",
-      async (key) => (await getSwarmConfigs({ scope: "global", key }))?.[0]?.value,
-      async (key, value) => {
-        await upsertSwarmConfig({ scope: "global", key, value });
-      },
-      { generateIfMissing: true },
-    );
+    const telemetryGetConfig = async (key: string) =>
+      (await getSwarmConfigs({ scope: "global", key }))?.[0]?.value;
+    const telemetrySetConfig = async (key: string, value: string) => {
+      await upsertSwarmConfig({ scope: "global", key, value });
+    };
+    // Every event of this process carries the storage engine (`db_engine`).
+    setTelemetryDbEngine(getStorage().capabilities.dbQueryDialect);
+    // Also keeps the accessors so turning telemetry on at runtime re-inits it.
+    await initApiTelemetry(telemetryGetConfig, telemetrySetConfig);
     telemetry.server("started", { port });
+    // Org email domain (hourly + on user changes) and the daily org.snapshot.
+    startTelemetryTicker({ getConfig: telemetryGetConfig, setConfig: telemetrySetConfig });
     if (process.env.GITHUB_TOKEN) {
       await emitBuiltInIntegrationConnectedOnce("github");
     }
 
-    // Start Slack bot (if configured)
-    await startSlackApp();
+    // Start Slack bot (if configured). Never let a Slack failure abort the
+    // rest of this callback: on 2026-09-16 an invalid app token made
+    // app.start() reject here, and the scheduler, heartbeat, script-run
+    // supervisor, and OAuth sweeps below never started while /health stayed
+    // green for 7 hours. Slack is one integration, not the boot path.
+    try {
+      await startSlackApp();
+    } catch (err) {
+      console.error("[Slack] Failed to start, continuing boot without Slack:", err);
+    }
+
+    // Chat SDK channel: never the boot path, so not awaited. Adapter init
+    // makes network calls (Slack's auth.test retries for up to ~30 min), and
+    // the scheduler, heartbeat and supervisor below must start regardless.
+    void startChatSdk().catch((err: unknown) => {
+      console.error(
+        "[chat-sdk] Failed to start, continuing without Chat SDK:",
+        scrubSecrets(err instanceof Error ? err.message : String(err)),
+      );
+    });
+
+    // The shared agent-fs org learns this swarm's URL at boot, for the live
+    // app's "Continue with <swarm>", while the org has none. A URL that an org
+    // admin set stays. Only an explicit APP_URL: the hosted fallback would
+    // point a self-hosted org at another swarm. Not awaited: agent-fs is optional.
+    void import("../be/seed/agent-fs-provision")
+      .then(({ syncAgentFsOrgSwarmUrl }) => syncAgentFsOrgSwarmUrl(getConfiguredAppUrls()[0]))
+      .catch((err: unknown) => {
+        console.warn(
+          "[agent-fs] Failed to set the org swarm URL:",
+          scrubSecrets(err instanceof Error ? err.message : String(err)),
+        );
+      });
+
+    // Re-check the agent-fs file.changed webhook of every drive that holds
+    // objects. Not awaited and never throws: object-reindex is the fallback.
+    void import("../be/primitives/object-webhooks")
+      .then(({ ensureObjectWebhooksForKnownDrives }) => ensureObjectWebhooksForKnownDrives())
+      .catch((err: unknown) => {
+        console.warn(
+          "[objects] agent-fs webhook boot check failed:",
+          scrubSecrets(err instanceof Error ? err.message : String(err)),
+        );
+      });
 
     // Independent of workers, scheduler targets, and heartbeat agent tasks.
     startQueueStallAlarm();
 
-    // Initialize GitHub webhook handler (if configured)
-    initGitHub();
+    initAzureDevOpsOutbound();
 
-    // Initialize GitLab webhook handler (if configured)
-    initGitLab();
+    // MCP Events webhook delivery for /mcp-user subscribers (gated per event by MCP_USER_EVENTS_ENABLED)
+    initMcpEventsDispatcher();
 
     // Initialize AgentMail webhook handler (if configured)
     initAgentMail();
 
     // Initialize Linear tracker integration (if configured)
-    await initLinear();
+    await linearInit;
 
     // Initialize Jira tracker integration (if configured)
     await initJira();
@@ -681,16 +1013,18 @@ httpServer
     await initWorkflows();
 
     // Reconcile durable script workflow subprocesses
-    await startScriptRunSupervisor(getMcpBaseUrl());
+    await startScriptRunSupervisor(getScriptApiBaseUrl());
 
-    // Start scheduler (if enabled)
+    // Start scheduler (if enabled). The interval is read post-hydration, like
+    // heartbeat below, and parsed so an unusable value keeps the 10s default (#3169).
     if (hasCapability("scheduling")) {
-      const { startScheduler } = await import("../scheduler");
+      const { parseSchedulerIntervalMs, startScheduler } = await import("../scheduler");
       const { getExecutorRegistry } = await import("../workflows");
-      const intervalMs = Number(process.env.SCHEDULER_INTERVAL_MS) || 10000;
-      startScheduler(getExecutorRegistry(), intervalMs, {
-        runId: globalState.__runId!,
-      });
+      startScheduler(
+        getExecutorRegistry(),
+        parseSchedulerIntervalMs(process.env.SCHEDULER_INTERVAL_MS),
+        { runId: globalState.__runId! },
+      );
     }
 
     // Start heartbeat triage (unless disabled). Read post-hydration (this block
@@ -698,13 +1032,15 @@ httpServer
     // restart — which is what the Configuration page's "Restart required"
     // badge promises for HEARTBEAT_DISABLE / HEARTBEAT_INTERVAL_MS.
     if (!isEnvFlagEnabled("HEARTBEAT_DISABLE", false)) {
-      const { startHeartbeat } = await import("../heartbeat");
-      const heartbeatMs = Number(process.env.HEARTBEAT_INTERVAL_MS) || 90000;
-      startHeartbeat(heartbeatMs);
+      const { parseHeartbeatIntervalMs, startHeartbeat } = await import("../heartbeat");
+      startHeartbeat(parseHeartbeatIntervalMs(process.env.HEARTBEAT_INTERVAL_MS));
     }
 
+    startPoolRouting();
+    startRuntimeSupervisor();
+
     // Start OAuth token keepalive (proactive refresh to prevent expiry)
-    if (process.env.OAUTH_KEEPALIVE_DISABLE !== "true") {
+    if (!isEnvFlagEnabled("OAUTH_KEEPALIVE_DISABLE", false)) {
       const { startOAuthKeepalive } = await import("../oauth/keepalive");
       startOAuthKeepalive();
     }
@@ -712,7 +1048,7 @@ httpServer
     // Start generic OAuth token refresh sweep (all oauth_apps providers,
     // 15-min tick, first run ~1 min after boot). Complements the tracker-only
     // keepalive above — see src/be/oauth-refresh-sweep.ts.
-    if (process.env.OAUTH_REFRESH_SWEEP_DISABLE !== "true") {
+    if (!isEnvFlagEnabled("OAUTH_REFRESH_SWEEP_DISABLE", false)) {
       const { startOAuthRefreshSweep } = await import("../be/oauth-refresh-sweep");
       startOAuthRefreshSweep();
     }
@@ -720,40 +1056,72 @@ httpServer
     // Start the unified OAuth pending-session garbage collector (5-min tick, all flows)
     startOAuthPendingGc();
 
-    // Start expired-memory garbage collector (1-hour tick, immediate first run)
+    // Delete expired MCP overflow values (10-min tick, off the spill path)
+    startMcpOverflowSweep();
+
+    // Start expired-memory garbage collector (1-hour tick, first run 2 min after boot)
     await startMemoryGc();
 
     // Start the opt-in DB retention sweep after config hydration. Every key is
     // read on each tick, so config reloads take effect without a restart.
     await startDbRetention();
 
+    // Hourly automation-savings rollup (backfills 90 days in the background).
+    startSavingsRollup(savingsRollupSql);
+
+    // Finish the human-free reclassification a request left queued (a very large
+    // task tree, or a restart mid-drain). Wakes on demand; see human-free-drain.ts.
+    startHumanFreeDrain();
+
+    // Index the task rows migration 256 (SQLite) or 391 (Postgres) left out,
+    // in batches. Until it finishes, SQLite search stays on LIKE and Postgres
+    // search matches those rows through the expression indexes of 368. See
+    // src/be/db/tasks/search-index.ts.
+    void startTaskSearchBackfill();
+
     // (RBAC audit sink is wired pre-listen — see above httpServer.listen.)
 
-    // Background backfill: re-embed any agent_memory rows with wrong-dimension
-    // embeddings (e.g. 1536d instead of 512d). Non-blocking, idempotent, no-op
-    // when the DB is clean. See src/be/memory/boot-reembed.ts.
-    import("../be/memory/boot-reembed")
-      .then(({ runBootReembed }) => runBootReembed())
+    // Background embedding maintenance: re-embed every memory and script
+    // vector when the embedding space (endpoint, model, dimensions, document
+    // prefix) changed, then embed rows with a missing or wrong-length vector.
+    // Non-blocking, idempotent, resumable. See src/be/memory/embedding-space.ts.
+    import("../be/memory/embedding-space")
+      .then(({ runEmbeddingMaintenance }) => runEmbeddingMaintenance({ backfill: true }))
       .catch((err) => {
-        console.error("[boot-reembed] startup backfill failed (non-fatal):", err);
+        console.error("[embedding-space] startup maintenance failed (non-fatal):", err);
       });
 
-    // Background backfill: embed any scripts that were seeded without embeddings
-    // (scriptEmbeddingMode: "skip" during boot). Non-blocking, idempotent, no-op
-    // when every non-scratch script already has an embedding.
-    import("../be/scripts/boot-reembed")
-      .then(({ runBootReembedScripts }) => runBootReembedScripts())
+    // Normalize stored schema JSON so defaulted fields become optional.
+    // This repair never executes script source. It is idempotent and non-fatal.
+    import("../be/scripts/boot-args-schema")
+      .then(({ runBootArgsSchemaBackfill }) => runBootArgsSchemaBackfill())
       .catch((err) => {
-        console.error("[boot-reembed-scripts] startup backfill failed (non-fatal):", err);
+        console.error("[boot-args-schema] startup backfill failed (non-fatal):", err);
       });
 
-    // One-time scrub: retroactively redact any session_logs rows containing
-    // sensitive patterns that pre-date the defense-in-depth scrub layer.
-    // Idempotent, tracked via seed_state.
-    import("../be/boot-scrub-logs")
-      .then(({ runBootScrubLogs }) => runBootScrubLogs())
+    // Versioned retro-sweep: once per SCRUBBER_RULES_VERSION, redact stored
+    // rows (logs, tasks, memory, events, workflow steps) that pre-date the
+    // current scrubber rules. Idempotent and resumable, tracked via seed_state.
+    import("../be/boot-scrub-sweep")
+      .then(({ runBootScrubSweep }) => runBootScrubSweep())
       .catch((err) => {
-        console.error("[boot-scrub-logs] startup scrub failed (non-fatal):", err);
+        console.error("[boot-scrub-sweep] startup scrub failed (non-fatal):", err);
+      });
+
+    // User merges queued by POST /api/users/{id}/merge run in batches off the
+    // request. A job the previous process left running or failed is re-queued
+    // and continues from its last committed batch. See src/be/user-merge-jobs.ts.
+    import("../be/user-merge-jobs")
+      .then(({ resumeUserMergeJobs }) => resumeUserMergeJobs())
+      .catch((err) => {
+        console.error("[user-merge] startup resume failed (non-fatal):", err);
+      });
+
+    // Source key backfill is idempotent, resumable, and non-fatal.
+    import("../be/session-source-backfill")
+      .then(({ runSessionSourceBackfill }) => runSessionSourceBackfill())
+      .catch((err) => {
+        console.error("[session-source-backfill] startup run failed (non-fatal):", err);
       });
   })
   .on("error", (err) => {

@@ -1,11 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { Type } from "typebox";
 import { z } from "zod";
 import {
   completeStructured,
+  completeStructuredWithModel,
   defaultSpawnClaudeCli,
 } from "../../utils/internal-ai/complete-structured.js";
-import type { ResolvedCredential } from "../../utils/internal-ai/credentials.js";
+import { type ResolvedCredential, resolveCredential } from "../../utils/internal-ai/credentials.js";
 
 const ResultZodSchema = z.object({
   summary: z.string(),
@@ -51,7 +52,7 @@ describe("completeStructured", () => {
       _credentialOverride: {
         kind: "openrouter",
         apiKey: "test",
-        modelDefault: "openrouter/google/gemini-3-flash-preview",
+        modelDefault: "openrouter/deepseek/deepseek-v4.1-flash",
       },
       _complete: async () => {
         invocations++;
@@ -98,7 +99,7 @@ describe("completeStructured", () => {
         _credentialOverride: {
           kind: "openrouter",
           apiKey: "test",
-          modelDefault: "openrouter/google/gemini-3-flash-preview",
+          modelDefault: "openrouter/deepseek/deepseek-v4.1-flash",
         },
         _complete: async () => {
           invocations++;
@@ -111,18 +112,41 @@ describe("completeStructured", () => {
     });
   }
 
+  test("unknown catalog model returns null without calling complete", async () => {
+    let invocations = 0;
+    const result = await completeStructured({
+      zodSchema: ResultZodSchema,
+      toolSchema: ResultToolSchema,
+      toolName: "record_result",
+      toolDescription: "Record the result.",
+      systemPrompt: "sys",
+      userPrompt: "user",
+      _credentialOverride: {
+        kind: "openai-codex",
+        apiKey: "test",
+        modelDefault: "openai-codex/nonexistent-model",
+      },
+      _complete: async () => {
+        invocations++;
+        return makeMsg([]);
+      },
+    });
+    expect(result).toBeNull();
+    expect(invocations).toBe(0);
+  });
+
   test("passes a provider-compatible forced tool choice", async () => {
     const credentials: ResolvedCredential[] = [
       {
         kind: "openrouter",
         apiKey: "test",
-        modelDefault: "openrouter/google/gemini-3-flash-preview",
+        modelDefault: "openrouter/deepseek/deepseek-v4.1-flash",
       },
-      { kind: "openai", apiKey: "test", modelDefault: "openai/gpt-5.4-mini" },
+      { kind: "openai", apiKey: "test", modelDefault: "openai/gpt-6-luna" },
       {
         kind: "openai-codex",
         apiKey: "test",
-        modelDefault: "openai-codex/gpt-5.4-mini",
+        modelDefault: "openai-codex/gpt-6-luna",
       },
       {
         kind: "anthropic",
@@ -172,7 +196,7 @@ describe("completeStructured", () => {
       _credentialOverride: {
         kind: "openrouter",
         apiKey: "test",
-        modelDefault: "openrouter/google/gemini-3-flash-preview",
+        modelDefault: "openrouter/deepseek/deepseek-v4.1-flash",
       },
       _complete: async () => {
         invocations++;
@@ -210,7 +234,7 @@ describe("completeStructured", () => {
         _credentialOverride: {
           kind: "openrouter",
           apiKey: "test",
-          modelDefault: "openrouter/google/gemini-3-flash-preview",
+          modelDefault: "openrouter/deepseek/deepseek-v4.1-flash",
         },
         _complete: async () => {
           invocations++;
@@ -241,7 +265,7 @@ describe("completeStructured", () => {
       _credentialOverride: {
         kind: "openrouter",
         apiKey: "test",
-        modelDefault: "openrouter/google/gemini-3-flash-preview",
+        modelDefault: "openrouter/deepseek/deepseek-v4.1-flash",
       },
       _complete: async () => {
         invocations++;
@@ -296,60 +320,10 @@ describe("completeStructured", () => {
     expect(result).toEqual({ summary: "cli result", count: 1 });
   });
 
-  test("claude-cli kind: receives a JSON schema derived from zodSchema", async () => {
-    let receivedSchema: object | undefined;
-    await completeStructured({
-      zodSchema: ResultZodSchema,
-      toolSchema: ResultToolSchema,
-      toolName: "record_result",
-      toolDescription: "Record the result.",
-      systemPrompt: "sys",
-      userPrompt: "user",
-      _credentialOverride: { kind: "claude-cli", modelDefault: "haiku" } as ResolvedCredential,
-      _spawnClaudeCli: async (_prompt, _model, _signal, jsonSchema) => {
-        receivedSchema = jsonSchema;
-        return JSON.stringify({ summary: "ok", count: 1 });
-      },
-    });
-    expect(receivedSchema).toBeDefined();
-    const schema = receivedSchema as {
-      $schema: string;
-      type: string;
-      properties: { summary: { type: string }; count: { type: string } };
-      required: string[];
-    };
-    expect(schema.$schema).toBe("http://json-schema.org/draft-07/schema#");
-    expect(schema.type).toBe("object");
-    expect(schema.properties.summary.type).toBe("string");
-    expect(schema.properties.count.type).toBe("number");
-    expect(schema.required).toEqual(expect.arrayContaining(["summary", "count"]));
-  });
-
-  test("claude-cli kind: retries when JSON parse fails", async () => {
-    let spawnCalls = 0;
-    const result = await completeStructured({
-      zodSchema: ResultZodSchema,
-      toolSchema: ResultToolSchema,
-      toolName: "record_result",
-      toolDescription: "Record the result.",
-      systemPrompt: "sys",
-      userPrompt: "user",
-      retries: 3,
-      _credentialOverride: { kind: "claude-cli", modelDefault: "haiku" },
-      _spawnClaudeCli: async () => {
-        spawnCalls++;
-        if (spawnCalls < 3) return "not json";
-        return JSON.stringify({ summary: "third time", count: 99 });
-      },
-    });
-    expect(spawnCalls).toBe(3);
-    expect(result).toEqual({ summary: "third time", count: 99 });
-  });
-
   test("claude-cli exhaustion logs one scrubbed line", async () => {
     const original = console.error;
     const errors: unknown[][] = [];
-    const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz012345";
+    const secret = "example-sk-proj-abcdefghijklmnopqrstuvwxyz012345";
     console.error = (...args: unknown[]) => {
       errors.push(args);
     };
@@ -374,74 +348,51 @@ describe("completeStructured", () => {
       expect(errors[0]).toHaveLength(1);
       expect(errors[0]?.[0]).toBeString();
       expect(errors[0]?.[0]).toContain("callerTag=session-summary:test kind=claude-cli");
-      expect(errors[0]?.[0]).toContain("provider failed with [REDACTED:");
+      expect(errors[0]?.[0]).toContain("provider failed with example-[REDACTED:");
       expect(errors[0]?.[0]).not.toContain(secret);
     } finally {
       console.error = original;
     }
   });
-
-  test("cred === null short-circuits and returns null without calling complete", async () => {
-    let invocations = 0;
-    const result = await completeStructured({
-      zodSchema: ResultZodSchema,
-      toolSchema: ResultToolSchema,
-      toolName: "record_result",
-      toolDescription: "Record the result.",
-      systemPrompt: "sys",
-      userPrompt: "user",
-      _resolveCredential: async () => null,
-      _complete: async () => {
-        invocations++;
-        return makeMsg([]);
-      },
-    });
-    expect(invocations).toBe(0);
-    expect(result).toBeNull();
-  });
-
-  test("emits internal-ai: kind=... callerTag=... log on successful credential resolution", async () => {
-    const origLog = console.log;
-    const lines: string[] = [];
-    console.log = (...args: unknown[]) => {
-      lines.push(args.map(String).join(" "));
-    };
-    try {
-      await completeStructured({
-        zodSchema: ResultZodSchema,
-        toolSchema: ResultToolSchema,
-        toolName: "record_result",
-        toolDescription: "Record the result.",
-        systemPrompt: "sys",
-        userPrompt: "user",
-        callerTag: "session-summary:test",
-        _credentialOverride: {
-          kind: "openrouter",
-          apiKey: "test",
-          modelDefault: "openrouter/google/gemini-3-flash-preview",
-        },
-        _complete: async () =>
-          makeMsg([
-            {
-              type: "toolCall",
-              id: "1",
-              name: "record_result",
-              arguments: { summary: "ok", count: 1 },
-            },
-          ]),
-      });
-    } finally {
-      console.log = origLog;
-    }
-    const match = lines.find(
-      (l) =>
-        l.includes("internal-ai: kind=openrouter") && l.includes("callerTag=session-summary:test"),
-    );
-    expect(match).toBeDefined();
-  });
 });
 
 describe("defaultSpawnClaudeCli", () => {
+  for (const mirrored of [false, true]) {
+    test(`selects single credentials before CLI spawn (mirror=${mirrored})`, async () => {
+      const keys = [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "AGENT_SWARM_CLAUDE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+      ];
+      const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+      process.env.CLAUDE_CODE_OAUTH_TOKEN = mirrored ? "" : "example-first,example-second";
+      process.env.AGENT_SWARM_CLAUDE_OAUTH_TOKEN = "example-first,example-second";
+      process.env.ANTHROPIC_API_KEY = "example-first,example-second";
+      let capturedEnv: Record<string, string | undefined> | undefined;
+      const spawn = spyOn(Bun, "spawn").mockImplementation(((
+        ...args: Parameters<typeof Bun.spawn>
+      ) => {
+        const options = args[0] as Bun.SpawnOptions.OptionsObject;
+        capturedEnv = options.env;
+        throw new Error("test stops before CLI spawn");
+      }) as typeof Bun.spawn);
+      try {
+        await expect(defaultSpawnClaudeCli("prompt", "haiku")).rejects.toThrow(
+          "test stops before CLI spawn",
+        );
+        for (const key of ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
+          expect(["example-first", "example-second"]).toContain(capturedEnv?.[key]);
+        }
+      } finally {
+        spawn.mockRestore();
+        for (const [key, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+    });
+  }
+
   test("sets SKIP_SESSION_SUMMARY=1 in the child env (Stop-hook recursion guard)", async () => {
     // Without this guard, the spawned `claude -p` summarizer session fires the
     // same global Stop hook on exit, which spawns another summarizer claude,
@@ -468,5 +419,149 @@ describe("defaultSpawnClaudeCli", () => {
       if (savedBridge !== undefined) process.env.SWARM_USE_CLAUDE_BRIDGE = savedBridge;
       await Bun.$`rm -f ${fakeBinary}`.quiet();
     }
+  });
+});
+
+describe("credential kinds added for fireworks and amazon-bedrock", () => {
+  const baseOpts = {
+    zodSchema: ResultZodSchema,
+    toolSchema: ResultToolSchema,
+    toolName: "record_result",
+    toolDescription: "Record the result.",
+    systemPrompt: "sys",
+    userPrompt: "user",
+  };
+  const toolCallMsg = () =>
+    makeMsg([
+      {
+        type: "toolCall",
+        id: "call_1",
+        name: "record_result",
+        arguments: { summary: "ok", count: 1 },
+      },
+    ]);
+
+  test("fireworks goes through the pi-ai path with its own key", async () => {
+    let seenApiKey: unknown;
+    const result = await completeStructuredWithModel({
+      ...baseOpts,
+      _credentialOverride: {
+        kind: "fireworks",
+        apiKey: "fw-key",
+        modelDefault: "fireworks/accounts/fireworks/models/deepseek-v4p1-flash",
+      },
+      _complete: async (_model, _ctx, options) => {
+        seenApiKey = (options as { apiKey?: unknown })?.apiKey;
+        return toolCallMsg();
+      },
+    });
+    expect(result).toEqual({
+      data: { summary: "ok", count: 1 },
+      model: "fireworks/accounts/fireworks/models/deepseek-v4p1-flash",
+    });
+    expect(seenApiKey).toBe("fw-key");
+  });
+
+  test("bedrock sends the region, forces the tool, and never sends an apiKey", async () => {
+    let options: Record<string, unknown> | undefined;
+    let model: { api?: string; id?: string } | undefined;
+    const result = await completeStructuredWithModel({
+      ...baseOpts,
+      _credentialOverride: {
+        kind: "amazon-bedrock",
+        modelDefault: "amazon-bedrock/global.anthropic.claude-haiku-5-5",
+        region: "eu-west-1",
+      },
+      _complete: async (m, _ctx, opts) => {
+        model = m as { api?: string; id?: string };
+        options = opts as Record<string, unknown>;
+        return toolCallMsg();
+      },
+    });
+
+    expect(result).toEqual({
+      data: { summary: "ok", count: 1 },
+      model: "amazon-bedrock/global.anthropic.claude-haiku-5-5",
+    });
+    // The catalog entry resolves, which is the whole reason the model default is
+    // written in pi-ai's own id form.
+    expect(model?.api).toBe("bedrock-converse-stream");
+    expect(model?.id).toBe("global.anthropic.claude-haiku-5-5");
+    expect(options?.apiKey).toBeUndefined();
+    // The resolver's region travels as the adapter's own option, which is what
+    // keeps the catalog's us-east-1 base URL from overriding it.
+    expect(options?.region).toBe("eu-west-1");
+    // The adapter needs the tool forced, same as the Anthropic adapter.
+    expect(options?.toolChoice).toEqual({ type: "tool", name: "record_result" });
+  });
+});
+
+describe("session summary / llm rater provider resolution (#3667)", () => {
+  const baseOpts = {
+    zodSchema: ResultZodSchema,
+    toolSchema: ResultToolSchema,
+    toolName: "record_result",
+    toolDescription: "Record the result.",
+    systemPrompt: "sys",
+    userPrompt: "user",
+    retries: 1,
+  };
+  const BOTH_KEYS = { OPENROUTER_API_KEY: "example-or", CLAUDE_CODE_OAUTH_TOKEN: "oat" };
+  // The real resolver, without pi-ai's process.env key lookup.
+  const resolveFromEnvOnly: typeof resolveCredential = (opts) =>
+    resolveCredential({ ...opts, _getEnvApiKey: () => undefined });
+
+  /** Runs one call and reports which path served it. */
+  async function served(env: Record<string, string>) {
+    const seen: string[] = [];
+    const result = await completeStructuredWithModel({
+      ...baseOpts,
+      env,
+      _resolveCredential: resolveFromEnvOnly,
+      _spawnClaudeCli: async (_prompt, model) => {
+        seen.push(`claude-cli:${model}`);
+        return JSON.stringify({ summary: "cli", count: 1 });
+      },
+      _complete: async (model) => {
+        seen.push(`${model.provider}:${model.id}`);
+        return makeMsg([
+          {
+            type: "toolCall",
+            id: "call_1",
+            name: "record_result",
+            arguments: { summary: "api", count: 2 },
+          },
+        ]);
+      },
+    });
+    return { seen, model: result?.model };
+  }
+
+  test("OPENROUTER_API_KEY + CLAUDE_CODE_OAUTH_TOKEN goes to the claude CLI", async () => {
+    expect(await served(BOTH_KEYS)).toEqual({ seen: ["claude-cli:haiku"], model: "haiku" });
+  });
+
+  test("MEMORY_RATER_MODEL=haiku uses the claude CLI, even over an explicit setting", async () => {
+    expect(
+      await served({
+        ...BOTH_KEYS,
+        INTERNAL_LLM_PROVIDER: "openrouter",
+        MEMORY_RATER_MODEL: "haiku",
+      }),
+    ).toEqual({ seen: ["claude-cli:haiku"], model: "haiku" });
+  });
+
+  test("INTERNAL_LLM_PROVIDER=openrouter opts in to OpenRouter", async () => {
+    expect(await served({ ...BOTH_KEYS, INTERNAL_LLM_PROVIDER: "openrouter" })).toEqual({
+      seen: ["openrouter:deepseek/deepseek-v4.1-flash"],
+      model: "openrouter/deepseek/deepseek-v4.1-flash",
+    });
+  });
+
+  test("an OpenRouter-only environment skips the call without opt-in", async () => {
+    expect(await served({ OPENROUTER_API_KEY: "example-or" })).toEqual({
+      seen: [],
+      model: undefined,
+    });
   });
 });

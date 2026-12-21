@@ -1,8 +1,19 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
-import { getResolvedConfig } from "../be/db";
+import {
+  ChatSdkActionError,
+  ChatSdkStatusSchema,
+  getChatSdkStatus,
+  registerTelegramWebhook,
+} from "../integrations/chat-sdk/status";
+import { getSlackAppIconUrl } from "../slack/app-icon";
+import { buildSlackManifest } from "../slack/manifest";
+import { selectCredential } from "../utils/credentials";
+import { ensureHttpPermission } from "./config";
+import { resolveConfigValue, resolveMcpBaseUrl } from "./config-values";
 import { route } from "./route-def";
+import { jsonError } from "./utils";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -45,6 +56,22 @@ const McpUserConfigSchema = z.object({
   mcpUserUrl: z.string(),
 });
 
+const SlackManifestSchema = z.record(z.string(), z.unknown());
+
+const TelegramRegisterWebhookSchema = z.object({
+  webhookUrl: z.string(),
+  webhookInfo: z.looseObject({
+    url: z.string(),
+    has_custom_certificate: z.boolean().optional(),
+    pending_update_count: z.number().optional(),
+    last_error_date: z.number().optional(),
+    last_error_message: z.string().optional(),
+    max_connections: z.number().optional(),
+    ip_address: z.string().optional(),
+    allowed_updates: z.array(z.string()).optional(),
+  }),
+});
+
 // ─── Route Definition ────────────────────────────────────────────────────────
 
 const claudeManagedTestRoute = route({
@@ -61,6 +88,10 @@ const claudeManagedTestRoute = route({
         "Connection result — `{ ok: true, agentName, model }` on success or `{ ok: false, error }` on any failure (missing config, Anthropic API error). Always 200 OK.",
       schema: ClaudeManagedTestResultSchema,
     },
+  },
+  rbac: {
+    ungated:
+      "connection test that resolves integration secrets server-side; no verb covers it, so user roles need admin",
   },
 });
 
@@ -79,44 +110,64 @@ const mcpUserConfigRoute = route({
   },
 });
 
-// ─── Helpers ─────────────────────────────────────────────────────────────────
+const slackManifestRoute = route({
+  method: "get",
+  path: "/api/integrations/slack/manifest",
+  pattern: ["api", "integrations", "slack", "manifest"],
+  summary: "Build a Slack app manifest for this swarm",
+  tags: ["Integrations"],
+  query: z.object({ name: z.string().optional() }),
+  responses: {
+    200: { description: "Slack app manifest", schema: SlackManifestSchema },
+  },
+});
 
-/**
- * Look up a config value by key. Falls back to `process.env` when no
- * swarm_config row exists — mirrors the resolution order used elsewhere
- * (see `loadGlobalConfigsIntoEnv`).
- *
- * Returns the trimmed value or `null` if unset/empty.
- */
-async function resolveConfigValue(key: string): Promise<string | null> {
-  const configs = await getResolvedConfig();
-  // The setup CLI persists keys in lowercase (e.g. `managed_agent_id`) while
-  // the docker-entrypoint hydrates env vars in uppercase (`MANAGED_AGENT_ID`).
-  // Look up both variants so this endpoint works against either shape.
-  const variants = [key, key.toLowerCase(), key.toUpperCase()];
-  for (const variant of variants) {
-    const row = configs.find((c) => c.key === variant);
-    if (row && typeof row.value === "string" && row.value.length > 0) {
-      return row.value;
-    }
-  }
-  // Env fallback — the row may not exist if the operator deployed via env
-  // file rather than swarm_config.
-  const envValue = process.env[key];
-  if (envValue && envValue.length > 0) return envValue;
-  return null;
-}
+const slackAppIconRoute = route({
+  method: "get",
+  path: "/api/integrations/slack/app-icon",
+  pattern: ["api", "integrations", "slack", "app-icon"],
+  summary: "The Slack app's own avatar, shown on posts with no icon override",
+  tags: ["Integrations"],
+  responses: {
+    200: {
+      description: "`imageUrl` is null when Slack is off or the lookup fails.",
+      schema: z.object({ imageUrl: z.string().nullable() }),
+    },
+  },
+});
 
-async function resolveMcpBaseUrl(): Promise<string> {
-  // Browser-facing connect URLs: prefer the public ingress origin
-  // (PUBLIC_MCP_BASE_URL) over the internal MCP_BASE_URL so split deployments
-  // (Helm) surface a host the user's browser can actually reach. Both honor the
-  // swarm_config → env resolution order. Falls back to the localhost dev base.
-  const configured =
-    (await resolveConfigValue("PUBLIC_MCP_BASE_URL")) ?? (await resolveConfigValue("MCP_BASE_URL"));
-  const fallback = `http://localhost:${process.env.PORT || "3013"}`;
-  return (configured || fallback).replace(/\/+$/, "");
-}
+const chatSdkStatusRoute = route({
+  method: "get",
+  path: "/api/integrations/chat/status",
+  pattern: ["api", "integrations", "chat", "status"],
+  summary:
+    "Chat SDK channel status: enabled flag, Slack clash, per-adapter health and webhook URL.",
+  tags: ["Integrations"],
+  responses: {
+    200: {
+      description:
+        "Per-adapter status. `health` is `disabled` for an adapter that is not running. Never contains secret values.",
+      schema: ChatSdkStatusSchema,
+    },
+  },
+});
+
+const chatSdkTelegramRegisterWebhookRoute = route({
+  method: "post",
+  path: "/api/integrations/chat/telegram/register-webhook",
+  pattern: ["api", "integrations", "chat", "telegram", "register-webhook"],
+  summary:
+    "Register this swarm's public Telegram webhook URL and secret token with the Bot API (setWebhook), then return getWebhookInfo.",
+  tags: ["Integrations"],
+  body: z.object({}).optional(),
+  responses: {
+    200: { description: "Webhook registered", schema: TelegramRegisterWebhookSchema },
+    400: { description: "Telegram is not configured for webhook mode" },
+    403: { description: "Only the lead agent or a dashboard user can register the webhook" },
+    502: { description: "The Telegram Bot API rejected the call" },
+  },
+  rbac: { permission: "integration.chat.manage" },
+});
 
 // ─── Public handler factory ──────────────────────────────────────────────────
 
@@ -127,13 +178,62 @@ async function resolveMcpBaseUrl(): Promise<string> {
 export function createIntegrationsHandler(deps: TestConnectionDeps = {}) {
   const buildClient =
     deps.buildClient ??
-    ((apiKey: string) => new Anthropic({ apiKey }) as unknown as ClaudeManagedTestClient);
+    ((apiKey: string) =>
+      // oxlint-disable-next-line anti-slop/no-chained-type-assertions -- the SDK client is a superset of this narrow test seam.
+      new Anthropic({ apiKey }) as unknown as ClaudeManagedTestClient);
 
   return async function handleIntegrations(
     req: IncomingMessage,
     res: ServerResponse,
     pathSegments: string[],
+    queryParams = new URLSearchParams(),
   ): Promise<boolean> {
+    if (slackManifestRoute.match(req.method, pathSegments)) {
+      const parsed = await slackManifestRoute.parse(req, res, pathSegments, queryParams);
+      if (!parsed) return true;
+      slackManifestRoute.respond(res, 200, buildSlackManifest(parsed.query.name));
+      return true;
+    }
+
+    if (slackAppIconRoute.match(req.method, pathSegments)) {
+      slackAppIconRoute.respond(res, 200, { imageUrl: await getSlackAppIconUrl() });
+      return true;
+    }
+
+    if (chatSdkStatusRoute.match(req.method, pathSegments)) {
+      chatSdkStatusRoute.respond(res, 200, await getChatSdkStatus());
+      return true;
+    }
+
+    if (chatSdkTelegramRegisterWebhookRoute.match(req.method, pathSegments)) {
+      const parsed = await chatSdkTelegramRegisterWebhookRoute.parse(
+        req,
+        res,
+        pathSegments,
+        queryParams,
+      );
+      if (!parsed) return true;
+      // Operators and dashboard users pass; agents need the verb (lead-only
+      // under the legacy policy).
+      if (
+        !(await ensureHttpPermission(
+          req,
+          res,
+          "integration.chat.manage",
+          "Registering the Telegram webhook requires the lead agent",
+        ))
+      ) {
+        return true;
+      }
+      try {
+        chatSdkTelegramRegisterWebhookRoute.respond(res, 200, await registerTelegramWebhook());
+      } catch (error) {
+        if (!(error instanceof ChatSdkActionError)) throw error;
+        jsonError(res, error.message, error.status);
+      }
+      return true;
+    }
+
     if (mcpUserConfigRoute.match(req.method, pathSegments)) {
       const mcpBaseUrl = await resolveMcpBaseUrl();
       mcpUserConfigRoute.respond(res, 200, { mcpBaseUrl, mcpUserUrl: `${mcpBaseUrl}/mcp-user` });
@@ -156,7 +256,10 @@ export function createIntegrationsHandler(deps: TestConnectionDeps = {}) {
       }
 
       try {
-        const client = buildClient(apiKey);
+        // A comma pool is one key per call, as the runner does.
+        const client = buildClient(
+          selectCredential(apiKey, undefined, "ANTHROPIC_API_KEY").selected,
+        );
         const agent = await client.beta.agents.retrieve(agentId);
         // `agent.model` is `BetaManagedAgentsModelConfig` ({id, speed}). Flatten
         // to a string so the UI can render it directly without type guards.

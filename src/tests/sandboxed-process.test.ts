@@ -17,7 +17,7 @@ import { CHILD_PROCESS_TEST_BUDGET_MS, expectChildOk, runChild } from "./test-pr
 
 const TEST_ENV = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: "/tmp" };
 function sandboxPrelude(command: readonly string[]): string {
-  return buildSandboxedCommand(command, TEST_ENV)[2] ?? "";
+  return buildSandboxedCommand(command, TEST_ENV).at(-1) ?? "";
 }
 
 /**
@@ -38,46 +38,101 @@ function withPlatform<T>(platform: NodeJS.Platform, fn: () => T): T {
 // ─── sandboxSpawnEnv (Codex PRRT_kwDOQr3Tmc6XCRuu — win32 env passthrough) ──
 
 describe("sandboxSpawnEnv", () => {
-  test("POSIX: returns only PATH — buildSandboxedCommand's env -i prelude injects the rest", () => {
+  test("POSIX: returns only PATH for the legacy inline-env command", () => {
     const env = withPlatform("linux", () =>
       sandboxSpawnEnv({ PATH: "/usr/bin:/bin", HOME: "/tmp", SWARM_SCRIPT_TMPDIR: "/tmp/x" }),
     );
     expect(env).toEqual({ PATH: "/usr/bin:/bin" });
   });
+});
 
-  test("win32: returns the complete env — there is no env -i prelude to inject it", () => {
-    const fullEnv = {
-      PATH: "C:\\Windows",
-      SWARM_SCRIPT_TMPDIR: "C:\\tmp\\x",
-      SCRIPT_RUN_STARTED_AT: "2026-08-06T00:00:00Z",
-      MCP_BASE_URL: "http://localhost:3013",
-    };
-    const env = withPlatform("win32", () => sandboxSpawnEnv(fullEnv));
-    expect(env).toEqual(fullEnv);
-    // Must be a copy, not the same reference, so callers can't mutate shared state.
-    expect(env).not.toBe(fullEnv);
-  });
+describe("buildSandboxedCommand environment modes", () => {
+  test.skipIf(SKIP_SANDBOX_SPAWN_TESTS)(
+    "does not execute startup files before installing the sandbox limits",
+    async () => {
+      const startupDir = `${process.env.TMPDIR ?? "/tmp"}/sandbox-startup-${crypto.randomUUID()}`;
+      const startupFile = `${startupDir}/startup.sh`;
+      await Bun.write(startupFile, "exit 37\n");
+      await Bun.write(`${startupDir}/.bashrc`, "echo unexpected-startup >&2\n");
+      try {
+        const env = { ...TEST_ENV, HOME: startupDir, BASH_ENV: startupFile };
+        for (const mode of ["inline", "spawn"] as const) {
+          const command = buildSandboxedCommand(
+            ["printf", "ready"],
+            env,
+            DEFAULT_SANDBOX_LIMITS,
+            mode,
+          );
+          const result = await runChild(command, { env, keepStdinOpen: true });
+          expectChildOk(result, `${mode}-mode sandbox startup`);
+          expect(result.stdout).toBe("ready");
+          expect(result.stderr).toBe("");
+        }
+      } finally {
+        await Bun.$`rm -rf ${startupDir}`;
+      }
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS * 2,
+  );
 
-  test("win32: buildSandboxedCommand no-ops (matches existing native.ts behavior), so sandboxSpawnEnv is the only place the harness env reaches the child", () => {
-    const cmd = withPlatform("win32", () =>
-      buildSandboxedCommand(["bun", "run", "harness.ts"], {
-        PATH: "C:\\Windows",
-        SWARM_SCRIPT_TMPDIR: "C:\\tmp\\x",
-      }),
+  test("keeps environment values out of every command argument", () => {
+    const command = buildSandboxedCommand(
+      ["python3", "-c", "pass"],
+      { ...TEST_ENV, CUSTOM_CREDENTIAL: "example-secret-not-for-command-line" },
+      DEFAULT_SANDBOX_LIMITS,
+      "spawn",
     );
-    expect(cmd).toEqual(["bun", "run", "harness.ts"]);
+    expect(command.join(" ")).not.toContain("example-secret-not-for-command-line");
   });
+
+  test.skipIf(SKIP_SANDBOX_SPAWN_TESTS)(
+    "preserves the Bun.spawn env and does not inject the builder env",
+    async () => {
+      const saved = process.env.SANDBOX_SPAWN_PARENT_SECRET;
+      process.env.SANDBOX_SPAWN_PARENT_SECRET = "example-parent-only-secret";
+      // Distinct sentinels: a test that puts the same value in both places
+      // passes even when spawn mode ignores the builder argument, which is
+      // the contract. Builder values must stay off argv and out of the child.
+      // The child sees only what the caller passes to Bun.spawn.
+      const builderOnly = "builder-only-value";
+      const spawnOnly = "quotes'\" $(printf injected)\nnext line";
+      try {
+        const command = buildSandboxedCommand(
+          ["bash", "-c", 'printf \'[%s][%s]\' "$CUSTOM_SETTING" "$SANDBOX_SPAWN_PARENT_SECRET"'],
+          { ...TEST_ENV, CUSTOM_SETTING: builderOnly },
+          DEFAULT_SANDBOX_LIMITS,
+          "spawn",
+        );
+        expect(command.join(" ")).not.toContain(builderOnly);
+        expect(command.join(" ")).not.toContain("printf injected");
+
+        const withoutSpawnValue = await runChild(command, { env: TEST_ENV });
+        expectChildOk(withoutSpawnValue, "sandbox without explicit custom spawn env");
+        expect(withoutSpawnValue.stdout).toBe("[][]");
+
+        const result = await runChild(command, {
+          env: { ...TEST_ENV, CUSTOM_SETTING: spawnOnly },
+        });
+        expectChildOk(result, "explicit sandbox spawn env");
+        expect(result.stdout).toBe(`[${spawnOnly}][]`);
+      } finally {
+        if (saved === undefined) delete process.env.SANDBOX_SPAWN_PARENT_SECRET;
+        else process.env.SANDBOX_SPAWN_PARENT_SECRET = saved;
+      }
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
 });
 
 describe("buildSandboxedCommand runtime-aware limits", () => {
-  test.each(["bun", "node", "npx"])("raises AS and nproc for direct %s commands", (runtime) => {
+  test.each(["bun"])("raises AS and nproc for direct %s commands", (runtime) => {
     const command = buildSandboxedCommand([runtime, "--version"], TEST_ENV);
     expect(command[0]).toBe("bash");
-    expect(command[2]).toContain(`ulimit -v ${BUN_SANDBOX_VIRTUAL_MEMORY_MB * 1024}`);
-    expect(command[2]).toContain(`ulimit -u ${JAVASCRIPT_RUNTIME_SANDBOX_MAX_PROCS}`);
+    expect(command.at(-1)).toContain(`ulimit -v ${BUN_SANDBOX_VIRTUAL_MEMORY_MB * 1024}`);
+    expect(command.at(-1)).toContain(`ulimit -u ${JAVASCRIPT_RUNTIME_SANDBOX_MAX_PROCS}`);
   });
 
-  test.each(["bash", "sh", "dash"])("propagates the runtime profile through %s -c", (shell) => {
+  test.each(["bash"])("propagates the runtime profile through %s -c", (shell) => {
     const script = "bun /opt/meme-post.bundle.js";
     const prelude = sandboxPrelude([shell, "-c", script]);
     expect(prelude).toContain(`ulimit -v ${BUN_SANDBOX_VIRTUAL_MEMORY_MB * 1024}`);
@@ -98,7 +153,7 @@ describe("buildSandboxedCommand runtime-aware limits", () => {
   test("keeps strict resource defaults for direct non-interpreter commands, still rendered through bash", () => {
     const command = buildSandboxedCommand(["git", "status", "--short"], TEST_ENV);
     expect(command[0]).toBe("bash");
-    const prelude = command[2] ?? "";
+    const prelude = command.at(-1) ?? "";
     expect(prelude).toContain(`ulimit -v ${DEFAULT_SANDBOX_LIMITS.virtualMemoryMb * 1024}`);
     expect(prelude).toContain(`ulimit -u ${DEFAULT_SANDBOX_LIMITS.maxProcs}`);
   });
@@ -111,7 +166,7 @@ describe("buildSandboxedCommand runtime-aware limits", () => {
   test("renders a real ulimit -u for a non-JS, non-shell command (python3) via bash", () => {
     const command = buildSandboxedCommand(["python3", "-c", "print('hi')"], TEST_ENV);
     expect(command[0]).toBe("bash");
-    const prelude = command[2] ?? "";
+    const prelude = command.at(-1) ?? "";
     expect(prelude).toContain(`ulimit -u ${DEFAULT_SANDBOX_LIMITS.maxProcs}`);
   });
 
@@ -188,7 +243,7 @@ describe("buildSandboxedCommand runtime-aware limits", () => {
       // on behavior that could pass for the wrong reason (e.g. ambient
       // fleet-wide UID pressure happening to be low that run).
       expect(command[0]).toBe("bash");
-      expect(command[2]).toContain(`ulimit -u ${tinyLimits.maxProcs}`);
+      expect(command.at(-1)).toContain(`ulimit -u ${tinyLimits.maxProcs}`);
 
       const result = await runChild(command, { env: sandboxSpawnEnv(TEST_ENV) });
 

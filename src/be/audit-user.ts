@@ -1,7 +1,33 @@
 import type { IncomingMessage } from "node:http";
-import { getRequestAuth } from "../utils/request-auth-context";
+import { isGroupKey } from "../assets/key";
+import { sourceOfKey } from "../assets/source-key";
+import { authUserId, getRequestAuth } from "../utils/request-auth-context";
 import { getAgentCurrentTask, getTaskById } from "./db";
 import { findUserByExternalId } from "./users";
+
+/** Resolve a source task only when the calling agent owns it. */
+export async function resolveCallerTask(
+  sourceTaskId: string | undefined,
+  callerAgentId: string | undefined,
+) {
+  if (!callerAgentId) return null;
+  const task = sourceTaskId
+    ? await getTaskById(sourceTaskId)
+    : await getAgentCurrentTask(callerAgentId);
+  return task?.agentId === callerAgentId ? task : null;
+}
+
+/**
+ * Return the calling task's group key, excluding namespace roots, resource
+ * leaves and source groups (a Slack channel or chat thread is not a user group).
+ */
+export async function resolveTaskGroupKey(
+  sourceTaskId: string | undefined,
+  callerAgentId: string | undefined,
+): Promise<string | undefined> {
+  const task = await resolveCallerTask(sourceTaskId, callerAgentId);
+  return task && isGroupKey(task.key) && !sourceOfKey(task.key) ? task.key : undefined;
+}
 
 /**
  * Resolve the trusted audit-actor user id for a write to an audited table
@@ -29,20 +55,8 @@ export async function resolveTaskAuditUserId(
   sourceTaskId: string | undefined,
   callerAgentId: string | undefined,
 ): Promise<string | null> {
-  if (!callerAgentId) return null;
-
-  let resolvedSourceTaskId = sourceTaskId;
-  if (!resolvedSourceTaskId) {
-    const currentTask = await getAgentCurrentTask(callerAgentId);
-    if (currentTask) resolvedSourceTaskId = currentTask.id;
-  }
-  if (!resolvedSourceTaskId) return null;
-
-  const task = await getTaskById(resolvedSourceTaskId);
+  const task = await resolveCallerTask(sourceTaskId, callerAgentId);
   if (!task) return null;
-  // Bind the header to the caller's own task — otherwise it is just a
-  // client-chosen value and its requester cannot be trusted.
-  if (task.agentId !== callerAgentId) return null;
 
   if (task.requestedByUserId) return task.requestedByUserId;
 
@@ -54,20 +68,60 @@ export async function resolveTaskAuditUserId(
   return null;
 }
 
+const firstHeader = (h: string | string[] | undefined) => (Array.isArray(h) ? h[0] : h);
+
 /**
- * HTTP variant of {@link resolveTaskAuditUserId}.
+ * The person an HTTP request acts for, for identity and authorization: a
+ * workflow run's or task's requester, asset-key and OAuth ownership, tracker
+ * authorization. Trusted request user first, else the ownership-validated
+ * `X-Source-Task-Id` task (or the caller's current task).
  *
- * Resolves the audit actor from trusted server-side request context first (an
- * authenticated request user is never client-controlled), then falls back to
- * the ownership-validated `X-Source-Task-Id` resolution.
+ * Never reads `X-Audit-Source-Task-Id`: a script run's task attributes its
+ * writes, but must not hand its requester to the workflows, tasks or grants
+ * the script creates.
+ */
+export async function resolveHttpRequesterUserId(
+  req: IncomingMessage,
+  callerAgentId: string | undefined,
+): Promise<string | null> {
+  const userId = authUserId(getRequestAuth(req));
+  if (userId) return userId;
+  return resolveTaskAuditUserId(firstHeader(req.headers["x-source-task-id"]), callerAgentId);
+}
+
+/**
+ * The person to record in a `created_by` / `updated_by` audit column. Same as
+ * {@link resolveHttpRequesterUserId}, plus the audit-only
+ * `X-Audit-Source-Task-Id` that script `ctx.swarm` calls send (same ownership
+ * gate). Use it for audit attribution only; identity and authorization use
+ * {@link resolveHttpRequesterUserId}.
  */
 export async function resolveHttpAuditUserId(
   req: IncomingMessage,
   callerAgentId: string | undefined,
 ): Promise<string | null> {
-  const auth = getRequestAuth(req);
-  if (auth?.kind === "user") return auth.userId;
-  const header = req.headers["x-source-task-id"];
-  const sourceTaskId = Array.isArray(header) ? header[0] : header;
+  const userId = authUserId(getRequestAuth(req));
+  if (userId) return userId;
+  const sourceTaskId =
+    firstHeader(req.headers["x-source-task-id"]) ??
+    firstHeader(req.headers["x-audit-source-task-id"]);
   return resolveTaskAuditUserId(sourceTaskId, callerAgentId);
+}
+
+/**
+ * Who made a write: the calling agent (NULL for a human or system write) and
+ * the person behind it. Audited tables store it as `createdByAgentId` /
+ * `created_by` on insert and `updatedByAgentId` / `updated_by` on update.
+ */
+export type AuditActor = { agentId: string | null; userId: string | null };
+
+/** {@link resolveHttpAuditUserId} plus the calling agent, for HTTP routes. */
+export async function resolveHttpAuditActor(
+  req: IncomingMessage,
+  callerAgentId: string | undefined,
+): Promise<AuditActor> {
+  return {
+    agentId: callerAgentId ?? null,
+    userId: await resolveHttpAuditUserId(req, callerAgentId),
+  };
 }

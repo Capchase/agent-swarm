@@ -8,9 +8,14 @@
 import type { AgentTaskStatus, TaskAttachment } from "../types";
 import { getAppUrl } from "../utils/constants";
 import { taskAttachmentDisplayUrl } from "../utils/task-attachment-links";
+import { UI_SPEC_ACTION_PREFIX } from "../utils/task-ui-spec";
+import { APPROVAL_ACTION_PREFIX } from "./approval-buttons";
+import { completedStatusIcon, iconPrefix } from "./reaction-shortcode";
 
 // Slack limits section text to 3000 chars; we use 2900 for safety.
 export const MAX_SECTION_LENGTH = 2900;
+// Slack caps the text of all `markdown` blocks in one message at 12,000 chars.
+export const MAX_MARKDOWN_BLOCK_LENGTH = 12_000;
 export const MAX_BLOCKS_PER_COMPLETION_MESSAGE = 45;
 
 // biome-ignore lint/suspicious/noExplicitAny: Slack block types are complex unions; we build plain objects
@@ -44,8 +49,26 @@ export function getTaskUrl(taskId: string): string {
  * - Slack:  *bold*,  *bold*,   _italic_, ~strike~,   *Header*, text (url)
  */
 export function markdownToSlack(text: string): string {
+  const code: string[] = [];
+  // Leave the closing delimiter unconsumed so adjacent candidates are all seen.
+  const usedMarkers = new Set(
+    Array.from(text.matchAll(/\uE002(\d+)(?=\uE002)/g), (match) => match[1]),
+  );
+  let markerIndex = 0;
+  while (usedMarkers.has(String(markerIndex))) markerIndex++;
+  const codeMarker = `\uE002${markerIndex}\uE002`;
+  // Hide code from every formatting rule, including blank-line normalization.
+  const protectedText = text.replace(
+    /\\[\s\S]|```[\s\S]*?(?:```|$)|(?<!`)(`+)(?!`)(?:(?!\r?\n[ \t]*\r?\n)[\s\S])*?(?<!`)\1(?!`)/g,
+    (match) => {
+      // Consume escapes outside code; inline runs must match within one paragraph.
+      if (match.startsWith("\\")) return match;
+      code.push(match);
+      return `${codeMarker}${code.length - 1}\uE003`;
+    },
+  );
   return (
-    text
+    protectedText
       // Images: keep alt text and expose the URL plainly.
       .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_match, alt, url) =>
         alt ? `${alt} (${url})` : url,
@@ -67,40 +90,95 @@ export function markdownToSlack(text: string): string {
       .replace(/\uE000(.+?)\uE001/g, "*$1*")
       // Strikethrough ~~text~~ -> ~text~
       .replace(/~~(.+?)~~/g, "~$1~")
-      // Inline code already works the same
       // Bullet points already work the same
       // Remove excessive blank lines
       .replace(/\n{3,}/g, "\n\n")
+      .replace(
+        new RegExp(`${codeMarker}(\\d+)\\uE003`, "g"),
+        (_match, index) => code[Number(index)]!,
+      )
   );
 }
 
 /**
- * Split text into chunks that fit within Slack's section text limit.
+ * Split text into chunks that fit within Slack's section text limit, or
+ * `maxLength` for other block types (a `markdown` block takes 12,000).
  */
-export function splitSlackSectionText(text: string): string[] {
-  if (text.length <= MAX_SECTION_LENGTH) return [text];
+export function splitSlackSectionText(text: string, maxLength = MAX_SECTION_LENGTH): string[] {
+  if (text.length <= maxLength) return [text];
 
   const chunks: string[] = [];
   let remaining = text;
   while (remaining.length > 0) {
-    if (remaining.length <= MAX_SECTION_LENGTH) {
+    if (remaining.length <= maxLength) {
       chunks.push(remaining);
       break;
     }
     // Try to split at a newline
-    let splitIdx = remaining.lastIndexOf("\n", MAX_SECTION_LENGTH);
-    if (splitIdx < MAX_SECTION_LENGTH / 2) {
+    let splitIdx = remaining.lastIndexOf("\n", maxLength);
+    if (splitIdx < maxLength / 2) {
       // No good newline break, try splitting at space
-      splitIdx = remaining.lastIndexOf(" ", MAX_SECTION_LENGTH);
+      splitIdx = remaining.lastIndexOf(" ", maxLength);
     }
-    if (splitIdx < MAX_SECTION_LENGTH / 2) {
+    if (splitIdx < maxLength / 2) {
       // No good break point at all, hard split
-      splitIdx = MAX_SECTION_LENGTH;
+      splitIdx = maxLength;
+      // Keep a surrogate pair (emoji, astral char) together: never end a
+      // chunk on a lone high surrogate.
+      const prev = remaining.charCodeAt(splitIdx - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) splitIdx -= 1;
     }
     chunks.push(remaining.slice(0, splitIdx));
     remaining = remaining.slice(splitIdx).trimStart();
   }
   return chunks;
+}
+
+/** Action ids the swarm's own Slack handlers act on (see `actions.ts`, `approval-actions.ts`). */
+const RESERVED_ACTION_IDS = new Set(["cancel_task", "follow_up_task", "view_task_logs"]);
+const RESERVED_ACTION_PREFIXES = [APPROVAL_ACTION_PREFIX, UI_SPEC_ACTION_PREFIX];
+
+/**
+ * The first `action_id` in caller-supplied Block Kit that one of the swarm's
+ * own action handlers would act on, or `undefined` when there is none.
+ * Searches nested objects and arrays.
+ */
+export function findReservedActionId(value: unknown): string | undefined {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findReservedActionId(item);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (!value || typeof value !== "object") return undefined;
+  for (const [key, child] of Object.entries(value)) {
+    if (
+      key === "action_id" &&
+      typeof child === "string" &&
+      (RESERVED_ACTION_IDS.has(child) ||
+        RESERVED_ACTION_PREFIXES.some((prefix) => child.startsWith(prefix)))
+    ) {
+      return child;
+    }
+    const found = findReservedActionId(child);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+// Slack's hard cap on section text.
+const SLACK_SECTION_TEXT_LIMIT = 3000;
+
+/**
+ * Default blocks for a tool message sent without explicit `blocks`: one
+ * mrkdwn section per chunk, so text over the section limit still sends.
+ * Text Slack accepts in one section stays one section, so links and code
+ * fences are never split below the limit.
+ */
+export function buildMrkdwnSectionBlocks(text: string): SlackBlock[] {
+  if (text.length <= SLACK_SECTION_TEXT_LIMIT) return [sectionBlock(text)];
+  return splitSlackSectionText(text).map((chunk) => sectionBlock(chunk));
 }
 
 // --- Block primitives ---
@@ -110,6 +188,62 @@ function contextBlock(...elements: string[]): SlackBlock {
     type: "context",
     elements: elements.map((text) => ({ type: "mrkdwn", text })),
   };
+}
+
+// Block Kit limits for a `context` block: at most 10 elements, and each text
+// object at most 3000 characters.
+// https://docs.slack.dev/reference/block-kit/blocks/context-block
+export const MAX_CONTEXT_ELEMENTS = 10;
+export const MAX_CONTEXT_TEXT_LENGTH = 3000;
+
+/**
+ * A caption: a `context` block (Slack's small grey text) for secondary
+ * metadata such as sources and attachments, so it never competes with the
+ * answer. Items are pre-rendered mrkdwn joined by ` · ` after an optional
+ * `heading:` and packed into elements inside Block Kit limits. Items that
+ * do not fit collapse into a trailing `+N more`, linked to `moreUrl` when
+ * given. Returns undefined when there is nothing to show.
+ */
+export function buildCaptionBlock(
+  items: readonly string[],
+  opts: { heading?: string; moreUrl?: string } = {},
+): SlackBlock | undefined {
+  const packed: { text: string; count: number }[] = [];
+  for (const item of items) {
+    const last = packed.at(-1);
+    const separator = last?.count === 0 ? " " : " · ";
+    if (last && last.text.length + separator.length + item.length <= MAX_CONTEXT_TEXT_LENGTH) {
+      last.text += `${separator}${item}`;
+      last.count++;
+      continue;
+    }
+    if (!last && opts.heading) {
+      const headed = `${opts.heading}: ${item}`;
+      if (headed.length <= MAX_CONTEXT_TEXT_LENGTH) {
+        packed.push({ text: headed, count: 1 });
+        continue;
+      }
+      packed.push({ text: `${opts.heading}:`, count: 0 });
+    }
+    // An item longer than one text object cannot be shown without breaking
+    // its link; it is counted under "+N more" instead.
+    if (item.length <= MAX_CONTEXT_TEXT_LENGTH) packed.push({ text: item, count: 1 });
+  }
+  const shownIn = (elements: typeof packed) =>
+    elements.reduce((total, element) => total + element.count, 0);
+  let kept = packed;
+  if (
+    kept.length > MAX_CONTEXT_ELEMENTS ||
+    (kept.length === MAX_CONTEXT_ELEMENTS && shownIn(kept) < items.length)
+  ) {
+    kept = kept.slice(0, MAX_CONTEXT_ELEMENTS - 1);
+  }
+  const omitted = items.length - shownIn(kept);
+  const elements = kept.filter((element) => element.count > 0 || omitted > 0).map((e) => e.text);
+  if (omitted > 0) {
+    elements.push(opts.moreUrl ? `<${opts.moreUrl}|+${omitted} more>` : `+${omitted} more`);
+  }
+  return elements.length > 0 ? contextBlock(...elements) : undefined;
 }
 
 function sectionBlock(text: string): SlackBlock {
@@ -167,17 +301,23 @@ function resolveAttachmentDisplay(a: TaskAttachment): string {
  * Per-line format: `• <name> — _<intent>_ — <plain URL>` where the italic
  * descriptor falls back to `description` and is omitted when both are empty.
  */
-export function formatAttachmentsBlockForSlack(attachments: TaskAttachment[]): string {
+export function formatAttachmentsBlockForSlack(
+  attachments: TaskAttachment[],
+  syntax: "mrkdwn" | "markdown" = "mrkdwn",
+): string {
   if (attachments.length === 0) return "";
+  // A `markdown` block reads GitHub-flavored markdown: `**bold**` and `- ` lists.
+  const bold = syntax === "markdown" ? "**" : "*";
+  const bullet = syntax === "markdown" ? "-" : "•";
   const capped = attachments.slice(0, SLACK_ATTACHMENTS_MAX);
   const lines = capped.map((a) => {
     const descriptor = a.intent || a.description;
     const middle = descriptor ? ` — _${descriptor}_` : "";
     const display = resolveAttachmentDisplay(a);
     const tail = display ? ` — ${display}` : "";
-    return `• *${a.name}*${middle}${tail}`;
+    return `${bullet} ${bold}${a.name}${bold}${middle}${tail}`;
   });
-  return `\n\n*Attachments (${attachments.length}):*\n${lines.join("\n")}`;
+  return `\n\n${bold}Attachments (${attachments.length}):${bold}\n${lines.join("\n")}`;
 }
 
 /**
@@ -238,7 +378,7 @@ export function buildCompletedBlocks(opts: {
   trailer?: string;
 }): SlackBlock[] {
   const taskLink = getTaskLink(opts.taskId);
-  let line = `✅ *${opts.agentName}* (${taskLink})`;
+  let line = `${iconPrefix(completedStatusIcon())}*${opts.agentName}* (${taskLink})`;
   if (opts.duration) line += ` · ${opts.duration}`;
 
   const blocks: SlackBlock[] = [sectionBlock(line)];
@@ -387,6 +527,7 @@ const STATUS_ICON: Record<TreeStatusIcon, string> = {
   failed: "❌",
   cancelled: "🚫",
   superseded: "↪️",
+  skipped: "🔇",
 };
 
 const MAX_VISIBLE_CHILDREN = 8;
@@ -423,9 +564,10 @@ export function isTreeOutputTruncated(text: string): boolean {
  * Render a single node line: icon + bold name + task link + optional duration.
  */
 function renderNodeLine(node: TreeNode): string {
-  const icon = STATUS_ICON[node.status] ?? "•";
+  const icon =
+    node.status === "completed" ? completedStatusIcon() : (STATUS_ICON[node.status] ?? "•");
   const taskLink = getTaskLink(node.taskId);
-  let line = `${icon} *${node.agentName}* (${taskLink})`;
+  let line = `${iconPrefix(icon)}*${node.agentName}* (${taskLink})`;
   if (node.duration) line += ` · ${node.duration}`;
   if (node.steered) line += " · _steered_";
   return line;
@@ -555,7 +697,7 @@ export function buildTreeBlocks(roots: TreeNode[]): SlackBlock[] {
   );
 
   const treeTexts = roots.map(renderTree);
-  const blocks: SlackBlock[] = [sectionBlock(treeTexts.join("\n\n"))];
+  const blocks: SlackBlock[] = treeTexts.length > 0 ? [sectionBlock(treeTexts.join("\n\n"))] : [];
 
   // Attachment blocks for completed nodes, with per-tree-message cap.
   const attachmentNodes = collectAttachmentNodes(roots);

@@ -10,6 +10,13 @@ on:
   # https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#triggering-merge-group-checks-with-github-actions
   merge_group:
 
+# A new push to a PR cancels that PR's superseded gate run. merge_group runs are
+# never cancelled: each queue entry has its own gh-readonly-queue ref, and
+# cancelling one would drop the PR from the queue.
+concurrency:
+  group: merge-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   detect-changes:
     name: Detect Changes
@@ -27,12 +34,25 @@ jobs:
       vendored_openapi: ${{ steps.check.outputs.vendored_openapi }}
       docker: ${{ steps.check.outputs.docker }}
       ui: ${{ steps.check.outputs.ui }}
+      ui_e2e: ${{ steps.check.outputs.ui_e2e }}
+      ui_image: ${{ steps.check.outputs.ui_image }}
       templates_workflows: ${{ steps.check.outputs.templates_workflows }}
+      e2e: ${{ steps.check.outputs.e2e }}
+      test_scope: ${{ steps.test-scope.outputs.scope }}
+      test_base: ${{ steps.test-scope.outputs.base }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Blobless: the diff below reads commits and trees only, so full
+          # history without blobs is enough and clones much faster.
           fetch-depth: 0
+          filter: blob:none
+
+      # Here and not in the lint job: this job runs on every PR, and the lint job does not
+      # start for a CLAUDE.md-only change. Plain bash, no install.
+      - name: Check agent file sizes
+        run: bash scripts/check-agents-md-size.sh
 
       - name: Determine base for diff
         id: base
@@ -49,22 +69,38 @@ jobs:
 
       - name: Compute per-domain change flags
         id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set -euo pipefail
-          CHANGED=$(git diff --name-only ${{ steps.base.outputs.ref }}...HEAD)
+          # --no-renames: with rename detection on (git's default), a move
+          # lists only its destination, so moving a file out of a domain
+          # (src/x.ts -> docs/x.ts) would hide the removal from that domain's
+          # flag. Listing both sides keeps every flag honest.
+          # src/tests/merge-gate-detect-changes.test.ts runs this step.
+          CHANGED=$(git diff --no-renames --name-only ${{ steps.base.outputs.ref }}...HEAD)
           echo "Changed files:"
           echo "$CHANGED"
           echo "---"
 
+          if [[ "${EVENT_NAME:-}" == pull_request ]] && grep -Fxq 'CHANGELOG.md' <<<"$CHANGED"; then
+            if [[ ! "${PR_TITLE:-}" =~ ^release:[[:space:]]+v[0-9]+\.[0-9]+\.[0-9]+([[:space:]]|$) ]]; then
+              echo 'Only release PRs can change CHANGELOG.md.' >&2
+              exit 1
+            fi
+          fi
+
           # Always re-run everything if the merge-gate workflow itself changed.
           GATE_CHANGED=$(echo "$CHANGED" | grep -E '^\.github/workflows/merge-gate\.yml$' || true)
 
+          # match <pattern> [file list]: the list defaults to every changed file.
           match() {
-            local pattern="$1"
+            local pattern="$1" files="${2-$CHANGED}"
             if [ -n "$GATE_CHANGED" ]; then
               echo "true"; return
             fi
-            if echo "$CHANGED" | grep -E "$pattern" > /dev/null; then
+            if echo "$files" | grep -E "$pattern" > /dev/null; then
               echo "true"
             else
               echo "false"
@@ -75,12 +111,15 @@ jobs:
           # bunfig.toml (linker/test config), turbo.json, member manifests (root frozen
           # install), and the dep-graph inputs (.dependency-cruiser.cjs, plugin/) are all
           # load-bearing for this job since the workspace migration. The Dockerfiles
-          # feed the Bun version-pin check (check:bun-version).
-          LINT=$(match '^(src/|apps/evals/|package\.json$|bun\.lock|bunfig\.toml$|turbo\.json$|konsistent\.json$|tsconfig\.json$|biome\.json$|\.dependency-cruiser\.cjs$|plugin/opencode-plugins/|apps/(ui|templates-ui)/package\.json$|Dockerfile$|Dockerfile\.worker$|scripts/check-bun-version\.ts$)')
+          # feed the Bun version-pin check (check:bun-version); Dockerfile.worker and
+          # packages/ui-e2e/package.json feed the Playwright pin check.
+          LINT=$(match '^(src/|packages/(extensions|model-catalog|model-routing|agent-swarm-sdk)/|apps/evals/|package\.json$|bun\.lock|bunfig\.toml$|turbo\.json$|konsistent\.json$|tsconfig\.json$|biome\.json$|oxlint\.config\.ts$|tools/oxlint/|\.dependency-cruiser\.cjs$|apps/(ui|templates-ui)/package\.json$|Dockerfile$|Dockerfile\.worker$|Dockerfile\.ui$|packages/storage-sqlite/src/boot/|scripts/storage-checks/scan\.ts$|(apps|packages|scripts)/.*[._](test|spec)\.[cm]?[jt]sx?$|scripts/check-(bun-version|worker-leaves|api-key-boundary|rbac-coverage|resource-writes|unit-test-allowlist|test-ports|(boot-transactions|business-use)(\.test)?)\.ts$|scripts/check-(api-key-boundary|async-db-seam)\.sh$|packages/ui-e2e/package\.json$|scripts/check-playwright-version\.ts$|\.text-columns\.json$|scripts/check-text-columns\.ts$|templates/extensions/|scripts/build-extension-(catalog|manifest-schema)\.ts$|scripts/(sync-telemetry-contract|gen-telemetry-docs)\.ts$|docs-site/content/docs/\(documentation\)/reference/telemetry\.mdx$)')
 
           # tests: src/ + scripts that tests import + lockfile/tsconfig + bunfig ([test]
           # preload + pathIgnorePatterns) + member manifests (root frozen install).
-          TEST=$(match '^(src/|scripts/|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|apps/(ui|templates-ui|evals)/package\.json$)')
+          # apps/ui/src/: the root run also globs apps/ui/**/*.test.tsx, so a ui-only
+          # change can break it (a new `@/` import the root runner cannot resolve).
+          TEST=$(match '^(src/|packages/(extensions|model-catalog|model-routing|agent-swarm-sdk)/|scripts/|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|apps/ui/src/|apps/(ui|templates-ui|evals)/package\.json$)')
 
           # pi-skills freshness: generator inputs + outputs.
           PI_SKILLS=$(match '^(plugin/commands/|plugin/pi-skills/|plugin/build-pi-skills\.ts$)')
@@ -100,35 +139,111 @@ jobs:
           #   the four scripts        the checkers, generators, and vendor sync
           #   src/be/seed-skills/     seeder + generated manifest
           #   skill-fs-writer.ts      the FS reconcile the tests cover
-          SEED_SKILLS=$(match '^(templates/skills/|templates/ai-toolbox\.manifest\.json$|plugin/skills/|plugin/pi-skills/|plugin/commands/|Dockerfile\.worker$|src/be/seed-skills/|src/utils/skill-fs-writer\.ts$|scripts/(build-seed-skill-files|build-skill-md|check-skill-sources|sync-ai-toolbox-skills)\.ts$|apps/ui/src/lib/integrations-catalog\.ts$)')
+          SEED_SKILLS=$(match '^(templates/skills/|templates/ai-toolbox\.manifest\.json$|plugin/skills/|plugin/pi-skills/|plugin/commands/|Dockerfile\.worker$|src/be/seed-skills/|src/utils/skill-fs-writer\.ts$|scripts/(build-seed-skill-files|build-skill-md|check-skill-sources|sync-ai-toolbox-skills|build-docs-index)\.ts$|docs-site/content/docs/|apps/ui/src/lib/integrations-catalog\.ts$)')
 
-          # script SDK types freshness: source constants + generator + outputs +
-          # allowlist/registry (generation validates SDK_ALLOWLIST against server.ts).
-          SCRIPT_TYPES=$(match '^(src/be/scripts/typecheck\.ts$|src/scripts-runtime/types/|src/scripts-runtime/sdk-allowlist\.ts$|scripts/bundle-script-types\.ts$|src/server\.ts$)')
+          # Extension declarations follow transitive TypeScript imports. Provider-only
+          # changes can reorder emitted unions without changing the contract source.
+          # Include source and dependency inputs, generators, and checked-in outputs.
+          SCRIPT_TYPES=$(match '^(src/|packages/|package\.json$|bun\.lock$|bunfig\.toml$|tsconfig\.json$|scripts/(bundle-(script|extension)-types\.ts|check-script-types-freshness\.sh)$)')
 
-          # openapi freshness: routes, types, generator, version, generated artifacts.
-          OPENAPI=$(match '^(src/http/|src/types\.ts$|scripts/generate-openapi\.ts$|openapi\.json$|docs-site/content/docs/api-reference/|package\.json$)')
+          # openapi freshness: routes, types (src/types.ts and the extension manifest schemas
+          # in packages/extensions/), generator, version, generated artifacts.
+          OPENAPI=$(match '^(src/http/|src/types\.ts$|packages/extensions/src/|scripts/generate-openapi\.ts$|openapi\.json$|packages/agent-swarm-sdk/|docs-site/content/docs/api-reference/|package\.json$)')
 
           VENDORED_OPENAPI=$(match '^(vendored-openapi/|src/be/vendored-openapi\.ts$|src/be/script-connections\.ts$|src/http/script-connections\.ts$|src/tools/script-connections/|scripts/(check|refresh)-vendored-openapi\.ts$|scripts/vendored-openapi-utils\.ts$|package\.json$)')
 
           # docker build test: mirrors docker-and-deploy.yml paths. All Dockerfiles now
           # COPY bunfig.toml + the member manifests, .dockerignore shapes the context,
           # and apps/evals/ feeds the evals-service image.
-          DOCKER=$(match '^(src/|vendored-openapi/|Dockerfile$|Dockerfile\.worker$|apps/evals/|\.dockerignore$|docker-entrypoint\.sh$|api-entrypoint\.sh$|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|scripts/|templates/|plugin/|deploy/|apps/(ui|templates-ui)/package\.json$)')
+          DOCKER_INPUTS='^(src/|packages/extensions/|vendored-openapi/|Dockerfile$|Dockerfile\.worker$|apps/evals/|\.dockerignore$|docker-entrypoint\.sh$|api-entrypoint\.sh$|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|scripts/|templates/|plugin/|deploy/|apps/(ui|templates-ui)/package\.json$)'
+          DOCKER=$(match "$DOCKER_INPUTS")
 
           # ui app lint + typecheck. ui's dependency tree is resolved by the ROOT
           # bun.lock + root overrides since the workspace migration.
           UI=$(match '^(apps/ui/|packages/ui-e2e/|bun\.lock|package\.json$|bunfig\.toml$)')
 
+          # Playwright: the UI paths plus the API it boots (src/http/, src/be/) and the e2e
+          # SUT it boots through (scripts/e2e/). Same set ui-e2e.yml filtered pull requests on.
+          # The merge queue honours it too: a group with no such path skips Playwright.
+          UI_E2E=$(match '^(apps/ui/|packages/ui-e2e/|packages/extensions/src/|scripts/e2e/|src/http/|src/be/|bun\.lock|package\.json$|bunfig\.toml$|\.github/workflows/ui-e2e(-shards|-report)?\.yml$)')
+
+          # dashboard image: everything Dockerfile.ui copies, plus its smoke test.
+          UI_IMAGE_INPUTS='^(Dockerfile\.ui$|apps/ui/|packages/extensions/|packages/model-catalog/|src/|apps/templates-ui/package\.json$|apps/evals/package\.json$|packages/model-routing/package\.json$|package\.json$|bun\.lock|bunfig\.toml$|\.dockerignore$|scripts/smoke-ui-image\.sh$)'
+          UI_IMAGE=$(match "$UI_IMAGE_INPUTS")
+
+          # A pull request builds images only when its diff touches what assembles one:
+          # Dockerfiles, entrypoints, manifests, the lockfile and the directories an image
+          # copies. A diff of application source alone (src/, scripts/e2e/) builds none
+          # here. Lint, tests and E2E check that source on the pull request, and the merge
+          # queue uses the full lists above, so every image builds before the change lands.
+          # In the 14 days to 2026-11-16, Docker Build Test failed in 1 of 1,007 pull
+          # request runs and Dashboard Image in none.
+          # Dashboard Image keeps the src/ directories apps/ui imports;
+          # src/tests/merge-gate-detect-changes.test.ts fails when that list goes stale.
+          if [ "${EVENT_NAME:-}" = "pull_request" ]; then
+            DOCKER=$(match "$DOCKER_INPUTS" "$(echo "$CHANGED" | grep -vE '^(src/|scripts/e2e/)' || true)")
+            UI_IMAGE=$(match "$UI_IMAGE_INPUTS" "$(echo "$CHANGED" | grep -vE '^src/' || true)")
+            if [ "$UI_IMAGE" = "false" ]; then
+              UI_IMAGE=$(match '^src/((utils|themes|telemetry-contract|commands/onboard|rbac)/|tasks/model-pin(\.ts)?$)')
+            fi
+          fi
+
           # workflow template validation: content.md changes in templates/workflows/.
           TEMPLATES_WORKFLOWS=$(match '^(templates/workflows/|scripts/validate-template-workflows\.ts$|src/workflows/definition\.ts$|src/types\.ts$)')
 
-          for k in LINT TEST PI_SKILLS SEED_SKILLS SCRIPT_TYPES OPENAPI VENDORED_OPENAPI DOCKER UI TEMPLATES_WORKFLOWS; do
+          # E2E contract suite: everything the SUT (`bun run src/http.ts`) and the
+          # runner load. src/ is the server; it statically imports packages/ and
+          # templates/ (skills, schedules, workflows) and slack-manifest.json, and
+          # reads vendored-openapi/ at runtime. scripts/e2e/ is the runner, and
+          # its tsconfig extends the root one. The manifests and lockfile feed the
+          # frozen install. Docs, runbooks, apps/ui sources, docs-site and other
+          # workflows skip it.
+          E2E=$(match '^(src/|packages/|templates/|vendored-openapi/|slack-manifest\.json$|scripts/e2e/|scripts/check-e2e-boundary\.sh$|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|apps/(ui|templates-ui|evals)/package\.json$)')
+
+          for k in LINT TEST PI_SKILLS SEED_SKILLS SCRIPT_TYPES OPENAPI VENDORED_OPENAPI DOCKER UI UI_E2E UI_IMAGE TEMPLATES_WORKFLOWS E2E; do
             v=$(eval echo \$$k)
             key=$(echo "$k" | tr '[:upper:]' '[:lower:]')
             echo "${key}=${v}" >> $GITHUB_OUTPUT
             echo "${key}=${v}"
           done
+
+      # Unit-test scope for the Run Tests shards. Pull requests run only the test files whose
+      # import graph reaches a changed file (`bun test --changed=<base>`). The merge queue
+      # runs the full suite, so a dependency the import graph cannot see (a file a test
+      # reads at runtime) still cannot reach main untested. The full suite also runs on a
+      # PR that touches an input every test loads outside the import graph: migrations
+      # (the preload's DB template), templates/ (seeders), the preload and its preload-only
+      # helpers (hang-watchdog*.ts; `--changed` ignores preload imports), bunfig.toml,
+      # tsconfig.json, bun.lock, a package.json change beyond the version, or this
+      # workflow. scripts/pre-push-tests.sh keeps only the preload, bunfig.toml and
+      # tsconfig.json from this list; it leaves the rest to CI.
+      # src/tests/merge-gate-detect-changes.test.ts runs this step.
+      - name: Compute unit-test scope
+        id: test-scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "scope=full" >> "$GITHUB_OUTPUT"
+            echo "scope=full ($EVENT_NAME)"
+            exit 0
+          fi
+          # The pull_request checkout is the merge commit; its first parent is the base tip,
+          # so HEAD^1..HEAD is exactly this PR's change.
+          base=$(git rev-parse HEAD^1)
+          CHANGED=$(git diff --no-renames --name-only "$base" HEAD)
+          scope=changed
+          if echo "$CHANGED" | grep -Eq '^(src/be/migrations/|templates/|src/tests/(preload|hang-watchdog|hang-watchdog-worker)\.ts$|bunfig\.toml$|tsconfig\.json$|bun\.lock|\.github/workflows/merge-gate\.yml$)'; then
+            scope=full
+          elif echo "$CHANGED" | grep -qx 'package.json' &&
+            git diff -U0 "$base" HEAD -- package.json | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' |
+              grep -qvE '^[+-][[:space:]]*"version":'; then
+            scope=full
+          fi
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "scope=$scope base=$base"
 
   lint-and-typecheck:
     name: Lint and Type Check
@@ -170,17 +285,73 @@ jobs:
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
 
+      # Vendored anti-slop Oxlint rules (tools/oxlint/anti-slop). Only the
+      # subset in oxlint.config.ts is on. `bun --bun` loads the TypeScript
+      # plugin, so the step does not depend on the runner's Node version.
+      - name: Run anti-slop rules (Oxlint)
+        run: bun run lint:slop
+
+      # Rule 1 of the e2e-first plan: a new unit test may import only the code in
+      # scripts/unit-test-allowlist.txt. It judges the diff only. On a PR the
+      # checkout is the merge commit, so its first parent is the base; the merge
+      # queue names its base. Fetches one or two commits, no full history.
+      - name: Check no new unit tests outside the allowlist
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            base="$MERGE_GROUP_BASE_SHA"
+            git fetch --no-tags --depth=1 origin "$base"
+          else
+            git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
+            base="$(git rev-parse HEAD^1)"
+          fi
+          bun run check:unit-test-allowlist --base "$base"
+
+      # tsc 5 stays the authority here. Local `tsc:check` (and the prek typecheck
+      # hook) run Bun's built-in `bun check`; the step below keeps the tsconfig
+      # clean under it.
       - name: Run TypeScript type check
         id: tsc
         run: |
           start=$(date +%s%3N)
           set +e
-          bun run tsc:check
+          bun run tsc:check:tsc
           code=$?
           set -e
           echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
+
+      - name: Run TypeScript type check (bun check)
+        run: bun run tsc:check
+
+      # agent-swarm-sdk is not imported by src/, so the root tsc does not cover it.
+      - name: Type check and build agent-swarm-sdk
+        working-directory: packages/agent-swarm-sdk
+        run: |
+          bun run tsc
+          bun run build
+
+      # The root tsc checks only the package files that src/ imports, not the package tests.
+      - name: Type check packages/extensions
+        working-directory: packages/extensions
+        run: bun run tsc
+
+      - name: Check extension catalog and manifest schema freshness
+        # Also templates/import/*.schema.json, generated from src/be/import/schema.ts.
+        # templates/extensions/ is embedded as src/extensions/catalog.generated.json and
+        # ExtensionManifestSchema is published as templates/extensions/manifest.schema.json.
+        run: |
+          bun run check:extension-catalog
+          bun run check:extension-schema
+          bun run check:import-schema
+
+      # scripts/vendor/gitleaks/gitleaks.toml is converted to src/utils/secret-rules.generated.ts;
+      # the check also verifies the vendored body against its pinned sha256.
+      - name: Check generated secret rules freshness
+        run: bun run check:secret-rules
 
       - name: Run structural consistency lint
         id: structural-lint
@@ -252,6 +423,21 @@ jobs:
           echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
+
+      - name: Check Codex pins (default model + CODEX_VERSION)
+        id: codex-pins
+        run: |
+          start=$(date +%s%3N)
+          set +e
+          bash scripts/check-codex-default-model.sh
+          code=$?
+          set -e
+          echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
+          echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Check fixed listener ports in tests
+        run: bun run check:test-ports
 
       - name: Check test spawnSync boundary
         id: test-spawn-sync-boundary
@@ -349,6 +535,18 @@ jobs:
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
 
+      - name: Check DB TEXT-column classification
+        id: text-columns
+        run: |
+          start=$(date +%s%3N)
+          set +e
+          bun scripts/check-text-columns.ts
+          code=$?
+          set -e
+          echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
+          echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
+          exit $code
+
       - name: Check SDK tool registration
         id: sdk-tool-registration
         run: |
@@ -373,13 +571,39 @@ jobs:
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
 
+      - name: Check resource writes (HTTP and MCP write through src/be/resources)
+        run: bun run check:resource-writes
+
       - name: Check OpenAPI response-schema coverage
         run: bun scripts/check-openapi-response-coverage.ts
+
+      - name: Check serialized business-use callbacks
+        run: bun run check:business-use
+
+      - name: Test boot transactions, serialized callbacks and resource writes
+        run: bun test scripts/check-boot-transactions.test.ts scripts/check-business-use.test.ts scripts/check-resource-writes.test.ts
+
+      - name: Check worker image stages
+        run: bun scripts/check-worker-leaves.ts
 
       # Dockerfile `FROM oven/bun:<tag>` pins must equal package.json packageManager
       # (the version setup-bun installs in every job above).
       - name: Check Bun version pins
         run: bun run check:bun-version
+
+      # Dockerfile.worker's global playwright must equal packages/ui-e2e's
+      # @playwright/test, so /opt/playwright holds the browser e2e:ui launches.
+      - name: Check Playwright version pins
+        run: bun run check:playwright-version
+
+      # The vendored proxy event catalog must match its recorded sha256s (offline: the
+      # proxy repo is private), and the public telemetry docs table must be generated
+      # from it. See src/telemetry-contract/index.ts.
+      - name: Check vendored telemetry contract
+        run: bun run check:telemetry-contract
+
+      - name: Check telemetry docs are generated from the catalog
+        run: bun run check:telemetry-docs
 
       - name: Check realtime browser bundle
         run: bun run check:realtime-browser
@@ -389,6 +613,11 @@ jobs:
       # importer set so it can't silently drift again.
       - name: Check sandbox-spawn skip-list sync
         run: bun run check:sandbox-spawn-skip-list
+
+      # `bun build --compile` inlines process.env.NODE_ENV as "development";
+      # src/ must read it through getNodeEnv().
+      - name: Check NODE_ENV runtime reads
+        run: bash scripts/check-node-env-access.sh
 
       # Same-run calls merge server-side. See agent-fs docs/ci-timings.md.
       # Skipped on merge_group events and forks (no secret); never blocks the gate.
@@ -413,6 +642,8 @@ jobs:
           STRUCTURAL_LINT_STATUS: ${{ steps.structural-lint.outputs.status || 'skipped' }}
           DB_BOUNDARY_DURATION: ${{ steps.db-boundary.outputs.duration_ms || '0' }}
           DB_BOUNDARY_STATUS: ${{ steps.db-boundary.outputs.status || 'skipped' }}
+          CODEX_PINS_DURATION: ${{ steps.codex-pins.outputs.duration_ms || '0' }}
+          CODEX_PINS_STATUS: ${{ steps.codex-pins.outputs.status || 'skipped' }}
           TEST_SPAWN_SYNC_BOUNDARY_DURATION: ${{ steps.test-spawn-sync-boundary.outputs.duration_ms || '0' }}
           TEST_SPAWN_SYNC_BOUNDARY_STATUS: ${{ steps.test-spawn-sync-boundary.outputs.status || 'skipped' }}
           API_KEY_BOUNDARY_DURATION: ${{ steps.api-key-boundary.outputs.duration_ms || '0' }}
@@ -423,6 +654,8 @@ jobs:
           DEPENDENCY_GRAPH_STATUS: ${{ steps.dependency-graph.outputs.status || 'skipped' }}
           AUDIT_COLUMNS_DURATION: ${{ steps.audit-columns.outputs.duration_ms || '0' }}
           AUDIT_COLUMNS_STATUS: ${{ steps.audit-columns.outputs.status || 'skipped' }}
+          TEXT_COLUMNS_DURATION: ${{ steps.text-columns.outputs.duration_ms || '0' }}
+          TEXT_COLUMNS_STATUS: ${{ steps.text-columns.outputs.status || 'skipped' }}
           SDK_TOOL_REGISTRATION_DURATION: ${{ steps.sdk-tool-registration.outputs.duration_ms || '0' }}
           SDK_TOOL_REGISTRATION_STATUS: ${{ steps.sdk-tool-registration.outputs.status || 'skipped' }}
           RBAC_COVERAGE_DURATION: ${{ steps.rbac-coverage.outputs.duration_ms || '0' }}
@@ -430,9 +663,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$TOKEN" ]; then echo "SWARM_CI_TIMINGS_TOKEN not available; skipping"; exit 0; fi
-          BOUNDARIES_DURATION=$((STRUCTURAL_LINT_DURATION + DB_BOUNDARY_DURATION + TEST_SPAWN_SYNC_BOUNDARY_DURATION + API_KEY_BOUNDARY_DURATION + RBAC_BOUNDARY_DURATION + DEPENDENCY_GRAPH_DURATION + AUDIT_COLUMNS_DURATION + SDK_TOOL_REGISTRATION_DURATION + RBAC_COVERAGE_DURATION))
+          BOUNDARIES_DURATION=$((STRUCTURAL_LINT_DURATION + DB_BOUNDARY_DURATION + CODEX_PINS_DURATION + TEST_SPAWN_SYNC_BOUNDARY_DURATION + API_KEY_BOUNDARY_DURATION + RBAC_BOUNDARY_DURATION + DEPENDENCY_GRAPH_DURATION + AUDIT_COLUMNS_DURATION + TEXT_COLUMNS_DURATION + SDK_TOOL_REGISTRATION_DURATION + RBAC_COVERAGE_DURATION))
           BOUNDARIES_STATUS=success
-          for status in "$STRUCTURAL_LINT_STATUS" "$DB_BOUNDARY_STATUS" "$TEST_SPAWN_SYNC_BOUNDARY_STATUS" "$API_KEY_BOUNDARY_STATUS" "$RBAC_BOUNDARY_STATUS" "$DEPENDENCY_GRAPH_STATUS" "$AUDIT_COLUMNS_STATUS" "$SDK_TOOL_REGISTRATION_STATUS" "$RBAC_COVERAGE_STATUS"; do
+          for status in "$STRUCTURAL_LINT_STATUS" "$DB_BOUNDARY_STATUS" "$CODEX_PINS_STATUS" "$TEST_SPAWN_SYNC_BOUNDARY_STATUS" "$API_KEY_BOUNDARY_STATUS" "$RBAC_BOUNDARY_STATUS" "$DEPENDENCY_GRAPH_STATUS" "$AUDIT_COLUMNS_STATUS" "$TEXT_COLUMNS_STATUS" "$SDK_TOOL_REGISTRATION_STATUS" "$RBAC_COVERAGE_STATUS"; do
             if [ "$status" = failure ]; then BOUNDARIES_STATUS=failure; break; fi
             if [ "$status" = skipped ]; then BOUNDARIES_STATUS=skipped; fi
           done
@@ -469,13 +702,13 @@ jobs:
             -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$BODY"
 
   # Resolve "the latest timings snapshot" ONCE per run and hand the same files
-  # to both shards as an artifact. The primary key never exists at restore time
+  # to every shard as an artifact. The primary key never exists at restore time
   # (save-timings creates it at the end of this run), so every restore goes
   # through the prefix fallback, and that resolves to the newest matching cache
   # at the moment of the call. If each shard restored on its own, a save landing
-  # between the two calls (main's ci.yml, another PR run) would give them
+  # between two calls (main's ci.yml, another PR run) would give them
   # different snapshots; --shard assigns files from the durations it is given,
-  # so the two shards would split two different lists (one file in both,
+  # so two shards would split two different lists (one file in both,
   # another in neither) and the gate would stay green. Runs alongside
   # detect-changes (~10 s, no checkout) so it adds nothing to the critical path.
   # PR runs read main's entry via restore-keys; nothing on the very first run,
@@ -505,21 +738,256 @@ jobs:
 
       # include-hidden-files: upload-artifact treats every path under a
       # dot-directory as hidden and would upload nothing from .bun-test-timings.
+      #
+      # Finalizing the artifact sometimes fails on GitHub's side ("Failed to
+      # FinalizeArtifact ... (404) check suite does not exist"), which used to
+      # fail this job and, through the gate's needs, the whole merge-queue entry.
+      # A failed finalize leaves no artifact behind, so one retry under the same
+      # name is safe; if it fails too, the job fails as before.
       - name: Hand the snapshot to the shards
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        id: handoff
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: timings-snapshot
           path: .bun-test-timings
           include-hidden-files: true
           retention-days: 1
 
-  e2e-contract:
-    name: E2E Contract
+      - name: Wait before retrying the hand-off
+        if: steps.handoff.outcome == 'failure'
+        run: sleep 15
+
+      - name: Hand the snapshot to the shards (retry)
+        if: steps.handoff.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: timings-snapshot
+          path: .bun-test-timings
+          include-hidden-files: true
+          retention-days: 1
+
+  # Six shards, one runner each: its own API process, DB file, ports and mocks. Each runs
+  # consecutive scenario orders, cut by the committed past run times
+  # (scripts/e2e/shard-timings.json, assignShards in scripts/e2e/shard.ts).
+  e2e-contract-shard:
+    name: E2E Contract (shard ${{ matrix.shard }}/6)
     needs: detect-changes
+    # PRs skip the suite when they touch nothing it loads. merge_group (and any
+    # other event) always runs it.
+    if: github.event_name != 'pull_request' || needs.detect-changes.outputs.e2e == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    timeout-minutes: 15
+    timeout-minutes: 25
+    # The data-copy scenario copies a SQLite API into Postgres in every run of the suite,
+    # so the scenario list is the same on both engines (storage brief, check 3).
+    env:
+      E2E_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    # Postgres 18 with pgvector (storage engine, decision D17): a real server, no PGlite.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A step, not a `services:` block: it retries the Docker Hub pull (403 bursts) and
+      # falls back to the Google mirror. See scripts/start-ci-postgres.sh.
+      - name: Start Postgres
+        run: |
+          bash scripts/start-ci-postgres.sh pgvector/pgvector:pg18 5432 ci-pg18
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Static checks run once, on the first shard.
+      - name: Check E2E boundary
+        if: matrix.shard == 1
+        run: bash scripts/check-e2e-boundary.sh
+
+      - name: Type check E2E runner
+        if: matrix.shard == 1
+        run: bun run e2e:tsc
+
+      # No --strict here: a band alone covers part of the surface. The merge job gates the union.
+      # --coverage writes one lcov per API process (PRs for the changed-lines comment, the merge
+      # queue for the coverage-on-main trend in the tracker); a coverage problem never fails it.
+      - name: Run E2E contract shard
+        run: bun run e2e --shard ${{ matrix.shard }}/6 --coverage --json e2e-shard-${{ matrix.shard }}.json --summary-md e2e-summary.md
+
+      - name: Add E2E job summary
+        if: always()
+        run: test ! -f e2e-summary.md || cat e2e-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload shard result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-contract-shard-${{ matrix.shard }}
+          path: e2e-shard-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload shard coverage
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-coverage-shard-${{ matrix.shard }}
+          path: e2e-coverage/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Keeps the E2E Contract name: unions the shards' coverage, then applies --strict once.
+  e2e-contract:
+    name: E2E Contract
+    needs: [detect-changes, e2e-contract-shard]
+    # Runs after a failed shard too, so the summary names what failed.
+    if: always() && needs.detect-changes.result == 'success' && (github.event_name != 'pull_request' || needs.detect-changes.outputs.e2e == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+
+    steps:
+      # Depth 2: on a PR, HEAD is the merge commit and HEAD^1 its base, for the changed lines.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      # A shard that wrote nothing shows up as a missing file in the merge step below.
+      - name: Download shard results
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-contract-shard-*
+          path: e2e-shards
+          merge-multiple: true
+
+      # merge.ts imports no package, so no install. A missing shard file fails the merge.
+      - name: Merge shards (strict coverage gate)
+        run: bun scripts/e2e/merge.ts --strict --json e2e-results.json --summary-md e2e-summary.md e2e-shards/e2e-shard-1.json e2e-shards/e2e-shard-2.json e2e-shards/e2e-shard-3.json e2e-shards/e2e-shard-4.json e2e-shards/e2e-shard-5.json e2e-shards/e2e-shard-6.json
+
+      - name: Add E2E job summary
+        if: always()
+        run: test ! -f e2e-summary.md || cat e2e-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload E2E results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-contract-results
+          path: e2e-results.json
+          if-no-files-found: warn
+
+      # Rule 3, comment only: changed API lines no scenario runs. Nothing here fails the job.
+      - name: Download shard coverage
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-coverage-shard-*
+          path: e2e-coverage
+          merge-multiple: true
+
+      - name: Build changed-lines coverage comment
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          bun scripts/e2e/diff-coverage.ts --base HEAD^1 --lcov-dir e2e-coverage --out e2e-coverage-comment.md --json e2e-coverage-result.json
+          cat e2e-coverage-comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload changed-lines coverage comment
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-coverage-comment
+          # The JSON is the changed-lines result the tracker job reports.
+          path: |
+            e2e-coverage-comment.md
+            e2e-coverage-result.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The same black-box contract on Postgres (storage brief, check 2): same scenario list,
+  # same shards, a new database per run. The merge job applies --strict to the union.
+  e2e-postgres-shard:
+    name: E2E Contract on Postgres (shard ${{ matrix.shard }}/6)
+    needs: detect-changes
+    if: github.event_name != 'pull_request' || needs.detect-changes.outputs.e2e == 'true'
+    # The recovery scenario needs pg_dump and pg_restore 18 for the pg18 service (a step below).
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 40
+    env:
+      E2E_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    # Postgres 18 with pgvector (storage engine, decision D17): a real server, no PGlite.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A step, not a `services:` block: it retries the Docker Hub pull (403 bursts) and
+      # falls back to the Google mirror. See scripts/start-ci-postgres.sh.
+      - name: Start Postgres
+        run: |
+          bash scripts/start-ci-postgres.sh pgvector/pgvector:pg18 5432 ci-pg18
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install the PostgreSQL 18 client
+        run: bash scripts/install-postgres-client.sh 18 >> "$GITHUB_PATH"
+
+      - name: Run E2E contract shard on Postgres
+        run: bun run e2e --engine postgres --shard ${{ matrix.shard }}/6 --json e2e-pg-shard-${{ matrix.shard }}.json --summary-md e2e-summary.md
+
+      - name: Add E2E job summary
+        if: always()
+        run: test ! -f e2e-summary.md || cat e2e-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload shard result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-postgres-shard-${{ matrix.shard }}
+          path: e2e-pg-shard-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  e2e-postgres:
+    name: E2E Contract on Postgres
+    needs: [detect-changes, e2e-postgres-shard]
+    if: always() && needs.detect-changes.result == 'success' && (github.event_name != 'pull_request' || needs.detect-changes.outputs.e2e == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -530,32 +998,204 @@ jobs:
         with:
           bun-version-file: package.json
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Download shard results
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-postgres-shard-*
+          path: e2e-pg-shards
+          merge-multiple: true
 
-      - name: Check E2E boundary
-        run: bash scripts/check-e2e-boundary.sh
-
-      - name: Type check E2E runner
-        run: bun run e2e:tsc
-
-      - name: Run E2E contract suite
-        run: bun run e2e --json e2e-results.json --summary-md e2e-summary.md
+      - name: Merge shards (strict coverage gate)
+        run: bun scripts/e2e/merge.ts --strict --json e2e-pg-results.json --summary-md e2e-summary.md e2e-pg-shards/e2e-pg-shard-1.json e2e-pg-shards/e2e-pg-shard-2.json e2e-pg-shards/e2e-pg-shard-3.json e2e-pg-shards/e2e-pg-shard-4.json e2e-pg-shards/e2e-pg-shard-5.json e2e-pg-shards/e2e-pg-shard-6.json
 
       - name: Add E2E job summary
         if: always()
         run: test ! -f e2e-summary.md || cat e2e-summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload E2E results
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+  # Storage-engine gates (storage brief, check 23): schema parity (7), the storage
+  # boundary and portability rules (12 to 15) and the repository contract suite on both
+  # engines (18). check:dep-graph (11) runs in lint-and-typecheck.
+  storage-checks:
+    name: Storage Engine Checks
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    env:
+      STORAGE_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    # Postgres 18 with pgvector (storage engine, decision D17): a real server, no PGlite.
+
+    steps:
+      # Full history: check:no-new-triggers diffs against the storage base commit.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: e2e-contract-results
-          path: e2e-results.json
-          if-no-files-found: warn
+          fetch-depth: 0
+
+      # A step, not a `services:` block: it retries the Docker Hub pull (403 bursts) and
+      # falls back to the Google mirror. See scripts/start-ci-postgres.sh.
+      - name: Start Postgres (18 and 16)
+        run: |
+          bash scripts/start-ci-postgres.sh pgvector/pgvector:pg18 5432 ci-pg18
+          bash scripts/start-ci-postgres.sh pgvector/pgvector:pg16 5433 ci-pg16
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Schema parity (SQLite chain vs Postgres chain)
+        run: bun run check:schema-parity
+
+      - name: Storage package typechecks (incl. the repository contract type checks)
+        run: |
+          for pkg in storage storage-sqlite storage-postgres; do
+            (cd "packages/$pkg" && bun run tsc)
+          done
+
+      - name: Storage boundary
+        run: bun run check:storage-boundary
+
+      - name: SQL portability
+        run: bun run check:sql-portability
+
+      - name: No new triggers
+        run: bun run check:no-new-triggers
+
+      # A Postgres migration that changes rows is undone by db-copy unless the copy
+      # handles it (runbooks/postgres.md, "Rules for changes").
+      - name: Row-changing Postgres migrations and db-copy
+        run: bun run check:copy-migrations
+
+      - name: Transaction callbacks
+        run: bun run check:tx-callbacks
+
+      - name: Repository contract suite (SQLite and Postgres)
+        run: bun run test:storage
+
+      - name: Repository contract suite on Postgres 16 (oldest supported)
+        env:
+          STORAGE_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5433/postgres
+        run: bun run test:storage:postgres
+
+  # Reports the run to the results tracker (same secrets as ui-e2e.yml). Its own job so the
+  # secrets never share a runner with code from the PR under test: a merge group can hold a
+  # fork PR, so on merge_group it checks out the group's base (main) and runs that copy of
+  # tracker-ingest.ts. Shard results and lcov come in as artifacts, read as data only.
+  # Same-repo PRs run their own copy, as ui-e2e.yml does; fork PRs skip (no secrets).
+  # Informational: the script exits 0, the job is continue-on-error and not in Merge Gate's needs.
+  e2e-tracker-report:
+    name: E2E Tracker Report
+    needs: [e2e-contract-shard, e2e-contract]
+    if: always() && needs.e2e-contract.result != 'skipped' && (github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 8
+    continue-on-error: true
+
+    steps:
+      - name: Checkout trusted code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || '' }}
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Download shard results
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-contract-shard-*
+          path: e2e-shards
+          merge-multiple: true
+
+      - name: Download shard coverage
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: e2e-coverage-shard-*
+          path: e2e-coverage
+          merge-multiple: true
+
+      - name: Download changed-lines result
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-coverage-comment
+
+      # The base of the first merge group after this lands has no tracker-ingest.ts yet: skip.
+      - name: Report to the results tracker
+        timeout-minutes: 5
+        env:
+          UI_E2E_INGEST_URL: ${{ secrets.UI_E2E_INGEST_URL }}
+          UI_E2E_INGEST_BEARER: ${{ secrets.UI_E2E_INGEST_BEARER }}
+          TRACKER_TRIGGER: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+          TRACKER_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
+          TRACKER_REF: ${{ github.head_ref || github.event.merge_group.head_ref || github.ref_name }}
+          TRACKER_PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ ! -f scripts/e2e/tracker-ingest.ts ]; then
+            echo "::warning::tracker ingest skipped: scripts/e2e/tracker-ingest.ts is not on the checked-out base"
+            exit 0
+          fi
+          bun scripts/e2e/tracker-ingest.ts --out e2e-tracker-payloads
+
+      - name: Upload tracker payloads
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-tracker-payloads
+          path: e2e-tracker-payloads
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Posts the comment e2e-contract built. Its own job: the only one with pull-requests: write,
+  # and it runs no PR code (no checkout), so a queued fork PR never sees a write token.
+  # Same upsert as the UI E2E comment. Not in Merge Gate's needs: it never blocks.
+  e2e-coverage-comment:
+    name: E2E Coverage Comment
+    needs: e2e-contract
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.e2e-contract.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    timeout-minutes: 5
+    continue-on-error: true
+
+    steps:
+      - name: Download changed-lines coverage comment
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-coverage-comment
+
+      - name: Upsert changed-lines coverage comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          comment_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
+            --jq '.[] | select(.body | startswith("<!-- e2e-coverage -->")) | .id' | head -n 1)
+          if [ -n "$comment_id" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" --raw-field body="$(<e2e-coverage-comment.md)"
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --raw-field body="$(<e2e-coverage-comment.md)"
+          fi
 
   test:
-    name: Run Tests (${{ matrix.shard }}/2)
+    name: Run Tests (${{ matrix.shard }}/8)
     needs: [detect-changes, restore-timings]
     if: needs.detect-changes.outputs.test == 'true'
     runs-on: ubuntu-latest
@@ -567,11 +1207,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    # Real Postgres for the read-only checks in src/tests/script-connections-sql.test.ts.
+    # Without SQL_CONNECTION_TEST_URL those tests skip, so read-only would go unverified.
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The merge commit plus its parents: `--changed` diffs against the first parent.
+          fetch-depth: 2
+
+      # A step, not a `services:` block: it retries the Docker Hub pull (403 bursts) and
+      # falls back to the Google mirror. See scripts/start-ci-postgres.sh.
+      - name: Start Postgres
+        run: |
+          bash scripts/start-ci-postgres.sh postgres:18-alpine 5432 ci-pg18
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -582,10 +1233,30 @@ jobs:
         run: bun install --frozen-lockfile
 
       # The per-file durations resolved once by restore-timings (see that job for
-      # why both shards must read the SAME files). Each shard writes only its own
+      # why every shard must read the SAME files). Each shard writes only its own
       # durations to next/N.json; save-timings merges them into the next cache.
+      #
+      # The download sometimes dies on the runner's own network ("Failed to
+      # ListArtifacts: Unable to make request: ENOTFOUND"), which failed the shard
+      # and, through the gate's needs, the whole run. A shard must not run without
+      # the snapshot (the shards would split the files differently and some could
+      # be skipped or run twice), so one retry under the same name is the safe
+      # fix; if it fails too, the shard fails as before.
       - name: Download test timings
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        id: timings
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: timings-snapshot
+          path: .bun-test-timings
+
+      - name: Wait before retrying the timings download
+        if: steps.timings.outcome == 'failure'
+        run: sleep 15
+
+      - name: Download test timings (retry)
+        if: steps.timings.outcome == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: timings-snapshot
           path: .bun-test-timings
@@ -596,32 +1267,114 @@ jobs:
         # (it's a separate bun package with its own deps + its own CI test step in
         # the lint-and-typecheck job). --parallel=4 runs each test file in its own
         # worker process (implies --isolate), 4 at a time per runner; the restored
-        # per-file durations balance files across the 2 shards by total time.
+        # per-file durations balance files across the 8 shards by total time.
         # --timeout 10000 matches ci.yml (main): 4 workers saturate the runner and
         # bunfig.toml no longer sets a global retry.
+        # TEST_SCOPE=changed (pull requests, see detect-changes) adds --changed=<base>:
+        # the shards split only the affected files, and a shard with none runs nothing.
+        # A base git cannot resolve fails the step; it never runs zero tests silently.
+        env:
+          SQL_CONNECTION_TEST_URL: postgres://postgres:postgres@localhost:5432/postgres
+          TEST_SCOPE: ${{ needs.detect-changes.outputs.test_scope }}
+          TEST_BASE: ${{ needs.detect-changes.outputs.test_base }}
         run: |
           start=$(date +%s%3N)
           set +e
-          mkdir -p .bun-test-timings/next
+          mkdir -p .bun-test-timings/next .bun-test-results
           echo "timings snapshot: $(cat .bun-test-timings/snapshot-key.txt 2>/dev/null || echo none)"
+          # TEMPORARY (see "Runner diagnostics on failure"): a runner shutdown can
+          # skip every later step, so sample memory into this step's log instead.
+          ( while sleep 30; do echo "[mem $(date +%T)] $(free -m | awk 'NR==2{print "used " $3 " / " $2 " MiB, avail " $7}')"; done ) &
+          sampler=$!
+          scope_args=()
+          if [ "$TEST_SCOPE" = "changed" ]; then
+            scope_args=("--changed=$TEST_BASE")
+          elif [ "$TEST_SCOPE" != "full" ]; then
+            echo "::error::unknown test scope '$TEST_SCOPE'"; exit 1
+          fi
+          echo "test scope: $TEST_SCOPE ${TEST_BASE:-}"
           # shellcheck disable=SC2046
-          bun run test:root -- --timeout 10000 --parallel=4 --shard=${{ matrix.shard }}/2 \
+          bun run test:root -- --timeout 10000 --parallel=4 --shard=${{ matrix.shard }}/8 "${scope_args[@]}" \
             --update-timings --timings=.bun-test-timings/next/${{ matrix.shard }}.json \
+            --reporter=junit --reporter-outfile=.bun-test-results/junit-${{ matrix.shard }}.xml \
             $(ls .bun-test-timings/*.json 2>/dev/null | sed 's/^/--timings=/')
           code=$?
+          kill "$sampler" 2>/dev/null
           set -e
           echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
 
+      # TEMPORARY: since the Chat SDK channel landed, shard 1 sometimes ends with
+      # `test:root ... terminated by signal SIGTERM` and `The runner has received a
+      # shutdown signal` about 4 minutes in. Memory and kernel state at that point
+      # tell an OOM kill apart from a stray signal. Remove once the cause is fixed.
+      - name: Runner diagnostics on failure
+        if: ${{ failure() || cancelled() }}
+        continue-on-error: true
+        run: |
+          free -m || true
+          df -h || true
+          sudo dmesg | tail -50 || true
+
+      # Timings only balance the next run's shards, so an artifact-service
+      # outage here must never fail the gate; save-timings merges whatever landed.
       - name: Upload this shard's test timings
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-timings-${{ matrix.shard }}
           path: .bun-test-timings/next/${{ matrix.shard }}.json
           retention-days: 1
           if-no-files-found: ignore
+
+      # Per-test results for this shard (CI only: local `bun test` keeps the
+      # console reporter). The JUnit file is the full-fidelity record. No job
+      # downloads it, so an artifact-service outage here must not fail the gate.
+      - name: Upload this shard's test results
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-test-results-${{ matrix.shard }}
+          path: .bun-test-results/junit-${{ matrix.shard }}.xml
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # Per-test durations, pass/fail and flake detection via the ci-metrics swarm
+      # script (`action: "tests"`; flake rules in agent-fs docs/ci-metrics.md).
+      # The payload is built without the secret; only the curl step sees it.
+      # Skipped on merge_group: the token never reaches a queued fork PR's code.
+      # Skipped on forks (no secret); never blocks the gate, and never retries.
+      - name: Build unit test results payload
+        id: test-results
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          REPORT: .bun-test-results/junit-${{ matrix.shard }}.xml
+        run: |
+          set -euo pipefail
+          if [ ! -s "$REPORT" ]; then echo "no JUnit report; skipping"; exit 0; fi
+          bun scripts/ci-unit-test-report.ts --junit "$REPORT" --out .bun-test-results/payload.json \
+            --shard ${{ matrix.shard }}/8 --wall-ms "${{ steps.tests.outputs.duration_ms || '0' }}" \
+            --status "${{ steps.tests.outputs.status || 'unknown' }}"
+          echo "payload=.bun-test-results/payload.json" >> "$GITHUB_OUTPUT"
+
+      - name: Report unit test results to ci-metrics
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.test-results.outputs.payload != '' }}
+        continue-on-error: true
+        env:
+          TOKEN: ${{ secrets.SWARM_CI_METRICS_TOKEN }}
+          PAYLOAD: ${{ steps.test-results.outputs.payload }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ]; then echo "SWARM_CI_METRICS_TOKEN not available; skipping"; exit 0; fi
+          curl -sSf --max-time 60 -X POST https://api.desplega.agent-swarm.dev/api/x/script/JWCeFHIQUAQQ \
+            -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+            --data-binary "@$PAYLOAD" | jq -r '.result.markdown // empty' >> "$GITHUB_STEP_SUMMARY"
 
       # Each shard reports independently. See agent-fs docs/ci-timings.md.
       # Skipped on merge_group events and forks (no secret); never blocks the gate.
@@ -654,23 +1407,24 @@ jobs:
               runId:$runId, runAttempt:$attempt, runUrl:$url, workflow:$wf,
               event:$event, actor:$actor,
               actions:[{name:"test:root", group:"tests", durationMs:$dur, status:$status,
-                        shard:{index:$idx, total:2}, job:("test (\($idx)/2)")}]}')
+                        shard:{index:$idx, total:8}, job:("test (\($idx)/8)")}]}')
           curl -sSf --max-time 60 -X POST https://api.desplega.agent-swarm.dev/api/x/script/MJlLzJEoRxWG \
             -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$BODY"
 
   # Merge the per-shard durations into one cache entry for the next run. Only
-  # after a fully green test matrix, so a crashed shard never poisons the split.
+  # after a fully green full-suite matrix: a crashed shard, or a --changed run that
+  # timed only some files, would poison the split.
   save-timings:
     name: Save test timings
-    needs: test
-    if: needs.test.result == 'success'
+    needs: [detect-changes, test]
+    if: needs.test.result == 'success' && needs.detect-changes.outputs.test_scope == 'full'
     runs-on: ubuntu-latest
     # No checkout. Same-run artifact download and cache save use the runner
     # token, not GITHUB_TOKEN.
     permissions: {}
     steps:
       - name: Download per-shard timings
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: test-timings-*
           path: .bun-test-timings
@@ -724,10 +1478,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version-file: package.json
 
@@ -745,6 +1499,9 @@ jobs:
 
       - name: Check bundled-file manifest freshness
         run: bun run check:seed-skill-files
+
+      - name: Check swarm-docs index freshness
+        run: bun run check:docs-index
 
       - name: Run skill seeder tests
         # LINT/TEST do not match templates/, so these would not otherwise run for
@@ -809,6 +1566,14 @@ jobs:
             exit 1
           fi
           echo "API reference docs are up to date."
+      - name: Check agent-swarm-sdk types for drift
+        run: |
+          if [ -n "$(git diff --name-only packages/agent-swarm-sdk/src/openapi.gen.ts)" ]; then
+            echo "::error::agent-swarm-sdk types are out of date! Run 'bun run docs:openapi' and commit the changes."
+            git diff --stat packages/agent-swarm-sdk/src/openapi.gen.ts
+            exit 1
+          fi
+          echo "agent-swarm-sdk types are up to date."
       - name: Check for raw matchRoute usage
         run: |
           UNREGISTERED=$(grep -rn "matchRoute(" src/http/ --include="*.ts" | grep -v "route-def.ts" | grep -v "utils.ts" || true)
@@ -856,42 +1621,74 @@ jobs:
         # The worker builds only the worker-slim target here (fast PR gate — it still
         # exercises the shared worker-base layers and the leaf block); the full target
         # is built and published on merge by docker-and-deploy.yml.
-        # `metric` legs load the built image into the local daemon and report its
-        # uncompressed size to the ci-metrics swarm script (sticky PR diff comment).
+        # On pull requests, metric legs report the loaded image size to ci-metrics.
+        # The worker-slim leg keeps `--bytecode` on: the size is diffed
+        # against main's published (bytecode) worker-slim image, so a non-bytecode PR
+        # build would show a fake ~130 MB delta.
         # See agent-fs docs/ci-metrics.md for the script contract.
+        # `cache-from` reads the amd64 BuildKit cache docker-and-deploy.yml pushes to
+        # GHCR on main (public packages, so fork PRs read it anonymously). Read-only:
+        # no cache-to here. A miss is non-fatal; buildx just builds cold. A registry error
+        # (GHCR 503) is fatal to the build, so the build step falls back to a cold rebuild.
         include:
           - dockerfile: Dockerfile
             target: ""
             metric: image.api
             timing: docker.api
+            cache-from: type=registry,ref=ghcr.io/desplega-ai/agent-swarm:buildcache-server-amd64
           - dockerfile: Dockerfile.worker
             target: worker-slim
             metric: image.worker-slim
             timing: docker.worker-slim
+            cache-from: |
+              type=registry,ref=ghcr.io/desplega-ai/agent-swarm-worker:buildcache-worker-slim-amd64
+              type=registry,ref=ghcr.io/desplega-ai/agent-swarm-worker:buildcache-worker-amd64
           - dockerfile: apps/evals/Dockerfile
             target: ""
             metric: ""
             timing: docker.evals
+            cache-from: ""
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Start Docker build timer
         id: docker-timer
         run: echo "started_at=$(date +%s%3N)" >> "$GITHUB_OUTPUT"
 
+      # A GHCR 503 while buildx reads the registry cache fails the whole build ("failed
+      # to compute cache key"), not just the cache. So a leg with a cache tries it first
+      # and, if that build fails, rebuilds cold below. A real Dockerfile break fails both.
       - name: Build Docker image
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        id: build
+        continue-on-error: ${{ matrix.cache-from != '' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./${{ matrix.dockerfile }}
           target: ${{ matrix.target }}
           push: false
-          load: ${{ matrix.metric != '' }}
+          # The API smoke uses the local image on both PRs and merge groups.
+          load: ${{ matrix.dockerfile == 'Dockerfile' || (matrix.metric != '' && github.event_name == 'pull_request') }}
+          tags: test-image:latest
+          cache-from: ${{ matrix.cache-from }}
+
+      - name: Build Docker image without the registry cache
+        if: steps.build.outcome == 'failure' && matrix.cache-from != ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          push: false
+          load: ${{ matrix.dockerfile == 'Dockerfile' || (matrix.metric != '' && github.event_name == 'pull_request') }}
           tags: test-image:latest
 
       # Each matrix leg reports independently. See agent-fs docs/ci-timings.md.
@@ -960,10 +1757,82 @@ jobs:
             -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
             -d "$BODY" | jq -r '.result.markdown // empty' >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Verify API image persistence on SQLite and PostgreSQL
+        if: matrix.dockerfile == 'Dockerfile'
+        run: bash scripts/smoke-api-storage.sh test-image:latest
+
+  ui-image:
+    name: Dashboard Image
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ui_image == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
+
+      # Same cache-503 fallback as Docker Build Test: a failed cache read fails the build.
+      - name: Build Docker image
+        id: build
+        continue-on-error: true
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.ui
+          push: false
+          load: true
+          tags: test-ui-image:latest
+          cache-from: type=registry,ref=ghcr.io/desplega-ai/agent-swarm-ui:buildcache-ui
+
+      - name: Build Docker image without the registry cache
+        if: steps.build.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.ui
+          push: false
+          load: true
+          tags: test-ui-image:latest
+
+      - name: Smoke test
+        run: bash scripts/smoke-ui-image.sh test-ui-image:latest
+
+  # Playwright, required: Merge Gate needs it. 4 shards, one runner each; a spec that passes on
+  # its one rerun is flaky and passes. A PR or merge group with no UI E2E path skips it.
+  ui-e2e:
+    name: UI E2E
+    needs: detect-changes
+    if: needs.detect-changes.outputs.ui_e2e == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ui-e2e-shards.yml
+
+  # Not in Merge Gate's needs: the PR comment, agent-fs and the tracker never block the gate.
+  ui-e2e-report:
+    name: UI E2E Report
+    needs: ui-e2e
+    if: always() && needs.ui-e2e.result != 'skipped'
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/ui-e2e-report.yml
+    with:
+      shards-result: ${{ needs.ui-e2e.result }}
+    secrets: inherit
+
   ui-lint:
     name: UI Lint and Type Check
     needs: detect-changes
-    if: needs.detect-changes.outputs.ui == 'true'
+    # Also whenever UI E2E runs: its shards skip `tsc -b` and rely on this job for it.
+    # apps/ui imports from src/, so an API change can break the dashboard's types.
+    if: needs.detect-changes.outputs.ui == 'true' || needs.detect-changes.outputs.ui_e2e == 'true'
     runs-on: ubuntu-latest
     # Checkout only; GITHUB_TOKEN needs nothing else.
     permissions:
@@ -1020,6 +1889,11 @@ jobs:
           echo "duration_ms=$(( $(date +%s%3N) - start ))" >> "$GITHUB_OUTPUT"
           echo "status=$([ $code -eq 0 ] && echo success || echo failure)" >> "$GITHUB_OUTPUT"
           exit $code
+        working-directory: apps/ui
+
+      # tsc above is the authority; the prek ui-typecheck hook runs `bun check -b`.
+      - name: Run TypeScript type check (bun check)
+        run: bun check -b
         working-directory: apps/ui
 
       - name: Run UI E2E TypeScript type check
@@ -1114,13 +1988,123 @@ jobs:
       - name: Check harness plugin descriptor versions
         run: bun run check:plugin-versions
 
+      - name: Check Claude Code mod parser bundle
+        run: bun run check:claude-mod
+
+  # Run on every PR and merge queue group, even when no migration files changed.
+  # Use the event's exact base commit so the checker cannot skip checks if main moves.
+  migration-conflict-check:
+    name: Migration Conflict Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The checker compares the candidate tree with the event's base commit.
+          # It reads commits and trees only, so blobs can stay on the server.
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Check migration numbering and immutability
+        env:
+          MIGRATION_BASE_REF: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+        run: bash scripts/check-migration-conflicts.sh
+
+  # Run on every PR and merge queue group, so a scenario `order` that main or a
+  # queued PR already took fails here in about a minute, not as a queue kick.
+  scenario-order-check:
+    name: Scenario Order Check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The check diffs the base commit against HEAD and origin/main.
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check e2e scenario orders
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SCENARIO_ORDER_BASE: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+        run: bun scripts/check-scenario-orders.ts ${{ github.event_name == 'pull_request' && '--open-prs' || '' }}
+
+  # Run on every PR and merge queue group: any path can carry a secret, and the
+  # scan takes seconds. Only commits the event adds are scanned, so
+  # secret-shaped lines already on main never block anyone.
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The scan range needs the base branch history. Blobless: gitleaks
+          # fetches the few blobs the scanned range touches on demand.
+          fetch-depth: 0
+          filter: blob:none
+
+      # The gitleaks tarball comes from a GitHub release URL that sometimes
+      # answers 504 for a minute or more. A cache hit skips the download;
+      # scripts/gitleaks.sh still verifies the SHA-256 on every run. Queue refs
+      # restore the entry gitleaks-cache.yml saves on main; keep both in sync.
+      - name: Cache gitleaks
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/agent-swarm/gitleaks
+          key: gitleaks-${{ runner.os }}-${{ hashFiles('scripts/gitleaks.sh') }}
+
+      - name: Self-test the scanner
+        run: bash scripts/gitleaks-selftest.sh
+
+      - name: Scan new commits
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          case "$EVENT_NAME" in
+            pull_request) range="origin/${BASE_REF:-main}..HEAD" ;;
+            merge_group) range="$MERGE_GROUP_BASE_SHA..HEAD" ;;
+            push)
+              # A new branch reports an all-zeros `before`; scan from main then.
+              if [ -z "$PUSH_BEFORE" ] || [ -z "${PUSH_BEFORE//0/}" ]; then
+                range="origin/main..$PUSH_SHA"
+              else
+                range="$PUSH_BEFORE..$PUSH_SHA"
+              fi
+              ;;
+            *) echo "::error::secret-scan: unhandled event $EVENT_NAME"; exit 1 ;;
+          esac
+          bash scripts/gitleaks.sh "$range"
+
   gate:
     name: Merge Gate
-    needs: [detect-changes, restore-timings, lint-and-typecheck, test, e2e-contract, pi-skills-freshness, seed-skills, script-types-freshness, openapi-freshness, vendored-openapi, docker-build, ui-lint, template-workflow-validation, operator-skill]
+    needs: [detect-changes, restore-timings, lint-and-typecheck, test, e2e-contract-shard, e2e-contract, e2e-postgres-shard, e2e-postgres, storage-checks, pi-skills-freshness, seed-skills, script-types-freshness, openapi-freshness, vendored-openapi, docker-build, ui-image, ui-e2e, ui-lint, template-workflow-validation, operator-skill, migration-conflict-check, scenario-order-check, secret-scan]
     if: always()
     runs-on: ubuntu-latest
-    # No checkout, no API calls; the job only inspects `needs` results.
-    permissions: {}
+    # No checkout. checks: read lets the last step read the PR Body check.
+    permissions:
+      checks: read
 
     steps:
       - name: Check results
@@ -1132,3 +2116,9 @@ jobs:
             exit 1
           fi
           echo "All jobs passed or were skipped."
+
+      # Merge Gate is the only required check, so a red PR Body (pr-body.yml)
+      # blocks the merge here. A description edit re-runs this job from
+      # pr-body.yml's sync-gate job. Skips on merge_group.
+      - name: Require a green PR Body
+        uses: desplega-ai/.github/actions/require-pr-body@aa9436df8f0ef570f033e78dc68d1ef052add22c

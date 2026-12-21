@@ -1,37 +1,12 @@
+import type { ScriptSearchScope } from "@desplega/storage";
 import type { ScriptRecord, ScriptScope } from "../../types";
 import { scrubSecrets } from "../../utils/secret-scrubber";
-import { getDbClient } from "../db";
 import { cosineSimilarity, deserializeEmbedding, serializeEmbedding } from "../embedding";
 import { getEmbeddingProvider } from "../memory";
 import type { EmbeddingProvider } from "../memory/types";
+import { getStorage } from "../storage";
 
-type ScriptEmbeddingRow = {
-  scriptId: string;
-  embedding: Buffer;
-  embeddingModel: string;
-  embeddedText: string;
-  embeddedAt: string;
-};
-
-type ScriptEmbeddingCandidateRow = ScriptEmbeddingRow & {
-  id: string;
-  name: string;
-  scope: ScriptScope;
-  scopeId: string | null;
-  source: string;
-  description: string;
-  intent: string;
-  signatureJson: string;
-  argsJsonSchema: string | null;
-  contentHash: string;
-  version: number;
-  isScratch: number;
-  typeChecked: number;
-  fsMode: "none" | "workspace-rw";
-  createdByAgentId: string | null;
-  createdAt: string;
-  updatedAt: string;
-};
+type ScriptEmbeddingCandidateRow = import("@desplega/storage").ScriptEmbeddingCandidateRow;
 
 export type ScriptSearchResult = {
   script: ScriptRecord;
@@ -70,97 +45,74 @@ function rowToScript(row: ScriptEmbeddingCandidateRow): ScriptRecord {
     isScratch: row.isScratch === 1,
     typeChecked: row.typeChecked === 1,
     fsMode: row.fsMode,
+    executor: row.executor ?? null,
     createdByAgentId: row.createdByAgentId ?? null,
+    updatedByAgentId: row.updatedByAgentId ?? null,
+    createdBy: row.created_by ?? null,
+    updatedBy: row.updated_by ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
 }
 
-export async function embedScript(script: ScriptRecord): Promise<void> {
+export type ScriptEmbedding = { text: string; embedding: Float32Array; model: string };
+
+/** Embeds a script's text without writing it. Null when no usable vector came back. */
+export async function computeScriptEmbedding(
+  script: ScriptRecord,
+): Promise<ScriptEmbedding | null> {
   const text = scriptEmbeddingText(script);
   const provider = embeddingProvider();
-  const embedding = await provider.embed(text);
-  if (!embedding) return;
+  const embedding = await provider.embed(text, { kind: "document" });
+  if (!embedding) return null;
 
   if (embedding.length !== provider.dimensions) {
     console.error(
       `[script-embed] dimension mismatch for "${script.name}": expected=${provider.dimensions} got=${embedding.length}, skipping`,
     );
-    return;
+    return null;
   }
+  return { text, embedding, model: provider.name };
+}
 
-  await getDbClient().run(
-    `INSERT INTO script_embeddings (
-      scriptId, embedding, embeddingModel, embeddedText, embeddedAt
-    )
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(scriptId) DO UPDATE SET
-      embedding = excluded.embedding,
-      embeddingModel = excluded.embeddingModel,
-      embeddedText = excluded.embeddedText,
-      embeddedAt = excluded.embeddedAt`,
-    [script.id, serializeEmbedding(embedding), provider.name, text, new Date().toISOString()],
-  );
+/** Upserts a computed vector. Joins the caller's transaction when there is one. */
+export async function writeScriptEmbedding(scriptId: string, e: ScriptEmbedding): Promise<void> {
+  await getStorage().repos.scripts.upsertScriptEmbedding({
+    scriptId,
+    embedding: serializeEmbedding(e.embedding),
+    embeddingModel: e.model,
+    embeddedText: e.text,
+    embeddedAt: new Date().toISOString(),
+  });
+}
+
+/** Returns whether a vector was stored. */
+export async function embedScript(script: ScriptRecord): Promise<boolean> {
+  const result = await computeScriptEmbedding(script);
+  if (!result) return false;
+  await writeScriptEmbedding(script.id, result);
+  return true;
+}
+
+function searchScope(scope?: ScriptScope, scopeId?: string | null): ScriptSearchScope {
+  if (scope === "global") return { kind: "global" };
+  if (scope === "agent") return { kind: "agent", scopeId: scopeId ?? "" };
+  if (scopeId) return { kind: "agentOrGlobal", scopeId };
+  return { kind: "global" };
 }
 
 async function candidateRows(
   scope?: ScriptScope,
   scopeId?: string | null,
 ): Promise<ScriptEmbeddingCandidateRow[]> {
-  const params: string[] = [];
-  let where = "s.isScratch = 0";
-
-  if (scope === "global") {
-    where += " AND s.scope = 'global' AND s.scopeId IS NULL";
-  } else if (scope === "agent") {
-    where += " AND s.scope = 'agent' AND s.scopeId = ?";
-    params.push(scopeId ?? "");
-  } else if (scopeId) {
-    where +=
-      " AND ((s.scope = 'agent' AND s.scopeId = ?) OR (s.scope = 'global' AND s.scopeId IS NULL))";
-    params.push(scopeId);
-  } else {
-    where += " AND s.scope = 'global' AND s.scopeId IS NULL";
-  }
-
-  return getDbClient().query<ScriptEmbeddingCandidateRow>(
-    `SELECT
-      s.*,
-      e.scriptId,
-      e.embedding,
-      e.embeddingModel,
-      e.embeddedText,
-      e.embeddedAt
-    FROM script_embeddings e
-    JOIN scripts s ON s.id = e.scriptId
-    WHERE ${where}`,
-    params,
-  );
+  return getStorage().repos.scripts.listEmbeddedScripts(searchScope(scope, scopeId));
 }
 
 async function scriptRows(
   scope?: ScriptScope,
   scopeId?: string | null,
 ): Promise<ScriptEmbeddingCandidateRow[]> {
-  const params: string[] = [];
-  let where = "isScratch = 0";
-
-  if (scope === "global") {
-    where += " AND scope = 'global' AND scopeId IS NULL";
-  } else if (scope === "agent") {
-    where += " AND scope = 'agent' AND scopeId = ?";
-    params.push(scopeId ?? "");
-  } else if (scopeId) {
-    where += " AND ((scope = 'agent' AND scopeId = ?) OR (scope = 'global' AND scopeId IS NULL))";
-    params.push(scopeId);
-  } else {
-    where += " AND scope = 'global' AND scopeId IS NULL";
-  }
-
-  return getDbClient().query<ScriptEmbeddingCandidateRow>(
-    `SELECT *, NULL as scriptId, NULL as embedding, NULL as embeddingModel, NULL as embeddedText, NULL as embeddedAt FROM scripts WHERE ${where}`,
-    params,
-  );
+  return getStorage().repos.scripts.listSearchableScripts(searchScope(scope, scopeId));
 }
 
 function nameMatchBonus(script: ScriptRecord, query: string): number {
@@ -205,7 +157,7 @@ export async function searchScripts(args: {
   limit?: number;
 }): Promise<ScriptSearchResult[]> {
   const provider = embeddingProvider();
-  const queryEmbedding = await provider.embed(args.query);
+  const queryEmbedding = await provider.embed(args.query, { kind: "query" });
   if (!queryEmbedding) return lexicalFallback(args);
 
   const candidates = await candidateRows(args.scope, args.scopeId);
@@ -213,7 +165,7 @@ export async function searchScripts(args: {
 
   const results: ScriptSearchResult[] = [];
   for (const row of candidates) {
-    const stored = deserializeEmbedding(row.embedding);
+    const stored = deserializeEmbedding(row.embedding as Buffer);
     if (stored.length !== queryEmbedding.length) continue;
     const script = rowToScript(row);
     const semanticScore = cosineSimilarity(queryEmbedding, stored);
@@ -232,9 +184,7 @@ export async function searchScripts(args: {
 }
 
 export async function reembedAllScripts(): Promise<void> {
-  const rows = await getDbClient().query<ScriptEmbeddingCandidateRow>(
-    "SELECT *, NULL as scriptId, NULL as embedding, NULL as embeddingModel, NULL as embeddedText, NULL as embeddedAt FROM scripts WHERE isScratch = 0 ORDER BY updatedAt ASC",
-  );
+  const rows = await getStorage().repos.scripts.listScriptsForReembed();
 
   for (const row of rows) {
     await embedScript(rowToScript(row));

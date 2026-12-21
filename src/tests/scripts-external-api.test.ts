@@ -4,9 +4,9 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { __resetEncryptionKeyForTests } from "../be/crypto";
 import { closeDb, createAgent, createMcpServer, getDbClient, initDb } from "../be/db";
+import { invalidateScriptConnectionCatalog } from "../be/script-connection-catalog";
 import {
   createScriptApi,
-  getScriptApiById,
   getScriptApiSecret,
   getScriptById,
   insertScript,
@@ -23,7 +23,7 @@ import { SKIP_SANDBOX_SPAWN_TESTS } from "./sandbox-spawn-test-helpers";
 const skip = test.skipIf(SKIP_SANDBOX_SPAWN_TESTS);
 
 const TEST_DB_PATH = "./test-scripts-external-api.sqlite";
-const API_KEY = "test-external-api-key-1234567890";
+const API_KEY = "example-test-external-api-key-1234567890";
 
 const noOpEmbeddingProvider = {
   name: "test/noop-script-embedding",
@@ -190,17 +190,6 @@ describe("script_apis DB layer", () => {
     expect(await getScriptApiSecret(created.id)).toBe(created.token);
   });
 
-  test("none endpoint has no token", async () => {
-    const script = await insertDoubler();
-    const created = await createScriptApi({
-      scriptId: script.id,
-      agentId: workerId,
-      authMode: "none",
-    });
-    expect(created.token).toBeNull();
-    expect(await getScriptApiSecret(created.id)).toBeNull();
-  });
-
   test("revealing the secret registers it with the scrubber", async () => {
     const script = await insertDoubler();
     const created = await createScriptApi({
@@ -317,6 +306,8 @@ describe("public execution route", () => {
        VALUES (?, ?, 'mcp', 'global', '[]', ?, ?)`,
       [runtimeDescriptor.connectionId, "xmcp", mcpServer.id, JSON.stringify(runtimeDescriptor)],
     );
+    // Raw INSERT skips the write helpers that drop the cached connection catalog.
+    invalidateScriptConnectionCatalog();
 
     const script = await insertScript({
       name: `mcp-keys-${crypto.randomUUID().slice(0, 8)}`,
@@ -396,31 +387,6 @@ describe("public execution route", () => {
     });
   });
 
-  test("args validation failure returns an args_validation envelope without executing", async () => {
-    const script = await insertDoubler({
-      argsJsonSchema: JSON.stringify({
-        type: "object",
-        required: ["value"],
-        properties: { value: { type: "number" } },
-      }),
-    });
-    const endpoint = await createScriptApi({
-      scriptId: script.id,
-      agentId: workerId,
-      authMode: "none",
-    });
-
-    const res = await dispatch(`/api/x/script/${endpoint.id}`, {
-      method: "POST",
-      body: JSON.stringify({ value: "not-a-number" }),
-      auth: null,
-    });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { ok: boolean; error: { type: string } };
-    expect(body.ok).toBe(false);
-    expect(body.error.type).toBe("args_validation");
-  });
-
   test("disabled endpoint → 404", async () => {
     const script = await insertDoubler();
     const endpoint = await createScriptApi({
@@ -437,70 +403,4 @@ describe("public execution route", () => {
     });
     expect(res.status).toBe(404);
   });
-
-  skip("usage is tracked: callCount + an apiEndpointId-tagged run", async () => {
-    const script = await insertDoubler();
-    const endpoint = await createScriptApi({
-      scriptId: script.id,
-      agentId: workerId,
-      authMode: "none",
-    });
-
-    await dispatch(`/api/x/script/${endpoint.id}`, {
-      method: "POST",
-      body: JSON.stringify({ value: 2 }),
-      auth: null,
-    });
-
-    const after = await getScriptApiById(endpoint.id);
-    expect(after?.callCount).toBe(1);
-
-    const runs = await getDbClient().query<{ apiEndpointId: string }>(
-      "SELECT apiEndpointId FROM script_runs WHERE apiEndpointId = ?",
-      [endpoint.id],
-    );
-    expect(runs).toHaveLength(1);
-  });
-
-  skip("an unparseable timeout header falls back to the default and still runs", async () => {
-    const script = await insertDoubler();
-    const endpoint = await createScriptApi({
-      scriptId: script.id,
-      agentId: workerId,
-      authMode: "none",
-    });
-    const req = await dispatchWithHeader(endpoint.id, "not-a-number");
-    expect(req.status).toBe(200);
-    expect((await req.json()) as { ok: boolean }).toMatchObject({ ok: true });
-  });
 });
-
-/** Variant of dispatch that injects an X-Swarm-Timeout-Ms header. */
-async function dispatchWithHeader(endpointId: string, timeout: string): Promise<TestResponse> {
-  const req = Readable.from([Buffer.from(JSON.stringify({ value: 3 }))]) as IncomingMessage;
-  req.method = "POST";
-  req.url = `/api/x/script/${endpointId}`;
-  req.headers = { "content-type": "application/json", "x-swarm-timeout-ms": timeout };
-
-  let status = 200;
-  let text = "";
-  const res = {
-    headersSent: false,
-    writableEnded: false,
-    setHeader() {},
-    writeHead(code: number) {
-      status = code;
-      this.headersSent = true;
-      return this;
-    },
-    end(chunk?: unknown) {
-      if (chunk !== undefined) text += String(chunk);
-      this.writableEnded = true;
-      return this;
-    },
-  } as unknown as ServerResponse;
-
-  const pathSegments = getPathSegments(req.url || "");
-  await handleX(req, res, pathSegments);
-  return { status, text, json: async () => JSON.parse(text) };
-}

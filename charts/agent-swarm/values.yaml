@@ -31,10 +31,18 @@ workerImage:
   # -- Worker image tag. Defaults to .Chart.AppVersion when unset.
   tag: ""
 
-# ServiceAccount for every pod managed by this chart.
+# ServiceAccount for the API and agent-fs pods.
 # Annotations are useful for cloud workload identity (GKE Workload Identity,
 # IRSA, AKS Pod Identity) — set them via `serviceAccount.annotations`.
 serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# ServiceAccount for every pool pod (workers and the lead). Kept separate so a
+# cloud role bound to `serviceAccount` stays off the agent pods. Annotate it
+# only with a role the agents themselves need. Default name: <fullname>-pool.
+poolServiceAccount:
   create: true
   annotations: {}
   name: ""
@@ -96,8 +104,15 @@ config:
   githubEmail: ""
   # -- Git author name used by agents for commits.
   githubName: ""
-  # -- Public dashboard URL referenced in Slack message links. Leave blank
-  # to omit dashboard links from Slack notifications.
+  # -- GitHub Enterprise Server web base, e.g. https://ghe.example.com. Blank = github.com.
+  # Shared by the API and every agent so both target the same host.
+  githubUrl: ""
+  # -- GitHub REST base override. Blank = derived from githubUrl (<githubUrl>/api/v3).
+  githubApiUrl: ""
+  # -- Public dashboard URL (`APP_URL` on the API and every pool). Used in
+  # Slack message links, and agents link files to Files in the dashboard by
+  # default when it is set. Leave blank to omit dashboard links from Slack
+  # notifications and keep file links on the agent-fs live app.
   appUrl: ""
   # -- Public, browser/externally-reachable API origin for OAuth redirect URIs + registered webhooks.
   # Leave blank to derive from ingress.host when ingress is enabled, otherwise
@@ -107,6 +122,33 @@ config:
   # -- Free-form additional env vars layered on top of the chart defaults.
   # Useful for less-common knobs (TEMPLATE_REGISTRY_URL, SCHEDULER_INTERVAL_MS, etc.).
   extraEnv: {}
+  # -- Let a freshly-seeded workflow/schedule template arrive ENABLED instead
+  # of merely inventoried. This is not a blanket switch: an individual
+  # template still only auto-enables when it needs no integration and no
+  # required param/placeholder (so it can't fail on a stranger's cluster for
+  # lack of a credential), and when the template itself doesn't recommend
+  # staying off. Everything else still seeds disabled, same as before this
+  # flag existed. Default true so a fresh install has its zero-config
+  # automations (e.g. the daily status report, the update-check schedule)
+  # running out of the box, not just present. Set false to restore the old
+  # "inventory everything, enable nothing automatically" behavior.
+  seedAutomationsEnabled: true
+  # -- Create the bundled script catalog at boot and via the seed CLI. Set
+  # false for installs whose scripts are managed entirely by an external
+  # pipeline. Does not retire scripts already seeded.
+  seedScriptsEnabled: true
+  # -- Create the bundled skill catalog at boot and via the seed CLI. Set
+  # false for installs whose skills are managed entirely by an external
+  # pipeline. Does not retire skills already seeded.
+  seedSkillsEnabled: true
+  # -- Create the bundled workflow catalog at boot and via the seed CLI. Set
+  # false for installs whose workflows are managed entirely by an external
+  # pipeline. Does not retire workflows already seeded.
+  seedWorkflowsEnabled: true
+  # -- Create the bundled schedule catalog at boot and via the seed CLI. Set
+  # false for installs whose schedules are managed entirely by an external
+  # pipeline. Does not retire schedules already seeded.
+  seedSchedulesEnabled: true
 
 # API — single-replica StatefulSet running the SQLite-backed control plane.
 # replicas is fixed at 1 (SQLite single-writer); the chart fails to render
@@ -157,6 +199,14 @@ service:
 # Defaults shared by every pool. A pool may override `resources`, `storage`,
 # `harnessProvider`, `modelOverride`, etc.
 poolDefaults:
+  # -- Baseline for outbound-polling workers. Increase requests for sustained
+  # builds/browser workloads; pools.<name>.resources replaces this entire map.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 4Gi
   storage:
     # -- Default size for each pool pod's personal PVC. Override per pool
     # via `pools.<name>.storage.personalSize` if you need different sizing.
@@ -174,8 +224,6 @@ poolDefaults:
   # `pools.<name>.harnessProvider`. One of: claude, codex, opencode, pi,
   # claude-managed, devin.
   harnessProvider: claude
-  # -- Continue on errors inside the harness. Maps to YOLO env var.
-  yolo: true
   terminationGracePeriodSeconds: 120
   # -- Pod replacement strategy during rolling updates. Pool pods are
   # interchangeable (any worker can pick up a paused task on resume) so
@@ -193,9 +241,10 @@ poolDefaults:
 # one pool may have `role: lead`, and it must have `replicas: 1`. The chart
 # enforces both at render time.
 #
-# The default values include a single lead and a single coder pool — enough
-# to run a minimal swarm. Override entirely in your own values.yaml for real
-# deployments.
+# Defaults match the CLI's Full Swarm preset in src/commands/onboard/presets.ts:
+# one lead and ten specialist workers, requesting 3 CPU / 6Gi in total.
+# For only lead + coder, use examples/values-minimal.yaml. Helm merges pool
+# maps, so set unwanted entries to null to remove them.
 pools:
   lead:
     replicas: 1
@@ -210,14 +259,45 @@ pools:
         memory: 4Gi
   coder:
     replicas: 1
+    role: coder
     templateId: official/coder
     maxConcurrentTasks: 3
-    resources:
-      requests:
-        cpu: 500m
-        memory: 1Gi
-      limits:
-        memory: 4Gi
+  content-reviewer:
+    replicas: 1
+    role: content-reviewer
+    templateId: official/content-reviewer
+  content-strategist:
+    replicas: 1
+    role: content-strategist
+    templateId: official/content-strategist
+  content-writer:
+    replicas: 1
+    role: content-writer
+    templateId: official/content-writer
+  discoverability-optimizer:
+    replicas: 1
+    role: discoverability-optimizer
+    templateId: official/discoverability-optimizer
+  forward-deployed-engineer:
+    replicas: 1
+    role: forward-deployed-engineer
+    templateId: official/forward-deployed-engineer
+  researcher:
+    replicas: 1
+    role: researcher
+    templateId: official/researcher
+  reviewer:
+    replicas: 1
+    role: reviewer
+    templateId: official/reviewer
+  tester:
+    replicas: 1
+    role: tester
+    templateId: official/tester
+  ux-principles:
+    replicas: 1
+    role: ux-principles
+    templateId: official/ux-principles
 
 # Ingress for the API. Disabled by default — most consumers run the swarm
 # cluster-internal and don't expose the API publicly.
@@ -254,7 +334,7 @@ agentFs:
     registry: ghcr.io
     repository: desplega-ai/agent-fs
     pullPolicy: IfNotPresent
-    tag: 0.13.5
+    tag: 0.18.56
   port: 7433
   # -- Blob storage backend for agent-fs. `s3` (default) stores objects in
   # the bucket configured below. `local` stores objects on the agent-fs PVC
@@ -267,6 +347,17 @@ agentFs:
   apiKey: ""
   # -- Public app URL used by agent-fs when it emits browser-facing file links.
   appUrl: ""
+  # -- Browser-facing agent-fs URL (`AGENT_FS_PUBLIC_URL` on the API). Files
+  # (Comb) in the dashboard is on by default, but only when a browser can reach
+  # agent-fs, and the in-cluster service URL cannot be reached. Blank derives
+  # it from `agentFs.ingress.host` when that ingress is enabled; with neither
+  # this nor `agentFs.proxy`, Files stays off.
+  publicUrl: ""
+  # -- Serve agent-fs through the API at `/agentfs` (`AGENT_FS_PROXY=true`), so
+  # the browser reaches agent-fs with no agent-fs ingress. Needs
+  # `PUBLIC_MCP_BASE_URL` (derived from `ingress.host`). Also exposes agent-fs's
+  # public `/share/*` and `/site/*` pages on the API origin. On by default.
+  proxy: true
   # -- Bucket name for agent-fs's object storage backend (storageProvider=s3).
   bucket: ""
   resources: {}
@@ -321,7 +412,23 @@ sharedVolume:
   # per-pod emptyDir (default — no cross-pod sharing).
   existingClaim: ""
 
-# Litestream — optional continuous SQLite WAL replication to S3.
+# Storage engine. Empty `url` and `existingSecret` keep SQLite on the API volume
+# (the default). A postgres:// URL selects Postgres (16 or later, 18 recommended) with pgvector; see
+# runbooks/postgres.md for the database, the db-query role and the cutover.
+# Litestream is off on Postgres. api.replicas stays 1 on both engines.
+database:
+  # -- Postgres URL, for example postgres://swarm:pass@db:5432/swarm. Stored in
+  # the chart's database Secret as DATABASE_URL.
+  url: ""
+  # -- Optional URL of the restricted read-only db-query role (DATABASE_QUERY_URL).
+  # Empty turns the db-query tool off on Postgres.
+  queryUrl: ""
+  # -- Pre-existing Secret with key DATABASE_URL (and optional DATABASE_QUERY_URL).
+  # When set, the inline values above are ignored.
+  existingSecret: ""
+
+# Litestream — optional continuous SQLite WAL replication to S3 (SQLite only:
+# the sidecar does not render when database.url or database.existingSecret is set).
 #
 # When enabled, runs a litestream sidecar in the API pod that streams the
 # WAL to an S3-compatible bucket. Restoration is documented in

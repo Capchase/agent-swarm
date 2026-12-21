@@ -2,8 +2,9 @@ import type { ColDef, ICellRendererParams } from "ag-grid-community";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { useMemo } from "react";
 import type { SwarmConfig } from "@/api/types";
+import { DataGridColumnsMenu } from "@/components/shared/columns-menu";
 import { Combobox } from "@/components/shared/combobox";
-import { DataGrid } from "@/components/shared/data-grid";
+import { DataGrid, HIDE_WHEN_COMPACT, useDataGridColumns } from "@/components/shared/data-grid";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -25,6 +26,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useSwarmConfigTable } from "@/hooks/use-swarm-config";
+import { DESCRIPTION_CELL_CLASS, formatDescription } from "../description-cell";
 import { ConfigDetailDialog } from "./config-detail-dialog";
 import { ConfigEntryDialog } from "./config-entry-dialog";
 
@@ -34,6 +36,7 @@ export function SwarmConfigSection() {
     agentMap,
     dialogOpen,
     setDialogOpen,
+    dialogSession,
     editEntry,
     deleteTarget,
     setDeleteTarget,
@@ -54,11 +57,13 @@ export function SwarmConfigSection() {
     agentOptions,
   } = useSwarmConfigTable();
 
+  const gridColumns = useDataGridColumns("swarm-config");
   const columnDefs = useMemo<ColDef<SwarmConfig>[]>(
     () => [
       {
         field: "scope",
         headerName: "Scope",
+        context: HIDE_WHEN_COMPACT,
         width: 110,
         minWidth: 90,
         cellRenderer: (params: { value: string }) => (
@@ -68,7 +73,9 @@ export function SwarmConfigSection() {
         ),
       },
       {
+        colId: "scopeId",
         headerName: "Agent / Scope ID",
+        context: HIDE_WHEN_COMPACT,
         width: 160,
         minWidth: 120,
         valueGetter: (params) => {
@@ -92,6 +99,7 @@ export function SwarmConfigSection() {
       {
         field: "value",
         headerName: "Value",
+        context: HIDE_WHEN_COMPACT,
         width: 260,
         minWidth: 160,
         maxWidth: 320,
@@ -105,13 +113,35 @@ export function SwarmConfigSection() {
         },
       },
       {
+        field: "exportToEnv",
+        headerName: "Agent env",
+        context: HIDE_WHEN_COMPACT,
+        width: 120,
+        minWidth: 100,
+        cellRenderer: (params: ICellRendererParams<SwarmConfig>) => {
+          const cfg = params.data;
+          if (!cfg) return null;
+          return cfg.exportToEnv ? (
+            <span className="text-muted-foreground">exported</span>
+          ) : (
+            <Badge variant="outline" size="tag">
+              server-only
+            </Badge>
+          );
+        },
+      },
+      {
         field: "description",
         headerName: "Description",
+        context: HIDE_WHEN_COMPACT,
         flex: 1,
         minWidth: 160,
-        cellRenderer: (params: { value: string | null }) => (
-          <span className="text-muted-foreground truncate">{params.value ?? "—"}</span>
-        ),
+        tooltipField: "description",
+        // The cell is a flex box (ag-grid.css) and its `.ag-cell-wrapper` child defaults to
+        // `min-width: auto`, so long text widened the wrapper past the column instead of
+        // ellipsizing. `min-w-0` lets it shrink to the column.
+        cellClass: DESCRIPTION_CELL_CLASS,
+        valueFormatter: formatDescription,
       },
       {
         headerName: "",
@@ -131,6 +161,7 @@ export function SwarmConfigSection() {
                   e.stopPropagation();
                   handleEdit(cfg);
                 }}
+                aria-label={`Edit ${cfg.key}`}
               >
                 <Pencil className="h-3 w-3" />
               </Button>
@@ -142,6 +173,7 @@ export function SwarmConfigSection() {
                   e.stopPropagation();
                   setDeleteTarget(cfg);
                 }}
+                aria-label={`Delete ${cfg.key}`}
               >
                 <Trash2 className="h-3 w-3" />
               </Button>
@@ -186,11 +218,10 @@ export function SwarmConfigSection() {
             triggerClassName="w-[220px]"
           />
         )}
-        <Button
-          onClick={handleAdd}
-          size="sm"
-          className="gap-1 bg-primary hover:bg-primary/90 ml-auto"
-        >
+        <div className="ml-auto">
+          <DataGridColumnsMenu state={gridColumns} />
+        </div>
+        <Button onClick={handleAdd} size="sm" className="gap-1 bg-primary hover:bg-primary/90">
           <Plus className="h-3.5 w-3.5" /> Add Entry
         </Button>
       </div>
@@ -198,6 +229,7 @@ export function SwarmConfigSection() {
       <DataGrid
         rowData={filteredConfigs ?? []}
         columnDefs={columnDefs}
+        columns={gridColumns}
         onRowClicked={onRowClicked}
         loading={isLoading}
         emptyMessage="No configuration entries"
@@ -209,10 +241,14 @@ export function SwarmConfigSection() {
         config={detailEntry}
         onOpenChange={(open) => !open && setDetailEntry(null)}
         agentName={detailEntry?.scopeId ? agentMap.get(detailEntry.scopeId) : undefined}
+        onEdit={(entry) => {
+          setDetailEntry(null);
+          handleEdit(entry);
+        }}
       />
 
       <ConfigEntryDialog
-        key={editEntry?.id ?? "new"}
+        key={`${editEntry?.id ?? "new"}:${dialogSession}`}
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         editEntry={editEntry}

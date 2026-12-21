@@ -13,17 +13,31 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../client";
 import type {
+  CreateInviteInput,
   CreateUserInput,
   ResolveUnmappedInput,
+  UnmappedIdentityRef,
   UpdateUserInput,
   UserIdentity,
 } from "../types";
 
-export function useUsers(opts?: { recentEvents?: number; enabled?: boolean }) {
+/** The one poll of the user directory, run by `CurrentUserProvider`: people change rarely. */
+export const USERS_POLL_MS = 60_000;
+
+/**
+ * The user directory. No poll of its own: every reader shares the cache that
+ * `CurrentUserProvider` polls, so N readers never mean N timers.
+ */
+export function useUsers(opts?: {
+  recentEvents?: number;
+  enabled?: boolean;
+  refetchInterval?: number;
+}) {
   return useQuery({
     queryKey: ["users", { recentEvents: opts?.recentEvents ?? null }],
     queryFn: () => api.listUsers({ recentEvents: opts?.recentEvents }),
-    refetchInterval: 5000,
+    refetchInterval: opts?.refetchInterval ?? false,
+    staleTime: USERS_POLL_MS,
     // DES-771: token-bound tabs resolve identity from /api/whoami and never
     // need the full user directory — callers disable the poll entirely.
     enabled: opts?.enabled ?? true,
@@ -123,6 +137,11 @@ export function useUserEvents(id: string | undefined, opts?: { limit?: number })
   });
 }
 
+/**
+ * Queues the merge. The server answers 202 with a job: identities and aliases
+ * moved at once, the attribution rewrite and the source deletion run in the
+ * background. Follow it with `useUserMergeJob(job.id)`.
+ */
 export function useMergeUsers() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -137,9 +156,33 @@ export function useMergeUsers() {
   });
 }
 
-export function useUnmapped(opts?: { kind?: string; limit?: number }) {
+/** Polls a merge job every second until it is done or failed. */
+export function useUserMergeJob(jobId: string | null | undefined) {
   return useQuery({
-    queryKey: ["unmapped", opts?.kind ?? "all", opts?.limit ?? null],
+    queryKey: ["user-merge-job", jobId],
+    queryFn: () => api.getUserMergeJob(jobId!),
+    enabled: !!jobId,
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      return status === "done" || status === "failed" ? false : 1000;
+    },
+  });
+}
+
+export function useUnmapped(opts?: {
+  kind?: string;
+  limit?: number;
+  dismissed?: boolean;
+  includeBots?: boolean;
+}) {
+  return useQuery({
+    queryKey: [
+      "unmapped",
+      opts?.kind ?? "all",
+      opts?.limit ?? null,
+      opts?.dismissed ?? false,
+      opts?.includeBots ?? false,
+    ],
     queryFn: () => api.listUnmapped(opts),
     refetchInterval: 5000,
   });
@@ -160,6 +203,37 @@ export function useResolveUnmapped() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["users"] });
       queryClient.invalidateQueries({ queryKey: ["unmapped"] });
+    },
+  });
+}
+
+/** Dismiss (hide + stop recording, links nothing) or restore unmapped identities. */
+export function useSetUnmappedDismissed() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      action,
+      identities,
+    }: {
+      action: "dismiss" | "restore";
+      identities: UnmappedIdentityRef[];
+    }) => api.setUnmappedDismissed(action, identities),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["unmapped"] });
+    },
+  });
+}
+
+/**
+ * `POST /api/invites`. Gate the entry points with `useInvitesSupport()`. The
+ * result's `inviteUrl` is shown once: it is never cached in a query.
+ */
+export function useCreateInvite() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (data: CreateInviteInput) => api.createInvite(data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["users"] });
     },
   });
 }

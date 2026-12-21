@@ -4,6 +4,8 @@ import * as z from "zod";
 import { getAgentById } from "@/be/db";
 import { can } from "@/rbac";
 import { getSlackApp } from "@/slack/app";
+import { buildMrkdwnSectionBlocks } from "@/slack/blocks";
+import { externalChannelToolError, getChannelBlockReason } from "@/slack/external-channel";
 import { parseSlackTs } from "@/slack/message-text";
 import { markdownToSlack } from "@/slack/responses";
 import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
@@ -19,7 +21,7 @@ export const registerSlackUpdateTool = (server: McpServer) => {
     {
       title: "Edit a Slack message",
       description:
-        "Edits (in place) the text of a Slack message that THIS bot authored — use it to post corrections to your own messages. Cannot edit messages authored by humans or other apps. Note: editing may reset the message's display name/icon to the app default (Slack's chat.update cannot set the crown persona). Requires lead privileges.",
+        "Edits (in place) the text of a Slack message that THIS bot authored — use it to post corrections to your own messages. Cannot edit messages authored by humans or other apps. Editing keeps the icon the message was posted with. Requires lead privileges.",
       annotations: { openWorldHint: true },
 
       inputSchema: z.object({
@@ -61,6 +63,11 @@ export const registerSlackUpdateTool = (server: McpServer) => {
         return toolErr("Slack not configured.");
       }
 
+      const blockReason = await getChannelBlockReason(app.client, channelId);
+      if (blockReason) {
+        return toolErr(externalChannelToolError(channelId, blockReason));
+      }
+
       try {
         const ts = parseSlackTs(messageTs);
         const slackMessage = markdownToSlack(message);
@@ -71,15 +78,7 @@ export const registerSlackUpdateTool = (server: McpServer) => {
           text: slackMessage,
           unfurl_links: false,
           unfurl_media: false,
-          blocks: [
-            {
-              type: "section",
-              text: {
-                type: "mrkdwn",
-                text: slackMessage,
-              },
-            },
-          ],
+          blocks: buildMrkdwnSectionBlocks(slackMessage),
         } satisfies ChatUpdatePayload;
         const result = await app.client.chat.update(updatePayload);
 

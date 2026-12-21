@@ -31,6 +31,7 @@ import {
   upsertKv,
 } from "../be/db";
 import { getMemoryStore } from "../be/memory";
+import type { MemoryChangedEvent } from "../extensions/contract";
 import { clearAuditSink, setAuditSink } from "../rbac";
 import { registerCancelTaskTool } from "../tools/cancel-task";
 import { registerContextDiffTool } from "../tools/context-diff";
@@ -41,6 +42,7 @@ import { registerKvDeleteTool } from "../tools/kv/kv-delete";
 import { registerKvIncrTool } from "../tools/kv/kv-incr";
 import { registerMemoryDeleteTool } from "../tools/memory-delete";
 import { registerScriptConnectionsTool } from "../tools/script-connections";
+import { workflowEventBus } from "../workflows/event-bus";
 
 const TEST_DB_PATH = "./test-rbac-charact-misc-tools.sqlite";
 
@@ -211,14 +213,26 @@ describe("inject-learning gate (characterization)", () => {
   });
 
   test("lead can inject a learning into a worker's memory", async () => {
-    const result = await callTool("inject-learning", LEAD_ID, {
-      agentId: WORKER_ID,
-      learning: "characterization allow-path learning",
-      category: "best-practice",
-    });
+    const stored: MemoryChangedEvent[] = [];
+    const capture = (data: unknown) => stored.push(data as MemoryChangedEvent);
+    workflowEventBus.on("memory.stored", capture);
+    try {
+      const result = await callTool("inject-learning", LEAD_ID, {
+        agentId: WORKER_ID,
+        learning: "characterization allow-path learning",
+        category: "best-practice",
+      });
 
-    expect(result.structuredContent.success).toBe(true);
-    expect(result.structuredContent.memoryId).toBeDefined();
+      expect(result.structuredContent.success).toBe(true);
+      expect(result.structuredContent.memoryId).toBeDefined();
+      // memory.stored is emitted after commit; the worker owns the row, the lead wrote it.
+      for (let i = 0; i < 100 && stored.length === 0; i++) await Bun.sleep(10);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]!.memory.ownerAgentId).toBe(WORKER_ID);
+      expect(stored[0]!.actorAgentId).toBe(LEAD_ID);
+    } finally {
+      workflowEventBus.off("memory.stored", capture);
+    }
   });
 });
 
@@ -281,7 +295,7 @@ describe("context-history / context-diff gates (characterization)", () => {
 });
 
 describe("memory-delete gate (characterization)", () => {
-  // memory-delete.ts:54,56 — owner OR (lead AND scope=swarm)
+  // memory.delete.any for agents: owner of an agent-scoped memory, or lead for own/swarm-scoped
   test("worker cannot delete another agent's memory", async () => {
     const memory = await getMemoryStore().store({
       agentId: LEAD_ID,
@@ -295,7 +309,7 @@ describe("memory-delete gate (characterization)", () => {
 
     expect(result.structuredContent.success).toBe(false);
     expect(result.structuredContent.message).toBe(
-      "Permission denied. You can only delete your own memories, or swarm memories if you are the lead.",
+      "Permission denied. You can only delete your own agent-scoped memories; only the lead can delete swarm memories.",
     );
     // DB not mutated
     expect(await getMemoryStore().peek(memory.id)).not.toBeNull();
@@ -314,6 +328,21 @@ describe("memory-delete gate (characterization)", () => {
 
     expect(result.structuredContent.success).toBe(true);
     expect(await getMemoryStore().peek(memory.id)).toBeNull();
+  });
+
+  test("owner worker cannot delete its own swarm-scoped memory", async () => {
+    const memory = await getMemoryStore().store({
+      agentId: WORKER_ID,
+      scope: "swarm",
+      name: "charact worker swarm memory",
+      content: "shared by worker",
+      source: "manual",
+    });
+
+    const result = await callTool("memory-delete", WORKER_ID, { memoryId: memory.id });
+
+    expect(result.structuredContent.success).toBe(false);
+    expect(await getMemoryStore().peek(memory.id)).not.toBeNull();
   });
 
   test("lead can delete another agent's swarm-scoped memory", async () => {
@@ -345,7 +374,7 @@ describe("memory-delete gate (characterization)", () => {
 
     expect(result.structuredContent.success).toBe(false);
     expect(result.structuredContent.message).toBe(
-      "Permission denied. You can only delete your own memories, or swarm memories if you are the lead.",
+      "Permission denied. You can only delete your own agent-scoped memories; only the lead can delete swarm memories.",
     );
     expect(await getMemoryStore().peek(memory.id)).not.toBeNull();
   });
@@ -437,6 +466,37 @@ describe("credential-bindings per-action RBAC verb (mirrors HTTP route gates)", 
     });
     expect(res.structuredContent.success).toBe(false);
     expect(res.structuredContent.message).toBe("Only the lead can manage OAuth authorizations.");
+  });
+});
+
+describe("usecase:* KV is lead-only (a use case's report thread)", () => {
+  // A worker must not point the Lead's run summaries at a thread of its choosing.
+  // kv-set shares this guard (kv-write-auth.ts); this file registers kv-incr / kv-delete.
+  test("worker cannot write a use case namespace", async () => {
+    const namespace = "usecase:shared/charact-uc/";
+    const result = await callTool("kv-incr", WORKER_ID, { key: "thread", namespace });
+
+    expect(result.structuredContent.success).toBe(false);
+    expect(result.structuredContent.message).toBe("writes to this namespace require lead");
+    expect(await getKv(namespace, "thread")).toBeNull();
+  });
+
+  test("worker cannot kv-delete a use case thread the Lead stored", async () => {
+    const namespace = "usecase:shared/charact-uc-del/";
+    await upsertKv({ namespace, key: "thread", value: "{}", valueType: "json" });
+
+    const result = await callTool("kv-delete", WORKER_ID, { key: "thread", namespace });
+
+    expect(result.structuredContent.success).toBe(false);
+    expect(await getKv(namespace, "thread")).not.toBeNull();
+  });
+
+  test("lead can write a use case namespace", async () => {
+    const namespace = "usecase:shared/charact-uc-lead/";
+    const result = await callTool("kv-incr", LEAD_ID, { key: "thread", namespace });
+
+    expect(result.structuredContent.success).toBe(true);
+    expect(await getKv(namespace, "thread")).not.toBeNull();
   });
 });
 

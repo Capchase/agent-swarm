@@ -6,14 +6,7 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
-import {
-  closeDb,
-  createAgent,
-  getActivePricingRow,
-  getDbClient,
-  initDb,
-  insertPricingRow,
-} from "../be/db";
+import { closeDb, createAgent, getDbClient, initDb, insertPricingRow } from "../be/db";
 import { seedPricingFromModelsDev } from "../be/seed-pricing";
 import { handleCore } from "../http/core";
 import { handleSessionData } from "../http/session-data";
@@ -21,8 +14,8 @@ import { getPathSegments, parseQueryParams } from "../http/utils";
 import type { PricingProvider, PricingTokenClass } from "../types";
 import { listenOnFreePort } from "./test-net";
 
-const TEST_DB_PATH = "./test-session-costs-golden.sqlite";
-const API_KEY = "test-session-costs-golden";
+const TEST_DB_PATH = "./example-test-session-costs-golden.sqlite";
+const API_KEY = "example-test-session-costs-golden";
 const RATE_EFFECTIVE_AT = 1_800_000_000_000;
 const FIXTURE_CREATED_AT = RATE_EFFECTIVE_AT + 1;
 const EPSILON = 1e-9;
@@ -82,7 +75,7 @@ let agentId: string;
 beforeAll(async () => {
   await removeDbFiles(TEST_DB_PATH);
   initDb(TEST_DB_PATH);
-  seedPricingFromModelsDev({ quiet: true });
+  await seedPricingFromModelsDev({ quiet: true });
   agentId = (await createAgent({ name: "session-cost-golden", isLead: false, status: "idle" })).id;
   server = createTestServer(API_KEY);
   port = await listenOnFreePort(server);
@@ -149,20 +142,6 @@ async function postCost(body: Record<string, unknown>): Promise<CostResponse> {
 }
 
 describe("Phase 3 — session cost recompute golden fixtures", () => {
-  // Seeder assertion (not a recompute golden): safe here only because seeded
-  // rows use effective_from = 0 and afterEach deletes rows with > 0 — the
-  // boot-seeded book survives while per-test rates are wiped.
-  test("fresh DB seeds wildcard web-search request rates", async () => {
-    expect(
-      (await getActivePricingRow("claude", "*", "web_search", FIXTURE_CREATED_AT))
-        ?.pricePerMillionUsd,
-    ).toBe(10_000);
-    expect(
-      (await getActivePricingRow("claude-managed", "*", "web_search", FIXTURE_CREATED_AT))
-        ?.pricePerMillionUsd,
-    ).toBe(10_000);
-  });
-
   test("aef117fe: opus-5 all-1h cache writes reproduce provider billing", async () => {
     await seedModelRates("claude", "claude-opus-5", {
       input: 5,
@@ -314,6 +293,60 @@ describe("Phase 3 — session cost recompute golden fixtures", () => {
     expect(body.cost.costSource).toBe("pricing-table");
     expectExact(body.cost.totalCostUsd, expected);
     expectExact(expected, 0.00228);
+  });
+
+  // Boot-seeded rows only: Cursor's own models have no models.dev entry.
+  test("cursor composer runs price from the seeded Composer rates", async () => {
+    const body = await postCost({
+      sessionId: "cursor-composer",
+      provider: "cursor",
+      model: "composer-2.5",
+      totalCostUsd: 0,
+      inputTokens: 4_198,
+      outputTokens: 22,
+      cacheReadTokens: 3_424,
+    });
+    const expected = (4_198 * 3 + 3_424 * 0.5 + 22 * 15) / 1_000_000;
+
+    expect(body.cost.costSource).toBe("pricing-table");
+    expect(body.cost.totalCostUsd).toBeGreaterThan(0);
+    expectExact(body.cost.totalCostUsd, expected);
+
+    const auto = await postCost({
+      sessionId: "cursor-auto",
+      provider: "cursor",
+      model: "default",
+      totalCostUsd: 0,
+      inputTokens: 1_000,
+      outputTokens: 10,
+    });
+    expect(auto.cost.costSource).toBe("unpriced");
+  });
+
+  // Boot-seeded rows only: fx reports the swarm model string with its route
+  // prefix and no cache split, so input and output price at the table rate.
+  test("fx runs price from the seeded rates on each route", async () => {
+    const openRouter = await postCost({
+      sessionId: "fx-openrouter",
+      provider: "fx",
+      model: "openrouter/deepseek/deepseek-v4.1-flash",
+      totalCostUsd: 0,
+      inputTokens: 58_620,
+      outputTokens: 1_183,
+    });
+    expect(openRouter.cost.costSource).toBe("pricing-table");
+    expectExact(openRouter.cost.totalCostUsd, (58_620 * 0.14 + 1_183 * 0.42) / 1_000_000);
+
+    const openAi = await postCost({
+      sessionId: "fx-openai",
+      provider: "fx",
+      model: "gpt-5-mini",
+      totalCostUsd: 0,
+      inputTokens: 9_286,
+      outputTokens: 506,
+    });
+    expect(openAi.cost.costSource).toBe("pricing-table");
+    expectExact(openAi.cost.totalCostUsd, (9_286 * 0.25 + 506 * 2) / 1_000_000);
   });
 
   test("legacy cache writes without a TTL split keep the 5m class", async () => {

@@ -1,45 +1,95 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { claimsExtensionActor } from "@desplega/extensions/runtime-operations";
+import { SerializationFailureError } from "@desplega/storage";
+import { z } from "zod";
+import { getStorage } from "@/be/storage";
 import { initAgentMail, resetAgentMail } from "../agentmail";
 import {
+  initAzureDevOps,
+  initAzureDevOpsOutbound,
+  isAzureDevOpsEnabled,
+  resetAzureDevOps,
+  resetAzureDevOpsBotIdCache,
+  teardownAzureDevOpsOutbound,
+} from "../azure-devops";
+import { AGENT_TOUCH_MIN_INTERVAL_MS } from "../be/api-drain";
+import {
   getAgentById,
-  getDbClient,
+  getAgentHeader,
   getInboxSummary,
   getInjectableGlobalConfigs,
+  getRecentlyCancelledTaskIdsForAgent,
   getRecentlyCancelledTasksForAgent,
   getTaskById,
-  shouldBlockPolling,
+  MAX_EMPTY_POLLS,
   updateAgentStatus,
 } from "../be/db";
 import {
+  getRuntimeInstanceById,
   markRuntimeInstanceOffline,
+  markRuntimeTerminated,
   reconcileAgentStatusFromRuntimes,
   touchRuntimeInstance,
 } from "../be/multi-runtime";
 import { enqueueAdmissionRow } from "../be/rbac-audit";
 import { getUserGrant } from "../be/rbac-roles";
+import { syncTelemetryEnabled } from "../be/telemetry-enable";
+import {
+  initBitbucket,
+  isBitbucketEnabled,
+  resetBitbucket,
+  resetBitbucketBotCache,
+} from "../bitbucket";
+import {
+  extensionCredentialBinding,
+  isExtensionBearer,
+  resolveExtensionPrincipal,
+  setExtensionRequestPrincipal,
+} from "../extensions/principal";
 import { initGitHub, resetGitHub } from "../github";
 import { initGitLab, isGitLabEnabled, resetGitLab } from "../gitlab";
+import { restartChatSdkIfConfigChanged } from "../integrations/chat-sdk/runtime";
 import { initJira, resetJira } from "../jira";
 import { initLinear, resetLinear } from "../linear";
-import { decideAdmission, isRbacEnabled } from "../rbac";
-import { startSlackApp, stopSlackApp } from "../slack";
+import { runDetached } from "../otel";
+import { can, decideAdmission, isRbacEnabled } from "../rbac";
+import { startSlackApp, stopSlackAppUnderLifecycleLock } from "../slack";
+import { runSlackLifecycleExclusive } from "../slack/lifecycle-lock";
 import type { AgentStatus } from "../types";
 import { isMultiRuntimeEnabled } from "../utils/multi-runtime";
 import {
+  authUserId,
   beginRequestAuthScope,
   runWithoutRequestAuth,
   setRequestAuth,
 } from "../utils/request-auth-context";
-import { refreshSecretScrubberCache } from "../utils/secret-scrubber";
-import { resolveHttpRequestAuth } from "./auth";
+import { refreshSecretScrubberCache, registerSensitiveKeyName } from "../utils/secret-scrubber";
+import { extractBearer, resolveHttpRequestAuth } from "./auth";
 import { generateOpenApiSpec, SCALAR_HTML } from "./openapi";
 import { findRoute, isPublicRoute, route, runtimeInstanceHeader } from "./route-def";
-import { agentWithCapacity, getPathSegments, jsonError, parseQueryParams } from "./utils";
+import {
+  canReadSession,
+  pathSessionDenial,
+  readableByFor,
+  resolveSessionActor,
+  SESSION_READ_DENIED,
+  userAgentIdentityDenial,
+} from "./session-access";
+import {
+  agentWithCapacity,
+  duplicateGuardedQueryKey,
+  getPathSegments,
+  jsonError,
+  parseQueryParams,
+  writeJsonBody,
+} from "./utils";
 
 /**
  * Load global swarm_config entries into process.env.
- * When override=false (default, used at startup), existing env vars take precedence.
- * When override=true (used for reload), DB values overwrite process.env.
+ * When override=true (used at startup, on reload, and in createServer), DB
+ * values overwrite process.env, so a dashboard-saved value wins over the
+ * deployment env. When override=false, existing env vars take precedence
+ * (only used by callers that want env-first semantics; no boot path does).
  * Reserved keys are filtered before decryption because they must remain
  * environment-only, even if legacy rows still exist in the DB.
  * Returns the list of keys that were set/updated.
@@ -60,6 +110,12 @@ import { agentWithCapacity, getPathSegments, jsonError, parseQueryParams } from 
  */
 const injectedEnvOriginals = new Map<string, { original: string | undefined; injected: string }>();
 
+/** Read the deployment value without a stored config's temporary env injection. */
+export function getDeploymentEnvValue(key: string): string | undefined {
+  const tracked = injectedEnvOriginals.get(key);
+  return tracked && process.env[key] === tracked.injected ? tracked.original : process.env[key];
+}
+
 export async function loadGlobalConfigsIntoEnv(override = false): Promise<string[]> {
   const globalConfigs = await getInjectableGlobalConfigs();
   const updated: string[] = [];
@@ -67,6 +123,9 @@ export async function loadGlobalConfigsIntoEnv(override = false): Promise<string
 
   for (const config of globalConfigs) {
     liveKeys.add(config.key);
+    // A secret row's name may match no sensitive-suffix rule; register it so
+    // the scrubber covers its env value and `KEY=value` dumps of it.
+    if (config.isSecret) registerSensitiveKeyName(config.key);
     if (override || !process.env[config.key]) {
       const previous = injectedEnvOriginals.get(config.key);
       injectedEnvOriginals.set(config.key, {
@@ -107,6 +166,8 @@ export async function loadGlobalConfigsIntoEnv(override = false): Promise<string
   if (updated.length > 0) {
     refreshSecretScrubberCache();
   }
+  const { syncSlackTreeVisibility } = await import("../slack/tree-visibility");
+  await syncSlackTreeVisibility();
   return updated;
 }
 
@@ -135,11 +196,33 @@ export async function reloadGlobalConfigsAndIntegrations(): Promise<ReloadConfig
   // request's frame they capture that request's auth slot for their whole
   // lifetime, and their later DB writes get attributed to whichever user
   // happened to save config.
-  return runWithoutRequestAuth(() => reloadGlobalConfigsAndIntegrationsInner());
+  // The shared Slack lifecycle lock keeps the socket watchdog from restarting
+  // the Slack app while a reload tears it down and rebuilds it.
+  return runWithoutRequestAuth(() =>
+    runSlackLifecycleExclusive(() => reloadGlobalConfigsAndIntegrationsInner()),
+  );
 }
 
 async function reloadGlobalConfigsAndIntegrationsInner(): Promise<ReloadConfigResult> {
+  // Lazy import keeps http/core out of the memory module-init graph (pulls
+  // in the OpenAI SDK). Read the pre-reload configured state first — the
+  // provider memoizes its API key at construction, so this reflects whatever
+  // key (if any) was live before we hydrate the new env below.
+  const { getEmbeddingProvider, resetEmbeddingProvider } = await import("../be/memory");
+  const wasEmbeddingsConfigured = getEmbeddingProvider().isConfigured();
+
   const updated = await loadGlobalConfigsIntoEnv(true);
+
+  // ANONYMIZED_TELEMETRY may have just flipped on: mint the install ID now
+  // instead of dropping every event until a restart.
+  await syncTelemetryEnabled("settings").catch((err) => {
+    console.error("[config-reload] telemetry re-init failed (non-fatal):", err);
+  });
+
+  // Retire the old transport before any other integration can fail during
+  // reload. HTTP/invalid selection must never leave the previous socket live.
+  // The reload already holds the Slack lifecycle lock (see the caller).
+  await stopSlackAppUnderLifecycleLock();
 
   // File-storage provider selection reads process.env once and memoizes; the
   // env we just (re)hydrated may flip it (local-fs → agent-fs after late
@@ -149,7 +232,32 @@ async function reloadGlobalConfigsAndIntegrationsInner(): Promise<ReloadConfigRe
   const { resetFileStorageProvider } = await import("../fs/registry");
   resetFileStorageProvider();
 
+  // Same reasoning as the file-storage provider above: the embedding
+  // provider captures EMBEDDING_API_KEY/OPENAI_API_KEY once at construction,
+  // so a key set (or rotated) via config reload stays inert until this reset.
+  resetEmbeddingProvider();
+  const isEmbeddingsConfigured = getEmbeddingProvider().isConfigured();
+
   const integrations: string[] = [];
+
+  if (isEmbeddingsConfigured) {
+    integrations.push("embeddings");
+  }
+
+  // Every reload compares the embedding space with the stored one and
+  // re-embeds on a change (cheap when nothing changed). The off-to-on
+  // transition also backfills rows written while no key resolved (or with a
+  // stale dimension). Fire-and-forget: it batches, resumes and logs its own
+  // errors, so it's safe to not await here.
+  if (isEmbeddingsConfigured) {
+    import("../be/memory/embedding-space")
+      .then(({ runEmbeddingMaintenance }) =>
+        runEmbeddingMaintenance({ backfill: !wasEmbeddingsConfigured }),
+      )
+      .catch((err) => {
+        console.error("[config-reload] embedding maintenance failed (non-fatal):", err);
+      });
+  }
 
   resetAgentMail();
   if (initAgentMail()) integrations.push("agentmail");
@@ -164,15 +272,30 @@ async function reloadGlobalConfigsAndIntegrationsInner(): Promise<ReloadConfigRe
   initGitLab();
   if (isGitLabEnabled()) integrations.push("gitlab");
 
+  // Same reset-then-init as GitLab: the webhook secret is cached at init.
+  resetAzureDevOps();
+  resetAzureDevOpsBotIdCache();
+  initAzureDevOps();
+  if (isAzureDevOpsEnabled()) integrations.push("azure-devops");
+  teardownAzureDevOpsOutbound();
+  if (isAzureDevOpsEnabled()) initAzureDevOpsOutbound();
+
+  // Same reset-then-init: the webhook secret and bot account id are cached.
+  resetBitbucket();
+  resetBitbucketBotCache();
+  initBitbucket();
+  if (isBitbucketEnabled()) integrations.push("bitbucket");
+
   resetLinear();
   if (await initLinear()) integrations.push("linear");
 
   resetJira();
   if (await initJira()) integrations.push("jira");
 
-  await stopSlackApp();
-  await startSlackApp();
-  integrations.push("slack");
+  if (await startSlackApp()) integrations.push("slack");
+
+  // After Slack: the Chat SDK Slack clash check reads SLACK_DISABLE.
+  if (await restartChatSdkIfConfigChanged()) integrations.push("chat-sdk");
 
   return {
     configsLoaded: updated.length,
@@ -212,29 +335,33 @@ export function scheduleIntegrationsReload(delayMs = AUTO_RELOAD_DEBOUNCE_MS): v
   if (pendingReloadTimer) {
     clearTimeout(pendingReloadTimer);
   }
-  pendingReloadTimer = setTimeout(() => {
-    pendingReloadTimer = null;
-    autoReloadInvocations += 1;
-    inFlightReload = reloadGlobalConfigsAndIntegrations()
-      .then((r) => {
-        console.log(
-          `[auto-reload] Loaded ${r.configsLoaded} config(s), re-initialized: ${r.integrationsReinitialized.join(", ") || "none"}`,
-        );
-        return r;
-      })
-      .catch((err) => {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error("[auto-reload] Failed:", message);
-        return undefined;
-      })
-      .finally(() => {
-        inFlightReload = null;
-        if (reloadRerunRequested) {
-          reloadRerunRequested = false;
-          scheduleIntegrationsReload(delayMs);
-        }
-      });
-  }, delayMs);
+  // Detached: the reload starts the Slack watcher and other long-lived loops,
+  // which would otherwise parent every span they emit to this request's trace.
+  pendingReloadTimer = runDetached(() =>
+    setTimeout(() => {
+      pendingReloadTimer = null;
+      autoReloadInvocations += 1;
+      inFlightReload = reloadGlobalConfigsAndIntegrations()
+        .then((r) => {
+          console.log(
+            `[auto-reload] Loaded ${r.configsLoaded} config(s), re-initialized: ${r.integrationsReinitialized.join(", ") || "none"}`,
+          );
+          return r;
+        })
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          console.error("[auto-reload] Failed:", message);
+          return undefined;
+        })
+        .finally(() => {
+          inFlightReload = null;
+          if (reloadRerunRequested) {
+            reloadRerunRequested = false;
+            scheduleIntegrationsReload(delayMs);
+          }
+        });
+    }, delayMs),
+  );
 }
 
 /**
@@ -301,6 +428,11 @@ const RUNTIME_HEADER_DOC =
   "Workers may send `X-Runtime-Instance-ID`, the per-boot identifier of the calling process. " +
   "It is ignored unless MULTI_RUNTIME_ENABLED is set.";
 
+function isFreshPing(lastUpdatedAt: string, now: number = Date.now()): boolean {
+  const age = now - Date.parse(lastUpdatedAt);
+  return age >= 0 && age < AGENT_TOUCH_MIN_INTERVAL_MS;
+}
+
 const pingRoute = route({
   method: "post",
   path: "/ping",
@@ -310,7 +442,8 @@ const pingRoute = route({
     `Refreshes the calling agent's status. ${RUNTIME_HEADER_DOC} With multi-runtime mode on, ` +
     "the header must identify a live runtime of this agent; an absent, unknown, offline, or " +
     "foreign identifier makes the call a no-op instead of an error, so workers predating the " +
-    "flag keep running.",
+    "flag keep running. While the API is draining after SIGTERM, every response (this one " +
+    "included) carries `X-Swarm-Draining: 1`: workers hand off in-flight tasks and take no new work.",
   tags: ["Core"],
   auth: { apiKey: true, agentId: true },
   headers: runtimeInstanceHeader("refresh a runtime's liveness"),
@@ -319,6 +452,13 @@ const pingRoute = route({
     204: { description: "Liveness recorded (or accepted as a no-op)" },
     400: { description: "Missing X-Agent-ID header" },
     404: { description: "Agent not found" },
+    503: {
+      description:
+        "Liveness update conflicted after retries. Retry after the delay in `Retry-After`.",
+      headers: z.object({
+        "Retry-After": z.int().nonnegative().describe("Seconds to wait before retrying the ping."),
+      }),
+    },
   },
 });
 
@@ -326,17 +466,18 @@ const closeRoute = route({
   method: "post",
   path: "/close",
   pattern: ["close"],
-  summary: "Mark an agent or runtime offline on shutdown",
+  summary: "End a session or terminate an agent runtime",
   description:
-    `Retires the calling process. ${RUNTIME_HEADER_DOC} With multi-runtime mode on, the header ` +
-    "is required and only that runtime is retired; the agent goes offline once no live runtime " +
-    "remains. With the flag off, the agent is marked offline as before.",
+    `Closes the calling session. ${RUNTIME_HEADER_DOC} Pooled runtimes remain active unless ` +
+    "runtimeShutdown is true. With multi-runtime mode on, the header is required and static " +
+    "runtimes retire independently. With the flag off, static agents are marked offline.",
   tags: ["Core"],
   auth: { apiKey: true, agentId: true },
   headers: runtimeInstanceHeader("retire a runtime"),
+  body: z.object({ runtimeShutdown: z.boolean().optional() }).optional(),
   rbac: { ungated: "self-scoped: an agent retires its own runtime" },
   responses: {
-    204: { description: "Runtime (and agent, when last) marked offline" },
+    204: { description: "Session closed or runtime retired" },
     400: {
       description: "Missing X-Agent-ID, or missing X-Runtime-Instance-ID in multi-runtime mode",
     },
@@ -354,6 +495,44 @@ export async function handleCore(
   // await — so the (asynchronously resolved) auth reaches everything the
   // request pipeline does afterwards, including audit columns in the DB layer.
   beginRequestAuthScope();
+
+  // Controller credentials authorize only their separate WebSocket transport.
+  let auth = await resolveHttpRequestAuth(req, apiKey);
+  if (auth?.kind === "controller") {
+    setRequestAuth(req, auth);
+    jsonError(res, "Controller tokens can only connect to the controller socket", 403);
+    return true;
+  }
+
+  // An extension credential (src/extensions/principal.ts) reaches only the MCP bridge, which
+  // checks each call against the extension's runtime grants. No agent identity rides along.
+  if (!auth) {
+    const bearer = extractBearer(req);
+    if (isExtensionBearer(bearer)) {
+      setRequestAuth(req, null);
+      const binding = await extensionCredentialBinding(bearer);
+      if (!binding) {
+        jsonError(res, "Unauthorized", 401);
+        return true;
+      }
+      if (req.method !== "POST" || getPathSegments(req.url || "").join("/") !== "api/mcp-bridge") {
+        jsonError(res, "Extension credentials can only call POST /api/mcp-bridge", 403);
+        return true;
+      }
+      const principal = await resolveExtensionPrincipal(binding);
+      if (!principal) {
+        jsonError(
+          res,
+          "Forbidden: the extension version this credential belongs to is not the enabled, active version",
+          403,
+        );
+        return true;
+      }
+      setExtensionRequestPrincipal(req, principal, binding.provenance);
+      delete req.headers["x-agent-id"];
+      return false;
+    }
+  }
 
   // Handle preflight
   if (req.method === "OPTIONS") {
@@ -382,9 +561,7 @@ export async function handleCore(
 
   if (req.url === "/openapi.json") {
     const version = (await Bun.file("package.json").json()).version;
-    const spec = generateOpenApiSpec({ version });
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(spec);
+    writeJsonBody(res, 200, generateOpenApiSpec({ version }), true);
     return true;
   }
 
@@ -401,14 +578,12 @@ export async function handleCore(
   // either the global swarm key or an active user-bound `aswt_` token.
   const pathSegments = getPathSegments(req.url || "");
   const isUserMcpRoute = req.url === "/mcp-user";
-  let auth = null as Awaited<ReturnType<typeof resolveHttpRequestAuth>>;
   // `/mcp-user` runs its own `aswt_`-token auth in `handleMcpUser`; the swarm
   // API key must not gate it.
   if (isUserMcpRoute || isPublicRoute(req.method, pathSegments)) {
+    auth = null;
     setRequestAuth(req, null);
   } else {
-    auth = await resolveHttpRequestAuth(req, apiKey);
-
     if (!auth) {
       setRequestAuth(req, null);
       res.writeHead(401, { "Content-Type": "application/json" });
@@ -418,10 +593,92 @@ export async function handleCore(
     setRequestAuth(req, auth);
   }
 
-  if (auth?.kind === "user" && isRbacEnabled()) {
-    const grant = await getUserGrant(auth.userId);
+  // A user token never gains agent identity from X-Agent-ID, on /mcp, /api/poll
+  // or any worker-header route.
+  const routeDef = findRoute(req.method, pathSegments);
+  const agentIdentityDenial = await userAgentIdentityDenial(req, routeDef, pathSegments);
+  if (agentIdentityDenial) {
+    jsonError(res, agentIdentityDenial, 403);
+    return true;
+  }
+
+  if (auth?.kind === "agent") {
+    const query = parseQueryParams(req.url || "");
+    const duplicate = duplicateGuardedQueryKey(query);
+    if (duplicate) {
+      jsonError(res, `Duplicate query parameter: ${duplicate}`, 400);
+      return true;
+    }
+    if (req.headers["x-page-id"] !== undefined) {
+      jsonError(res, "Agent tokens cannot send X-Page-Id", 403);
+      return true;
+    }
+    const header = req.headers["x-agent-id"];
+    const agentId = Array.isArray(header) ? header[0] : header;
+    if (agentId !== undefined && agentId !== auth.agentId) {
+      jsonError(res, "X-Agent-ID does not match token", 403);
+      return true;
+    }
+    req.headers["x-agent-id"] = auth.agentId;
+    myAgentId = auth.agentId;
+    if (auth.runtimeId) {
+      const header = req.headers["x-runtime-instance-id"];
+      const runtimeId = Array.isArray(header) ? header[0] : header;
+      if (runtimeId !== undefined && runtimeId !== auth.runtimeId) {
+        jsonError(res, "X-Runtime-Instance-ID does not match token", 403);
+        return true;
+      }
+      req.headers["x-runtime-instance-id"] = auth.runtimeId;
+    }
+    if (auth.tokenKind !== "task") {
+      const sourceHeader = req.headers["x-source-task-id"];
+      const taskId = Array.isArray(sourceHeader) ? sourceHeader[0] : sourceHeader;
+      if (taskId !== undefined && (await getTaskById(taskId))?.agentId !== auth.agentId) {
+        jsonError(res, "X-Source-Task-Id does not belong to token agent", 403);
+        return true;
+      }
+    }
+    const targetAgentId = pathSegments[2];
+    if (
+      pathSegments[0] === "api" &&
+      pathSegments[1] === "agents" &&
+      targetAgentId &&
+      targetAgentId !== auth.agentId &&
+      (req.method !== "GET" ||
+        query.get("resolveSecrets") === "true" ||
+        query.get("includeSecrets") === "true")
+    ) {
+      const agent = await getAgentHeader(auth.agentId);
+      if (
+        !can({
+          principal: { kind: "agent", agentId: auth.agentId, isLead: agent?.isLead ?? false },
+          verb: "agent.act.any",
+          resource: { kind: "agent", agentId: targetAgentId },
+          source: "http",
+        }).allow
+      ) {
+        jsonError(res, "Token cannot access another agent's scope", 403);
+        return true;
+      }
+    }
+  }
+
+  // `extension:` is an extension's actor ID (extensionActorId), which its scope rules trust. Only
+  // the extension principal writes it, so no other caller may present it as an agent ID.
+  if ([req.headers["x-agent-id"] ?? []].flat().some(claimsExtensionActor)) {
+    jsonError(res, "X-Agent-ID cannot name an extension", 403);
+    return true;
+  }
+
+  const userId = authUserId(auth);
+  if (userId && isRbacEnabled()) {
+    const grant = await getUserGrant(userId);
+    if (auth?.kind === "user") {
+      auth = { ...auth, grant };
+      setRequestAuth(req, auth);
+    }
     if (!grant.grantsAll) {
-      const def = findRoute(req.method, pathSegments);
+      const def = routeDef;
       const decision = decideAdmission({
         method: req.method ?? "",
         rbac: def?.rbac,
@@ -429,7 +686,7 @@ export async function handleCore(
         grant,
       });
       enqueueAdmissionRow({
-        userId: auth.userId,
+        userId,
         decision,
         method: req.method,
         route: def?.path ?? pathSegments.join("/"),
@@ -441,8 +698,21 @@ export async function handleCore(
     }
   }
 
+  // Session access for every route keyed by a task or steering message, before
+  // its handler reads or changes anything (the route's `session` posture).
+  if (routeDef?.session) {
+    const sessionDenial = await pathSessionDenial(req, myAgentId, routeDef, pathSegments);
+    if (sessionDenial) {
+      jsonError(res, sessionDenial, 403);
+      return true;
+    }
+  }
+
   // POST /internal/reload-config — re-read swarm_config into process.env and re-init integrations
   if (req.method === "POST" && req.url === "/internal/reload-config") {
+    // Lazy import: ./config imports this module.
+    const { ensureConfigReloadAllowed } = await import("./config");
+    if (!(await ensureConfigReloadAllowed(req, res))) return true;
     try {
       const result = await reloadGlobalConfigsAndIntegrations();
       console.log(
@@ -466,6 +736,33 @@ export async function handleCore(
       return true;
     }
 
+    const queryParams = parseQueryParams(req.url || "");
+    const includeInbox = queryParams.get("include") === "inbox";
+    const fieldsHeader = queryParams.get("fields") === "header";
+
+    if (fieldsHeader) {
+      const agent = await getAgentHeader(myAgentId);
+      if (!agent) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Agent not found" }));
+        return true;
+      }
+
+      const headerResponse = {
+        ...agent,
+        shouldBlockPolling: (agent.emptyPollCount ?? 0) >= MAX_EMPTY_POLLS,
+      };
+      if (includeInbox) {
+        const inbox = await getInboxSummary(myAgentId);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ...headerResponse, inbox }));
+        return true;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(headerResponse));
+      return true;
+    }
+
     const agent = await getAgentById(myAgentId);
 
     if (!agent) {
@@ -474,13 +771,10 @@ export async function handleCore(
       return true;
     }
 
-    // Check for ?include=inbox query param
-    const includeInbox = parseQueryParams(req.url || "").get("include") === "inbox";
-
     // Add capacity info and polling limit check to agent response
     const agentResponse = {
       ...(await agentWithCapacity(agent)),
-      shouldBlockPolling: await shouldBlockPolling(myAgentId),
+      shouldBlockPolling: (agent.emptyPollCount ?? 0) >= MAX_EMPTY_POLLS,
     };
 
     if (includeInbox) {
@@ -507,7 +801,7 @@ export async function handleCore(
       return true;
     }
 
-    const agent = await getAgentById(myAgentId);
+    const agent = await getAgentHeader(myAgentId);
     if (!agent) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Agent not found" }));
@@ -518,7 +812,14 @@ export async function handleCore(
     const queryParams = parseQueryParams(req.url || "");
     const taskId = queryParams.get("taskId");
 
+    // A user token naming an agent in X-Agent-ID still reads only its sessions.
+    const sessionActor = await resolveSessionActor(req, myAgentId);
     if (taskId) {
+      if (!(await canReadSession(req, myAgentId, taskId))) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: SESSION_READ_DENIED }));
+        return true;
+      }
       // Check if specific task is cancelled
       const task = await getTaskById(taskId);
       if (task && task.status === "cancelled") {
@@ -542,8 +843,19 @@ export async function handleCore(
       return true;
     }
 
+    // `fields=id`: the runner polls every loop and reads only IDs, so skip the task bodies.
+    if (queryParams.get("fields") === "id") {
+      const ids = await getRecentlyCancelledTaskIdsForAgent(myAgentId, readableByFor(sessionActor));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ cancelled: ids.map((id) => ({ id })) }));
+      return true;
+    }
+
     // No taskId - return all recently cancelled tasks for this agent
-    const cancelledTasks = await getRecentlyCancelledTasksForAgent(myAgentId);
+    const cancelledTasks = await getRecentlyCancelledTasksForAgent(
+      myAgentId,
+      readableByFor(sessionActor),
+    );
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ cancelled: cancelledTasks }));
     return true;
@@ -559,40 +871,54 @@ export async function handleCore(
     const runtimeInstanceId = singleHeader(req, "x-runtime-instance-id");
     const multiRuntime = isMultiRuntimeEnabled();
 
-    const found = await getDbClient().transaction(async () => {
-      const agent = await getAgentById(myAgentId);
+    let found: boolean;
+    try {
+      found = await getStorage().transaction(async () => {
+        const agent = await getAgentHeader(myAgentId);
 
-      if (!agent) {
-        return false;
-      }
-
-      if (multiRuntime) {
-        // Prove the identity before touching the agent: the status ladder
-        // below resolves `offline` to `idle`, so an anonymous, unknown, or
-        // already-closed runtime could otherwise revive an agent whose
-        // runtimes have all exited. Failing that check is a no-op rather
-        // than an error — ping is non-destructive, and rejecting it would
-        // break workers that predate the flag.
-        if (!runtimeInstanceId || !(await touchRuntimeInstance(runtimeInstanceId, agent.id))) {
-          return true;
+        if (!agent) {
+          return false;
         }
-      }
 
-      let status: AgentStatus = "idle";
+        if (multiRuntime) {
+          // Prove the identity before touching the agent: the status ladder
+          // below resolves `offline` to `idle`, so an anonymous, unknown, or
+          // already-closed runtime could otherwise revive an agent whose
+          // runtimes have all exited. Failing that check is a no-op rather
+          // than an error — ping is non-destructive, and rejecting it would
+          // break workers that predate the flag.
+          if (!runtimeInstanceId || !(await touchRuntimeInstance(runtimeInstanceId, agent.id))) {
+            return true;
+          }
+        }
 
-      if (agent.status === "busy") {
-        status = "busy";
-      } else if (agent.status === "waiting_for_credentials") {
-        // Preserve the waiting state — only the worker's own credential-wait
-        // tick (POST /api/agents/:id/credential-status) clears it once creds
-        // resolve. The pinger must not stomp it back to idle.
-        status = "waiting_for_credentials";
-      }
+        let status: AgentStatus = "idle";
 
-      await updateAgentStatus(agent.id, status);
+        if (agent.status === "busy") {
+          status = "busy";
+        } else if (agent.status === "waiting_for_credentials") {
+          // Preserve the waiting state — only the worker's own credential-wait
+          // tick (POST /api/agents/:id/credential-status) clears it once creds
+          // resolve. The pinger must not stomp it back to idle.
+          status = "waiting_for_credentials";
+        }
 
+        // An unchanged status only bumps `lastUpdatedAt`: no re-read, no agent_log row,
+        // and no write at all while the last bump is still fresh.
+        if (status !== agent.status) {
+          await updateAgentStatus(agent.id, status);
+        } else if (!isFreshPing(agent.lastUpdatedAt)) {
+          await getStorage().repos.agents.touchAgentUpdatedAt(agent.id);
+        }
+
+        return true;
+      });
+    } catch (error) {
+      if (!(error instanceof SerializationFailureError)) throw error;
+      res.setHeader("Retry-After", "1");
+      jsonError(res, "Liveness update temporarily unavailable", 503);
       return true;
-    });
+    }
 
     if (!found) {
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -628,17 +954,29 @@ export async function handleCore(
       return true;
     }
 
-    const found = await getDbClient().transaction(async () => {
-      const agent = await getAgentById(myAgentId);
+    const parsed = await closeRoute.parse(
+      req,
+      res,
+      getPathSegments(req.url || ""),
+      new URLSearchParams(),
+    );
+    if (!parsed) return true;
+
+    const found = await getStorage().transaction(async () => {
+      const agent = await getAgentHeader(myAgentId);
 
       if (!agent) {
         return false;
       }
 
-      if (multiRuntime && runtimeInstanceId) {
-        // One process exiting retires only its own runtime; the logical state
-        // is then recomputed from whatever is left — offline when nothing is,
-        // otherwise reflecting the surviving runtimes' readiness and work.
+      const runtime = runtimeInstanceId ? await getRuntimeInstanceById(runtimeInstanceId) : null;
+      if (runtime?.agentId === agent.id && runtime.poolId) {
+        // Session hooks do not end the runtime that owns their sessions.
+        if (parsed.body?.runtimeShutdown) {
+          await markRuntimeTerminated(runtime.id, "Runner shutdown");
+        }
+      } else if (multiRuntime && runtimeInstanceId) {
+        // Static runtimes retain independent close behavior.
         await markRuntimeInstanceOffline(runtimeInstanceId, agent.id);
         await reconcileAgentStatusFromRuntimes(agent.id);
       } else {

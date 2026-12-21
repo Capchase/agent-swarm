@@ -165,7 +165,13 @@ describe("session-UI follow-up → Lead → onward delegation", () => {
     // provenance, not a requirement.
     const delegated = await callSendTask(
       mcpServer,
-      { task: "please pick this up", agentId: differentWorkerId, allowDuplicate: true },
+      {
+        task: "please pick this up",
+        agentId: differentWorkerId,
+        routingReason: "human_pinned",
+        routingNote: "This test explicitly selects the target worker",
+        allowDuplicate: true,
+      },
       leadAgentId,
       followUp.body.id,
     );

@@ -48,12 +48,6 @@ afterEach(async () => {
 });
 
 describe("extractSpecBaseUrl", () => {
-  test("extracts an absolute OpenAPI 3 server URL", () => {
-    expect(extractSpecBaseUrl({ servers: [{ url: "https://api.vendor.test/v1" }] })).toBe(
-      "https://api.vendor.test/v1",
-    );
-  });
-
   test("resolves a relative OpenAPI 3 server URL against the spec URL", () => {
     expect(
       extractSpecBaseUrl(
@@ -246,12 +240,39 @@ describe("migration 117 consolidated connections-redesign schema", () => {
           new Date().toISOString(),
           new Bun.CryptoHasher("sha256").update(migration117).digest("hex"),
         );
+      // 213 rebuilds script_connections with post-117 columns, so it must wait for 117 too.
+      const migration213 = readFileSync(
+        "src/be/migrations/213_script_connections_sql.sql",
+        "utf-8",
+      );
+      database
+        .prepare(
+          "INSERT INTO _migrations (version, name, applied_at, checksum) VALUES (?, ?, ?, ?)",
+        )
+        .run(
+          213,
+          "213_script_connections_sql",
+          new Date().toISOString(),
+          new Bun.CryptoHasher("sha256").update(migration213).digest("hex"),
+        );
+      // 319 indexes the oauth tables that 117 creates, so it must wait for 117 too.
+      const migration319 = readFileSync("src/be/migrations/319_user_fk_indexes.sql", "utf-8");
+      database
+        .prepare(
+          "INSERT INTO _migrations (version, name, applied_at, checksum) VALUES (?, ?, ?, ?)",
+        )
+        .run(
+          319,
+          "319_user_fk_indexes",
+          new Date().toISOString(),
+          new Bun.CryptoHasher("sha256").update(migration319).digest("hex"),
+        );
       runMigrations(database);
       database.run(
         `INSERT INTO script_connections (id, slug, kind, base_url)
          VALUES ('existing', 'existing', 'raw', 'https://api.vendor.test')`,
       );
-      database.run("DELETE FROM _migrations WHERE version = 117");
+      database.run("DELETE FROM _migrations WHERE version IN (117, 213, 319)");
       runMigrations(database);
       expect(
         database

@@ -41,6 +41,7 @@
  */
 
 import { checkToolLoop } from "../hooks/tool-loop-detection";
+import { getContextWindowSize } from "../utils/context-window";
 import type { ProviderEvent } from "./types";
 
 /** Throttle windows (ms) keyed by action name. Exported for unit assertions. */
@@ -96,6 +97,7 @@ export function createSwarmEventHandler(
 ): (event: ProviderEvent) => void {
   const lastCall: Record<string, number> = {};
   let sessionId: string | undefined;
+  let latestContextWindow: number | undefined;
 
   const shouldRun = (key: string, throttleMs: number): boolean => {
     const now = Date.now();
@@ -221,7 +223,7 @@ export function createSwarmEventHandler(
     }
   };
 
-  const progressCompletion = (): void => {
+  const progressCompletion = (model: string): void => {
     if (opts.taskId) {
       fireAndForget(`${opts.apiUrl}/api/tasks/${encodeURIComponent(opts.taskId)}/context`, {
         method: "POST",
@@ -229,6 +231,7 @@ export function createSwarmEventHandler(
         body: JSON.stringify({
           eventType: "completion",
           sessionId: sessionId ?? `${opts.sessionIdFallbackPrefix ?? "session"}-${opts.taskId}`,
+          contextTotalTokens: getContextWindowSize(model, latestContextWindow),
         }),
       });
     }
@@ -245,12 +248,23 @@ export function createSwarmEventHandler(
           if (shouldRun("cancellation", CANCELLATION_THROTTLE_MS)) {
             checkCancelled();
           }
-          checkLoop(event.toolName, event.args);
+          if (!event.argsPending) checkLoop(event.toolName, event.args);
           heartbeat();
           activity();
           break;
         }
+        case "tool_end": {
+          if (event.finalArgs !== undefined) checkLoop(event.toolName, event.finalArgs);
+          break;
+        }
         case "context_usage": {
+          if (
+            event.contextTotalTokens != null &&
+            Number.isFinite(event.contextTotalTokens) &&
+            event.contextTotalTokens > 0
+          ) {
+            latestContextWindow = event.contextTotalTokens;
+          }
           progressContextUsage({
             contextUsedTokens: event.contextUsedTokens,
             contextTotalTokens: event.contextTotalTokens,
@@ -260,6 +274,9 @@ export function createSwarmEventHandler(
           break;
         }
         case "compaction": {
+          if (Number.isFinite(event.contextTotalTokens) && event.contextTotalTokens > 0) {
+            latestContextWindow = event.contextTotalTokens;
+          }
           progressCompaction({
             contextTotalTokens: event.contextTotalTokens,
             preCompactTokens: event.preCompactTokens,
@@ -268,7 +285,7 @@ export function createSwarmEventHandler(
           break;
         }
         case "result": {
-          progressCompletion();
+          progressCompletion(event.cost.model);
           break;
         }
       }

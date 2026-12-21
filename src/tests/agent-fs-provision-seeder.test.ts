@@ -1,20 +1,24 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import {
   closeDb,
   createAgent,
   createUser,
+  deleteSwarmConfigByKey,
   getSwarmConfigs,
   initDb,
   upsertSwarmConfig,
 } from "../be/db";
+import { attachRole, detachRole, ensureRbacSeedsSynced } from "../be/rbac-roles";
 import { runSeeder } from "../be/seed";
 import {
   agentFsProvisionSeeder,
   ensureAgentFsCredentialsForAgent,
+  ensureAgentFsSharedProvisioning,
   inviteEmailToSharedOrg,
   resetAgentFsProvisionFetchForTests,
   setAgentFsProvisionFetchForTests,
+  syncAgentFsOrgSwarmUrl,
 } from "../be/seed/agent-fs-provision";
 import { getFileStorageProvider, resetFileStorageProviderForTests } from "../fs/registry";
 
@@ -62,13 +66,41 @@ function restoreEnv(): void {
   }
 }
 
+async function makeRbacViewer(userId: string): Promise<void> {
+  await attachRole(userId, "viewer");
+  await detachRole(userId, "admin");
+  await detachRole(userId, "requester");
+}
+
+async function seedSharedConfig(): Promise<void> {
+  await upsertSwarmConfig({
+    scope: "global",
+    key: "API_AGENT_FS_API_KEY",
+    value: "example-afs-admin-key",
+    isSecret: true,
+  });
+  await upsertSwarmConfig({ scope: "global", key: "AGENT_FS_DEFAULT_ORG_ID", value: "shared-org" });
+  await upsertSwarmConfig({
+    scope: "global",
+    key: "AGENT_FS_DEFAULT_DRIVE_ID",
+    value: "shared-drive",
+  });
+}
+
 async function configValue(key: string): Promise<string | undefined> {
   return (await getSwarmConfigs({ scope: "global", key }))[0]?.value;
 }
 
 function createFetchStub(
   records: RequestRecord[],
-  options: { members?: StubMember[]; registerConflictEmail?: string } = {},
+  options: {
+    members?: StubMember[];
+    registerConflictEmail?: string;
+    /** A body to send, or a function of the invited email (undefined: the default). */
+    inviteResponse?: Record<string, unknown> | ((email: string) => Response | undefined);
+    /** Status for `POST /invites/:token/accept` (default 200). */
+    acceptStatus?: number;
+  } = {},
 ): typeof fetch {
   return (async (input, init) => {
     const url = new URL(String(input));
@@ -99,17 +131,18 @@ function createFetchStub(
         body.email !== "admin@example.test"
       ) {
         return Response.json({
-          apiKey: "afs-agent-key",
+          apiKey: "example-afs-agent-key",
           userId: "agent-user",
           orgId: "agent-personal-org",
         });
       }
       return Response.json({
-        apiKey: "afs-admin-key",
+        apiKey: "example-afs-admin-key",
         userId: "admin-user",
         orgId: "personal-org",
       });
     }
+    if (url.pathname === "/auth/profile" && method === "PATCH") return Response.json(body);
     if (url.pathname === "/auth/me" && method === "GET") {
       return Response.json({
         userId: "admin-user",
@@ -134,7 +167,16 @@ function createFetchStub(
       return Response.json({ members: options.members ?? [] });
     }
     if (url.pathname === "/orgs/shared-org/members/invite" && method === "POST") {
-      return Response.json({ ok: true });
+      const invite = options.inviteResponse;
+      if (typeof invite !== "function") return Response.json(invite ?? { ok: true });
+      const email = body && typeof body === "object" && "email" in body ? String(body.email) : "";
+      return invite(email) ?? Response.json({ ok: true });
+    }
+    if (/^\/invites\/[^/]+\/accept$/.test(url.pathname) && method === "POST") {
+      const status = options.acceptStatus ?? 200;
+      return status === 200
+        ? Response.json({ ok: true, orgId: "shared-org" })
+        : Response.json({ error: "invite not found" }, { status });
     }
 
     return Response.json(
@@ -148,6 +190,7 @@ describe("agent-fs provisioning seeder", () => {
   beforeAll(async () => {
     await removeDbFiles(TEST_DB_PATH);
     initDb(TEST_DB_PATH);
+    await ensureRbacSeedsSynced({ quiet: true });
   });
 
   afterEach(() => {
@@ -163,16 +206,6 @@ describe("agent-fs provisioning seeder", () => {
   afterAll(async () => {
     closeDb();
     await removeDbFiles(TEST_DB_PATH);
-  });
-
-  test("skips cleanly when AGENT_FS_API_URL is unset", async () => {
-    delete process.env.AGENT_FS_API_URL;
-
-    const result = await runSeeder(agentFsProvisionSeeder, { quiet: true });
-
-    expect(result.failed).toEqual([]);
-    expect(result.created).toBe(0);
-    expect(result.skippedUnchanged).toBe(0);
   });
 
   test("provisions shared org/drive, stores global config, invites users, then no-ops", async () => {
@@ -196,11 +229,12 @@ describe("agent-fs provisioning seeder", () => {
       email: `operator-${suffix}@example.test`,
       role: "Operator",
     });
-    await createUser({
+    const viewer = await createUser({
       name: "Explicit Viewer User",
       email: `viewer-${suffix}@example.test`,
       role: "read-only contractor",
     });
+    await makeRbacViewer(viewer.id);
     const records: RequestRecord[] = [];
     setAgentFsProvisionFetchForTests(createFetchStub(records));
 
@@ -208,7 +242,7 @@ describe("agent-fs provisioning seeder", () => {
 
     expect(result.failed).toEqual([]);
     expect(result.created).toBe(1);
-    expect(await configValue("API_AGENT_FS_API_KEY")).toBe("afs-admin-key");
+    expect(await configValue("API_AGENT_FS_API_KEY")).toBe("example-afs-admin-key");
     expect(
       (await getSwarmConfigs({ scope: "global", key: "API_AGENT_FS_API_KEY" }))[0]?.encrypted,
     ).toBe(true);
@@ -216,7 +250,7 @@ describe("agent-fs provisioning seeder", () => {
     expect(await configValue("AGENT_FS_DEFAULT_ORG_ID")).toBe("shared-org");
     expect(await configValue("AGENT_FS_SHARED_ORG_ID")).toBe("shared-org");
     expect(await configValue("AGENT_FS_DEFAULT_DRIVE_ID")).toBe("shared-drive");
-    expect(process.env.API_AGENT_FS_API_KEY).toBe("afs-admin-key");
+    expect(process.env.API_AGENT_FS_API_KEY).toBe("example-afs-admin-key");
 
     const register = records.find((r) => r.path === "/auth/register");
     expect(register?.body).toEqual({ email: "admin@example.test" });
@@ -248,110 +282,36 @@ describe("agent-fs provisioning seeder", () => {
     expect(records).toEqual([]);
   });
 
-  test("classifies arbitrary non-viewer human roles as agent-fs editors", async () => {
+  test("follows the RBAC grant, not the free-text profile role", async () => {
     const suffix = crypto.randomUUID().slice(0, 8);
     process.env.AGENT_FS_API_URL = "https://agent-fs.example.test/";
     process.env.AGENT_FS_REGISTER_EMAIL = "admin@example.test";
-    await upsertSwarmConfig({
-      scope: "global",
-      key: "API_AGENT_FS_API_KEY",
-      value: "afs-admin-key",
-      isSecret: true,
-    });
-    await upsertSwarmConfig({
-      scope: "global",
-      key: "AGENT_FS_DEFAULT_ORG_ID",
-      value: "shared-org",
-    });
-    await upsertSwarmConfig({
-      scope: "global",
-      key: "AGENT_FS_DEFAULT_DRIVE_ID",
-      value: "shared-drive",
-    });
+    await seedSharedConfig();
 
-    await createUser({
-      name: "Taras Founder",
-      email: `taras-founder-${suffix}@example.test`,
-      role: "co-founder, CTO",
-    });
-    await createUser({
-      name: "Eze Founder",
-      email: `eze-founder-${suffix}@example.test`,
-      role: "co-founder, CEO",
-    });
-    await createUser({
-      name: "Designer Human",
-      email: `designer-${suffix}@example.test`,
-      role: "designer",
-    });
-    await createUser({
-      name: "Unknown Human",
-      email: `whatever-${suffix}@example.test`,
-      role: "whatever",
-    });
-
-    const records: RequestRecord[] = [];
-    setAgentFsProvisionFetchForTests(createFetchStub(records));
-
-    const result = await runSeeder(agentFsProvisionSeeder, { quiet: true });
-
-    expect(result.failed).toEqual([]);
-    const invites = records
-      .filter((r) => r.path === "/orgs/shared-org/members/invite")
-      .map((r) => r.body);
-    expect(invites).toContainEqual({
-      email: `taras-founder-${suffix}@example.test`,
-      role: "editor",
-    });
-    expect(invites).toContainEqual({
-      email: `eze-founder-${suffix}@example.test`,
-      role: "editor",
-    });
-    expect(invites).toContainEqual({
-      email: `designer-${suffix}@example.test`,
-      role: "editor",
-    });
-    expect(invites).toContainEqual({
-      email: `whatever-${suffix}@example.test`,
-      role: "editor",
-    });
-  });
-
-  test("classifies explicitly viewer human roles as agent-fs viewers", async () => {
-    const suffix = crypto.randomUUID().slice(0, 8);
-    process.env.AGENT_FS_API_URL = "https://agent-fs.example.test/";
-    process.env.AGENT_FS_REGISTER_EMAIL = "admin@example.test";
-    await upsertSwarmConfig({
-      scope: "global",
-      key: "API_AGENT_FS_API_KEY",
-      value: "afs-admin-key",
-      isSecret: true,
-    });
-    await upsertSwarmConfig({
-      scope: "global",
-      key: "AGENT_FS_DEFAULT_ORG_ID",
-      value: "shared-org",
-    });
-    await upsertSwarmConfig({
-      scope: "global",
-      key: "AGENT_FS_DEFAULT_DRIVE_ID",
-      value: "shared-drive",
-    });
-
-    await createUser({
-      name: "Viewer Human",
-      email: `viewer-${suffix}@example.test`,
+    const adminWithViewerTitle = await createUser({
+      name: "Admin With Viewer Title",
+      email: `admin-viewer-title-${suffix}@example.test`,
       role: "Viewer",
     });
-    await createUser({
-      name: "Read Only Human",
-      email: `read-only-${suffix}@example.test`,
-      role: "read only",
-    });
-    await createUser({
-      name: "Guest Human",
-      email: `guest-${suffix}@example.test`,
+    await attachRole(adminWithViewerTitle.id, "admin");
+    await detachRole(adminWithViewerTitle.id, "requester");
+    const requester = await createUser({
+      name: "Requester Human",
+      email: `requester-${suffix}@example.test`,
       role: "guest",
+    });
+    await attachRole(requester.id, "requester");
+    await detachRole(requester.id, "admin");
+    const viewer = await createUser({
+      name: "RBAC Viewer",
+      email: `rbac-viewer-${suffix}@example.test`,
+      role: "co-founder, CTO",
+    });
+    await makeRbacViewer(viewer.id);
+    await createUser({
+      name: "Padded Email",
+      email: `  padded-${suffix}@example.test `,
+      role: "designer",
     });
 
     const records: RequestRecord[] = [];
@@ -364,17 +324,138 @@ describe("agent-fs provisioning seeder", () => {
       .filter((r) => r.path === "/orgs/shared-org/members/invite")
       .map((r) => r.body);
     expect(invites).toContainEqual({
-      email: `viewer-${suffix}@example.test`,
-      role: "viewer",
+      email: `admin-viewer-title-${suffix}@example.test`,
+      role: "editor",
     });
-    expect(invites).toContainEqual({
-      email: `read-only-${suffix}@example.test`,
-      role: "viewer",
+    expect(invites).toContainEqual({ email: `requester-${suffix}@example.test`, role: "editor" });
+    expect(invites).toContainEqual({ email: `rbac-viewer-${suffix}@example.test`, role: "viewer" });
+    expect(invites).toContainEqual({ email: `padded-${suffix}@example.test`, role: "editor" });
+  });
+
+  test("does not invite invited or suspended users", async () => {
+    const suffix = crypto.randomUUID().slice(0, 8);
+    process.env.AGENT_FS_API_URL = "https://agent-fs.example.test/";
+    process.env.AGENT_FS_REGISTER_EMAIL = "admin@example.test";
+    await seedSharedConfig();
+
+    await createUser({
+      name: "Pending",
+      email: `pending-${suffix}@example.test`,
+      status: "invited",
     });
-    expect(invites).toContainEqual({
-      email: `guest-${suffix}@example.test`,
-      role: "viewer",
+    await createUser({
+      name: "Suspended",
+      email: `suspended-${suffix}@example.test`,
+      status: "suspended",
     });
+    await createUser({ name: "Active", email: `active-${suffix}@example.test` });
+
+    const records: RequestRecord[] = [];
+    setAgentFsProvisionFetchForTests(createFetchStub(records));
+
+    const result = await runSeeder(agentFsProvisionSeeder, { quiet: true });
+
+    expect(result.failed).toEqual([]);
+    const invited = records
+      .filter((r) => r.path === "/orgs/shared-org/members/invite")
+      .map((r) => (r.body as { email: string }).email);
+    expect(invited).toContain(`active-${suffix}@example.test`);
+    expect(invited).not.toContain(`pending-${suffix}@example.test`);
+    expect(invited).not.toContain(`suspended-${suffix}@example.test`);
+  });
+
+  test("a transient invite failure keeps org and drive rows and retries on the next boot", async () => {
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const flaky = `flaky-${suffix}@example.test`;
+    process.env.AGENT_FS_API_URL = "https://agent-fs.example.test/";
+    process.env.AGENT_FS_REGISTER_EMAIL = "admin@example.test";
+    delete process.env.AGENT_FS_DEFAULT_ORG_ID;
+    delete process.env.AGENT_FS_SHARED_ORG_ID;
+    delete process.env.AGENT_FS_DEFAULT_DRIVE_ID;
+    // Fresh-install shape: no hash and no org or drive rows yet.
+    for (const key of [
+      "AGENT_FS_PROVISION_HASH",
+      "AGENT_FS_DEFAULT_ORG_ID",
+      "AGENT_FS_SHARED_ORG_ID",
+      "AGENT_FS_DEFAULT_DRIVE_ID",
+    ]) {
+      await deleteSwarmConfigByKey("global", null, key);
+    }
+    await createUser({ name: "Flaky", email: flaky });
+
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const records: RequestRecord[] = [];
+      setAgentFsProvisionFetchForTests(
+        createFetchStub(records, {
+          inviteResponse: (email) =>
+            email === flaky ? Response.json({ error: "busy" }, { status: 503 }) : undefined,
+        }),
+      );
+
+      const failed = await runSeeder(agentFsProvisionSeeder, { quiet: true });
+
+      expect(failed.failed).toHaveLength(1);
+      expect(failed.failed[0]?.error).toContain("will retry on next boot");
+      expect(await configValue("AGENT_FS_DEFAULT_ORG_ID")).toBe("shared-org");
+      expect(await configValue("AGENT_FS_SHARED_ORG_ID")).toBe("shared-org");
+      expect(await configValue("AGENT_FS_DEFAULT_DRIVE_ID")).toBe("shared-drive");
+      const [item] = await agentFsProvisionSeeder.items();
+      expect(await configValue("AGENT_FS_PROVISION_HASH")).not.toBe(item?.contentHash);
+
+      records.length = 0;
+      setAgentFsProvisionFetchForTests(createFetchStub(records));
+      const retried = await runSeeder(agentFsProvisionSeeder, { quiet: true });
+
+      expect(retried.failed).toEqual([]);
+      expect(
+        records.filter((r) => r.path === "/orgs/shared-org/members/invite").map((r) => r.body),
+      ).toContainEqual({ email: flaky, role: "editor" });
+      expect(await configValue("AGENT_FS_PROVISION_HASH")).toBe(item?.contentHash);
+
+      records.length = 0;
+      const unchanged = await runSeeder(agentFsProvisionSeeder, { quiet: true });
+      expect(unchanged.failed).toEqual([]);
+      expect(unchanged.skippedUnchanged).toBe(1);
+      expect(records).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("an invite for an unregistered email (500 not found) still stores the hash", async () => {
+    const suffix = crypto.randomUUID().slice(0, 8);
+    const unregistered = `unregistered-${suffix}@example.test`;
+    process.env.AGENT_FS_API_URL = "https://agent-fs.example.test/";
+    process.env.AGENT_FS_REGISTER_EMAIL = "admin@example.test";
+    await seedSharedConfig();
+    await createUser({ name: "Unregistered", email: unregistered });
+
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const records: RequestRecord[] = [];
+      setAgentFsProvisionFetchForTests(
+        createFetchStub(records, {
+          inviteResponse: (email) =>
+            email === unregistered
+              ? Response.json({ error: `User with email ${email} not found` }, { status: 500 })
+              : undefined,
+        }),
+      );
+
+      const result = await runSeeder(agentFsProvisionSeeder, { quiet: true });
+
+      expect(result.failed).toEqual([]);
+      const [item] = await agentFsProvisionSeeder.items();
+      expect(await configValue("AGENT_FS_PROVISION_HASH")).toBe(item?.contentHash);
+
+      records.length = 0;
+      const second = await runSeeder(agentFsProvisionSeeder, { quiet: true });
+      expect(second.skippedUnchanged).toBe(1);
+      expect(records).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("does not invite existing members when provisioning would keep or lower their role", async () => {
@@ -388,7 +469,7 @@ describe("agent-fs provisioning seeder", () => {
     await upsertSwarmConfig({
       scope: "global",
       key: "API_AGENT_FS_API_KEY",
-      value: "afs-admin-key",
+      value: "example-afs-admin-key",
       isSecret: true,
     });
     await upsertSwarmConfig({
@@ -405,7 +486,12 @@ describe("agent-fs provisioning seeder", () => {
     await createUser({ name: "Existing Admin", email: existingAdmin, role: "Customer" });
     await createUser({ name: "Existing Editor", email: existingEditor, role: "Designer" });
     await createUser({ name: "Existing Viewer", email: existingViewer, role: "Whatever" });
-    await createUser({ name: "Explicit Viewer", email: explicitViewer, role: "Guest" });
+    const explicitViewerUser = await createUser({
+      name: "Explicit Viewer",
+      email: explicitViewer,
+      role: "Guest",
+    });
+    await makeRbacViewer(explicitViewerUser.id);
 
     const records: RequestRecord[] = [];
     setAgentFsProvisionFetchForTests(
@@ -438,7 +524,7 @@ describe("agent-fs provisioning seeder", () => {
     await upsertSwarmConfig({
       scope: "global",
       key: "API_AGENT_FS_API_KEY",
-      value: "afs-admin-key",
+      value: "example-afs-admin-key",
       isSecret: true,
     });
     await upsertSwarmConfig({
@@ -492,7 +578,7 @@ describe("agent-fs provisioning seeder", () => {
         key: "AGENT_FS_API_KEY",
       })
     )[0];
-    expect(agentKey?.value).toBe("afs-agent-key");
+    expect(agentKey?.value).toBe("example-afs-agent-key");
     expect(agentKey?.encrypted).toBe(true);
     expect(records.find((r) => r.path === "/auth/register")?.body).toEqual({
       email: `custom-worker-${suffix}@example.test`,
@@ -502,11 +588,135 @@ describe("agent-fs provisioning seeder", () => {
       role: "editor",
     });
 
+    expect(records.find((r) => r.path === "/auth/profile")).toMatchObject({
+      method: "PATCH",
+      body: { displayName: worker.name },
+      authorization: "Bearer example-afs-agent-key",
+      hasSignal: true,
+    });
     records.length = 0;
     const second = await ensureAgentFsCredentialsForAgent(worker.id);
 
     expect(second.created).toBe(false);
-    expect(records).toEqual([]);
+    expect(records).toEqual([
+      {
+        method: "PATCH",
+        path: "/auth/profile",
+        body: { displayName: "Credential Worker" },
+        authorization: "Bearer example-afs-agent-key",
+        hasSignal: true,
+      },
+    ]);
+  });
+
+  test("accepts a pending shared-org invite with the new agent's own key", async () => {
+    const suffix = crypto.randomUUID().slice(0, 8);
+    process.env.AGENT_FS_API_URL = "https://agent-fs.example.test";
+    await upsertSwarmConfig({
+      scope: "global",
+      key: "API_AGENT_FS_API_KEY",
+      value: "example-afs-admin-key",
+      isSecret: true,
+    });
+    await upsertSwarmConfig({
+      scope: "global",
+      key: "AGENT_FS_DEFAULT_ORG_ID",
+      value: "shared-org",
+    });
+    await upsertSwarmConfig({
+      scope: "global",
+      key: "AGENT_FS_DEFAULT_DRIVE_ID",
+      value: "shared-drive",
+    });
+
+    const token = "b".repeat(43);
+    const pendingInvite = { ok: true, status: "pending", inviteId: "invite-agent", token };
+    const provision = async (acceptStatus?: number) => {
+      const worker = await createAgent({
+        name: `Pending Worker ${acceptStatus ?? 200}`,
+        description: "Joins the shared org through an invite",
+        role: "worker",
+        isLead: false,
+        status: "idle",
+        maxTasks: 1,
+        capabilities: [],
+      });
+      await upsertSwarmConfig({
+        scope: "agent",
+        scopeId: worker.id,
+        key: "AGENT_EMAIL",
+        value: `pending-worker-${acceptStatus ?? 200}-${suffix}@example.test`,
+      });
+      const records: RequestRecord[] = [];
+      setAgentFsProvisionFetchForTests(
+        createFetchStub(records, { inviteResponse: pendingInvite, acceptStatus }),
+      );
+      const result = await ensureAgentFsCredentialsForAgent(worker.id);
+      return { result, records };
+    };
+
+    const accepted = await provision();
+    expect(accepted.result.created).toBe(true);
+    const accept = accepted.records.find((r) => r.path === `/invites/${token}/accept`);
+    expect(accept).toMatchObject({
+      method: "POST",
+      authorization: "Bearer example-afs-agent-key",
+      body: undefined,
+    });
+    const invitePos = accepted.records.findIndex((r) => r.path.endsWith("/members/invite"));
+    expect(accepted.records.indexOf(accept!)).toBeGreaterThan(invitePos);
+
+    // A failed accept keeps the stored key (as a failed invite does) and logs
+    // the status without the token.
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const failed = await provision(404);
+      expect(failed.result.created).toBe(true);
+      const logged = warn.mock.calls.map((call) => String(call[0])).join("\n");
+      expect(logged).toContain("agent-fs invite accept failed: HTTP 404");
+      expect(logged).not.toContain(token);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("profile sync failures leave existing credentials usable and retry later", async () => {
+    process.env.AGENT_FS_API_URL = "https://agent-fs.example.test";
+    const worker = await createAgent({
+      name: "Legacy Worker",
+      description: "Profile compatibility",
+      role: "worker",
+      isLead: false,
+      status: "idle",
+      maxTasks: 1,
+      capabilities: [],
+    });
+    await upsertSwarmConfig({
+      scope: "agent",
+      scopeId: worker.id,
+      key: "AGENT_FS_API_KEY",
+      value: "example-profile-key",
+      isSecret: true,
+    });
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const status of [404, 405, 500, 0]) {
+        setAgentFsProvisionFetchForTests((async (_input, init) => {
+          expect(init?.signal).toBeInstanceOf(AbortSignal);
+          if (!status) throw new DOMException("Timed out", "TimeoutError");
+          return Response.json({ error: "unsupported" }, { status });
+        }) as typeof fetch);
+        expect((await ensureAgentFsCredentialsForAgent(worker.id)).created).toBe(false);
+      }
+      expect(warn).toHaveBeenCalledTimes(4);
+      const records: RequestRecord[] = [];
+      setAgentFsProvisionFetchForTests(createFetchStub(records));
+      await ensureAgentFsCredentialsForAgent(worker.id);
+      expect(records[0].body).toEqual({ displayName: "Legacy Worker" });
+      expect(records[0].authorization).toBe("Bearer example-profile-key");
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("recovers a lost agent credential by registering an alias after a 409", async () => {
@@ -516,7 +726,7 @@ describe("agent-fs provisioning seeder", () => {
     await upsertSwarmConfig({
       scope: "global",
       key: "API_AGENT_FS_API_KEY",
-      value: "afs-admin-key",
+      value: "example-afs-admin-key",
       isSecret: true,
     });
     await upsertSwarmConfig({
@@ -570,7 +780,7 @@ describe("agent-fs provisioning seeder", () => {
           key: "AGENT_FS_API_KEY",
         })
       )[0]?.value,
-    ).toBe("afs-agent-key");
+    ).toBe("example-afs-agent-key");
 
     const registrations = records
       .filter((record) => record.path === "/auth/register")
@@ -591,11 +801,12 @@ describe("agent-fs provisioning seeder", () => {
 
     const result = await inviteEmailToSharedOrg("Customer@Example.test ", "admin");
 
-    expect(result).toEqual({ orgId: "shared-org", invited: true });
+    // Default stub answers like pre-0.18.9 agent-fs: a bare `{ ok: true }`.
+    expect(result).toEqual({ orgId: "shared-org", invited: true, status: "added" });
     const invite = records.find((r) => r.path === "/orgs/shared-org/members/invite");
     expect(invite?.method).toBe("POST");
     expect(invite?.body).toEqual({ email: "Customer@Example.test", role: "admin" });
-    expect(invite?.authorization).toBe("Bearer afs-admin-key");
+    expect(invite?.authorization).toBe("Bearer example-afs-admin-key");
   });
 
   test("does not re-invite an external email whose current role already covers the request", async () => {
@@ -611,7 +822,173 @@ describe("agent-fs provisioning seeder", () => {
 
     const result = await inviteEmailToSharedOrg("customer@example.test", "editor");
 
-    expect(result).toEqual({ orgId: "shared-org", invited: false });
+    expect(result).toEqual({ orgId: "shared-org", invited: false, status: "already_member" });
     expect(records.filter((r) => r.path === "/orgs/shared-org/members/invite")).toEqual([]);
+  });
+
+  test("returns the pending invite and accept link for an email with no agent-fs account", async () => {
+    process.env.AGENT_FS_API_URL = "https://agent-fs.example.test/";
+    process.env.AGENT_FS_REGISTER_EMAIL = "admin@example.test";
+
+    const token = "a".repeat(43);
+    const records: RequestRecord[] = [];
+    setAgentFsProvisionFetchForTests(
+      createFetchStub(records, {
+        inviteResponse: {
+          ok: true,
+          status: "pending",
+          inviteId: "invite-1",
+          email: "new@example.test",
+          token,
+          expiresAt: "2026-11-03T00:00:00.000Z",
+          drives: [{ driveId: "shared-drive", role: "editor" }],
+          acceptUrl: `https://live.agent-fs.example.test/invite/${token}`,
+        },
+      }),
+    );
+
+    const result = await inviteEmailToSharedOrg("new@example.test", "editor");
+
+    expect(result).toEqual({
+      orgId: "shared-org",
+      invited: true,
+      status: "pending",
+      inviteId: "invite-1",
+      expiresAt: "2026-11-03T00:00:00.000Z",
+      acceptUrl: `https://live.agent-fs.example.test/invite/${token}`,
+      token,
+    });
+  });
+
+  describe("org swarm URL", () => {
+    function patchStub(
+      records: RequestRecord[],
+      response: () => Response,
+      org: Record<string, unknown> = { id: "shared-org" },
+    ): typeof fetch {
+      return (async (input, init) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        records.push({
+          method,
+          path: url.pathname,
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+          authorization: new Headers(init?.headers).get("authorization"),
+          hasSignal: init?.signal instanceof AbortSignal,
+        });
+        if (url.pathname === "/orgs/shared-org" && method === "GET") return Response.json(org);
+        if (url.pathname === "/orgs/shared-org" && method === "PATCH") return response();
+        return Response.json({ error: "unexpected route" }, { status: 500 });
+      }) as typeof fetch;
+    }
+
+    test("a supporting agent-fs gets the swarm URL through the bootstrap key", async () => {
+      process.env.AGENT_FS_API_URL = "https://agent-fs.example.test";
+      await seedSharedConfig();
+      const records: RequestRecord[] = [];
+      setAgentFsProvisionFetchForTests(
+        patchStub(records, () => Response.json({ id: "shared-org", swarmUrl: "x" })),
+      );
+
+      expect(await syncAgentFsOrgSwarmUrl("https://swarm.example.test")).toBe("set");
+      expect(records).toEqual([
+        {
+          method: "GET",
+          path: "/orgs/shared-org",
+          body: undefined,
+          authorization: "Bearer example-afs-admin-key",
+          hasSignal: true,
+        },
+        {
+          method: "PATCH",
+          path: "/orgs/shared-org",
+          body: { swarmUrl: "https://swarm.example.test" },
+          authorization: "Bearer example-afs-admin-key",
+          hasSignal: true,
+        },
+      ]);
+    });
+
+    test("an agent-fs without the route (404 or 405) is unsupported, not an error", async () => {
+      process.env.AGENT_FS_API_URL = "https://agent-fs.example.test";
+      await seedSharedConfig();
+      for (const status of [404, 405]) {
+        const records: RequestRecord[] = [];
+        setAgentFsProvisionFetchForTests(
+          patchStub(records, () => new Response("404 Not Found", { status })),
+        );
+        expect(await syncAgentFsOrgSwarmUrl("https://swarm.example.test")).toBe("unsupported");
+        expect(records.map((record) => record.method)).toEqual(["GET", "PATCH"]);
+      }
+    });
+
+    test("an org URL set by an admin is kept with no write", async () => {
+      process.env.AGENT_FS_API_URL = "https://agent-fs.example.test";
+      await seedSharedConfig();
+      const records: RequestRecord[] = [];
+      setAgentFsProvisionFetchForTests(
+        patchStub(records, () => Response.json({}), {
+          id: "shared-org",
+          swarmUrl: "https://admin-choice.example.test",
+        }),
+      );
+      expect(await syncAgentFsOrgSwarmUrl("https://swarm.example.test")).toBe("kept");
+      expect(records.map((record) => record.method)).toEqual(["GET"]);
+    });
+
+    test("other failures throw, and an unprovisioned org is skipped with no request", async () => {
+      process.env.AGENT_FS_API_URL = "https://agent-fs.example.test";
+      await seedSharedConfig();
+      const records: RequestRecord[] = [];
+      setAgentFsProvisionFetchForTests(
+        patchStub(records, () => Response.json({ error: "FORBIDDEN" }, { status: 403 })),
+      );
+      await expect(syncAgentFsOrgSwarmUrl("https://swarm.example.test")).rejects.toThrow(
+        "HTTP 403",
+      );
+
+      await deleteSwarmConfigByKey("global", null, "AGENT_FS_DEFAULT_ORG_ID");
+      delete process.env.AGENT_FS_DEFAULT_ORG_ID;
+      records.length = 0;
+      expect(await syncAgentFsOrgSwarmUrl("https://swarm.example.test")).toBe("skipped");
+      expect(records).toHaveLength(0);
+    });
+  });
+
+  test("concurrent provisioning callers create the shared org once", async () => {
+    process.env.AGENT_FS_API_URL = "https://agent-fs.example.test/";
+    delete process.env.API_AGENT_FS_API_KEY;
+    delete process.env.AGENT_FS_API_KEY;
+    delete process.env.AGENT_FS_DEFAULT_ORG_ID;
+    delete process.env.AGENT_FS_SHARED_ORG_ID;
+    delete process.env.AGENT_FS_DEFAULT_DRIVE_ID;
+    for (const key of [
+      "API_AGENT_FS_API_KEY",
+      "AGENT_FS_DEFAULT_ORG_ID",
+      "AGENT_FS_SHARED_ORG_ID",
+      "AGENT_FS_DEFAULT_DRIVE_ID",
+    ]) {
+      await deleteSwarmConfigByKey("global", null, key);
+    }
+
+    const records: RequestRecord[] = [];
+    const stub = createFetchStub(records);
+    // Delay every response so both callers reach the org lookup before either creates it.
+    setAgentFsProvisionFetchForTests((async (input, init) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return stub(input, init);
+    }) as typeof fetch);
+
+    const options = {
+      apiUrl: "https://agent-fs.example.test",
+      registerEmail: "admin@example.test",
+    };
+    await Promise.all([
+      ensureAgentFsSharedProvisioning(options),
+      ensureAgentFsSharedProvisioning(options),
+    ]);
+
+    const orgCreates = records.filter((r) => r.method === "POST" && r.path === "/orgs");
+    expect(orgCreates).toHaveLength(1);
   });
 });

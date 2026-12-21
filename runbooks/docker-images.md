@@ -14,29 +14,50 @@ Worker sizes include the bytecode-compiled `agent-swarm` binary (~245 MB, +140 M
 
 Compressed ghcr pull size ≈ 35–45 % of uncompressed.
 
-CI tracks uncompressed amd64 sizes over time via the **ci-metrics** swarm script: merge-gate posts `image.api` + `image.worker-slim` per PR (sticky PR comment with a diff vs main), `docker-and-deploy.yml` posts all three (incl. `image.worker`) on main as the baseline. Contract + query examples: `agent-fs cat docs/ci-metrics.md`. The full worker is intrinsically heavy because it ships **four harnesses** (claude / pi / codex / opencode) + Playwright + a full dev toolchain. Don't chase further cuts without measuring with `docker history <img> --format "{{.Size}}\t{{.CreatedBy}}" | sort -h -r | head -10` first. Known irreducible chunk: `libllvm17t64` (~115 MB) is a hard `Depends:` of `postgresql-16` on Ubuntu 24.04 (NOT a recommends), and `libllvm20`+mesa (~180 MB) is a hard dep chain of `libgbm1`, which Chromium needs — both exist only in the full image.
+CI tracks uncompressed amd64 sizes over time via the **ci-metrics** swarm script: merge-gate posts `image.api` + `image.worker-slim` per PR (sticky PR comment with a diff vs main), `docker-and-deploy.yml` posts all three (incl. `image.worker`) on main as the baseline. Contract + query examples: `agent-fs cat docs/ci-metrics.md`. The full worker is intrinsically heavy because it ships **four harnesses** (claude / pi / codex / opencode) + Playwright + a full dev toolchain. Don't chase further cuts without measuring with `docker history <img> --format "{{.Size}}\t{{.CreatedBy}}" | sort -h -r | head -10` first. Known heavy chunks: `libllvm19` (about 115 MB) comes with `postgresql-18-jit`, a `Recommends:` of the PGDG `postgresql-18` package (the full stage installs recommends), and `libllvm20`+mesa (~180 MB) is a hard dep chain of `libgbm1`, which Chromium needs — both exist only in the full image.
 
 ## Stage map (`Dockerfile.worker`)
 
 ```
 prek, builder            pinned prek binary + compiled agent-swarm binary
 worker-base              minimal apt set + bun + ALL four harness CLIs +
-                         context-mode CLI + npx-skills installs + base
-                         /opt/global-deps (pm2, wts, agent-fs) + settings/ENVs
+                         npx-skills installs + base
+                         /opt/global-deps (wts, agent-fs) + settings/ENVs
 ├─ worker-slim (target)  worker-base + leaf block. CI + E2E image.
 └─ worker-full-base      + dev toolchain, glab, Playwright libs + chromium,
                          postgres/redis servers, /opt/global-deps-full
                          (agent-browser, playwright, sentry-cli, localtunnel,
-                         claude-bridge), context-mode claude+codex PLUGINS
-   └─ worker-full        worker-full-base + leaf block. Default; MUST stay the
-      (target, LAST)     last stage so untargeted builds produce it.
+                         claude-bridge)
+   └─ worker-full        Default build target.
 ```
 
 Placement rules:
 
-- **Code-dependent COPYs (the "leaf block") live ONLY in the two leaf stages**, duplicated verbatim and marked `KEEP IN SYNC`. Putting them in `worker-base` would invalidate every heavy `worker-full-base` layer on each `src/` edit.
+- **Code-dependent COPYs (the "leaf block") live ONLY in the two leaf stages**. This keeps changes to `src/` from invalidating the heavy base layers. [CI checks both targets](../scripts/check-worker-leaves.ts).
 - New heavy tool? Decide slim-vs-full deliberately: `worker-base` if the entrypoint or a harness needs it to boot, `worker-full-base` otherwise. If a tool is full-only and the entrypoint references it, guard the entrypoint with `command -v` (see the glab / postgres / redis guards in `docker-entrypoint.sh`).
 - Full-only npm globals go in `/opt/global-deps-full` (separate staging dir) — never extend the base `/opt/global-deps` from `worker-full-base`, that rewrites its node_modules into a duplicate layer.
+- **Order layers by how often they change.** A changed layer rebuilds every layer under it in its stage and in every stage built on it. In `worker-full-base`, the pinned standalone CLIs (amp, qwen, copilot, kiro, …; amp moves almost daily) sit below the Playwright/Chromium layers, in ascending bump frequency. In the leaf block and the API runtime stage, the `src/`-derived COPYs (compiled binary, entrypoint helpers, script bundles) come last. A new pinned CLI goes in that tail by its expected bump rate, never above Playwright.
+
+### Worker boot helpers
+
+API readiness is a standalone Bun module:
+`src/commands/entrypoint-api-readiness.ts`. Both leaf stages copy it to
+`/usr/local/lib/agent-swarm/`; the shell entrypoint calls it with
+`/usr/local/bin/bun` from `worker-base`, independent of the worker's writable
+PATH entries. It needs no npm packages or compiled CLI initialization. Keep
+this code-dependent COPY in both leaf blocks. Custom worker images ship the
+helper and shell entrypoint together.
+
+MCP configuration is a second standalone Bun module:
+`src/commands/entrypoint-mcp-config.ts`. Both leaf stages copy it the same way.
+The shell entrypoint pipes `API_KEY` on stdin; the helper writes
+`/workspace/.mcp.json` and merges installed MCP server permission patterns into
+`/home/worker/.claude/settings.json`. It also needs no npm packages or compiled
+CLI initialization, so keep its COPY in both leaf blocks too.
+
+Provider dependency validation runs per task inside the compiled worker. It
+needs no standalone helper or leaf-stage COPY; missing provider dependencies
+fail the affected task with installation guidance after the worker joins.
 
 ## Skills: `npx skills`, not plugin marketplaces
 
@@ -44,11 +65,10 @@ Only the CLI-coupled `agent-fs` skill (worker-base) is installed by a pinned
 `npx skills add <owner/repo>@<tag> --skill <name> -g -a claude-code -y` run,
 then mirrored into the pi/codex/opencode/.agents trees by the leaf block. The
 general skill catalog, including vendored ai-toolbox skills, is DB-seeded from
-`templates/skills/`. The ONLY remaining marketplace plugins are context-mode
-for Claude + Codex (they ship the ctx_* hooks, which a skills-only installer
-can't provide).
+`templates/skills/`. The image installs no marketplace plugins.
 
 - Pin every source to a tag/SHA — unpinned `npx skills add` resolves the default branch at build time.
+- A marketplace plugin follows the same rule: pin it (`claude plugin marketplace add <owner/repo>#<tag>`, `codex plugin marketplace add <owner/repo> --ref <tag>`). An unpinned add once baked an upstream release that required Node >=24.15.0; on the image's Node 22 its hook denied every Bash call (NODE_TOO_OLD).
 - Don't `|| true`-guard the skills RUN; keep the `test -e .../SKILL.md` asserts (upstream bug: global installs occasionally skip the `~/.claude/skills` link — vercel-labs/skills#851).
 - Adding a plugin via `claude plugin install` again? It runs `bun install` under the hood — `rm -rf /home/worker/.bun/install/cache` in the SAME RUN (this was once an 880 MB layer), and expect the plugin cache to hold a full repo clone (the old agent-fs plugin was 778 MB for one skill — prefer `npx skills`).
 
@@ -58,6 +78,8 @@ can't provide).
 bun run docker:build:worker                                       # full -> agent-swarm-worker:latest
 bun run docker:build:worker:slim                                  # slim -> agent-swarm-worker:slim
 bun run docker:build:api                                          # API  -> agent-swarm-api:latest
+bun run docker:build:ui                                           # dashboard -> agent-swarm-ui:latest
+bash scripts/smoke-ui-image.sh agent-swarm-ui:latest               # what the merge gate checks
 docker images --format "{{.Repository}}:{{.Tag}} {{.Size}}" | grep agent-swarm
 docker history agent-swarm-worker:latest --format "{{.Size}}\t{{.CreatedBy}}" \
   | awk -F'\t' '{ if ($1 ~ /[0-9]/ && $1 !~ /^0B/) print }' \
@@ -108,7 +130,7 @@ Caches to redirect or clean for common tools:
 | npm | `~/.npm` | `NPM_CONFIG_CACHE=/tmp/npm-cache` + `rm -rf /tmp/npm-cache` |
 | pnpm | `~/.local/share/pnpm/store` | `PNPM_HOME=/tmp/pnpm` + clean |
 | Playwright | `~/.cache/ms-playwright` | `PLAYWRIGHT_BROWSERS_PATH=/opt/playwright` (persistent — runtime reads it too) |
-| Bun | `~/.bun/install/cache` | `BUN_INSTALL_CACHE_DIR=/tmp/bun-cache` + clean |
+| Bun | `~/.bun/install/cache` (runtime: `BUN_INSTALL_CACHE_DIR=/workspace/personal/.bun-cache`, same mount as worktrees so installs hardlink) | `BUN_INSTALL_CACHE_DIR=/tmp/bun-cache` + clean |
 | pip | `~/.cache/pip` | `--no-cache-dir` flag, or `PIP_NO_CACHE_DIR=1` |
 | Hugging Face / chonkie / transformers | `~/.cache/huggingface` | clean after install |
 | Generic | `~/.cache/*` | `rm -rf /root/.cache` in the same RUN |
@@ -142,7 +164,11 @@ The worker historically installed Bun once globally (`USER root`) and once for `
 
 ### 4b. Every Bun pin equals `package.json` `packageManager`
 
-Four pins: the builder `FROM oven/bun:<tag>` in `Dockerfile` and in `Dockerfile.worker`, the runtime `curl https://bun.sh/install | bash -s "bun-v<tag>"` in `worker-base`, and `FROM oven/bun:<tag>` in `apps/evals/Dockerfile`. `bun run check:bun-version` (merge gate) fails when any of them differs from `packageManager`. The `Dockerfile` runtime stage also copies `/usr/local/bin/bun` out of the builder, so the scripts-runtime sandbox children run the builder's Bun; keeping the pins equal is what makes "tested in CI on X, runs in prod on X" true.
+Use [ci.md § Bun version](./ci.md#bun-version) for version updates.
+[check-bun-version.ts](../scripts/check-bun-version.ts) owns the required pin inventory and rejects missing or mismatched pins.
+The API runtime copies Bun from its builder, so sandbox children use that version too.
+Do not replace the worker's runtime Bun copy with a remote install script. `src/tests/dockerfile-remote-scripts.test.ts` protects that boundary.
+The nginx base in `Dockerfile.ui` uses a digest that Dependabot updates.
 
 ### 4c. The worker binary is bytecode-compiled; the API binary is not
 
@@ -166,6 +192,7 @@ Same for `apt-get clean`, `rm -rf /usr/share/{doc,man}`, `npm cache clean --forc
 
 - `RUN chown -R ... /home/worker` standalone
 - `RUN npm install` without `--no-audit --no-fund` and without cache cleanup
+- `npm install` under `USER root` without `--ignore-scripts` (a needed top-level install step runs by path after it; `src/tests/dockerfile-npm-install-scripts.test.ts` checks `Dockerfile.worker`)
 - `curl ... | bash` as root with `HOME` unset (writes to `/home/worker` because of the global `ENV HOME=`)
 - A new top-level dep being added to `/opt/global-deps/package.json` that pulls a vector DB / ML runtime — check `npm view <pkg> dependencies` and the transitive `optionalDependencies` chain before merging
 - New `apt-get install` line without `&& rm -rf /var/lib/apt/lists/*` at the end of the SAME RUN
@@ -184,7 +211,7 @@ Compressed pull size ≈ 35–45 % of uncompressed on-disk size.
 `Dockerfile.worker` rebuilds happen via `bun run docker:build:worker` locally, and on every push to `main` via `.github/workflows/docker-and-deploy.yml` (which publishes `worker-full` as `:latest`/`:{VERSION}`/`:sha-*` AND `worker-slim` as `:slim`/`:{VERSION}-slim`/`:sha-*-slim`). PRs build only the `worker-slim` target in the merge gate. After local changes:
 
 ```bash
-bun run docker:build:worker && bun run pm2-restart
+docker compose -f docker-compose.local.yml up --build
 ```
 
 See [ci.md](./ci.md) for the full Docker CI flow, and the docs-site "Published Artifacts" page for the consumer-facing inventory.

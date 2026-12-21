@@ -2,10 +2,26 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
 import { getAgentById } from "@/be/db";
 import { getEmbeddingProvider, getMemoryStore } from "@/be/memory";
+import { LEARNING_TTL_DAYS } from "@/be/memory/constants";
+import { assertKeyWritable, MemoryKeyError } from "@/be/memory/key-guard";
+import {
+  MEMORY_KEY_MAX_LENGTH,
+  MEMORY_KEY_PATTERN,
+  MEMORY_KEY_PATTERN_MESSAGE,
+} from "@/be/memory/key-paths";
 import { refreshLinks } from "@/be/memory/link-resolver";
+import { applyEditMode } from "@/be/memory/providers/storage-store";
+import {
+  gateMemoryWrite,
+  isMemoryWriteGated,
+  judgedRow,
+  memoryDocumentTarget,
+  memoryWriteBlockedMessage,
+  toolWriter,
+} from "@/be/memory/write-gate";
 import { can } from "@/rbac";
 import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
-import { AgentMemoryScopeSchema, AgentMemorySourceSchema } from "@/types";
+import { type AgentMemory, AgentMemoryScopeSchema, AgentMemorySourceSchema } from "@/types";
 
 // Loose, format-pin-free mirror of AgentMemorySchema for MCP output validation.
 const agentMemoryOutputSchema = z.looseObject({
@@ -32,13 +48,29 @@ const agentMemoryOutputSchema = z.looseObject({
   version: z.number().int().optional(),
 });
 
+/**
+ * The text the edit would store, for the hook. An invalid edit (missing or
+ * ambiguous oldString) yields undefined: store.edit refuses it with its own error.
+ */
+function editedContent(
+  mode: "replace" | "exact",
+  current: string,
+  fields: { content?: string; oldString?: string; newString?: string },
+): string | undefined {
+  try {
+    return applyEditMode(mode, current, fields);
+  } catch {
+    return undefined;
+  }
+}
+
 export const registerMemoryEditTool = (server: McpServer) => {
   createToolRegistrar(server)(
     "memory-edit",
     {
       title: "Edit a memory",
       description:
-        "Edit a single memory in place while preserving its ID, usefulness posterior, and audit history. Two modes: 'replace' overwrites the entire content (requires `content`); 'exact' performs a surgical find-and-replace of `oldString` with `newString` within the existing content (fails if `oldString` is missing or ambiguous). Use 'replace' for full rewrites, 'exact' for targeted edits. Agents can edit their own memories; lead agents can edit any scope.",
+        "Edit a single memory in place while preserving its ID, usefulness posterior, and audit history. Two modes: 'replace' overwrites the entire content (requires `content`); 'exact' performs a surgical find-and-replace of `oldString` with `newString` within the existing content (fails if `oldString` is missing or ambiguous). Use 'replace' for full rewrites, 'exact' for targeted edits. Pass `newKey` alone to move the memory to another logical path (every chunk, same ID, posterior, access counts and author). A move into /longterm also clears the expiry. Agents can edit their own memories; lead agents can edit any scope.",
       annotations: { destructiveHint: true },
 
       inputSchema: z.object({
@@ -71,6 +103,14 @@ export const registerMemoryEditTool = (server: McpServer) => {
           ),
         intent: z.string().min(1).describe("Why you are editing this memory."),
         expectedVersion: z.number().int().min(1).optional(),
+        newKey: z
+          .string()
+          .max(MEMORY_KEY_MAX_LENGTH)
+          .regex(MEMORY_KEY_PATTERN, MEMORY_KEY_PATTERN_MESSAGE)
+          .optional()
+          .describe(
+            `Move the memory to this logical path, for example '/longterm/facts/swarm-runtime/slug'. Alone it is a pure move: omit content/oldString/newString. Fails when the key is already used in this scope by the same owner. Moving into /longterm marks the memory as curated on every chunk: it stops expiring and is protected from cleanup, and moving it out later does not bring the expiry back. A move into /learnings starts a ${LEARNING_TTL_DAYS}-day expiry; a move out of /learnings takes the source's own expiry (none for manual). A key under /longterm must start with /longterm/company-story, /longterm/entities/people, /longterm/entities/customers, /longterm/facts, /longterm/decisions, /longterm/workstreams or /longterm/timeline. Paths under /longterm/company-story, /longterm/entities and /longterm/timeline are lead-only.`,
+          ),
       }),
       outputSchema: swarmToolOutputSchema({
         yourAgentId: z.string().optional(),
@@ -81,7 +121,18 @@ export const registerMemoryEditTool = (server: McpServer) => {
       }),
     },
     async (
-      { memoryId, key, scope, mode, content, oldString, newString, intent, expectedVersion },
+      {
+        memoryId,
+        key,
+        scope,
+        mode,
+        content,
+        oldString,
+        newString,
+        intent,
+        expectedVersion,
+        newKey,
+      },
       requestInfo,
       _meta,
     ) => {
@@ -96,7 +147,17 @@ export const registerMemoryEditTool = (server: McpServer) => {
       }
 
       try {
+        const agent = await getAgentById(requestInfo.agentId);
+        const principal = {
+          kind: "agent" as const,
+          agentId: requestInfo.agentId,
+          isLead: agent?.isLead ?? false,
+        };
+        if (newKey) assertKeyWritable(newKey, "key", { principal, source: "mcp" });
+
         const store = getMemoryStore();
+        const gated = isMemoryWriteGated();
+        let target: AgentMemory | null = null;
         // Key+scope edits already constrain the owner in store.edit(). IDs do not.
         // Keep this boundary gate out of the internal indexer/store write path.
         if (memoryId) {
@@ -106,13 +167,9 @@ export const registerMemoryEditTool = (server: McpServer) => {
               data: { yourAgentId: requestInfo.agentId },
             });
           }
-          const agent = await getAgentById(requestInfo.agentId);
+          target = memory;
           const decision = can({
-            principal: {
-              kind: "agent",
-              agentId: requestInfo.agentId,
-              isLead: agent?.isLead ?? false,
-            },
+            principal,
             verb: "memory.edit.any",
             resource: { kind: "owned", ownerAgentId: memory.agentId, scope: memory.scope },
             source: "mcp",
@@ -126,6 +183,43 @@ export const registerMemoryEditTool = (server: McpServer) => {
             );
           }
         }
+        // A key+scope edit resolves its row the way store.edit does, so the hook
+        // judges the row the edit will write.
+        if (!target && key && scope && gated) {
+          target = await store.peekByKey(key, scope, requestInfo.agentId);
+          // Refuse here as store.edit would: a row stored after this read was never judged.
+          if (!target) {
+            return toolErr("Memory edit failed: memory not found", {
+              data: { yourAgentId: requestInfo.agentId },
+            });
+          }
+        }
+        const contentEdited =
+          content !== undefined || oldString !== undefined || newString !== undefined;
+        const nextContent =
+          target && contentEdited
+            ? editedContent(mode, target.content, { content, oldString, newString })
+            : undefined;
+        // An edit store.edit will refuse (oldString missing or ambiguous, or a
+        // content edit of a multi-chunk document) writes nothing: no hook.
+        const refused =
+          contentEdited && (nextContent === undefined || (target?.totalChunks ?? 1) !== 1);
+        if (target && gated && !refused) {
+          const moving = newKey !== undefined && newKey !== target.key;
+          const veto = await gateMemoryWrite({
+            operation: moving ? "move" : "edit",
+            writer: toolWriter(requestInfo, principal),
+            target: await memoryDocumentTarget(target),
+            ...(nextContent !== undefined ? { content: nextContent } : {}),
+            ...(moving ? { newKey } : {}),
+          });
+          if (veto) {
+            return toolErr(memoryWriteBlockedMessage(moving ? "move" : "edit", veto), {
+              data: { yourAgentId: requestInfo.agentId },
+            });
+          }
+        }
+
         const result = await store.edit({
           id: memoryId,
           key,
@@ -137,12 +231,17 @@ export const registerMemoryEditTool = (server: McpServer) => {
           newString,
           intent,
           expectedVersion,
+          // The edit commits only if the row is still the one judged (or, for a
+          // refused edit, the one it was refused against).
+          ...(gated && target ? { judged: judgedRow(target) } : {}),
           changedByAgentId: requestInfo.agentId,
+          newKey,
         });
 
-        if (result.changed) {
+        // A pure move leaves the content, so the embedding and links stay valid.
+        if (result.changed && (newKey === undefined || contentEdited)) {
           const provider = getEmbeddingProvider();
-          const embedding = await provider.embed(result.memory.content);
+          const embedding = await provider.embed(result.memory.content, { kind: "document" });
           if (embedding) await store.updateEmbedding(result.memory.id, embedding, provider.name);
           try {
             // Edit path: prune links derived from removed content (sequel links survive).
@@ -174,6 +273,9 @@ export const registerMemoryEditTool = (server: McpServer) => {
           },
         );
       } catch (err) {
+        if (err instanceof MemoryKeyError) {
+          return toolErr(err.message, { data: { yourAgentId: requestInfo.agentId } });
+        }
         return toolErr(`Memory edit failed: ${(err as Error).message}`, {
           data: { yourAgentId: requestInfo.agentId },
         });

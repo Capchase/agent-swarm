@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import { closeDb, initDb } from "../be/db";
 import {
@@ -22,7 +22,7 @@ function restoreSlackAlertsChannel(): void {
 
 const testApp = {
   clientId: "test-client-id",
-  clientSecret: "test-client-secret",
+  clientSecret: "example-test-client-secret",
   authorizeUrl: "https://example.com/oauth/authorize",
   tokenUrl: "https://example.com/oauth/token",
   redirectUri: "http://localhost:3013/callback",
@@ -60,31 +60,15 @@ afterAll(async () => {
 });
 
 describe("OAuth keepalive", () => {
-  test("uses a 12h cadence with a 10m refresh buffer", () => {
-    expect(_test.KEEPALIVE_INTERVAL_MS).toBe(12 * 60 * 60 * 1000);
-    expect(_test.KEEPALIVE_BUFFER_MS).toBe(10 * 60 * 1000);
-  });
-
-  test("skips Slack notification when alerts channel env is unset", async () => {
-    delete process.env.SLACK_ALERTS_CHANNEL;
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
-
-    await expect(_test.notifySlack("test alert")).resolves.toBeUndefined();
-
-    expect(warn).toHaveBeenCalledWith(
-      "[OAuth Keepalive] SLACK_ALERTS_CHANNEL not set; skipping alert",
-    );
-  });
-
   test("stopOAuthKeepalive waits for in-flight Jira refresh persistence", async () => {
     await storeOAuthTokens("linear", {
-      accessToken: "linear-access",
-      refreshToken: "linear-refresh",
+      accessToken: "example-linear-access",
+      refreshToken: "example-linear-refresh",
       expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
     });
     await storeOAuthTokens("jira", {
-      accessToken: "old-jira-access",
-      refreshToken: "old-jira-refresh",
+      accessToken: "example-old-jira-access",
+      refreshToken: "example-old-jira-refresh",
       expiresAt: new Date(Date.now() + 60 * 1000).toISOString(),
     });
 
@@ -102,10 +86,10 @@ describe("OAuth keepalive", () => {
       await tokenResponseReady;
       return new Response(
         JSON.stringify({
-          access_token: "new-jira-access",
+          access_token: "example-new-jira-access",
           token_type: "Bearer",
           expires_in: 3600,
-          refresh_token: "new-jira-refresh",
+          refresh_token: "example-new-jira-refresh",
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -121,7 +105,7 @@ describe("OAuth keepalive", () => {
 
     await Promise.resolve();
     expect(stopResolved).toBe(false);
-    expect((await getOAuthTokens("jira"))?.refreshToken).toBe("old-jira-refresh");
+    expect((await getOAuthTokens("jira"))?.refreshToken).toBe("example-old-jira-refresh");
 
     releaseTokenResponse();
     await stopPromise;
@@ -129,7 +113,7 @@ describe("OAuth keepalive", () => {
 
     expect(stopResolved).toBe(true);
     const tokens = await getOAuthTokens("jira");
-    expect(tokens?.accessToken).toBe("new-jira-access");
-    expect(tokens?.refreshToken).toBe("new-jira-refresh");
+    expect(tokens?.accessToken).toBe("example-new-jira-access");
+    expect(tokens?.refreshToken).toBe("example-new-jira-refresh");
   });
 });

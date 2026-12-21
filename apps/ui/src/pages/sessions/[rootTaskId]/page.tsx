@@ -4,48 +4,54 @@
  * Embeds the shared <SessionsShell> (sidebar + mobile select + collapse +
  * search + new-session navigation), with the right pane composed of:
  *   - A single editorial header strip (serif title + quiet meta caption).
- *   - The chronological session timeline.
- *   - A floating <ComposerDock>-backed <SessionComposer> at the bottom.
+ *   - <SessionConversation>: the timeline plus the composer, shared with the
+ *     contextual session panel.
  */
 
-import { ChevronDown, Eye, EyeOff, Pencil } from "lucide-react";
+import { Eye, EyeOff, Pencil } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
-import { useSessionCosts } from "@/api/hooks/use-costs";
 import { useFeatureGate } from "@/api/hooks/use-feature-gate";
-import { useSession, useUpdateSessionTitle } from "@/api/hooks/use-sessions";
-import { useSteeringEnabled } from "@/api/hooks/use-stats";
-import { useUsers } from "@/api/hooks/use-users";
+import { sessionErrorStatus, useSession, useUpdateSessionTitle } from "@/api/hooks/use-sessions";
 import { UpgradeRequired } from "@/components/feature-gate/upgrade-required";
-import { SessionComposer } from "@/components/sessions/session-composer";
-import { SessionTimeline } from "@/components/sessions/session-timeline";
+import { SessionConversation } from "@/components/sessions/session-conversation";
+import { SessionMeta } from "@/components/sessions/session-meta";
+import {
+  SessionPresenceAvatars,
+  SessionPresenceProvider,
+} from "@/components/sessions/session-presence";
 import { SessionsShell } from "@/components/sessions/sessions-shell";
-import { StatusBadge } from "@/components/shared/status-badge";
-import { Button } from "@/components/ui/button";
+import { ShareSessionButton } from "@/components/sessions/share-session-dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useAutoScroll } from "@/hooks/use-auto-scroll";
 import { useLocalToggle } from "@/hooks/use-local-toggle";
+import type { NewViewLink } from "@/hooks/use-sessions-view";
+import { SESSION_SHARING_MIN_VERSION } from "@/lib/session-sharing";
+import { useCan } from "@/lib/use-can";
 import { sessionDisplayTitle } from "@/lib/utils";
 
-const usdFormatter = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-  maximumFractionDigits: 4,
-});
-
-export default function SessionDetailPage() {
+/**
+ * The legacy detail page. `pages/sessions/page.tsx` renders it for
+ * `/sessions/:rootTaskId` when the legacy view is on. `newView` is the
+ * "New sessions view" button (a switch, or an upgrade tip on an older API).
+ */
+export default function SessionDetailPage({ newView }: { newView?: NewViewLink }) {
   const { rootTaskId } = useParams<{ rootTaskId: string }>();
   const gate = useFeatureGate("1.76.0");
   const renameGate = useFeatureGate("1.120.0");
-  // Steering (≥1.122.1) — older servers 404 `/api/tasks/:id/steer`, so the
-  // composer falls back to its pre-steering chained-task behaviour.
-  const steerGate = useFeatureGate("1.122.1");
-  const { data: steeringEnabled = true } = useSteeringEnabled();
-  const { data: detail, isLoading: detailLoading } = useSession(rootTaskId);
-  const { data: users } = useUsers();
-  const { data: costs } = useSessionCosts({ taskId: rootTaskId, enabled: !!rootTaskId });
+  // Renaming is a task action: a Viewer's role does not hold it.
+  const canRename = useCan("task.action.own");
+  const sharingGate = useFeatureGate(SESSION_SHARING_MIN_VERSION);
+  const { data: detail, isLoading: detailLoading, error: detailError } = useSession(rootTaskId);
+  const noAccess = sessionErrorStatus(detailError) === 403;
+  // Only the owner shares, and only a session that has one (Slack and
+  // schedule sessions are open to everyone already). Older servers omit
+  // `access`/`owner`, so the button stays hidden there.
+  const shareOwner =
+    sharingGate.supported && !noAccess && detail?.access === "owner" && detail.owner
+      ? detail.owner
+      : null;
   const updateTitle = useUpdateSessionTitle();
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
@@ -62,33 +68,6 @@ export default function SessionDetailPage() {
     if (trimmed === (detail.root.title ?? "")) return;
     updateTitle.mutate({ id: detail.root.id, title: trimmed || null });
   };
-
-  // The whole leaf task, not just its id: the composer needs `status`,
-  // `isLeadTask`, `provider`, and `supportedSteerModes` to decide between
-  // steering the running task and chaining a new one (decision 6).
-  const latestLeafTask = useMemo(() => {
-    if (!detail || detail.chain.length === 0) return null;
-    const sorted = [...detail.chain].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return sorted[0] ?? detail.root;
-  }, [detail]);
-
-  const requestedByUserName = useMemo(() => {
-    if (!detail?.root.requestedByUserId || !users) return null;
-    return users.find((u) => u.id === detail.root.requestedByUserId)?.name ?? null;
-  }, [detail, users]);
-
-  const totalCost = costs?.reduce((sum, c) => sum + c.totalCostUsd, 0) ?? 0;
-
-  // Signature changes whenever the chain shape changes (new task) or any
-  // existing task's status/output updates. Stable when polling returns the
-  // same data, so auto-scroll doesn't fire on no-op refetches.
-  const chainSignature = useMemo(
-    () => detail?.chain.map((t) => `${t.id}:${t.status}:${t.lastUpdatedAt}`).join(",") ?? "",
-    [detail?.chain],
-  );
-
-  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
-  const { isFollowing, scrollToBottom } = useAutoScroll(scrollEl, [chainSignature]);
 
   // Off by default — internal handoff/review tasks (`source=system`,
   // `taskType=follow-up`) are operational, not conversational. Power users
@@ -117,151 +96,110 @@ export default function SessionDetailPage() {
 
   if (!rootTaskId) {
     return (
-      <SessionsShell>
+      <SessionsShell newView={newView}>
         <p className="text-muted-foreground p-3">Missing session id.</p>
       </SessionsShell>
     );
   }
 
   return (
-    <SessionsShell activeRootTaskId={rootTaskId}>
-      {/* Editorial header — serif title + quiet meta caption. Single 72px
+    <SessionsShell activeRootTaskId={rootTaskId} newView={newView}>
+      <SessionPresenceProvider rootTaskId={rootTaskId} enabled={!!detail}>
+        {/* Editorial header — serif title + quiet meta caption. Single 72px
           band, no double divider. */}
-      <header className="group flex flex-col gap-1 border-b border-border px-6 pt-4 pb-3 shrink-0 min-w-0 bg-background">
-        {detailLoading ? (
-          <Skeleton className="h-6 w-72" />
-        ) : detail ? (
-          isEditingTitle ? (
-            <Input
-              autoFocus
-              value={draftTitle}
-              placeholder={detail.root.task}
-              onChange={(e) => setDraftTitle(e.target.value)}
-              onBlur={saveTitle}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.currentTarget.blur();
-                } else if (e.key === "Escape") {
-                  setIsEditingTitle(false);
-                }
-              }}
-              className="h-auto text-lg md:text-xl font-semibold leading-tight px-1.5 py-0"
-            />
-          ) : (
-            <div className="flex items-center gap-1.5 min-w-0">
-              <h1
-                className="text-lg md:text-xl font-semibold leading-tight text-foreground truncate"
-                title={sessionDisplayTitle(detail.root)}
-              >
-                {sessionDisplayTitle(detail.root)}
-              </h1>
-              {renameGate.supported ? (
-                <button
-                  type="button"
-                  onClick={startEditingTitle}
-                  aria-label="Rename session"
-                  className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity text-muted-foreground hover:text-foreground shrink-0 rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                >
-                  <Pencil className="h-3.5 w-3.5" />
-                </button>
-              ) : null}
+        <header className="group flex flex-col gap-1 border-b border-border px-6 pt-4 pb-3 shrink-0 min-w-0 bg-background">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex-1 min-w-0">
+              {detailLoading ? (
+                <Skeleton className="h-6 w-72" />
+              ) : detail ? (
+                isEditingTitle ? (
+                  <Input
+                    autoFocus
+                    value={draftTitle}
+                    placeholder={sessionDisplayTitle({ task: detail.root.task })}
+                    onChange={(e) => setDraftTitle(e.target.value)}
+                    onBlur={saveTitle}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.currentTarget.blur();
+                      } else if (e.key === "Escape") {
+                        setIsEditingTitle(false);
+                      }
+                    }}
+                    className="h-auto text-lg md:text-xl font-semibold leading-tight px-1.5 py-0"
+                  />
+                ) : (
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <h1
+                      className="text-lg md:text-xl font-semibold leading-tight text-foreground truncate"
+                      title={sessionDisplayTitle(detail.root)}
+                    >
+                      {sessionDisplayTitle(detail.root)}
+                    </h1>
+                    {renameGate.supported && canRename ? (
+                      <button
+                        type="button"
+                        onClick={startEditingTitle}
+                        aria-label="Rename session"
+                        className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity text-muted-foreground hover:text-foreground shrink-0 rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    ) : null}
+                  </div>
+                )
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  {noAccess ? "Private session" : "Session not found."}
+                </p>
+              )}
             </div>
-          )
-        ) : (
-          <p className="text-sm text-muted-foreground">Session not found.</p>
-        )}
-        {detail ? (
-          <div className="flex items-center gap-2.5 text-xs text-muted-foreground min-w-0 overflow-x-auto">
-            <StatusBadge status={detail.root.status} />
-            <span>
-              {detail.chain.length} task{detail.chain.length === 1 ? "" : "s"}
-            </span>
-            {requestedByUserName ? (
-              <>
-                <span aria-hidden="true">·</span>
-                <span>by {requestedByUserName}</span>
-              </>
-            ) : null}
-            {totalCost > 0 ? (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="font-mono">{usdFormatter.format(totalCost)}</span>
-              </>
-            ) : null}
-            {hasInternalHandoffs ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    onClick={() => setShowInternalHandoffs(!showInternalHandoffs)}
-                    className="ml-auto inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-muted-foreground hover:text-foreground transition-colors shrink-0"
-                    aria-pressed={showInternalHandoffs}
-                  >
-                    {showInternalHandoffs ? (
-                      <EyeOff className="h-3 w-3" />
-                    ) : (
-                      <Eye className="h-3 w-3" />
-                    )}
-                    <span>Handoffs · {showInternalHandoffs ? "On" : "Off"}</span>
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">
-                  {showInternalHandoffs
-                    ? "Hide auto-spawned review tasks"
-                    : "Show auto-spawned review tasks as full rows"}
-                </TooltipContent>
-              </Tooltip>
+            {detail ? (
+              <div className="flex items-center gap-2 shrink-0">
+                <SessionPresenceAvatars />
+                {shareOwner ? (
+                  <ShareSessionButton
+                    rootTaskId={detail.root.id}
+                    title={sessionDisplayTitle(detail.root)}
+                    owner={shareOwner}
+                  />
+                ) : null}
+              </div>
             ) : null}
           </div>
-        ) : null}
-      </header>
+          {detail ? (
+            <SessionMeta detail={detail}>
+              {hasInternalHandoffs ? (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      onClick={() => setShowInternalHandoffs(!showInternalHandoffs)}
+                      className="ml-auto inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider text-muted-foreground hover:text-foreground transition-colors shrink-0"
+                      aria-pressed={showInternalHandoffs}
+                    >
+                      {showInternalHandoffs ? (
+                        <EyeOff className="h-3 w-3" />
+                      ) : (
+                        <Eye className="h-3 w-3" />
+                      )}
+                      <span>Handoffs · {showInternalHandoffs ? "On" : "Off"}</span>
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    {showInternalHandoffs
+                      ? "Hide auto-spawned review tasks"
+                      : "Show auto-spawned review tasks as full rows"}
+                  </TooltipContent>
+                </Tooltip>
+              ) : null}
+            </SessionMeta>
+          ) : null}
+        </header>
 
-      {/* Timeline (scrollable) — wrapped in a relative container so the
-          "Jump to latest" button can float over its bottom-right corner
-          when the user has scrolled away from the tail. */}
-      <div className="relative flex-1 min-h-0">
-        <div ref={setScrollEl} className="absolute inset-0 overflow-auto px-6 py-6">
-          {detailLoading ? (
-            <div className="flex flex-col gap-3 max-w-3xl mx-auto w-full">
-              <Skeleton className="h-20 w-full" />
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
-            </div>
-          ) : detail ? (
-            <SessionTimeline
-              rootTaskId={rootTaskId}
-              chain={detail.chain}
-              showInternalHandoffs={showInternalHandoffs}
-            />
-          ) : (
-            <p className="text-xs text-muted-foreground">
-              Couldn't load this session. It may have been deleted, or the API server is offline.
-            </p>
-          )}
-        </div>
-
-        {/* Floating "back to bottom" — only when user has scrolled up. */}
-        {!isFollowing ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={scrollToBottom}
-            className="absolute bottom-3 right-4 h-8 rounded-full px-3 shadow-md bg-card/90 backdrop-blur-sm"
-            aria-label="Jump to latest"
-          >
-            <ChevronDown className="h-3.5 w-3.5" />
-            <span className="text-xs">Latest</span>
-          </Button>
-        ) : null}
-      </div>
-
-      {/* Composer dock pinned to bottom */}
-      <SessionComposer
-        rootTaskId={rootTaskId}
-        latestLeafTask={latestLeafTask}
-        steeringSupported={steerGate.supported && steeringEnabled}
-      />
+        <SessionConversation rootTaskId={rootTaskId} showInternalHandoffs={showInternalHandoffs} />
+      </SessionPresenceProvider>
     </SessionsShell>
   );
 }

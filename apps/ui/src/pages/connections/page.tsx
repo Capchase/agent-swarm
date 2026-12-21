@@ -8,22 +8,20 @@ import {
   ExternalLink,
   Info,
   KeyRound,
-  Link2,
   Plus,
   RefreshCw,
   Search,
   Trash2,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
-import { useAgents } from "@/api/hooks/use-agents";
 import { useConfigs } from "@/api/hooks/use-config-api";
 import { useMcpServers } from "@/api/hooks/use-mcp-servers";
 import {
   useCredentialBindings,
-  useDeleteOAuthApp,
+  useDeleteScriptConnection,
   useDiscoverOAuthApp,
   useIntegrationsCatalog,
   useIntegrationsSurface,
@@ -55,8 +53,16 @@ import type {
   ScriptCredentialBinding,
   SwarmConfigScope,
 } from "@/api/types";
-import { DataGrid } from "@/components/shared/data-grid";
+import { DataGridColumnsMenu } from "@/components/shared/columns-menu";
+import {
+  DataGrid,
+  type DataGridColumnsState,
+  HIDE_WHEN_COMPACT,
+  useDataGridColumns,
+} from "@/components/shared/data-grid";
+import { FilterField, FiltersPopover } from "@/components/shared/filters-popover";
 import { MarkdownView } from "@/components/shared/markdown-view";
+import { SecretInput } from "@/components/shared/secret-input";
 import { AlertCallout } from "@/components/ui/alert-callout";
 import {
   AlertDialog,
@@ -90,7 +96,7 @@ import {
 import { InfoTip } from "@/components/ui/info-tip";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { PageHeader } from "@/components/ui/page-header";
+import { MiddleTruncation } from "@/components/ui/middle-truncation";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
@@ -100,34 +106,35 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
 import { readStringParam, useUrlSearchState } from "@/hooks/use-url-search-state";
+import { matchScriptConnection } from "@/lib/tools-search";
 import { cn, formatSmartTime } from "@/lib/utils";
 import { CatalogBrowser } from "@/pages/connections/components/catalog-browser";
+import { OAuthAppsList } from "@/pages/connections/components/oauth-apps-list";
 import { OAuthInlineConnect } from "@/pages/connections/components/oauth-inline-connect";
-import { PlaygroundPanel } from "./playground-panel";
 
 const KIND_OPTIONS: Array<ScriptConnectionKind | "all"> = ["all", "openapi", "graphql", "mcp"];
 const SCOPE_OPTIONS: Array<ScriptConnectionScope | "all"> = ["all", "global", "agent", "repo"];
-const TAB_VALUES = ["connections", "bindings", "oauth-apps", "playground"] as const;
-type ConnectionsTab = (typeof TAB_VALUES)[number];
-const NEW_PARAM_BY_TAB: Partial<Record<ConnectionsTab, string>> = {
+/** The tabs `ScriptConnectionsPanel` renders. Connect › Tools mounts the first two. */
+export type ScriptConnectionsTab = "connections" | "oauth-apps" | "bindings";
+const NEW_PARAM_BY_TAB: Record<ScriptConnectionsTab, string> = {
   connections: "connection",
   bindings: "binding",
   "oauth-apps": "oauth-app",
 };
-const ADD_LABEL_BY_TAB: Partial<Record<ConnectionsTab, string>> = {
-  connections: "Add Connection",
-  bindings: "Add Binding",
-  "oauth-apps": "Add OAuth App",
+const ADD_LABEL_BY_TAB: Record<ScriptConnectionsTab, string> = {
+  connections: "Add connection",
+  bindings: "Add binding",
+  "oauth-apps": "Add OAuth app",
 };
-const SEARCH_PLACEHOLDER_BY_TAB: Partial<Record<ConnectionsTab, string>> = {
-  connections: "Search connections...",
-  bindings: "Search bindings by config key, provider...",
-  "oauth-apps": "Search OAuth apps by provider, client ID...",
+const SEARCH_PLACEHOLDER_BY_TAB: Record<ScriptConnectionsTab, string> = {
+  connections: "Search connections",
+  bindings: "Search bindings",
+  "oauth-apps": "Search OAuth apps",
 };
 function splitList(value: string): string[] {
   return value
@@ -216,6 +223,8 @@ function scriptUsageSnippet(
 ): string {
   const namespace = normalizeScriptSlug(slug) || "myConnection";
   if (kind === "graphql") return `await ctx.api.${namespace}.graphql("query { ... }");`;
+  // Sql connections expose only query(); the OpenAPI fallback invented exampleOperation()
+  if ((kind as string) === "sql") return `await ctx.api.${namespace}.query("select 1", []);`;
   if (kind === "mcp") {
     const tool = detail?.tools[0]?.name || "toolName";
     return `await ctx.mcp.${namespace}.${tool}({});`;
@@ -457,6 +466,7 @@ function ConfigKeyCombobox({
   scopeId,
   placeholder = "GITHUB_TOKEN",
   id,
+  invalid,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -464,6 +474,7 @@ function ConfigKeyCombobox({
   scopeId?: string | null;
   placeholder?: string;
   id?: string;
+  invalid?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -498,7 +509,10 @@ function ConfigKeyCombobox({
           variant="outline"
           role="combobox"
           aria-expanded={open}
-          className="w-full justify-between font-normal"
+          aria-invalid={invalid || undefined}
+          // The outline variant's dark:border-input outranks the base
+          // aria-invalid border, so restate it for dark mode.
+          className="w-full justify-between font-normal dark:aria-invalid:border-destructive"
         >
           <span
             className={cn(
@@ -733,6 +747,25 @@ export function InlineError({ error }: { error?: unknown }) {
 }
 
 /** Surface a mutation failure as a toast (inline errors are reserved for page-load errors). */
+// Save stays enabled until the request starts: an incomplete form explains
+// itself on submit (missing fields listed, marked aria-invalid, first one
+// focused) instead of sitting behind a dead button.
+function focusFirstInvalid(root: HTMLElement | null) {
+  // After React commits the error state, so the aria-invalid marks exist.
+  requestAnimationFrame(() => {
+    root?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+  });
+}
+
+function MissingFieldsHint({ fields, id }: { fields: string[]; id?: string }) {
+  if (fields.length === 0) return null;
+  return (
+    <p id={id} role="alert" className="text-sm text-status-error-strong">
+      Required: {fields.join(", ")}
+    </p>
+  );
+}
+
 export function toastMutationError(error: unknown) {
   toast.error(error instanceof Error ? error.message : String(error));
 }
@@ -936,7 +969,7 @@ function McpGuidancePanel({
     ? (surface.credentials[credentialId]?.label ?? credentialId)
     : null;
   const serverName = slug.trim() || normalizeScriptSlug(surface.domain.split(".")[0] ?? "");
-  const createHref = `/mcp-servers?new=1&name=${encodeURIComponent(serverName)}&url=${encodeURIComponent(
+  const createHref = `/integrations/tools?tab=mcp&new=1&name=${encodeURIComponent(serverName)}&url=${encodeURIComponent(
     mcpSurface.url,
   )}&transport=http`;
   return (
@@ -945,7 +978,9 @@ function McpGuidancePanel({
       <div className="flex items-center gap-2 rounded-md border bg-background p-2">
         <div className="min-w-0 flex-1">
           <div className="text-xs font-medium">MCP server URL</div>
-          <div className="truncate font-mono text-xs text-muted-foreground">{mcpSurface.url}</div>
+          <MiddleTruncation className="font-mono text-xs text-muted-foreground">
+            {mcpSurface.url}
+          </MiddleTruncation>
         </div>
         <CopyButton value={mcpSurface.url} label="Copy MCP server URL" />
         <Button asChild type="button" size="xs" variant="outline">
@@ -978,11 +1013,22 @@ export function AddConnectionDialog({
 }) {
   const upsert = useUpsertScriptConnection();
   const {
-    data: catalog = [],
+    data: fullCatalog = [],
     isLoading: catalogLoading,
     error: catalogError,
   } = useIntegrationsCatalog();
+  const { data: presets = [] } = useOAuthPresets();
+  // Providers whose preset is hidden (Linear, Jira) connect through their own
+  // integration page, so the add catalog leaves them out.
+  const catalog = useMemo(() => {
+    const hidden = new Set(presets.filter((p) => p.hiddenInCatalog).map((p) => p.id));
+    return hidden.size === 0
+      ? fullCatalog
+      : fullCatalog.filter((entry) => !entry.presetId || !hidden.has(entry.presetId));
+  }, [fullCatalog, presets]);
   const [step, setStep] = useState<"catalog" | "form">(connection ? "form" : "catalog");
+  const [showErrors, setShowErrors] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
   const [catalogHint, setCatalogHint] = useState("");
   const [resolvingCatalogId, setResolvingCatalogId] = useState<string | null>(null);
   const surfaceLookup = useIntegrationsSurface();
@@ -1000,7 +1046,7 @@ export function AddConnectionDialog({
   const [openapiSpecJson, setOpenapiSpecJson] = useState("");
   // Embedded connection auth (step-7). One inline auth intent submitted with the
   // connection; the server derives + auto-manages the credential binding. The
-  // separate binding-creation path lives only under "Raw fetch credentials".
+  // separate binding-creation path lives only under "Fetch credentials".
   const [authType, setAuthType] = useState<ConnectionAuthType>("none");
   const [authSecret, setAuthSecret] = useState("");
   const [useExistingConfigKey, setUseExistingConfigKey] = useState(false);
@@ -1018,6 +1064,7 @@ export function AddConnectionDialog({
   // Reset form fields + loaded surface state. Runs on open, on close, and
   // when navigating back to the catalog step so a new selection starts clean.
   const resetForm = useCallback(() => {
+    setShowErrors(false);
     setCatalogHint("");
     setSurface(null);
     setSurfaceDomainInput("");
@@ -1318,6 +1365,13 @@ export function AddConnectionDialog({
   }
 
   async function submit() {
+    if (missingFields.length > 0) {
+      setShowErrors(true);
+      // The catalog step renders no fields; show the form so the marks land.
+      setStep("form");
+      focusFirstInvalid(contentRef.current);
+      return;
+    }
     const parsedHosts = splitList(allowedHosts);
     const authInput = kind === "mcp" ? undefined : buildAuthInput();
     const common = {
@@ -1396,22 +1450,37 @@ export function AddConnectionDialog({
           ? Boolean(authConfigKey.trim())
           : Boolean(authSecret.trim()) || canPreserveSecret;
 
-  const canSubmit = Boolean(
-    slug.trim() &&
-      (kind === "mcp"
-        ? mcpServerId
-        : kind === "graphql"
-          ? baseUrl.trim()
-          : // openapi: a vendored spec, an existing connection, or a provided spec source.
-            vendoredSlug ||
-            isEdit ||
-            (specMode === "url" ? openapiSpecUrl.trim() : openapiSpecJson.trim())) &&
-      authReady,
-  );
+  const invalid = {
+    slug: !slug.trim(),
+    mcpServer: kind === "mcp" && !mcpServerId,
+    baseUrl: kind === "graphql" && !baseUrl.trim(),
+    // openapi: a vendored spec, an existing connection, or a provided spec source.
+    spec:
+      kind === "openapi" &&
+      !(
+        vendoredSlug ||
+        isEdit ||
+        (specMode === "url" ? openapiSpecUrl.trim() : openapiSpecJson.trim())
+      ),
+    auth: !authReady,
+  };
+  const missingFields = [
+    invalid.slug && "Slug",
+    invalid.mcpServer && "MCP Server",
+    invalid.baseUrl && "Base URL",
+    invalid.spec && (specMode === "url" ? "Spec URL" : "Inline JSON"),
+    invalid.auth &&
+      (authType === "oauth"
+        ? "OAuth authorization"
+        : useExistingConfigKey
+          ? "Config Key"
+          : "Secret"),
+  ].filter((field): field is string => Boolean(field));
+  const markInvalid = (field: keyof typeof invalid) => (showErrors && invalid[field]) || undefined;
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
+      <DialogContent ref={contentRef} className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
         <DialogHeader className="pb-2">
           <DialogTitle>{isEdit ? "Edit Connection" : "Add Connection"}</DialogTitle>
           <DialogDescription>
@@ -1520,6 +1589,7 @@ export function AddConnectionDialog({
                 <Input
                   value={slug}
                   onChange={(event) => setSlug(event.target.value)}
+                  aria-invalid={markInvalid("slug")}
                   placeholder="github"
                 />
               </div>
@@ -1541,7 +1611,7 @@ export function AddConnectionDialog({
                   MCP Server
                 </FieldLabel>
                 <Select value={mcpServerId} onValueChange={setMcpServerId}>
-                  <SelectTrigger>
+                  <SelectTrigger aria-invalid={markInvalid("mcpServer")}>
                     <SelectValue placeholder="Select server" />
                   </SelectTrigger>
                   <SelectContent>
@@ -1563,6 +1633,7 @@ export function AddConnectionDialog({
                     <Input
                       value={baseUrl}
                       onChange={(event) => setBaseUrl(event.target.value)}
+                      aria-invalid={markInvalid("baseUrl")}
                       placeholder="https://api.github.com"
                     />
                   </div>
@@ -1603,6 +1674,7 @@ export function AddConnectionDialog({
                         <Input
                           value={openapiSpecUrl}
                           onChange={(event) => setOpenapiSpecUrl(event.target.value)}
+                          aria-invalid={markInvalid("spec")}
                           placeholder="https://example.com/openapi.json"
                         />
                         {specUrlIsYaml ? (
@@ -1619,6 +1691,7 @@ export function AddConnectionDialog({
                         <Textarea
                           value={openapiSpecJson}
                           onChange={(event) => setOpenapiSpecJson(event.target.value)}
+                          aria-invalid={markInvalid("spec")}
                           className="min-h-40 font-mono text-xs"
                           placeholder={`{"openapi": "3.1.0", "info": {"title": "GitHub API"}, "paths": {...}}`}
                         />
@@ -1698,6 +1771,7 @@ export function AddConnectionDialog({
                           value={authConfigKey}
                           onChange={setAuthConfigKey}
                           scope="global"
+                          invalid={markInvalid("auth")}
                         />
                       </div>
                     ) : (
@@ -1705,11 +1779,12 @@ export function AddConnectionDialog({
                         <FieldLabel tip="Secret value stored write-only under connection.<slug>.secret. Never shown again.">
                           Secret
                         </FieldLabel>
-                        <Input
-                          type="password"
+                        <SecretInput
                           value={authSecret}
-                          onChange={(event) => setAuthSecret(event.target.value)}
+                          onChange={setAuthSecret}
                           autoComplete="new-password"
+                          aria-label="Secret"
+                          invalid={markInvalid("auth")}
                           placeholder={
                             canPreserveSecret
                               ? "Leave blank to keep current secret"
@@ -1746,11 +1821,16 @@ export function AddConnectionDialog({
           </div>
         )}
 
+        <MissingFieldsHint fields={showErrors ? missingFields : []} />
         <DialogFooter>
           <Button variant="outline" onClick={() => handleOpenChange(false)}>
             Cancel
           </Button>
-          <Button onClick={submit} disabled={!canSubmit || upsert.isPending}>
+          <Button
+            onClick={submit}
+            disabled={upsert.isPending}
+            status={upsert.isPending ? "loading" : "idle"}
+          >
             Save
           </Button>
         </DialogFooter>
@@ -1780,10 +1860,13 @@ function CredentialBindingDialog({
   const [scope, setScope] = useState<ScriptConnectionScope>("global");
   const [scopeId, setScopeId] = useState("");
   const [headerManuallyEdited, setHeaderManuallyEdited] = useState(false);
+  const [showErrors, setShowErrors] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
   const isEdit = Boolean(binding);
 
   useEffect(() => {
     if (!open) return;
+    setShowErrors(false);
     const nextConfigKey = binding?.configKey ?? "";
     const nextHeaderTemplate =
       binding?.headerTemplate ?? (binding ? "" : defaultHeaderTemplate(""));
@@ -1810,6 +1893,11 @@ function CredentialBindingDialog({
   }, [configKey, headerManuallyEdited, open]);
 
   async function submit() {
+    if (missingFields.length > 0) {
+      setShowErrors(true);
+      focusFirstInvalid(contentRef.current);
+      return;
+    }
     try {
       await upsert.mutateAsync({
         id: binding?.id,
@@ -1835,16 +1923,25 @@ function CredentialBindingDialog({
   }
 
   const placeholder = configPlaceholder(configKey.trim());
-  const canSubmit =
-    configKey.trim() &&
-    allowedHosts.length > 0 &&
-    (headerTemplate.trim() || queryTemplate.trim()) &&
-    (scope === "global" || scopeId.trim()) &&
-    (authKind !== "oauth" || oauthAuthorizationId.trim());
+  const invalid = {
+    configKey: !configKey.trim(),
+    oauth: authKind === "oauth" && !oauthAuthorizationId.trim(),
+    allowedHosts: allowedHosts.length === 0,
+    template: !headerTemplate.trim() && !queryTemplate.trim(),
+    scopeId: scope !== "global" && !scopeId.trim(),
+  };
+  const missingFields = [
+    invalid.configKey && "Config Key",
+    invalid.oauth && "OAuth Authorization",
+    invalid.allowedHosts && "Allowed Hosts",
+    invalid.template && "Header or Query Template",
+    invalid.scopeId && "Scope ID",
+  ].filter((field): field is string => Boolean(field));
+  const markInvalid = (field: keyof typeof invalid) => (showErrors && invalid[field]) || undefined;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-2xl">
+      <DialogContent ref={contentRef} className="max-h-[85dvh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader className="pb-2">
           <DialogTitle>{isEdit ? "Edit Binding" : "Add Binding"}</DialogTitle>
           <DialogDescription>
@@ -1862,6 +1959,7 @@ function CredentialBindingDialog({
                 onChange={setConfigKey}
                 scope={scope}
                 scopeId={scopeId || null}
+                invalid={markInvalid("configKey")}
               />
             </div>
             <div className="space-y-2">
@@ -1909,6 +2007,7 @@ function CredentialBindingDialog({
               onChange={setAllowedHosts}
               placeholder="api.github.com uploads.github.com"
               ariaLabel="Allowed host"
+              invalid={markInvalid("allowedHosts")}
             />
           </div>
 
@@ -1946,6 +2045,7 @@ function CredentialBindingDialog({
                   setHeaderTemplate(event.target.value);
                   setHeaderManuallyEdited(true);
                 }}
+                aria-invalid={markInvalid("template")}
                 placeholder={`Authorization: Bearer ${placeholder}`}
                 className="pr-8 font-mono text-xs"
               />
@@ -1971,6 +2071,7 @@ function CredentialBindingDialog({
               <Input
                 value={queryTemplate}
                 onChange={(event) => setQueryTemplate(event.target.value)}
+                aria-invalid={markInvalid("template")}
                 placeholder={`access_token=${placeholder}`}
                 className="pr-8 font-mono text-xs"
               />
@@ -2014,6 +2115,7 @@ function CredentialBindingDialog({
                 <Input
                   value={scopeId}
                   onChange={(event) => setScopeId(event.target.value)}
+                  aria-invalid={markInvalid("scopeId")}
                   placeholder="a1b2c3d4-e5f6-7890-abcd-ef1234567890"
                 />
               </div>
@@ -2033,11 +2135,16 @@ function CredentialBindingDialog({
 
           <InlineError error={upsert.error} />
         </div>
+        <MissingFieldsHint fields={showErrors ? missingFields : []} />
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button onClick={submit} disabled={!canSubmit || upsert.isPending}>
+          <Button
+            onClick={submit}
+            disabled={upsert.isPending}
+            status={upsert.isPending ? "loading" : "idle"}
+          >
             Save
           </Button>
         </DialogFooter>
@@ -2052,12 +2159,14 @@ function CredentialBindingsSection({
   oauthApps,
   search,
   loading,
+  columns,
 }: {
   bindings: ScriptCredentialBinding[];
   connections: ScriptConnection[];
   oauthApps: OAuthAppSummary[];
   search: string;
   loading: boolean;
+  columns: DataGridColumnsState;
 }) {
   const [editOpen, setEditOpen] = useState(false);
   const [editBinding, setEditBinding] = useState<ScriptCredentialBinding | undefined>();
@@ -2113,6 +2222,7 @@ function CredentialBindingsSection({
       {
         field: "oauthAuthorizationId",
         headerName: "OAuth Account",
+        context: HIDE_WHEN_COMPACT,
         minWidth: 150,
         cellRenderer: (params: ICellRendererParams<ScriptCredentialBinding>) => {
           const authorizationId = params.data?.oauthAuthorizationId;
@@ -2125,7 +2235,7 @@ function CredentialBindingsSection({
           }
           return (
             <Link
-              to={`/connections/oauth-apps/${encodeURIComponent(resolved.appId)}`}
+              to={`/integrations/tools/oauth-apps/${encodeURIComponent(resolved.appId)}`}
               className="inline-flex max-w-full items-center gap-1 text-action-default hover:underline"
               onClick={(event) => event.stopPropagation()}
             >
@@ -2141,6 +2251,7 @@ function CredentialBindingsSection({
       {
         field: "allowedHosts",
         headerName: "Allowed Hosts",
+        context: HIDE_WHEN_COMPACT,
         minWidth: 210,
         flex: 1,
         cellRenderer: (params: ICellRendererParams<ScriptCredentialBinding>) => (
@@ -2150,6 +2261,7 @@ function CredentialBindingsSection({
       {
         field: "headerTemplate",
         headerName: "Header Template",
+        context: HIDE_WHEN_COMPACT,
         minWidth: 230,
         flex: 1,
         cellRenderer: (params: ICellRendererParams<ScriptCredentialBinding>) => (
@@ -2159,6 +2271,7 @@ function CredentialBindingsSection({
       {
         field: "queryTemplate",
         headerName: "Query Template",
+        context: HIDE_WHEN_COMPACT,
         minWidth: 210,
         flex: 1,
         cellRenderer: (params: ICellRendererParams<ScriptCredentialBinding>) => (
@@ -2166,7 +2279,9 @@ function CredentialBindingsSection({
         ),
       },
       {
+        colId: "token",
         headerName: "Token",
+        context: HIDE_WHEN_COMPACT,
         width: 100,
         cellRenderer: (params: ICellRendererParams<ScriptCredentialBinding>) =>
           params.data?.authKind === "oauth" ? (
@@ -2176,7 +2291,9 @@ function CredentialBindingsSection({
           ),
       },
       {
+        colId: "usedBy",
         headerName: "Used By",
+        context: HIDE_WHEN_COMPACT,
         width: 105,
         valueGetter: (params) => (params.data ? (usedByCounts.get(params.data.id) ?? 0) : 0),
         cellRenderer: (params: ICellRendererParams<ScriptCredentialBinding>) => {
@@ -2232,6 +2349,7 @@ function CredentialBindingsSection({
       {
         field: "createdAt",
         headerName: "Created",
+        context: HIDE_WHEN_COMPACT,
         width: 140,
         valueFormatter: (params) => (params.value ? formatSmartTime(params.value) : ""),
       },
@@ -2250,6 +2368,7 @@ function CredentialBindingsSection({
       <DataGrid
         rowData={bindings}
         columnDefs={columnDefs}
+        columns={columns}
         quickFilterText={search}
         loading={loading}
         emptyMessage="No credential bindings found"
@@ -2273,188 +2392,18 @@ function CredentialBindingsSection({
   );
 }
 
-function OAuthAppsSection({
-  apps,
-  search,
-  loading,
-}: {
-  apps: OAuthAppSummary[];
-  search: string;
-  loading: boolean;
-}) {
-  const navigate = useNavigate();
-  const [editOpen, setEditOpen] = useState(false);
-  const [editApp, setEditApp] = useState<OAuthAppSummary | undefined>();
-  const deleteApp = useDeleteOAuthApp();
-  // The single static callback every authorization now redirects to. Used to
-  // flag apps still registered against the legacy per-provider callback.
-  const { data: staticCallback } = useOAuthRedirectUri();
-
-  const columnDefs = useMemo<ColDef<OAuthAppSummary>[]>(
-    () => [
-      {
-        field: "provider",
-        headerName: "Provider",
-        minWidth: 140,
-        flex: 1,
-        cellRenderer: (params: ICellRendererParams<OAuthAppSummary>) => (
-          <span className="font-semibold">{params.value}</span>
-        ),
-      },
-      {
-        field: "source",
-        headerName: "Source",
-        width: 130,
-        cellRenderer: (params: ICellRendererParams<OAuthAppSummary>) =>
-          params.data ? <OAuthSourceBadge source={params.data.source} /> : null,
-      },
-      {
-        field: "clientId",
-        headerName: "Client ID",
-        minWidth: 160,
-        flex: 1,
-        cellRenderer: (params: ICellRendererParams<OAuthAppSummary>) => (
-          <span className="block max-w-full truncate font-mono text-xs text-muted-foreground">
-            {params.value}
-          </span>
-        ),
-      },
-      {
-        field: "redirectUri",
-        headerName: "Redirect URI",
-        minWidth: 220,
-        flex: 1,
-        cellRenderer: (params: ICellRendererParams<OAuthAppSummary>) =>
-          params.data ? (
-            <span className="flex min-w-0 items-center gap-1.5">
-              <LegacyCallbackWarning app={params.data} staticCallback={staticCallback} />
-              <span className="truncate text-xs text-muted-foreground">
-                {params.data.redirectUri}
-              </span>
-              <span onClick={(event) => event.stopPropagation()}>
-                <CopyButton value={params.data.redirectUri} />
-              </span>
-            </span>
-          ) : null,
-      },
-      {
-        headerName: "Accounts",
-        width: 110,
-        valueGetter: (params) => params.data?.authorizations.length ?? 0,
-        cellRenderer: (params: ICellRendererParams<OAuthAppSummary>) => {
-          const count = params.data?.authorizations.length ?? 0;
-          return (
-            <span className={count === 0 ? "text-muted-foreground" : "font-medium"}>{count}</span>
-          );
-        },
-      },
-      {
-        headerName: "Status",
-        width: 130,
-        cellRenderer: (params: ICellRendererParams<OAuthAppSummary>) => {
-          const worst = worstAuthorizationStatus(params.data?.authorizations ?? []);
-          return worst ? (
-            <OAuthAuthorizationStatusBadge status={worst} />
-          ) : (
-            <span className="text-muted-foreground">no accounts</span>
-          );
-        },
-      },
-      {
-        headerName: "Actions",
-        width: 150,
-        sortable: false,
-        cellRenderer: (params: ICellRendererParams<OAuthAppSummary>) => {
-          const app = params.data;
-          if (!app) return null;
-          return (
-            <span
-              className="flex items-center gap-1.5"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <Button
-                size="xs"
-                variant="ghost"
-                onClick={() => {
-                  setEditApp(app);
-                  setEditOpen(true);
-                }}
-              >
-                Edit
-              </Button>
-              <AlertDialog>
-                <AlertDialogTrigger asChild>
-                  <Button size="icon-sm" variant="ghost" aria-label={`Delete ${app.provider}`}>
-                    <Trash2 className="size-4" />
-                  </Button>
-                </AlertDialogTrigger>
-                <AlertDialogContent>
-                  <AlertDialogHeader>
-                    <AlertDialogTitle>Delete OAuth app?</AlertDialogTitle>
-                    <AlertDialogDescription>
-                      This deletes the app configuration and all {app.authorizations.length}{" "}
-                      authorization(s) for {app.provider}.
-                    </AlertDialogDescription>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter>
-                    <AlertDialogCancel>Cancel</AlertDialogCancel>
-                    <AlertDialogAction
-                      variant="destructive"
-                      onClick={async () => {
-                        try {
-                          await deleteApp.mutateAsync(app.id);
-                          toast.success("OAuth app deleted");
-                        } catch (error) {
-                          toastMutationError(error);
-                        }
-                      }}
-                      disabled={deleteApp.isPending}
-                    >
-                      Delete
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
-            </span>
-          );
-        },
-      },
-    ],
-    [deleteApp, staticCallback],
-  );
-
-  return (
-    <div className="flex flex-col flex-1 min-h-0 gap-3">
-      <DataGrid
-        rowData={apps}
-        columnDefs={columnDefs}
-        quickFilterText={search}
-        loading={loading}
-        emptyMessage="No OAuth apps found"
-        paginationQueryKey="oauthApps"
-        onRowClicked={(event) => {
-          const target = event.event?.target as HTMLElement | null;
-          if (target?.closest("a, button")) return;
-          if (event.data) {
-            void navigate(`/connections/oauth-apps/${encodeURIComponent(event.data.id)}`);
-          }
-        }}
-      />
-      <OAuthAppDialog open={editOpen} onOpenChange={setEditOpen} app={editApp} />
-    </div>
-  );
-}
-
 function TagInput({
   values,
   onChange,
   placeholder,
   ariaLabel,
+  invalid,
 }: {
   values: string[];
   onChange: (values: string[]) => void;
   placeholder: string;
   ariaLabel: string;
+  invalid?: boolean;
 }) {
   const [draft, setDraft] = useState("");
 
@@ -2465,7 +2414,12 @@ function TagInput({
   }
 
   return (
-    <div className="flex min-h-10 flex-wrap items-center gap-2 rounded-md border px-2 py-1.5">
+    <div
+      className={cn(
+        "flex min-h-10 flex-wrap items-center gap-2 rounded-md border px-2 py-1.5",
+        invalid && "border-destructive",
+      )}
+    >
       {values.map((value) => (
         <Badge key={value} variant="outline" className="gap-1 pr-1 normal-case" size="tag">
           {value}
@@ -2483,6 +2437,7 @@ function TagInput({
         className="min-w-32 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
         value={draft}
         aria-label={ariaLabel}
+        aria-invalid={invalid || undefined}
         placeholder={values.length ? "" : placeholder}
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={(event) => {
@@ -2529,10 +2484,13 @@ export function OAuthAppDialog({
   open,
   onOpenChange,
   app,
+  initialPresetId = "",
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   app?: OAuthAppSummary;
+  /** Create mode: preselect this preset once the presets load (`?preset=`). */
+  initialPresetId?: string;
 }) {
   const upsert = useUpsertOAuthApp();
   const discover = useDiscoverOAuthApp();
@@ -2550,6 +2508,8 @@ export function OAuthAppDialog({
   const [tokenBodyFormat, setTokenBodyFormat] = useState<"form" | "json">("form");
   const [extraParams, setExtraParams] = useState<Array<{ key: string; value: string }>>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showErrors, setShowErrors] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
   const isEdit = Boolean(app);
 
   const selectedPreset = useMemo<OAuthPreset | null>(
@@ -2557,8 +2517,11 @@ export function OAuthAppDialog({
     [presets, presetId],
   );
 
+  const appliedInitialPresetRef = useRef(false);
   useEffect(() => {
     if (!open) return;
+    appliedInitialPresetRef.current = false;
+    setShowErrors(false);
     setPresetId("");
     setProvider(app?.provider ?? "");
     setClientId(app?.clientId ?? "");
@@ -2596,6 +2559,14 @@ export function OAuthAppDialog({
     );
   }
 
+  // Apply `initialPresetId` once after each reset above, when the presets have loaded.
+  useEffect(() => {
+    if (!open || app || !initialPresetId || appliedInitialPresetRef.current) return;
+    if (!presets.some((preset) => preset.id === initialPresetId)) return;
+    appliedInitialPresetRef.current = true;
+    applyPreset(initialPresetId);
+  });
+
   async function discoverFromUrl() {
     try {
       const result = await discover.mutateAsync(discoverUrl.trim());
@@ -2609,6 +2580,13 @@ export function OAuthAppDialog({
   }
 
   async function submit() {
+    if (missingFields.length > 0) {
+      setShowErrors(true);
+      // The endpoint fields live under Advanced; open it so they can take focus.
+      if (invalid.authorizeUrl || invalid.tokenUrl) setShowAdvanced(true);
+      focusFirstInvalid(contentRef.current);
+      return;
+    }
     try {
       await upsert.mutateAsync({
         // On edit, target the exact row by id so a same-provider sibling app
@@ -2642,19 +2620,30 @@ export function OAuthAppDialog({
     onOpenChange(false);
   }
 
-  const canSubmit = presetId
-    ? Boolean(clientId.trim() && (isEdit || clientSecret.trim()))
-    : Boolean(
-        provider.trim() &&
-          clientId.trim() &&
-          authorizeUrl.trim() &&
-          tokenUrl.trim() &&
-          (isEdit || clientSecret.trim()),
-      );
+  // A preset hydrates provider and endpoints server-side, so only the client
+  // credentials are required with one.
+  const invalid = {
+    provider: !presetId && !provider.trim(),
+    clientId: !clientId.trim(),
+    clientSecret: !isEdit && !clientSecret.trim(),
+    authorizeUrl: !presetId && !authorizeUrl.trim(),
+    tokenUrl: !presetId && !tokenUrl.trim(),
+  };
+  const missingFields = [
+    invalid.provider && "Provider",
+    invalid.clientId && "Client ID",
+    invalid.clientSecret && "Client Secret",
+    invalid.authorizeUrl && "Authorize URL",
+    invalid.tokenUrl && "Token URL",
+  ].filter((field): field is string => Boolean(field));
+  const markInvalid = (field: keyof typeof invalid) => (showErrors && invalid[field]) || undefined;
+  const errorId = "oauth-app-missing-fields";
+  const describeInvalid = (field: keyof typeof invalid) =>
+    markInvalid(field) ? errorId : undefined;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
+      <DialogContent ref={contentRef} className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
         <DialogHeader className="pb-2">
           <DialogTitle>{isEdit ? "Edit OAuth App" : "Add OAuth App"}</DialogTitle>
           <DialogDescription>
@@ -2667,8 +2656,8 @@ export function OAuthAppDialog({
               Redirect URI
             </FieldLabel>
             <div className="flex min-w-0 items-center gap-2">
-              <code className="min-w-0 flex-1 truncate rounded bg-muted px-2 py-1 font-mono text-xs">
-                {redirectUri ?? "Loading…"}
+              <code className="min-w-0 flex-1 rounded bg-muted px-2 py-1 font-mono text-xs">
+                <MiddleTruncation>{redirectUri ?? "Loading…"}</MiddleTruncation>
               </code>
               {redirectUri ? <CopyButton value={redirectUri} /> : null}
             </div>
@@ -2695,11 +2684,13 @@ export function OAuthAppDialog({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="custom">Custom (no preset)</SelectItem>
-                  {presets.map((preset) => (
-                    <SelectItem key={preset.id} value={preset.id}>
-                      {preset.displayName}
-                    </SelectItem>
-                  ))}
+                  {presets
+                    .filter((preset) => !preset.hiddenInCatalog || preset.id === presetId)
+                    .map((preset) => (
+                      <SelectItem key={preset.id} value={preset.id}>
+                        {preset.displayName}
+                      </SelectItem>
+                    ))}
                 </SelectContent>
               </Select>
             </div>
@@ -2725,6 +2716,8 @@ export function OAuthAppDialog({
                 onChange={(event) => setProvider(event.target.value)}
                 disabled={isEdit || Boolean(presetId)}
                 placeholder="github"
+                aria-invalid={markInvalid("provider")}
+                aria-describedby={describeInvalid("provider")}
               />
             </div>
             <div className="space-y-2">
@@ -2735,6 +2728,8 @@ export function OAuthAppDialog({
                 value={clientId}
                 onChange={(event) => setClientId(event.target.value)}
                 placeholder="Iv1.8a61f9b3a7aba766"
+                aria-invalid={markInvalid("clientId")}
+                aria-describedby={describeInvalid("clientId")}
               />
             </div>
           </div>
@@ -2742,11 +2737,14 @@ export function OAuthAppDialog({
             <FieldLabel tip="From the provider's developer console. Stored write-only - never shown again.">
               Client Secret
             </FieldLabel>
-            <Input
-              type="password"
+            <SecretInput
               value={clientSecret}
-              onChange={(event) => setClientSecret(event.target.value)}
+              onChange={setClientSecret}
+              autoComplete="new-password"
+              aria-label="Client secret"
               placeholder={isEdit ? "unchanged" : "3c9d1f2e8ab74650cd1208d586cf1a2b34e5d6f7"}
+              invalid={markInvalid("clientSecret")}
+              describedBy={describeInvalid("clientSecret")}
             />
           </div>
           <div className="space-y-2">
@@ -2800,6 +2798,8 @@ export function OAuthAppDialog({
                       value={authorizeUrl}
                       onChange={(event) => setAuthorizeUrl(event.target.value)}
                       placeholder="https://github.com/login/oauth/authorize"
+                      aria-invalid={markInvalid("authorizeUrl")}
+                      aria-describedby={describeInvalid("authorizeUrl")}
                     />
                   </div>
                   <div className="space-y-2">
@@ -2810,6 +2810,8 @@ export function OAuthAppDialog({
                       value={tokenUrl}
                       onChange={(event) => setTokenUrl(event.target.value)}
                       placeholder="https://github.com/login/oauth/access_token"
+                      aria-invalid={markInvalid("tokenUrl")}
+                      aria-describedby={describeInvalid("tokenUrl")}
                     />
                   </div>
                 </div>
@@ -2911,12 +2913,13 @@ export function OAuthAppDialog({
             ) : null}
           </div>
           <InlineError error={upsert.error ?? discover.error} />
+          <MissingFieldsHint id={errorId} fields={showErrors ? missingFields : []} />
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
-          <Button onClick={submit} disabled={!canSubmit || upsert.isPending}>
+          <Button onClick={submit} disabled={upsert.isPending}>
             Save
           </Button>
         </DialogFooter>
@@ -2925,7 +2928,21 @@ export function OAuthAppDialog({
   );
 }
 
-export default function ConnectionsPage() {
+/**
+ * The script connections, OAuth apps and raw fetch credentials lists, one at
+ * a time: a toolbar row (search, filters, add) over the list. Connect › Tools
+ * mounts the first two and passes its tab strip as `leading`, so the tabs and
+ * the search share one row. Settings › Advanced mounts `bindings`.
+ */
+export function ScriptConnectionsPanel({
+  tab: activeTab,
+  leading,
+  trailing,
+}: {
+  tab: ScriptConnectionsTab;
+  leading?: ReactNode;
+  trailing?: ReactNode;
+}) {
   const navigate = useNavigate();
   const { searchParams, setParam } = useUrlSearchState();
   const search = readStringParam(searchParams, "search");
@@ -2937,10 +2954,6 @@ export default function ConnectionsPage() {
   const scopeFilter = SCOPE_OPTIONS.includes(scopeParam as ScriptConnectionScope | "all")
     ? (scopeParam as ScriptConnectionScope | "all")
     : "all";
-  const tabParam = readStringParam(searchParams, "tab", "connections");
-  const activeTab: ConnectionsTab = (TAB_VALUES as readonly string[]).includes(tabParam)
-    ? (tabParam as ConnectionsTab)
-    : "connections";
   const newParam = readStringParam(searchParams, "new");
 
   const { data: connections, isLoading } = useScriptConnections({
@@ -2950,14 +2963,12 @@ export default function ConnectionsPage() {
   const { data: bindings = [], isLoading: bindingsLoading } = useCredentialBindings();
   const { data: oauthApps = [], isLoading: oauthAppsLoading } = useOAuthApps();
   const { data: mcpServersData } = useMcpServers();
-  const { data: agents } = useAgents(false);
   const refreshConnection = useRefreshScriptConnection();
   const setEnabled = useSetScriptConnectionEnabled();
-  const defaultAgentId = useMemo(
-    () => agents?.find((agent) => agent.isLead)?.id ?? agents?.[0]?.id,
-    [agents],
-  );
+  const deleteConnection = useDeleteScriptConnection();
 
+  const gridColumns = useDataGridColumns("connections");
+  const bindingsColumns = useDataGridColumns("credential-bindings");
   const columnDefs = useMemo<ColDef<ScriptConnection>[]>(
     () => [
       {
@@ -2982,9 +2993,9 @@ export default function ConnectionsPage() {
         flex: 1,
         valueGetter: (params) => params.data?.baseUrl ?? params.data?.mcpServerId ?? "",
         cellRenderer: (params: ICellRendererParams<ScriptConnection>) => (
-          <span className="truncate text-muted-foreground">
+          <MiddleTruncation className="text-muted-foreground">
             {params.data?.baseUrl ?? params.data?.mcpServerId ?? "—"}
-          </span>
+          </MiddleTruncation>
         ),
       },
       {
@@ -3062,6 +3073,7 @@ export default function ConnectionsPage() {
       {
         field: "createdAt",
         headerName: "Created",
+        context: HIDE_WHEN_COMPACT,
         width: 140,
         valueFormatter: (params) => (params.value ? formatSmartTime(params.value) : ""),
       },
@@ -3071,138 +3083,176 @@ export default function ConnectionsPage() {
         width: 140,
         valueFormatter: (params) => (params.value ? formatSmartTime(params.value) : ""),
       },
+      {
+        headerName: "",
+        colId: "delete",
+        width: 60,
+        sortable: false,
+        cellRenderer: (params: ICellRendererParams<ScriptConnection>) => {
+          const connection = params.data;
+          if (!connection) return null;
+          return (
+            <span onClick={(event) => event.stopPropagation()}>
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button size="icon-sm" variant="ghost" aria-label={`Delete ${connection.slug}`}>
+                    <Trash2 className="size-4" />
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Delete connection {connection.slug}?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      This permanently deletes the connection, its managed credential binding, and
+                      any inline secret it stores. Scripts that call{" "}
+                      {connection.kind === "mcp" ? "ctx.mcp" : "ctx.api"}.{connection.slug} stop
+                      working. Disable it instead to keep it.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction
+                      variant="destructive"
+                      onClick={async () => {
+                        try {
+                          await deleteConnection.mutateAsync(connection.id);
+                          toast.success(`Connection ${connection.slug} deleted`);
+                        } catch (error) {
+                          toastMutationError(error);
+                        }
+                      }}
+                      disabled={deleteConnection.isPending}
+                    >
+                      Delete
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            </span>
+          );
+        },
+      },
     ],
-    [refreshConnection, setEnabled, bindings],
+    [refreshConnection, setEnabled, deleteConnection, bindings],
   );
 
+  const filteredConnections = useMemo(
+    () => (connections ?? []).filter((connection) => matchScriptConnection(connection, search)),
+    [connections, search],
+  );
   const addTarget = NEW_PARAM_BY_TAB[activeTab];
   const addLabel = ADD_LABEL_BY_TAB[activeTab];
   const searchPlaceholder = SEARCH_PLACEHOLDER_BY_TAB[activeTab];
 
   function setNewParam(value: string) {
-    setParam("new", value);
+    setParam("new", value, { reset: value ? [] : ["preset"] });
   }
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 gap-4">
-      <PageHeader title="Connections" icon={Link2} />
-
-      <Tabs
-        value={activeTab}
-        onValueChange={(value) =>
-          setParam("tab", value, { defaultValue: "connections", reset: ["new"] })
-        }
-        className="flex flex-col flex-1 min-h-0"
-      >
-        <div className="flex shrink-0 flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <TabsList className="w-full justify-start overflow-x-auto overflow-y-hidden sm:w-fit">
-            <TabsTrigger value="connections">Connections</TabsTrigger>
-            <TabsTrigger value="oauth-apps">OAuth Apps</TabsTrigger>
-            <TabsTrigger value="playground">Playground</TabsTrigger>
-            <TabsTrigger value="bindings">Raw fetch credentials</TabsTrigger>
-          </TabsList>
-          {activeTab !== "playground" ? (
-            <div className="flex w-full flex-col gap-2 md:flex-row md:items-center md:justify-end lg:w-auto">
-              <div className="relative w-full md:w-72">
-                <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  placeholder={searchPlaceholder}
-                  value={search}
-                  onChange={(event) =>
-                    setParam("search", event.target.value, {
-                      reset: ["connectionsPage", "credentialBindingsPage", "oauthAppsPage"],
+    <div className="flex flex-col flex-1 min-h-0 gap-3">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2">
+        {leading}
+        <div className="flex w-full items-center gap-2 md:ml-auto md:w-auto">
+          <div className="relative min-w-0 flex-1 md:w-56 md:flex-none">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              type="search"
+              placeholder={searchPlaceholder}
+              aria-label={searchPlaceholder}
+              value={search}
+              onChange={(event) =>
+                setParam("search", event.target.value, {
+                  reset: ["connectionsPage", "credentialBindingsPage", "oauthAppsPage"],
+                })
+              }
+              className="pl-9"
+            />
+          </div>
+          {activeTab === "connections" ? (
+            <FiltersPopover
+              activeCount={(kindFilter === "all" ? 0 : 1) + (scopeFilter === "all" ? 0 : 1)}
+            >
+              <FilterField label="Kind">
+                <Select
+                  value={kindFilter}
+                  onValueChange={(value) =>
+                    setParam("kind", value, {
+                      defaultValue: "all",
+                      reset: ["connectionsPage"],
                     })
                   }
-                  className="pl-9"
-                />
-              </div>
-              {activeTab === "connections" ? (
-                <div className="grid grid-cols-2 gap-2 md:flex md:items-center">
-                  <Select
-                    value={kindFilter}
-                    onValueChange={(value) =>
-                      setParam("kind", value, {
-                        defaultValue: "all",
-                        reset: ["connectionsPage"],
-                      })
-                    }
-                  >
-                    <SelectTrigger className="w-full md:w-[140px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">All Kinds</SelectItem>
-                      <SelectItem value="openapi">OpenAPI</SelectItem>
-                      <SelectItem value="graphql">GraphQL</SelectItem>
-                      <SelectItem value="mcp">MCP</SelectItem>
-                    </SelectContent>
-                  </Select>
-                  <Select
-                    value={scopeFilter}
-                    onValueChange={(value) =>
-                      setParam("scope", value, {
-                        defaultValue: "all",
-                        reset: ["connectionsPage"],
-                      })
-                    }
-                  >
-                    <SelectTrigger className="w-full md:w-[140px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">All Scopes</SelectItem>
-                      <SelectItem value="global">Global</SelectItem>
-                      <SelectItem value="agent">Agent</SelectItem>
-                      <SelectItem value="repo">Repo</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              ) : null}
-              {/* Per-tab add action rides the toolbar as a bare "+" — no
-                  lone header action row. */}
-              {addTarget && addLabel ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      size="icon"
-                      className="size-8 shrink-0"
-                      onClick={() => setNewParam(addTarget)}
-                      aria-label={addLabel}
-                    >
-                      <Plus className="size-4" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>{addLabel}</TooltipContent>
-                </Tooltip>
-              ) : null}
-            </div>
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All kinds</SelectItem>
+                    <SelectItem value="openapi">OpenAPI</SelectItem>
+                    <SelectItem value="graphql">GraphQL</SelectItem>
+                    <SelectItem value="mcp">MCP</SelectItem>
+                  </SelectContent>
+                </Select>
+              </FilterField>
+              <FilterField label="Scope">
+                <Select
+                  value={scopeFilter}
+                  onValueChange={(value) =>
+                    setParam("scope", value, {
+                      defaultValue: "all",
+                      reset: ["connectionsPage"],
+                    })
+                  }
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All scopes</SelectItem>
+                    <SelectItem value="global">Global</SelectItem>
+                    <SelectItem value="agent">Agent</SelectItem>
+                    <SelectItem value="repo">Repo</SelectItem>
+                  </SelectContent>
+                </Select>
+              </FilterField>
+            </FiltersPopover>
           ) : null}
+          {activeTab === "connections" || activeTab === "bindings" ? (
+            <DataGridColumnsMenu
+              state={activeTab === "connections" ? gridColumns : bindingsColumns}
+              compact
+            />
+          ) : null}
+          {/* Labelled primary action in the toolbar row (DESIGN.md § List toolbar). */}
+          <Button size="sm" className="shrink-0" onClick={() => setNewParam(addTarget)}>
+            <Plus className="size-4" />
+            <span className="max-md:sr-only">{addLabel}</span>
+          </Button>
+          {trailing}
         </div>
-        <TabsContent value="connections" className="flex flex-col flex-1 min-h-0 mt-3">
-          <DataGrid
-            rowData={connections ?? []}
-            columnDefs={columnDefs}
-            quickFilterText={search}
-            onRowClicked={(event) => {
-              const target = event.event?.target as HTMLElement | null;
-              if (target?.closest("a, button")) return;
-              if (event.data?.id) void navigate(`/connections/${event.data.id}`);
-            }}
-            loading={isLoading}
-            emptyMessage="No script connections found"
-            paginationQueryKey="connections"
-          />
-        </TabsContent>
-        <TabsContent value="oauth-apps" className="flex flex-col flex-1 min-h-0 mt-3">
-          <OAuthAppsSection apps={oauthApps} search={search} loading={oauthAppsLoading} />
-        </TabsContent>
-        <TabsContent value="playground" className="mt-3">
-          <PlaygroundPanel defaultAgentId={defaultAgentId} />
-        </TabsContent>
-        <TabsContent value="bindings" className="flex flex-col flex-1 min-h-0 mt-3">
+      </div>
+      {activeTab === "connections" ? (
+        <DataGrid
+          rowData={filteredConnections}
+          columnDefs={columnDefs}
+          columns={gridColumns}
+          onRowClicked={(event) => {
+            const target = event.event?.target as HTMLElement | null;
+            if (target?.closest("a, button")) return;
+            if (event.data?.id) void navigate(`/integrations/tools/connections/${event.data.id}`);
+          }}
+          loading={isLoading}
+          emptyMessage={
+            search ? "No script connections match your search" : "No script connections yet"
+          }
+          paginationQueryKey="connections"
+        />
+      ) : activeTab === "oauth-apps" ? (
+        <OAuthAppsList apps={oauthApps} search={search} loading={oauthAppsLoading} />
+      ) : (
+        <div className="flex flex-col flex-1 min-h-0">
           <p className="mb-3 shrink-0 text-xs text-muted-foreground">
-            Advanced: standalone credentials for raw <code>fetch()</code> calls in scripts. Auth for
-            connections is configured on the connection itself — bindings it manages are hidden
+            Standalone credentials for raw <code>fetch()</code> calls in scripts. Auth for
+            connections is configured on the connection itself, so bindings it manages are hidden
             here.
           </p>
           <CredentialBindingsSection
@@ -3211,9 +3261,10 @@ export default function ConnectionsPage() {
             oauthApps={oauthApps}
             search={search}
             loading={bindingsLoading}
+            columns={bindingsColumns}
           />
-        </TabsContent>
-      </Tabs>
+        </div>
+      )}
 
       <AddConnectionDialog
         open={newParam === "connection"}
@@ -3232,6 +3283,7 @@ export default function ConnectionsPage() {
       <OAuthAppDialog
         open={newParam === "oauth-app"}
         onOpenChange={(open) => setNewParam(open ? "oauth-app" : "")}
+        initialPresetId={readStringParam(searchParams, "preset")}
       />
     </div>
   );

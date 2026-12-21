@@ -1,11 +1,17 @@
+import pkg from "../../../package.json";
 import { expandServices } from "./service-names.ts";
 import type { OnboardState } from "./types.ts";
 
 /**
  * Generate a .env file string from onboard wizard state.
  * Uses real values from state (not placeholders).
+ * `imageVersion` is the default AGENT_SWARM_VERSION pin: this CLI's release.
  */
-export function generateEnv(state: OnboardState): string {
+export function generateEnv(
+  state: OnboardState,
+  env: NodeJS.ProcessEnv = process.env,
+  imageVersion: string = pkg.version,
+): string {
   const expanded = expandServices(state.services, state.agentIds);
   const lines: string[] = [];
 
@@ -15,6 +21,16 @@ export function generateEnv(state: OnboardState): string {
   const port = state.apiPort || 3013;
   lines.push(`MCP_BASE_URL=http://localhost:${port}`);
   lines.push("APP_URL=https://app.agent-swarm.dev");
+
+  // Image pin. Defaults to this CLI's own release, so the API and agent images
+  // match the agent-fs and TEI pins that ship in the same release. Blank would
+  // resolve to `latest`, which moves on every commit to main and is not a
+  // release. AGENT_SWARM_VERSION in the installer's environment overrides it.
+  const pinned = env.AGENT_SWARM_VERSION?.trim() || imageVersion;
+  lines.push(
+    "# Image release for the API and agents. Change it to upgrade. Blank tracks `latest`.",
+  );
+  lines.push(`AGENT_SWARM_VERSION=${pinned}`);
 
   // Install path — read by src/telemetry.ts at boot to attribute the
   // "which entry point produced this install" cohort. Boolean/enum only,
@@ -26,6 +42,35 @@ export function generateEnv(state: OnboardState): string {
   );
   if (state.presetId) {
     lines.push(`INSTALL_PRESET=${state.presetId}`);
+  }
+
+  // Knobs from the installer's environment, so the first boot already honours
+  // them: telemetry (`ANONYMIZED_TELEMETRY=false`, `DESPLEGA_TELEMETRY_ENV=<cohort>`)
+  // and the host address for published ports (`AGENT_SWARM_BIND_ADDRESS=127.0.0.1`).
+  for (const key of [
+    "ANONYMIZED_TELEMETRY",
+    "DESPLEGA_TELEMETRY_ENV",
+    "AGENT_SWARM_BIND_ADDRESS",
+  ]) {
+    const value = env[key]?.trim();
+    if (value) lines.push(`${key}=${value}`);
+  }
+
+  lines.push("");
+  lines.push("# New-deployment memory preset: retrieval, citation ratings, self-rating hints.");
+  lines.push("# Set MEMORY_RATERS= to disable all raters; leave SKIP_SESSION_SUMMARY unset.");
+  lines.push("MEMORY_HYBRID_SEARCH=1");
+  lines.push("MEMORY_GRAPH_EXPANSION=1");
+  lines.push("MEMORY_RATERS=implicit-citation,explicit-self");
+  lines.push("MEMORY_DEMOTION_FLOOR=0.5");
+
+  if (state.bundleAgentFs) {
+    lines.push("");
+    lines.push("# Bundled agent-fs (local disk) and TEI (memory embeddings); settings are in");
+    lines.push(
+      "# docker-compose.yml. Generate without them: agent-swarm onboard --yes --no-agent-fs",
+    );
+    if (state.teiImage) lines.push(`TEI_IMAGE=${state.teiImage}`);
   }
 
   // ── Authentication ──
@@ -85,8 +130,13 @@ export function generateEnv(state: OnboardState): string {
   if (state.integrations.slack) {
     lines.push("");
     lines.push("# Slack");
+    lines.push(`SLACK_MODE=${state.slackMode}`);
     lines.push(`SLACK_BOT_TOKEN=${state.slackBotToken}`);
-    lines.push(`SLACK_APP_TOKEN=${state.slackAppToken}`);
+    if (state.slackMode === "http") {
+      lines.push(`SLACK_SIGNING_SECRET=${state.slackSigningSecret}`);
+    } else {
+      lines.push(`SLACK_APP_TOKEN=${state.slackAppToken}`);
+    }
     lines.push("SLACK_DISABLE=false");
   } else {
     lines.push("SLACK_DISABLE=true");

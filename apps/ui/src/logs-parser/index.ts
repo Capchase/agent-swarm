@@ -1,8 +1,11 @@
 import {
   normalizeAcp,
   normalizeAnthropic,
+  normalizeAntigravity,
   normalizeClaudeManaged,
   normalizeCodex,
+  normalizeCursor,
+  normalizeDsh,
   normalizeOpencode,
 } from "./adapters";
 import {
@@ -22,10 +25,13 @@ import type {
   TranscriptParseResult,
 } from "./types";
 
+export type { CallUsageTotals } from "./call-usage";
+export { cacheHitRatio, sumCallUsage, sumItemCallUsage } from "./call-usage";
 export { pairItems, resultPayloadText, unwrapResult } from "./helpers";
 export type { SubagentRun, SubagentRunStatus } from "./subagent-lifecycle";
 export { extractSubagentRuns } from "./subagent-lifecycle";
 export type {
+  CallUsage,
   ContentBlock,
   NormalizedItem,
   PairingSummary,
@@ -47,6 +53,16 @@ const ADAPTERS: Record<string, Adapter> = {
   pi: normalizeAnthropic,
   codex: normalizeCodex,
   opencode: normalizeOpencode,
+  dsh: normalizeDsh,
+  // Amp's `--stream-json` is Claude Code-compatible: assistant, user, system and result events.
+  amp: normalizeAnthropic,
+  cursor: normalizeCursor,
+  // Grok runs on the ACP client, so its session logs are ACP updates.
+  grok: normalizeAcp,
+  // fx runs on the ACP client (`fx acp`), so its session logs are ACP updates.
+  fx: normalizeAcp,
+  // Antigravity runs native `agy --output-format stream-json`.
+  antigravity: normalizeAntigravity,
 };
 
 export function normalizeSessionLogs(logs: SessionLogRecord[]): TranscriptParseResult {
@@ -86,6 +102,7 @@ export function itemsToParsedMessages(items: NormalizedItem[]): ParsedMessage[] 
       content: [block],
       iteration: item.iteration,
       timestamp: item.createdAt,
+      ...(item.parentToolUseId ? { parentToolUseId: item.parentToolUseId } : {}),
     });
   }
 
@@ -95,7 +112,9 @@ export function itemsToParsedMessages(items: NormalizedItem[]): ParsedMessage[] 
 function itemToBlock(item: NormalizedItem): ContentBlock | null {
   switch (item.kind) {
     case "text": {
-      return { type: "text", text: item.text ?? "" };
+      return item.progress
+        ? { type: "text", text: item.text ?? "", progress: true }
+        : { type: "text", text: item.text ?? "" };
     }
     case "reasoning": {
       return { type: "thinking", thinking: item.text ?? "" };
@@ -126,6 +145,10 @@ function itemToBlock(item: NormalizedItem): ContentBlock | null {
     }
     case "lifecycle": {
       return lifecycleBlock(item);
+    }
+    case "call_usage": {
+      if (!item.usage) return null;
+      return metaBlock(item, "helper", { helperType: "call_usage", usage: item.usage });
     }
     case "parse_error": {
       return metaBlock(item, "parse_error", { raw: item.raw });
@@ -296,6 +319,9 @@ function sniffAdapter(ordered: ReturnType<typeof orderDecodedRecords>): Adapter 
     }
     if (event.type === "message.part.delta") return normalizeOpencode;
     if (event.type === "item.started" || event.type === "item.completed") return normalizeCodex;
+    if (event.event === "step_update" || (event.event === "init" && isRecord(event.init))) {
+      return normalizeAntigravity;
+    }
     if (isRecord(event.message) && Array.isArray(event.message.content)) return normalizeAnthropic;
   }
   return undefined;

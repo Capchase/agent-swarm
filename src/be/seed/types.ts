@@ -9,6 +9,7 @@
  *
  * Versioning rule (per item, evaluated against the `seed_state` table):
  *   - upstream entity absent              -> create
+ *   - upstream identical to source        -> no-op (seed state re-baselined)
  *   - upstream pristine + source changed  -> update
  *   - upstream pristine + source same     -> no-op
  *   - upstream user-modified              -> never overwrite (preserve)
@@ -33,6 +34,12 @@ export interface SeedItem {
    * hashing scheme as {@link Seeder.upstreamHash} so the two are comparable.
    */
   readonly contentHash: string;
+  /**
+   * Exact hashes of earlier hand-promoted copies the seeder may replace although no
+   * `seed_state` row records them. Only a byte-identical live copy matches, so any other
+   * edit is still preserved.
+   */
+  readonly adoptHashes?: readonly string[];
 }
 
 export type SeederRunOptions = {
@@ -43,6 +50,12 @@ export type SeederRunOptions = {
 export interface Seeder<TItem extends SeedItem = SeedItem> {
   /** Kind discriminator — namespaces this seeder's rows in `seed_state`. */
   readonly kind: string;
+  /**
+   * Apply source changes over a user-modified upstream copy instead of
+   * preserving it. Built-in seeders leave this unset; file imports set it for
+   * `onConflict: overwrite` sources.
+   */
+  readonly overwriteUserModified?: boolean;
   /** The version-controlled source-of-truth records for this kind. */
   items(): TItem[] | Promise<TItem[]>;
   /**
@@ -52,6 +65,11 @@ export interface Seeder<TItem extends SeedItem = SeedItem> {
   upstreamHash(item: TItem): string | null | Promise<string | null>;
   /** Create or update the upstream entity so it matches the source definition. */
   apply(item: TItem, action: "create" | "update", opts?: SeederRunOptions): void | Promise<void>;
+  /**
+   * Optional: remove upstream entities for keys the source no longer ships.
+   * Must leave user-modified entities in place. Returns the removed keys.
+   */
+  retire?(): Promise<string[]>;
 }
 
 export type SeederResult = {
@@ -60,5 +78,6 @@ export type SeederResult = {
   updated: number;
   skippedUnchanged: number;
   skippedUserModified: number;
+  retired: number;
   failed: Array<{ key: string; error: string }>;
 };

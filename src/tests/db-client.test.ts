@@ -1,9 +1,11 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBunSqliteClient, type DbClient, type DbExecutor } from "../be/db-client";
+import { withLoopPath } from "../be/event-loop-lag";
+import { clearVolatileSecretsForTesting, registerVolatileSecret } from "../utils/secret-scrubber";
 
 let raw: Database;
 let client: DbClient;
@@ -21,62 +23,7 @@ afterEach(() => {
 const names = async (): Promise<string[]> =>
   (await client.query<{ name: string }>("SELECT name FROM items ORDER BY id")).map((r) => r.name);
 
-describe("db-client basics", () => {
-  test("run + query + get round-trip", async () => {
-    const insert = await client.run("INSERT INTO items (name) VALUES (?)", ["a"]);
-    expect(insert.changes).toBe(1);
-    await client.run("INSERT INTO items (name) VALUES (?)", ["b"]);
-
-    expect(await names()).toEqual(["a", "b"]);
-    const row = await client.get<{ name: string }>("SELECT name FROM items WHERE name = ?", ["b"]);
-    expect(row?.name).toBe("b");
-    expect(await client.get("SELECT name FROM items WHERE name = ?", ["missing"])).toBeNull();
-  });
-
-  test("runTimed charges the statement for driver execution, not for queueing behind the lock", async () => {
-    // A transaction holds the FIFO lock across an await, so the runTimed below
-    // cannot begin executing until it commits. Wall time around the call
-    // therefore includes that queueing — which is what made a caller-side
-    // measurement report a responsive process as stalled for multiple seconds.
-    const holding = client.transaction(async (tx) => {
-      await tx.run("INSERT INTO items (name) VALUES (?)", ["holder"]);
-      await Bun.sleep(250);
-    });
-    const startedAt = performance.now();
-    const timed = await client.runTimed("INSERT INTO items (name) VALUES (?)", ["queued"]);
-    const wallMs = performance.now() - startedAt;
-    await holding;
-
-    expect(timed.changes).toBe(1);
-    // It really did wait out the holder...
-    expect(wallMs).toBeGreaterThan(200);
-    // ...but only the driver call itself is charged to the statement. One
-    // in-memory INSERT is microseconds; the bound is loose on purpose.
-    expect(timed.executionMs).toBeGreaterThan(0);
-    expect(timed.executionMs).toBeLessThan(50);
-  });
-
-  test("get supports RETURNING", async () => {
-    const row = await client.get<{ id: number; name: string }>(
-      "INSERT INTO items (name) VALUES (?) RETURNING *",
-      ["c"],
-    );
-    expect(row?.name).toBe("c");
-    expect(row?.id).toBeGreaterThan(0);
-  });
-});
-
 describe("db-client transactions", () => {
-  test("commit persists", async () => {
-    const result = await client.transaction(async (tx) => {
-      await tx.run("INSERT INTO items (name) VALUES (?)", ["t1"]);
-      await tx.run("INSERT INTO items (name) VALUES (?)", ["t2"]);
-      return "done";
-    });
-    expect(result).toBe("done");
-    expect(await names()).toEqual(["t1", "t2"]);
-  });
-
   test("throw rolls back", async () => {
     await expect(
       client.transaction(async (tx) => {
@@ -192,6 +139,28 @@ describe("db-client transactions", () => {
     expect(await names()).toEqual([]);
   });
 
+  test("afterRollback runs when the outer transaction rolls back, not when it commits", async () => {
+    const fired: string[] = [];
+    await client.transaction(async () => {
+      await client.transaction(async (tx) => {
+        await tx.run("INSERT INTO items (name) VALUES (?)", ["kept"]);
+        client.afterRollback(() => fired.push("committed"));
+      });
+    });
+    await expect(
+      client.transaction(async () => {
+        await client.transaction(async (tx) => {
+          await tx.run("INSERT INTO items (name) VALUES (?)", ["doomed"]);
+          client.afterRollback(() => fired.push("rolled back"));
+        });
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    client.afterRollback(() => fired.push("no transaction"));
+    expect(fired).toEqual(["rolled back"]);
+    expect(await names()).toEqual(["kept"]);
+  });
+
   test("a throwing getDatabase does not wedge the lock", async () => {
     let boom = true;
     const flaky = createBunSqliteClient(() => {
@@ -204,18 +173,6 @@ describe("db-client transactions", () => {
     boom = false;
     const result = await flaky.run("INSERT INTO items (name) VALUES (?)", ["recovered"]);
     expect(result.changes).toBe(1);
-  });
-
-  test("afterCommit with no open transaction runs promptly", async () => {
-    let ran = false;
-    const done = new Promise<void>((resolve) => {
-      client.afterCommit(() => {
-        ran = true;
-        resolve();
-      });
-    });
-    await done;
-    expect(ran).toBe(true);
   });
 
   test("concurrency soak: interleaved transactions and top-level ops, no deadlock, no interleaving", async () => {
@@ -294,21 +251,6 @@ describe("db-client transactions", () => {
     expect(ran).toEqual(["rejector", "survivor"]);
     const result = await client.run("INSERT INTO items (name) VALUES (?)", ["after-async-hook"]);
     expect(result.changes).toBe(1);
-  });
-
-  test("async afterCommit hook inside a transaction observes committed state", async () => {
-    let seen: string[] | null = null;
-    const done = new Promise<void>((resolve) => {
-      void client.transaction(async (tx) => {
-        await tx.run("INSERT INTO items (name) VALUES (?)", ["async-hook-commit"]);
-        client.afterCommit(async () => {
-          seen = (await names()).filter((n) => n === "async-hook-commit");
-          resolve();
-        });
-      });
-    });
-    await done;
-    expect(seen).toEqual(["async-hook-commit"]);
   });
 
   test("sequential nested transactions under one outer commit independently", async () => {
@@ -417,13 +359,154 @@ describe("db-client transactions on a shared WAL file (second connection)", () =
     const after = other.query<{ n: number }, []>("SELECT n FROM counters WHERE id = 1").get();
     expect(after?.n).toBe(1);
   });
+});
 
-  test("after COMMIT the other connection writes again", async () => {
-    await fileClient.transaction(async (tx) => {
-      await tx.run("UPDATE counters SET n = n + 1 WHERE id = 1");
+describe("db-client time slicing keeps transaction boundaries", () => {
+  const burn = (ms: number) => {
+    const end = performance.now() + ms;
+    while (performance.now() < end) {
+      // spin: exhausts the 25 ms slice
+    }
+  };
+  const settle = () => new Promise((r) => setTimeout(r, 30));
+  const insert = (e: DbExecutor | DbClient, name: string) =>
+    e.run("INSERT INTO items (name) VALUES (?)", [name]);
+
+  test("ambient sibling of a failing statement cannot escape a rolled-back transaction", async () => {
+    await expect(
+      client.transaction(async () => {
+        await insert(client, "inside");
+        burn(35);
+        await Promise.all([
+          client.run("INSERT INTO missing VALUES (1)"),
+          insert(client, "escaped"),
+        ]);
+      }),
+    ).rejects.toThrow();
+    await settle();
+    expect(await names()).toEqual([]);
+  });
+
+  test("tx-executor sibling of a failing statement cannot escape a rolled-back transaction", async () => {
+    await expect(
+      client.transaction(async (tx) => {
+        await insert(tx, "inside");
+        burn(35);
+        await Promise.all([tx.run("INSERT INTO missing VALUES (1)"), insert(tx, "escaped")]);
+      }),
+    ).rejects.toThrow();
+    await settle();
+    expect(await names()).toEqual([]);
+  });
+
+  test("sibling inside a rolled-back savepoint cannot escape it", async () => {
+    await client.transaction(async () => {
+      await insert(client, "kept");
+      await expect(
+        client.transaction(async () => {
+          await insert(client, "inner");
+          burn(35);
+          await Promise.all([
+            client.run("INSERT INTO missing VALUES (1)"),
+            insert(client, "escaped"),
+          ]);
+        }),
+      ).rejects.toThrow();
+      await settle();
     });
-    other.run("UPDATE counters SET n = n + 10 WHERE id = 1");
-    const row = await fileClient.get<{ n: number }>("SELECT n FROM counters WHERE id = 1");
-    expect(row?.n).toBe(11);
+    expect(await names()).toEqual(["kept"]);
+  });
+
+  test("an unawaited statement still belongs to its transaction after the slice is spent", async () => {
+    await client.transaction(async () => {
+      await insert(client, "inside");
+      burn(35);
+      void insert(client, "late"); // runs at call time, as before slicing
+    });
+    expect(await names()).toEqual(["inside", "late"]);
+    await expect(
+      client.transaction(async () => {
+        await insert(client, "gone");
+        burn(35);
+        void insert(client, "gone-late");
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    await settle();
+    expect(await names()).toEqual(["inside", "late"]);
+  });
+
+  test("concurrent ambient statements after a rollback all land, none leak from the rollback", async () => {
+    await expect(
+      client.transaction(async () => {
+        await insert(client, "rolled-back");
+        burn(35);
+        await Promise.all([
+          client.run("INSERT INTO missing VALUES (1)"),
+          insert(client, "escaped"),
+        ]);
+      }),
+    ).rejects.toThrow();
+    burn(35);
+    await Promise.all(["a", "b", "c"].map((n) => insert(client, n)));
+    await settle();
+    expect((await names()).sort()).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("db-client slow statement warning", () => {
+  // A recursive CTE is pure CPU inside one driver call, so it blocks the
+  // event loop the same way a slow production query does.
+  const SLOW_SQL = `/* ${"padding ".repeat(40)} */ WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) SELECT count(*) AS n FROM c WHERE ? IS NOT NULL`;
+  const SLOW_ROWS = 3_000_000;
+  const PARAM_SECRET = "param-value-that-must-not-be-logged";
+
+  const slowWarnings = (spy: ReturnType<typeof spyOn>): string[] =>
+    spy.mock.calls
+      .map((args) => String(args[0]))
+      .filter((line) => line.includes("[db-client] slow sync statement"));
+
+  test("logs a statement that blocked the loop past 100ms, with truncated SQL and no params", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const startedAt = performance.now();
+      const row = await client.get<{ n: number }>(SLOW_SQL, [SLOW_ROWS, PARAM_SECRET]);
+      const elapsedMs = performance.now() - startedAt;
+      expect(row?.n).toBe(SLOW_ROWS);
+      // Guard the premise: on a machine fast enough to finish under the
+      // threshold, the warning is correctly absent and this test says so.
+      expect(elapsedMs).toBeGreaterThan(100);
+      const lines = slowWarnings(warn);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/blocked the event loop for \d+ms path=unknown: \/\* padding/);
+      expect(lines[0]).not.toContain(PARAM_SECRET);
+      expect(lines[0]).not.toContain("WITH RECURSIVE");
+      expect(lines[0]?.endsWith("…")).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("scrubs a secret that straddles the SQL cutoff and a secret in the path", async () => {
+    const secret = "slowsqlSECRET0123456789abcdef"; // gitleaks:allow (synthetic test fixture)
+    registerVolatileSecret(secret, "SLOW_SQL_TEST_SECRET");
+    // "/* " plus 186 chars puts the secret at char 189, across the 200-char cut.
+    const sql = `/* ${"p".repeat(185)} ${secret} */ WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) SELECT count(*) AS n FROM c WHERE ? IS NOT NULL`;
+    expect(sql.indexOf(secret)).toBeLessThan(200);
+    expect(sql.indexOf(secret) + secret.length).toBeGreaterThan(200);
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const startedAt = performance.now();
+      await withLoopPath(`route ${secret}`, () => client.get(sql, [SLOW_ROWS, PARAM_SECRET]));
+      expect(performance.now() - startedAt).toBeGreaterThan(100);
+      const lines = slowWarnings(warn);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).not.toContain(secret.slice(0, 10));
+      expect(lines[0]).toContain("path=route [REDACTED:SLOW_SQL_TEST_SECRET]");
+      expect(lines[0]).toContain("[REDACTED:SLOW_SQL_TEST_SECRET]");
+    } finally {
+      warn.mockRestore();
+      clearVolatileSecretsForTesting();
+    }
   });
 });

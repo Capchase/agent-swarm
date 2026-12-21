@@ -17,22 +17,67 @@ channel_activity_cursors
 channel_read_state
 context_versions
 events
+extension_runs         # append-only execution log; parent extension writes carry audit columns
+extension_run_credentials # internal auth store: minted and revoked per extension run, no user attribution (464)
+human_free_reclassify_queue # internal work queue, rows deleted as the drain finishes them; no user attribution (183)
 memory_link
 memory_rating
 memory_retrieval
+model_catalog          # system-written models.dev projection (173)
+model_catalog_meta     # single-row fetch state (173)
+model_group_members    # ordered child rows; audit columns live on model_groups (308)
 oauth_apps
 oauth_authorizations   # attribution via connectedByUserId (117)
 oauth_pending          # ephemeral PKCE state, 10-min GC (117)
 oauth_refresh_locks
 permission_audit
+request_composition    # agent-written per-session prompt-size telemetry, like session_costs (248)
 script_embeddings
+script_run_sources     # immutable content-addressed source; attribution lives on script_runs (342)
 seed_state
 session_costs
 session_logs
+session_members        # derived chain index, written only by triggers; attribution lives on agent_tasks (253)
+session_summaries      # derived chain aggregates, written only by triggers; attribution lives on agent_tasks (253)
 session_tokens         # internal auth store: programmatically minted/revoked per ACP session, no user attribution (146)
+skill_invocations      # append-only telemetry written from ingested skill.invoke events; no user attribution (196)
+agent_tasks_fts        # FTS5 external-content index over agent_tasks task+title, written only by triggers and the backfill (256)
+agent_tasks_fts_config # FTS5 shadow table of agent_tasks_fts (256)
+agent_tasks_fts_data   # FTS5 shadow table of agent_tasks_fts (256)
+agent_tasks_fts_docsize # FTS5 shadow table of agent_tasks_fts (256)
+agent_tasks_fts_idx    # FTS5 shadow table of agent_tasks_fts (256)
+agent_tasks_fts_state  # single-row backfill watermark for agent_tasks_fts (256)
+skills_fts             # FTS5 index over skills, written only by triggers; attribution lives on skills (239)
+skills_fts_config      # FTS5 shadow table of skills_fts (239)
+skills_fts_content     # FTS5 shadow table of skills_fts (239)
+skills_fts_data        # FTS5 shadow table of skills_fts (239)
+skills_fts_docsize     # FTS5 shadow table of skills_fts (239)
+skills_fts_idx         # FTS5 shadow table of skills_fts (239)
+skills_meta_fts        # FTS5 index over skills name+description, written only by triggers; attribution lives on skills (241)
+skills_meta_fts_config # FTS5 shadow table of skills_meta_fts (241)
+skills_meta_fts_content # FTS5 shadow table of skills_meta_fts (241)
+skills_meta_fts_data   # FTS5 shadow table of skills_meta_fts (241)
+skills_meta_fts_docsize # FTS5 shadow table of skills_meta_fts (241)
+skills_meta_fts_idx    # FTS5 shadow table of skills_meta_fts (241)
 task_context_snapshots
 task_steering_messages # attribution via created_by_kind/created_by_user_id/created_by_agent_id (121)
 tracker_agent_mapping
 tracker_sync
 user_identity_events
 wait_states
+model_alias_resolutions
+connector_codes        # ephemeral single-use connect codes; attribution via actor_kind/actor_id + token_minted identity event (197)
+harness_model_support
+codex_oauth_device_flows
+chat_state_kv          # Chat SDK StateAdapter rows, no user attribution (213)
+chat_subscriptions     # Chat SDK StateAdapter rows, no user attribution (213)
+chat_locks             # Chat SDK StateAdapter rows, no user attribution (213)
+chat_lists             # Chat SDK StateAdapter rows, no user attribution (213)
+chat_queue             # Chat SDK StateAdapter rows, no user attribution (213)
+workflow_run_definitions # immutable content-addressed run definition snapshots; actor on workflow_runs.created_by / triggeredByAgentId (283)
+automation_savings_daily # system-written savings rollup buckets, no user attribution (289)
+automation_savings_days  # system-written rollup day markers, no user attribution (289)
+automation_savings_links # system-written savings rollup links between jobs, no user attribution (290)
+import_items             # importer ownership map, system-written at boot (294)
+import_pending_assignments # importer-written assignments awaiting agent registration (294)
+agent_history            # append-only delete/restore history; actor_ref names the actor, triggers forbid updates (334)

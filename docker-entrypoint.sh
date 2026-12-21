@@ -1,6 +1,12 @@
 #!/bin/bash
 set -e
 
+# Root runs this script, and the image PATH starts with directories the worker
+# user owns (~/.local/bin, ~/.bun/bin). Resolve commands from system directories
+# only while root; the final exec hands the image PATH back to the worker.
+WORKER_PATH="$PATH"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 # ─── Boot model ──────────────────────────────────────────────────────────────
 # Harness-credential validation is intentionally NON-FATAL here. The worker
 # process runs a TS-level wait loop (`src/commands/credential-wait.ts`) that
@@ -15,6 +21,23 @@ set -e
 #
 # See thoughts/taras/plans/2026-05-06-worker-credential-safe-loop.md.
 # ────────────────────────────────────────────────────────────────────────────
+
+# BEGIN drop_api_only_env (run by src/tests/entrypoint-api-only-env.test.ts — keep markers stable)
+# Only the API server reads these: the reserved encryption key and
+# ENV_EXPORT_RESTRICTED_KEYS (src/utils/config-env-export.ts). A deployment that
+# shares one Secret or env file with the API (the Helm chart's auth Secret)
+# still hands them to this container, so drop them before anything inherits them.
+API_ONLY_ENV_KEYS="SECRETS_ENCRYPTION_KEY SECRETS_ENCRYPTION_KEY_FILE \
+SLACK_APP_TOKEN SLACK_SIGNING_SECRET GITHUB_APP_PRIVATE_KEY GITHUB_WEBHOOK_SECRET \
+GITLAB_WEBHOOK_SECRET LINEAR_CLIENT_SECRET LINEAR_SIGNING_SECRET JIRA_CLIENT_SECRET \
+JIRA_WEBHOOK_TOKEN AZURE_DEVOPS_WEBHOOK_SECRET BITBUCKET_WEBHOOK_SECRET \
+AGENTMAIL_WEBHOOK_SECRET API_AGENT_FS_API_KEY TRANSCRIPTION_API_KEY \
+ANTIGRAVITY_OAUTH_CLIENT_SECRET"
+for api_only_key in $API_ONLY_ENV_KEYS; do
+    unset "$api_only_key"
+done
+unset api_only_key
+# END drop_api_only_env
 
 # Validate required environment variables based on provider
 HARNESS_PROVIDER="${HARNESS_PROVIDER:-claude}"
@@ -39,44 +62,18 @@ fi
 # cleanly. Bounded so a dead API never blocks boot forever. Timeout is
 # operator-tunable via WORKER_API_READY_TIMEOUT_SECONDS — see
 # apps/ui/src/lib/configuration-catalog.ts.
-# BEGIN wait_for_api_ready (extracted verbatim by src/tests/entrypoint-api-readiness.test.ts — keep markers stable)
+# BEGIN wait_for_api_ready (shell shim exercised by src/tests/entrypoint-api-readiness.test.ts)
 wait_for_api_ready() {
-    local base_url="$1"
-    local url="${base_url%/}/health"
-    local timeout_raw="${WORKER_API_READY_TIMEOUT_SECONDS:-90}"
-
-    case "$timeout_raw" in
-        ''|*[!0-9]*)
-            echo "[entrypoint] FATAL: WORKER_API_READY_TIMEOUT_SECONDS must be a positive integer, got '${timeout_raw}'; exiting."
-            exit 1
-            ;;
-    esac
-    if [ "$timeout_raw" -le 0 ]; then
-        echo "[entrypoint] FATAL: WORKER_API_READY_TIMEOUT_SECONDS must be a positive integer, got '${timeout_raw}'; exiting."
-        exit 1
-    fi
-
-    local deadline=$(( $(date +%s) + timeout_raw ))
-    echo "[entrypoint] Waiting for API readiness at ${url} (timeout ${timeout_raw}s)..."
-    while true; do
-        if curl -sf --connect-timeout 2 --max-time 3 -o /dev/null "$url"; then
-            echo "[entrypoint] API ready at ${url}"
-            return 0
-        fi
-        if [ "$(date +%s)" -ge "$deadline" ]; then
-            echo "[entrypoint] FATAL: API readiness timed out after ${timeout_raw}s waiting for ${url}; exiting."
-            exit 1
-        fi
-        sleep 1
-    done
+    /usr/local/bin/bun --no-orphans /usr/local/lib/agent-swarm/entrypoint-api-readiness.ts \
+        "$1" "${WORKER_API_READY_TIMEOUT_SECONDS:-90}"
 }
 # END wait_for_api_ready
 
 wait_for_api_ready "$MCP_URL"
 
 if [ "$HARNESS_PROVIDER" = "pi" ]; then
-    # Pi-mono auth: ANTHROPIC_API_KEY, OPENROUTER_API_KEY, or auth.json must
-    # exist — UNLESS MODEL_OVERRIDE selects amazon-bedrock, in which case
+    # Pi-mono auth: ANTHROPIC_API_KEY, OPENROUTER_API_KEY, NAN_API_KEY (or its
+    # HELMCODE_API_NAN alias), HELMCODE_API_KEY, or auth.json must exist — UNLESS MODEL_OVERRIDE selects amazon-bedrock, in which case
     # credential resolution is delegated to the AWS SDK at first inference
     # call (env vars, ~/.aws/*, SSO, IMDS, assume-role, etc.). The boot gate
     # in checkPiMonoCredentials short-circuits to satisfiedBy=sdk-delegated
@@ -86,16 +83,41 @@ if [ "$HARNESS_PROVIDER" = "pi" ]; then
             echo "pi provider: MODEL_OVERRIDE=${MODEL_OVERRIDE} — AWS SDK will resolve Bedrock credentials at runtime (env, ~/.aws/*, SSO, IMDS)."
             ;;
         *)
-            if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ] && [ ! -f "$HOME/.pi/agent/auth.json" ]; then
-                echo "Warning: pi provider has no credentials yet (ANTHROPIC_API_KEY / OPENROUTER_API_KEY / ~/.pi/agent/auth.json). Worker will park in credential-wait until creds appear in swarm_config."
+            if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ] && [ -z "${NAN_API_KEY:-}" ] && [ -z "${HELMCODE_API_NAN:-}" ] && [ -z "${HELMCODE_API_KEY:-}" ] && [ -z "${ZAI_API_KEY:-}" ] && [ ! -f "$HOME/.pi/agent/auth.json" ]; then
+                echo "Warning: pi provider has no credentials yet (ANTHROPIC_API_KEY / OPENROUTER_API_KEY / NAN_API_KEY / HELMCODE_API_NAN / HELMCODE_API_KEY / ZAI_API_KEY / ~/.pi/agent/auth.json). Worker will park in credential-wait until creds appear in swarm_config."
             fi
             ;;
     esac
+elif [ "$HARNESS_PROVIDER" = "dsh" ]; then
+    if [ -z "$DEEPSEEK_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ]; then
+        echo "Warning: dsh provider has no credentials yet (DEEPSEEK_API_KEY / OPENROUTER_API_KEY). Worker will park in credential-wait until creds appear in swarm_config."
+    fi
+elif [ "$HARNESS_PROVIDER" = "amp" ]; then
+    if [ -z "$AMP_API_KEY" ]; then
+        echo "Warning: amp provider has no credentials yet (AMP_API_KEY). Worker will park in credential-wait until creds appear in swarm_config."
+    fi
+elif [ "$HARNESS_PROVIDER" = "grok" ]; then
+    if [ -z "$XAI_API_KEY" ] && [ -z "$OPENROUTER_API_KEY" ]; then
+        echo "Warning: grok provider has no credentials yet (XAI_API_KEY or OPENROUTER_API_KEY). Worker will park in credential-wait until creds appear in swarm_config."
+    fi
+elif [ "$HARNESS_PROVIDER" = "fx" ]; then
+    # fx reaches models through OpenRouter (openrouter/<vendor>/<id>), OpenAI
+    # (a bare id) or Vercel AI Gateway (vercel/<vendor>/<id>). It cannot use
+    # ANTHROPIC_API_KEY: fx has no Anthropic Messages protocol.
+    if [ -z "$OPENROUTER_API_KEY" ] && [ -z "$OPENAI_API_KEY" ] && [ -z "${AI_GATEWAY_API_KEY:-}" ]; then
+        echo "Warning: fx provider has no credentials yet (OPENROUTER_API_KEY / OPENAI_API_KEY / AI_GATEWAY_API_KEY). Worker will park in credential-wait until creds appear in swarm_config."
+    fi
+elif [ "$HARNESS_PROVIDER" = "cursor" ]; then
+    if [ -z "$CURSOR_API_KEY" ]; then
+        echo "Warning: cursor provider has no credentials yet (CURSOR_API_KEY). Worker will park in credential-wait until creds appear in swarm_config."
+    fi
 elif [ "$HARNESS_PROVIDER" = "opencode" ]; then
-    # opencode auth: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, or auth.json must exist
+    # opencode auth: OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY,
+    # NAN_API_KEY (or its HELMCODE_API_NAN alias), HELMCODE_API_KEY,
+    # ZAI_API_KEY, or auth.json must exist
     OPENCODE_AUTH_FILE="${HOME}/.local/share/opencode/auth.json"
-    if [ -z "$OPENROUTER_API_KEY" ] && [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$OPENAI_API_KEY" ] && [ ! -f "$OPENCODE_AUTH_FILE" ]; then
-        echo "Warning: opencode provider has no credentials yet (OPENROUTER_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / ${OPENCODE_AUTH_FILE}). Worker will park in credential-wait until creds appear in swarm_config."
+    if [ -z "$OPENROUTER_API_KEY" ] && [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$OPENAI_API_KEY" ] && [ -z "${NAN_API_KEY:-}" ] && [ -z "${HELMCODE_API_NAN:-}" ] && [ -z "${HELMCODE_API_KEY:-}" ] && [ -z "${ZAI_API_KEY:-}" ] && [ ! -f "$OPENCODE_AUTH_FILE" ]; then
+        echo "Warning: opencode provider has no credentials yet (OPENROUTER_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / NAN_API_KEY / HELMCODE_API_NAN / HELMCODE_API_KEY / ZAI_API_KEY / ${OPENCODE_AUTH_FILE}). Worker will park in credential-wait until creds appear in swarm_config."
     fi
 elif [ "$HARNESS_PROVIDER" = "claude-managed" ]; then
     # Claude Managed Agents — sessions run in Anthropic's cloud sandbox.
@@ -200,7 +222,7 @@ elif [ "$HARNESS_PROVIDER" = "codex" ]; then
     # a standalone container that relies on the default API URL would
     # otherwise never reach the CODEX_OAUTH env-var fallback below, even
     # though every other API call in this script (wait_for_api_ready,
-    # /ecosystem, /api/repos, etc.) already treats MCP_URL as "the" base
+    # /api/repos, etc.) already treats MCP_URL as "the" base
     # URL. checkCodexCredentials (codex-adapter.ts) marks a bare CODEX_OAUTH
     # as satisfiedBy: 'side-effect-pending' the moment it's set, trusting
     # this block to write auth.json — so gating on the unset raw var meant
@@ -255,7 +277,8 @@ elif [ "$HARNESS_PROVIDER" = "codex" ]; then
                           refresh_token: (if $standalone then (.refresh // "") else "" end),
                           account_id: .accountId
                         },
-                        last_refresh: ((.expires / 1000 | floor) | todateiso8601)
+                        last_refresh: (now | floor | todateiso8601),
+                        expires: .expires
                       }
                     else
                       error("codex_oauth value is neither auth.json format nor flat credential format")
@@ -288,52 +311,29 @@ elif [ "$HARNESS_PROVIDER" = "codex" ]; then
     if [ ! -f "$WORKER_CODEX_HOME/auth.json" ]; then
         echo "Warning: codex provider has no auth.json yet (no OPENAI_API_KEY, no codex_oauth in config store, no pre-existing ~/.codex/auth.json). Worker will park in credential-wait until creds appear in swarm_config."
     fi
+elif [ "$HARNESS_PROVIDER" = "antigravity" ]; then
+    # Managed Antigravity OAuth slots (antigravity_oauth_*) stay in the config store
+    # and are materialized into an isolated per-session HOME by AntigravityAdapter
+    # so account removal in Connect takes effect immediately on the next task.
+    WORKER_AGY_TOKEN="/home/worker/.gemini/antigravity-cli/antigravity-oauth-token"
+    HAS_AGY_CONFIG_SLOT=""
+    if [ -n "$API_KEY" ] && [ -n "$MCP_URL" ]; then
+        HAS_AGY_CONFIG_SLOT=$(curl -sf -H "Authorization: Bearer ${API_KEY}" \
+            "${MCP_URL}/api/config/resolved?includeSecrets=true" \
+            2>/dev/null | jq -r '
+              [.configs[] | select((.key == "antigravity_oauth" or (.key | test("^antigravity_oauth_[0-9]+$"))) and ((.value // "") | length > 0))] | if length > 0 then "yes" else empty end
+            ' 2>/dev/null || true)
+    fi
+    if [ -z "$HAS_AGY_CONFIG_SLOT" ] && [ ! -f "$WORKER_AGY_TOKEN" ] && [ -z "${ANTIGRAVITY_OAUTH:-}" ] && [ -z "${GEMINI_API_KEY:-}" ] && [ -z "${AGY_ADC_AUTH:-}" ]; then
+        echo "Warning: antigravity provider has no credentials yet (antigravity_oauth, GEMINI_API_KEY, or AGY_ADC_AUTH). Worker will park in credential-wait until creds appear in swarm_config."
+    fi
 else
     # Claude auth (default) — soft check; TS-level loop blocks if missing.
-    if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
-        echo "Warning: claude provider has no credentials yet (CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY). Worker will park in credential-wait until creds appear in swarm_config."
+    # Gateway (ANTHROPIC_AUTH_TOKEN) and cloud (CLAUDE_CODE_USE_*) routes count too.
+    if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$ANTHROPIC_AUTH_TOKEN" ] \
+        && [ -z "$CLAUDE_CODE_USE_FOUNDRY" ] && [ -z "$CLAUDE_CODE_USE_BEDROCK" ] && [ -z "$CLAUDE_CODE_USE_VERTEX" ]; then
+        echo "Warning: claude provider has no credentials yet (CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY / a gateway or cloud route). Worker will park in credential-wait until creds appear in swarm_config."
     fi
-fi
-
-# ---- Verify provider binary is reachable ----
-if [ "$HARNESS_PROVIDER" = "codex" ]; then
-    CODEX_BIN="${CODEX_BINARY:-codex}"
-    if ! command -v "$CODEX_BIN" > /dev/null 2>&1; then
-        echo "FATAL: Codex CLI not found: '$CODEX_BIN'"
-        echo "  PATH=$PATH"
-        exit 1
-    fi
-    echo "Codex CLI: $(command -v "$CODEX_BIN")"
-elif [ "$HARNESS_PROVIDER" = "claude-managed" ]; then
-    # Cloud sandbox — no local CLI binary, no skills FS, no MCP discovery.
-    echo "Claude Managed Agents: no local CLI required (sessions run in Anthropic cloud)"
-elif [ "$HARNESS_PROVIDER" = "devin" ]; then
-    echo "Devin: cloud API (no local binary required)"
-elif [ "$HARNESS_PROVIDER" = "opencode" ]; then
-    OPENCODE_BIN="${OPENCODE_BINARY:-opencode}"
-    if ! command -v "$OPENCODE_BIN" > /dev/null 2>&1; then
-        echo "FATAL: opencode CLI not found: '$OPENCODE_BIN'"
-        echo "  PATH=$PATH"
-        exit 1
-    fi
-    echo "opencode CLI: $(command -v "$OPENCODE_BIN")"
-elif [ "$HARNESS_PROVIDER" != "pi" ]; then
-    CLAUDE_BIN="${CLAUDE_BINARY:-claude}"
-    # CLAUDE_BINARY may be a whitespace-separated command string. Only
-    # the first token is the executable on PATH; the rest are argv.
-    # Mirrors parseClaudeBinary in src/providers/claude-adapter.ts.
-    CLAUDE_BIN_EXEC=$(echo "$CLAUDE_BIN" | awk '{print $1}')
-    if ! command -v "$CLAUDE_BIN_EXEC" > /dev/null 2>&1; then
-        echo "FATAL: Claude CLI not found: '$CLAUDE_BIN_EXEC' (from CLAUDE_BINARY='$CLAUDE_BIN')"
-        echo "  PATH=$PATH"
-        for loc in /usr/local/bin/claude /usr/bin/claude; do
-            if [ -f "$loc" ]; then
-                echo "  Found at $loc (not in PATH) — set CLAUDE_BINARY=$loc"
-            fi
-        done
-        exit 1
-    fi
-    echo "Claude CLI: $(command -v "$CLAUDE_BIN_EXEC") (CLAUDE_BINARY='$CLAUDE_BIN')"
 fi
 
 # ---- Git safe.directory backstop ----
@@ -343,13 +343,48 @@ fi
 # user inherits this after the gosu drop below.
 git config --system --add safe.directory '*' 2>/dev/null || true
 
+# ---- prek pre-push for every clone ----
+# install-repo-hooks.sh only reaches a repo's registered clonePath. A fresh clone
+# elsewhere (mktemp dirs in workflow briefs, second checkouts) had no pre-push hook.
+# A system init.templateDir makes git copy a pre-push shim into every new clone;
+# the shim runs prek only for repos the auto-clone loop below lists in
+# agent-swarm.prekHookRepo (registered with hooks enabled). Skipped when prek is absent.
+PREK_TEMPLATE_SHIM=/usr/local/lib/agent-swarm/prek-template-pre-push
+if command -v prek >/dev/null 2>&1 && [ -f "$PREK_TEMPLATE_SHIM" ]; then
+    GIT_TEMPLATE_DIR_SWARM=/usr/local/share/agent-swarm/git-template
+    rm -rf "$GIT_TEMPLATE_DIR_SWARM"
+    mkdir -p "$GIT_TEMPLATE_DIR_SWARM/hooks"
+    # Keep git's stock template (info/exclude, description) next to the shim.
+    [ -d /usr/share/git-core/templates ] && cp -R /usr/share/git-core/templates/. "$GIT_TEMPLATE_DIR_SWARM/" 2>/dev/null
+    rm -f "$GIT_TEMPLATE_DIR_SWARM"/hooks/*.sample
+    install -m 755 "$PREK_TEMPLATE_SHIM" "$GIT_TEMPLATE_DIR_SWARM/hooks/pre-push" \
+        && git config --system init.templateDir "$GIT_TEMPLATE_DIR_SWARM" \
+        || echo "Warning: could not set up the prek git template"
+fi
+git config --system --unset-all agent-swarm.prekHookRepo 2>/dev/null || true
+
 # Create personal workspace subdirectories.
 # NOTE: Shared disk subdirectories are created per-agent below (see
 # "Setting up per-agent directories" block), NOT here.
 mkdir -p /workspace/personal/memory 2>/dev/null || true
+# BEGIN chown_no_follow
+# A persistent workspace keeps worker-written files across boots, so a worker can
+# leave a symlink where root chowns next boot. Chown only a path with no symlink
+# in it, and never dereference.
+chown_no_follow() {
+    local path="$1"
+    if [ "$(realpath -m -- "$path" 2>/dev/null)" != "$path" ]; then
+        echo "  Warning: not chowning ${path}: it resolves through a symlink"
+        return 0
+    fi
+    chown -h worker:worker "$path" 2>/dev/null || true
+}
+# END chown_no_follow
 # chown individual dirs (not -R) to avoid EPERM on mount-managed system files
-chown worker:worker /workspace/personal 2>/dev/null || true
-chown worker:worker /workspace/personal/memory 2>/dev/null || true
+chown_no_follow /workspace/personal
+chown_no_follow /workspace/personal/memory
+# A reused named volume keeps the owner from its first mount, which may be root.
+chown worker:worker /logs 2>/dev/null || true
 
 # ROLE and MCP_URL are resolved earlier (see the API readiness gate above),
 # before any provider-specific block can read the control-plane API.
@@ -357,76 +392,55 @@ chown worker:worker /workspace/personal/memory 2>/dev/null || true
 # Get version from compiled binary (extract just the version number)
 VERSION=$(/usr/local/bin/agent-swarm version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || echo "unknown")
 
-# Determine YOLO mode based on role
-if [ "$ROLE" = "lead" ]; then
-    YOLO_MODE="${LEAD_YOLO:-false}"
-else
-    YOLO_MODE="${WORKER_YOLO:-false}"
-fi
-
 echo "=== Agent Swarm ${ROLE^} v${VERSION} ==="
 echo "Agent ID: ${AGENT_ID:-<not set>}"
 echo "Harness Provider: $HARNESS_PROVIDER"
 echo "MCP Base URL: $MCP_URL"
-echo "YOLO Mode: $YOLO_MODE"
 echo "Session ID: ${SESSION_ID:-<auto-generated>}"
 echo "Working Directory: /workspace"
 echo "[entrypoint] Claude Code auto-updater disabled: DISABLE_AUTOUPDATER=${DISABLE_AUTOUPDATER:-<unset>} (version: $(claude --version 2>/dev/null || echo unavailable))"
 echo "=========================="
 
-# Initialize PM2 daemon for background service management
-echo ""
-echo "=== PM2 Initialization ==="
-echo "PM2 Home: ${PM2_HOME:-~/.pm2}"
-# Ensure PM2 home directory exists (for persistence in /workspace)
-mkdir -p "${PM2_HOME:-$HOME/.pm2}"
-pm2 startup > /dev/null 2>&1 || true
-
-# Restore services from ecosystem (database-driven, more reliable than pm2 resurrect)
-ECOSYSTEM_FILE="/workspace/ecosystem.config.js"
-if [ -n "$AGENT_ID" ]; then
-    echo "Fetching ecosystem config from MCP server..."
-    if curl -s -f -H "Authorization: Bearer ${API_KEY}" \
-       -H "X-Agent-ID: ${AGENT_ID}" \
-       "${MCP_URL}/ecosystem" > /tmp/ecosystem.json 2>/dev/null; then
-
-        # Check if there are any apps to start
-        APP_COUNT=$(cat /tmp/ecosystem.json | jq -r '.apps | length' 2>/dev/null || echo "0")
-
-        if [ "$APP_COUNT" -gt "0" ]; then
-            echo "Found $APP_COUNT registered service(s)"
-            # Convert JSON to JS module
-            echo "module.exports = $(cat /tmp/ecosystem.json);" > "$ECOSYSTEM_FILE"
-            echo "Starting services from ecosystem file..."
-            pm2 start "$ECOSYSTEM_FILE" || true
-            pm2 list
-        else
-            echo "No services registered for this agent"
-        fi
-        rm -f /tmp/ecosystem.json
-    else
-        echo "Could not fetch ecosystem config (MCP server may be unavailable)"
-    fi
-else
-    echo "AGENT_ID not set, skipping ecosystem restore"
-fi
-
-# Fallback: try pm2 resurrect for any locally saved processes
-if pm2 resurrect 2>/dev/null; then
-    pm2 list 2>/dev/null || true
-fi
-echo "=========================="
-
-# Cleanup function for graceful shutdown
-cleanup() {
-    echo ""
-    echo "Shutting down PM2 processes..."
-    pm2 kill 2>/dev/null || true
-}
-trap cleanup EXIT SIGINT SIGTERM
-
 # ---- Fetch swarm config from API ----
+# BEGIN swarm_config_env (extracted verbatim by src/tests/entrypoint-export-to-env.test.ts — keep markers stable)
+# KEY='value' lines for every config row the worker env may carry. Skipped:
+#   - codex_oauth and codex_oauth_<n>: provider auth blobs with live refresh
+#     tokens, read on demand. Exporting them puts a replayable refresh token in
+#     every process env, and a replay revokes the whole token family. Mirrors
+#     isCodexOAuthConfigKey in src/providers/codex-oauth/env-keys.ts.
+#   - HARNESS_PROVIDER / CLAUDE_TRANSPORT: read by the runner from
+#     /api/config/resolved on each iteration; a boot copy would go stale.
+#   - keys that are not POSIX shell identifiers (e.g. CF-Access-Client-Id):
+#     sourcing one runs it as a command. The runner still resolves them per
+#     request via headerConfigKeys.
+#   - rows with exportToEnv=false: they stay server-side (connections, script
+#     credential bindings). An API without the field exports everything.
+swarm_config_env_lines() {
+    jq -r '.configs[] | select((.key | test("^(codex|antigravity)_oauth(_[0-9]+)?$") | not) and .key != "HARNESS_PROVIDER" and .key != "CLAUDE_TRANSPORT") | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) | select(.exportToEnv != false) | "\(.key)=" + (.value | @sh)' "$1"
+}
+
+# Names of exportToEnv=false rows, so a copy in the container env is dropped too.
+swarm_config_withheld_keys() {
+    jq -r '.configs[] | select(.exportToEnv == false) | .key | select(test("^[A-Za-z_][A-Za-z0-9_]*$"))' "$1"
+}
+
+# Keys the runner resolves per task and, with no row, falls back to the
+# deployment value for (fetchAgentFsDrive). Run before sourcing the rows: it
+# keeps each deployment value (docker -e, compose) as SWARM_DEPLOYMENT_<KEY>,
+# so a deleted row falls back to it, never to this boot copy of the row.
+# SWARM_DEPLOYMENT_KEYS names the keys saved, set or not. An exportToEnv=false
+# row drops its copy below; the runner moves the rest out of its env at start.
+swarm_save_deployment_env() {
+    export SWARM_DEPLOYMENT_KEYS="AGENT_FS_DEFAULT_ORG_ID AGENT_FS_DEFAULT_DRIVE_ID"
+    for deployment_key in $SWARM_DEPLOYMENT_KEYS; do
+        eval "[ -z \"\${$deployment_key+x}\" ] || export SWARM_DEPLOYMENT_$deployment_key=\"\${$deployment_key}\""
+    done
+    unset deployment_key
+}
+# END swarm_config_env
+
 if [ -n "$AGENT_ID" ]; then
+    swarm_save_deployment_env
     echo "Fetching swarm config from API..."
     if curl -s -f -H "Authorization: Bearer ${API_KEY}" \
        -H "X-Agent-ID: ${AGENT_ID}" \
@@ -436,33 +450,29 @@ if [ -n "$AGENT_ID" ]; then
         CONFIG_COUNT=$(jq '.configs | length' /tmp/swarm_config.json 2>/dev/null || echo "0")
         if [ "$CONFIG_COUNT" -gt 0 ]; then
             echo "Found $CONFIG_COUNT config entries, exporting as env vars..."
-            # Skip keys whose value is read dynamically by the runner from
-            # /api/config/resolved on each iteration. Baking them into env at
-            # boot would persist a stale value if the operator later deletes
-            # the swarm_config row (env would shadow the now-missing config).
-            #   - codex_oauth: provider auth blob, read on demand
-            #   - HARNESS_PROVIDER: live-reconciled by runner.ts poll loop;
-            #     baking it would also defeat the precedence invariant
-            #     (swarm_config > env > "claude")
-            #   - CLAUDE_TRANSPORT: resolved for each session; clearing an
-            #     agent override must restore the deployment default.
-            # Also skip keys that are not valid POSIX shell identifiers
-            # (e.g. CF-Access-Client-Id). Sourcing such a key causes the shell
-            # to parse "CF-Access-Client-Id=value" as a command invocation →
-            # "command not found", aborting the rest of the export. These keys
-            # are still available to the runner via headerConfigKeys (resolved
-            # per-request), so skipping them here is safe.
-            SKIPPED_NONIDENT=$(jq -r '.configs[] | select(.key != "codex_oauth" and .key != "HARNESS_PROVIDER" and .key != "CLAUDE_TRANSPORT") | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$") | not) | .key' /tmp/swarm_config.json 2>/dev/null || true)
+            SKIPPED_NONIDENT=$(jq -r '.configs[] | select((.key | test("^(codex|antigravity)_oauth(_[0-9]+)?$") | not) and .key != "HARNESS_PROVIDER" and .key != "CLAUDE_TRANSPORT") | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$") | not) | .key' /tmp/swarm_config.json 2>/dev/null || true)
             if [ -n "$SKIPPED_NONIDENT" ]; then
                 echo "[entrypoint] debug: skipping non-identifier config keys (not valid POSIX shell variable names, still available via headerConfigKeys): $(echo "$SKIPPED_NONIDENT" | tr '\n' ' ')"
             fi
-            jq -r '.configs[] | select(.key != "codex_oauth" and .key != "HARNESS_PROVIDER" and .key != "CLAUDE_TRANSPORT") | select(.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) | "\(.key)=" + (.value | @sh)' /tmp/swarm_config.json > /tmp/swarm_config.env 2>/dev/null || true
-            if [ -f /tmp/swarm_config.env ]; then
+            # A fresh mktemp file, not a fixed /tmp name: a worker-owned file of that
+            # name can survive a restart, and root must not source it.
+            SWARM_CONFIG_ENV=$(mktemp) || SWARM_CONFIG_ENV=""
+            if [ -n "$SWARM_CONFIG_ENV" ] && swarm_config_env_lines /tmp/swarm_config.json > "$SWARM_CONFIG_ENV" 2>/dev/null; then
                 set -a
-                . /tmp/swarm_config.env
+                . "$SWARM_CONFIG_ENV"
                 set +a
-                rm -f /tmp/swarm_config.env
             fi
+            [ -z "$SWARM_CONFIG_ENV" ] || rm -f "$SWARM_CONFIG_ENV"
+            unset SWARM_CONFIG_ENV
+            WITHHELD_COUNT=0
+            for withheld_key in $(swarm_config_withheld_keys /tmp/swarm_config.json 2>/dev/null || true); do
+                unset "$withheld_key" "SWARM_DEPLOYMENT_$withheld_key"
+                WITHHELD_COUNT=$((WITHHELD_COUNT + 1))
+            done
+            if [ "$WITHHELD_COUNT" -gt 0 ]; then
+                echo "[entrypoint] Kept $WITHHELD_COUNT config entries with exportToEnv=false out of the worker env"
+            fi
+            unset withheld_key WITHHELD_COUNT
         fi
         rm -f /tmp/swarm_config.json
     else
@@ -475,85 +485,109 @@ fi
 # (`POST /api/fs/agent-credentials`) so workers never need the shared bootstrap
 # key and never write credential rows directly from shell startup.
 
-# Create .mcp.json in /workspace (project-level config).
-# Skip for claude-managed: managed agents read MCP servers from the Agent
-# definition (set by claude-managed-setup), not from a local filesystem file.
-if [ "$HARNESS_PROVIDER" = "claude-managed" ]; then
-    echo "Skipping local .mcp.json (claude-managed reads MCP from agent definition)"
-else
-echo "Creating MCP config in /workspace..."
-# Build base MCP config with jq
-MCP_JSON=$(jq -n \
-  --arg url "${MCP_URL}/mcp" \
-  --arg apiKey "Bearer ${API_KEY}" \
-  '{mcpServers: {"agent-swarm": {type: "http", url: $url, headers: {Authorization: $apiKey}}}}')
+# Create .mcp.json in /workspace (project-level config) and pre-register the
+# installed MCP servers' permission patterns (mcp__<name>__*) in settings.json.
+# claude-managed is skipped inside the step: managed agents read MCP servers
+# from the Agent definition (set by claude-managed-setup), not from a file.
+#
+# The API key goes over stdin, not argv, so it never shows up in `ps`.
+# NOTE (issue #369): we intentionally do NOT bake resolved credentials (OAuth
+# Bearers, env secrets, static headers) into /workspace/.mcp.json. The
+# per-session dispatcher in src/providers/claude-adapter.ts re-fetches the
+# installed server list on every session start and injects fresh credentials
+# into a per-session MCP config via --mcp-config + --strict-mcp-config. Baking
+# credentials here made OAuth re-auth, secret rotation, and install/uninstall
+# silently fail to propagate until the worker was restarted.
+# BEGIN configure_mcp_config (shell shim exercised by src/tests/entrypoint-mcp-config.test.ts)
+configure_mcp_config() {
+    printf '%s' "$API_KEY" | /usr/local/bin/bun --no-orphans \
+        /usr/local/lib/agent-swarm/entrypoint-mcp-config.ts "$HOME" "/workspace" "$MCP_URL"
+}
+# END configure_mcp_config
 
-# Add X-Agent-ID header if set
-if [ -n "$AGENT_ID" ]; then
-    MCP_JSON=$(echo "$MCP_JSON" | jq --arg agentId "$AGENT_ID" \
-      '.mcpServers["agent-swarm"].headers["X-Agent-ID"] = $agentId')
-fi
-
-# Add agentmail-mcp if API key is present
-if [ -n "$AGENTMAIL_API_KEY" ]; then
-    MCP_JSON=$(echo "$MCP_JSON" | jq --arg key "$AGENTMAIL_API_KEY" \
-      '.mcpServers.agentmail = {command: "npx", args: ["-y", "agentmail-mcp"], env: {AGENTMAIL_API_KEY: $key}}')
-fi
-
-# === Installed MCP servers (from API) ===
-# NOTE (issue #369): we intentionally do NOT bake resolved credentials (OAuth Bearers,
-# env secrets, static headers) into /workspace/.mcp.json. The per-session dispatcher
-# in src/providers/claude-adapter.ts re-fetches the installed server list on every
-# session start and injects fresh credentials into a per-session MCP config via
-# --mcp-config + --strict-mcp-config. Baking credentials here made OAuth re-auth,
-# secret rotation, and install/uninstall silently fail to propagate until the
-# worker was restarted. We still fetch the list at startup so we can pre-register
-# permission patterns (mcp__<name>__*) in settings.json — that is not secret.
-MCP_SERVERS_RESPONSE=""
-SERVER_COUNT=0
-if [ -n "$AGENT_ID" ] && [ -n "$API_KEY" ]; then
-  echo "Fetching installed MCP server names (for permission patterns only)..."
-  # resolveSecrets=false: we only need names at entrypoint time; credentials are
-  # resolved per-session by the dispatcher.
-  MCP_SERVERS_RESPONSE=$(curl -sf -H "Authorization: Bearer $API_KEY" \
-    "${MCP_URL}/api/agents/${AGENT_ID}/mcp-servers?resolveSecrets=false" 2>/dev/null) || true
-
-  if [ -n "$MCP_SERVERS_RESPONSE" ]; then
-    SERVER_COUNT=$(echo "$MCP_SERVERS_RESPONSE" | jq '.servers | length' 2>/dev/null || echo "0")
-    if [ "$SERVER_COUNT" -gt 0 ]; then
-      echo "Found $SERVER_COUNT installed MCP server(s) — will be injected per-session, not baked into .mcp.json"
-    fi
-  fi
-fi
-
-echo "$MCP_JSON" > /workspace/.mcp.json
-
-# === Update settings.json with MCP server permissions ===
-if [ -n "$MCP_SERVERS_RESPONSE" ] && [ "$SERVER_COUNT" -gt 0 ]; then
-  SETTINGS_FILE="$HOME/.claude/settings.json"
-  if [ -f "$SETTINGS_FILE" ]; then
-    echo "Adding MCP server permission patterns to settings.json"
-    UPDATED_SETTINGS=$(echo "$MCP_SERVERS_RESPONSE" | jq --slurpfile settings "$SETTINGS_FILE" '
-      [.servers[].name] |
-      map("mcp__" + . + "__*") |
-      . as $new_perms |
-      $settings[0] |
-      .permissions.allow = (.permissions.allow + $new_perms | unique)
-    ')
-    echo "$UPDATED_SETTINGS" > "$SETTINGS_FILE"
-  fi
-fi
-fi  # /HARNESS_PROVIDER != claude-managed (MCP discovery skip)
+configure_mcp_config
 
 # Configure GitHub authentication if token is provided
 echo ""
 echo "=== GitHub Authentication ==="
-if [ -n "$GITHUB_TOKEN" ]; then
+# GITHUB_URL targets a GitHub Enterprise Server instance (default github.com).
+# Same rules as src/utils/github-host.ts. An invalid value stops the boot rather
+# than falling back to github.com and sending a GHES token to the public host.
+# Errors never echo the value: userinfo or a path can carry a token.
+GITHUB_WEB_URL="${GITHUB_URL%/}"
+GITHUB_HOST_BARE="github.com"
+if [ -n "$GITHUB_WEB_URL" ]; then
+    case "$GITHUB_WEB_URL" in
+        https://*|http://*) ;;
+        *) echo "ERROR: GITHUB_URL must start with https://"; exit 1 ;;
+    esac
+    GITHUB_HOST_BARE=$(printf '%s' "${GITHUB_WEB_URL#*://}" | tr '[:upper:]' '[:lower:]')
+    case "$GITHUB_HOST_BARE" in
+        ""|*/*|*@*|*\?*|*#*) echo "ERROR: GITHUB_URL must be the instance root without credentials, e.g. https://ghe.example.com"; exit 1 ;;
+    esac
+    if [ "$GITHUB_HOST_BARE" = "www.github.com" ]; then GITHUB_HOST_BARE="github.com"; fi
+fi
+# GitHub App worker auth: when the API mints installation tokens (GITHUB_APP_ID,
+# GITHUB_APP_PRIVATE_KEY and GITHUB_APP_INSTALLATION_ID on the API), git and gh
+# fetch them through swarm-github-token, which falls back to GITHUB_TOKEN. The
+# probe runs as the worker, with the env git and gh will have. Any other answer
+# (404 = no App) keeps the PAT setup below exactly as before.
+SWARM_GITHUB_TOKEN_BIN="${SWARM_GITHUB_TOKEN_BIN:-/usr/local/bin/swarm-github-token}"
+GH_WRAPPER_LINK="${GH_WRAPPER_LINK:-/usr/local/bin/gh}"
+GITHUB_APP_AUTH=""
+# A restarted container keeps its filesystem: drop a wrapper link from an earlier App-mode boot.
+if [ -L "$GH_WRAPPER_LINK" ]; then rm -f "$GH_WRAPPER_LINK"; fi
+if [ -n "${AGENT_ID:-}" ] && [ -x "$SWARM_GITHUB_TOKEN_BIN" ] && \
+    gosu worker env MCP_BASE_URL="$MCP_URL" "$SWARM_GITHUB_TOKEN_BIN" --app-only > /dev/null 2>&1; then
+    GITHUB_APP_AUTH=1
+fi
+if [ -n "$GITHUB_TOKEN" ] || [ -n "$GITHUB_APP_AUTH" ]; then
     echo "Configuring GitHub authentication..."
 
-    # gh CLI will automatically use GITHUB_TOKEN env var for API calls
-    # Just need to configure git to use gh as credential helper
-    gh auth setup-git
+    if [ "$GITHUB_HOST_BARE" != "github.com" ]; then
+        # gh < 2.93.0 sends the auth header to non-GitHub TUF mirror hosts
+        # (CVE-2026-48501, GHSA-8xvp-7hj6-mcj9).
+        GH_VERSION=$(gh --version 2>/dev/null | sed -n 's/^gh version \([0-9][0-9.]*\).*/\1/p' | head -1)
+        if [ -z "$GH_VERSION" ] || [ "$(printf '%s\n2.93.0\n' "$GH_VERSION" | sort -V | head -1)" != "2.93.0" ]; then
+            echo "ERROR: GitHub Enterprise needs gh >= 2.93.0 (found: ${GH_VERSION:-none})"; exit 1
+        fi
+        # gh sends GH_TOKEN/GITHUB_TOKEN to github.com, so the GHES PAT moves to
+        # GH_ENTERPRISE_TOKEN (GHES hosts only) and leaves the exported env.
+        # The shell keeps GITHUB_TOKEN for the checks below. The runner applies
+        # the same rule to session env (scopeGitHubTokenToEnterprise).
+        export GH_HOST="$GITHUB_HOST_BARE"
+        if [ -n "$GITHUB_TOKEN" ]; then
+            export GH_ENTERPRISE_TOKEN="$GITHUB_TOKEN"
+            export -n GITHUB_TOKEN
+        fi
+        unset GH_TOKEN
+        # git: env-reading helper (same as GitLab below) in place of
+        # `gh auth setup-git`, scoped to the GHES host; the token never lands in ~/.gitconfig.
+        if [ -n "$GITHUB_APP_AUTH" ]; then
+            git config --global --replace-all "credential.${GITHUB_WEB_URL%%://*}://${GITHUB_HOST_BARE}.helper" \
+                "!$SWARM_GITHUB_TOKEN_BIN git-credential"
+            # git passes the repo path to the helper only with useHttpPath; the
+            # helper needs it to ask for that repository's installation.
+            git config --global "credential.${GITHUB_WEB_URL%%://*}://${GITHUB_HOST_BARE}.useHttpPath" true
+        else
+            git config --global --replace-all "credential.${GITHUB_WEB_URL%%://*}://${GITHUB_HOST_BARE}.helper" \
+                '!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=${GH_ENTERPRISE_TOKEN}"; }; f'
+        fi
+        echo "GitHub Enterprise auth configured (host: $GH_HOST)"
+    elif [ -n "$GITHUB_APP_AUTH" ]; then
+        git config --global --replace-all "credential.https://github.com.helper" \
+            "!$SWARM_GITHUB_TOKEN_BIN git-credential"
+        git config --global "credential.https://github.com.useHttpPath" true
+    else
+        # gh CLI will automatically use GITHUB_TOKEN env var for API calls
+        # Just need to configure git to use gh as credential helper
+        gh auth setup-git
+    fi
+    if [ -n "$GITHUB_APP_AUTH" ]; then
+        # gh reads only env or hosts.yml, so a wrapper ahead of /usr/bin/gh hands it a current token.
+        ln -sf /usr/local/lib/agent-swarm/gh-app-auth-wrapper "$GH_WRAPPER_LINK"
+        echo "GitHub App worker auth configured (installation tokens from the swarm API, GITHUB_TOKEN fallback)"
+    fi
 
     # Set git user config for commits (use env vars or defaults)
     GIT_EMAIL="${GITHUB_EMAIL:-worker-agent@desplega.ai}"
@@ -589,11 +623,20 @@ elif [ -n "$GITLAB_TOKEN" ]; then
     GITLAB_HOST_BARE=$(echo "$GITLAB_HOST" | sed 's|https\?://||')
     echo "$GITLAB_TOKEN" | glab auth login --hostname "$GITLAB_HOST_BARE" --stdin 2>/dev/null || true
 
+    # git: glab auth login stores no git credentials, so a plain git clone/push
+    # over HTTPS to this host would have none. Same env-reading helper as Azure
+    # DevOps below: the token never lands in ~/.gitconfig or a credential store.
+    # GitLab accepts any non-empty username with a PAT as the password.
+    # --replace-all: a restart or a startup hook's reset + helper pair can leave
+    # several values for this origin, and a plain set fails on those under set -e.
+    git config --global --replace-all "credential.${GITLAB_HOST%/}.helper" \
+        '!f() { test "$1" = get || exit 0; echo username=oauth2; echo "password=${GITLAB_TOKEN}"; }; f'
+
     # Set git user config for GitLab commits (use GitLab-specific env vars or fall back to GitHub ones)
     GITLAB_GIT_EMAIL="${GITLAB_EMAIL:-${GITHUB_EMAIL:-worker-agent@desplega.ai}}"
     GITLAB_GIT_NAME="${GITLAB_NAME:-${GITHUB_NAME:-Worker Agent}}"
     # Only override git config if GitHub didn't set it already
-    if [ -z "$GITHUB_TOKEN" ]; then
+    if [ -z "$GITHUB_TOKEN" ] && [ -z "${GITHUB_APP_AUTH:-}" ]; then
         git config --global user.email "$GITLAB_GIT_EMAIL"
         git config --global user.name "$GITLAB_GIT_NAME"
         export GIT_AUTHOR_NAME="$GITLAB_GIT_NAME"
@@ -608,7 +651,108 @@ else
 fi
 echo "=============================="
 
+# Configure Azure DevOps authentication if a PAT is provided
+echo ""
+echo "=== Azure DevOps Authentication ==="
+if [ -n "$AZURE_DEVOPS_TOKEN" ] && [ "${AZURE_DEVOPS_DISABLE:-false}" = "true" ]; then
+    echo "AZURE_DEVOPS_DISABLE=true - Azure DevOps integration disabled for this worker"
+elif [ -n "$AZURE_DEVOPS_TOKEN" ]; then
+    echo "Configuring Azure DevOps authentication..."
+
+    # git: a credential helper that reads the PAT from the environment when git
+    # asks, so the token never lands in ~/.gitconfig or a credential store.
+    # Azure Repos accept any username with a PAT as the password.
+    for AZDO_URL in "https://dev.azure.com" "https://*.visualstudio.com"; do
+        git config --global "credential.${AZDO_URL}.helper" \
+            '!f() { test "$1" = get || exit 0; echo username=azure-devops; echo "password=${AZURE_DEVOPS_TOKEN}"; }; f'
+    done
+
+    # az: the azure-devops extension reads AZURE_DEVOPS_EXT_PAT, so no
+    # `az devops login` (which would persist the PAT under ~/.azure), and the
+    # AZURE_DEVOPS_EXT__DEFAULTS_ORGANIZATION env form of
+    # `az devops configure --defaults organization=...` writes no file.
+    if command -v az > /dev/null 2>&1; then
+        export AZURE_DEVOPS_EXT_PAT="$AZURE_DEVOPS_TOKEN"
+        if [ -n "$AZURE_DEVOPS_ORG_URL" ]; then
+            export AZURE_DEVOPS_EXT__DEFAULTS_ORGANIZATION="$AZURE_DEVOPS_ORG_URL"
+        fi
+    else
+        echo "WARNING: az is not installed (slim image?) - git access to Azure Repos works, az repos does not"
+    fi
+
+    # Set git user config for Azure DevOps commits (fall back like GitLab does)
+    AZDO_GIT_EMAIL="${AZURE_DEVOPS_EMAIL:-${GITHUB_EMAIL:-worker-agent@desplega.ai}}"
+    AZDO_GIT_NAME="${AZURE_DEVOPS_NAME:-${GITHUB_NAME:-Worker Agent}}"
+    # Only override git config if GitHub/GitLab didn't set it already
+    if [ -z "$GITHUB_TOKEN" ] && [ -z "${GITHUB_APP_AUTH:-}" ] && [ -z "$GITLAB_TOKEN" ]; then
+        git config --global user.email "$AZDO_GIT_EMAIL"
+        git config --global user.name "$AZDO_GIT_NAME"
+        export GIT_AUTHOR_NAME="$AZDO_GIT_NAME"
+        export GIT_AUTHOR_EMAIL="$AZDO_GIT_EMAIL"
+        export GIT_COMMITTER_NAME="$AZDO_GIT_NAME"
+        export GIT_COMMITTER_EMAIL="$AZDO_GIT_EMAIL"
+    fi
+
+    echo "Azure DevOps authentication configured successfully (org: ${AZURE_DEVOPS_ORG_URL:-unset})"
+else
+    echo "AZURE_DEVOPS_TOKEN not set - Azure DevOps integration disabled for this worker"
+fi
+echo "=============================="
+
+# Configure Bitbucket Cloud authentication if a token is provided
+echo ""
+echo "=== Bitbucket Authentication ==="
+if [ -n "$BITBUCKET_TOKEN" ] && [ "${BITBUCKET_DISABLE:-false}" = "true" ]; then
+    echo "BITBUCKET_DISABLE=true - Bitbucket integration disabled for this worker"
+elif [ -n "$BITBUCKET_TOKEN" ]; then
+    echo "Configuring Bitbucket authentication..."
+
+    # git: same env-reading helper as GitLab and Azure DevOps, so the token
+    # never lands in ~/.gitconfig or a credential store. Bitbucket Cloud takes
+    # the static username x-token-auth with an API token or an access token.
+    # There is no Bitbucket CLI: REST calls use curl or fetch with a Bearer header.
+    git config --global "credential.https://bitbucket.org.helper" \
+        '!f() { test "$1" = get || exit 0; echo username=x-token-auth; echo "password=${BITBUCKET_TOKEN}"; }; f'
+
+    # Set git user config for Bitbucket commits (fall back like GitLab does)
+    BITBUCKET_GIT_EMAIL="${BITBUCKET_EMAIL:-${GITHUB_EMAIL:-worker-agent@desplega.ai}}"
+    BITBUCKET_GIT_NAME="${BITBUCKET_NAME:-${GITHUB_NAME:-Worker Agent}}"
+    # Only override git config if GitHub/GitLab/Azure DevOps didn't set it already
+    if [ -z "$GITHUB_TOKEN" ] && [ -z "${GITHUB_APP_AUTH:-}" ] && [ -z "$GITLAB_TOKEN" ] && [ -z "$AZURE_DEVOPS_TOKEN" ]; then
+        git config --global user.email "$BITBUCKET_GIT_EMAIL"
+        git config --global user.name "$BITBUCKET_GIT_NAME"
+        export GIT_AUTHOR_NAME="$BITBUCKET_GIT_NAME"
+        export GIT_AUTHOR_EMAIL="$BITBUCKET_GIT_EMAIL"
+        export GIT_COMMITTER_NAME="$BITBUCKET_GIT_NAME"
+        export GIT_COMMITTER_EMAIL="$BITBUCKET_GIT_EMAIL"
+    fi
+
+    echo "Bitbucket authentication configured successfully (host: bitbucket.org)"
+else
+    echo "BITBUCKET_TOKEN not set - Bitbucket integration disabled for this worker"
+fi
+echo "=============================="
+
 # ---- Auto-clone registered repos ----
+# BEGIN prepare_clone_target
+# A clone killed mid-way on a persistent workspace leaves a non-empty dir with no
+# .git, and `git clone` into it fails on every boot. Move it aside (never delete:
+# it may hold someone's work) so the clone can run. The repo parent is
+# worker-writable across boots, so refuse a path that resolves through a
+# symlink and move as worker: root never relocates anything a worker could
+# point it at.
+prepare_clone_target() {
+    local dir="$1"
+    if [ "$(realpath -m -- "$dir" 2>/dev/null)" != "$dir" ]; then
+        echo "  Warning: not recovering ${dir}: it resolves through a symlink"
+        return 0
+    fi
+    if [ -d "$dir" ] && [ ! -e "$dir/.git" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+        local aside="${dir}.incomplete-$(date +%s)"
+        gosu worker mv -T -- "$dir" "$aside" && echo "  Moved incomplete clone ${dir} to ${aside}"
+    fi
+}
+# END prepare_clone_target
 echo ""
 echo "=== Repo Auto-Clone ==="
 if [ -n "$AGENT_ID" ]; then
@@ -629,11 +773,17 @@ if [ -n "$AGENT_ID" ]; then
                 REPO_DIR=$(echo "$repo" | jq -r '.clonePath')
                 REPO_HOOKS_ENABLED=$(echo "$repo" | jq -r '.hooks.enabled // false')
 
+                # Match the runner's leading-dash check before using repo fields as arguments.
+                if [[ "$REPO_URL" == -* || "$REPO_DIR" == -* || "$REPO_BRANCH" == -* ]]; then
+                    echo "  Skipping ${REPO_NAME}: url, clonePath and branch must not start with '-'"
+                    continue
+                fi
+
                 # Ensure parent directory exists and is owned by worker so the
                 # gosu-dropped clone/pull below can write into it. Lenient chown
                 # mirrors the pattern used for /workspace/personal subdirs above.
                 mkdir -p "$(dirname "$REPO_DIR")"
-                chown worker:worker "$(dirname "$REPO_DIR")" 2>/dev/null || true
+                chown_no_follow "$(dirname "$REPO_DIR")"
 
                 # Run clone/pull as the worker user so .git ends up worker-owned
                 # — otherwise the runner (post-gosu) hits "dubious ownership".
@@ -644,23 +794,42 @@ if [ -n "$AGENT_ID" ]; then
                     # Keep feature branches and dirty worktrees untouched; clean default
                     # branches are reset to origin so local swarm-autostash commits do
                     # not permanently block startup updates.
-                    gosu worker bash -c "cd '$REPO_DIR' && \
-                        CURRENT_BRANCH=\$(git branch --show-current) && \
-                        if [ \"\$CURRENT_BRANCH\" != '$REPO_BRANCH' ]; then \
-                            echo '    Skipping sync: checked out on' \"\$CURRENT_BRANCH\"; \
+                    # Fields go in as positional args, never spliced into the script.
+                    gosu worker bash -c 'cd -- "$1" && \
+                        CURRENT_BRANCH=$(git branch --show-current) && \
+                        if [ "$CURRENT_BRANCH" != "$2" ]; then \
+                            echo "    Skipping sync: checked out on" "$CURRENT_BRANCH"; \
                             exit 0; \
                         fi && \
                         if ! git diff --quiet || ! git diff --cached --quiet; then \
-                            echo '    Skipping sync: worktree has local changes'; \
+                            echo "    Skipping sync: worktree has local changes"; \
                             exit 0; \
                         fi && \
-                        git fetch origin '$REPO_BRANCH' --prune && \
-                        git reset --hard 'origin/$REPO_BRANCH'" || echo "  Warning: Could not sync ${REPO_NAME}"
+                        git fetch origin "$2" --prune && \
+                        git reset --hard "origin/$2"' bash "$REPO_DIR" "$REPO_BRANCH" || echo "  Warning: Could not sync ${REPO_NAME}"
                 else
+                    prepare_clone_target "$REPO_DIR"
                     echo "  Cloning ${REPO_NAME} to ${REPO_DIR} (branch: ${REPO_BRANCH})..."
-                    gosu worker bash -c "gh repo clone '$REPO_URL' '$REPO_DIR' -- --branch '$REPO_BRANCH' --single-branch" || echo "  Warning: Could not clone ${REPO_NAME}"
+                    # gh only speaks GitHub: it cannot parse Azure Repos URLs (…/_git/…)
+                    # or Bitbucket URLs, and POSTs GitHub GraphQL queries to GitLab hosts. Plain git uses the
+                    # credential helpers configured above. GitLab = gitlab.com / gitlab.*
+                    # (same rule as detectVcsProvider) or a self-hosted GITLAB_URL whose
+                    # hostname has no "gitlab." in it (empty glob when GITLAB_URL is unset).
+                    GITLAB_URL_GLOB="${GITLAB_URL:+${GITLAB_URL%/}/*}"
+                    case "$REPO_URL" in
+                        *dev.azure.com*|*.visualstudio.com*|*bitbucket.org*|*gitlab.*|$GITLAB_URL_GLOB) gosu worker git clone --branch "$REPO_BRANCH" --single-branch -- "$REPO_URL" "$REPO_DIR" ;;
+                        *) gosu worker gh repo clone "$REPO_URL" "$REPO_DIR" -- --branch "$REPO_BRANCH" --single-branch ;;
+                    esac || echo "  Warning: Could not clone ${REPO_NAME}"
                 fi
 
+                if [ "$REPO_HOOKS_ENABLED" = "true" ]; then
+                    # host/owner/name, the same normalization as prek-template-pre-push.
+                    # shortcut: only autoClone repos are listed; a hooks-enabled repo with
+                    # autoClone=false still gets hooks in its clonePath via the runner, not
+                    # in ad-hoc clones. Upgrade by listing from /api/repos without the filter.
+                    REPO_HOOK_SLUG=$(printf '%s\n' "$REPO_URL" | sed -e 's#^[A-Za-z+]*://##' -e 's#^[^@/]*@##' -e 's#:#/#' -e 's#\.git$##' -e 's#/*$##' | tr 'A-Z' 'a-z')
+                    git config --system --add agent-swarm.prekHookRepo "$REPO_HOOK_SLUG" 2>/dev/null || true
+                fi
                 if [ "$REPO_HOOKS_ENABLED" = "true" ] && [ -d "${REPO_DIR}/.git" ]; then
                     gosu worker /usr/local/bin/install-repo-hooks.sh "$REPO_DIR" "$REPO_NAME" || echo "  Warning: Could not install git hooks for ${REPO_NAME}"
                 fi
@@ -678,10 +847,11 @@ fi
 echo "==============================="
 
 
-# Find existing startup script in /workspace (start-up.sh, .bash, .js, .ts, .bun, or bare)
+# Find existing startup script in /workspace (start-up.sh, .bash, .js, .ts, .bun, or bare).
+# A symlink counts too, even a dangling one, so the root-side compose below can skip it.
 find_startup_script() {
     for pattern in start-up.sh start-up.bash start-up.js start-up.ts start-up.bun start-up; do
-        if [ -f "/workspace/${pattern}" ]; then
+        if [ -f "/workspace/${pattern}" ] || [ -L "/workspace/${pattern}" ]; then
             echo "/workspace/${pattern}"
             return 0
         fi
@@ -727,7 +897,10 @@ if [ -n "$AGENT_ID" ]; then
         if [ -n "$GLOBAL_SCRIPT" ] || [ -n "$AGENT_SCRIPT" ]; then
             EXISTING_STARTUP=$(find_startup_script) || true
 
-            if [ -n "$EXISTING_STARTUP" ]; then
+            if [ -n "$EXISTING_STARTUP" ] && [ -L "$EXISTING_STARTUP" ]; then
+                # /workspace is worker-owned, so root never reads or writes through a link there.
+                echo "Warning: not updating ${EXISTING_STARTUP}: it is a symlink"
+            elif [ -n "$EXISTING_STARTUP" ]; then
                 # Prepend to existing file (preserve operator content)
                 echo "Prepending agent setup script to existing ${EXISTING_STARTUP}..."
                 TEMP_FILE=$(mktemp)
@@ -833,33 +1006,33 @@ elif [ -n "$AGENT_ID" ] && [ -n "$API_KEY" ] && [ -n "$MCP_BASE_URL" ]; then
         "${MCP_BASE_URL}/api/agents/${AGENT_ID}/skills" 2>/dev/null) || true
 
     if [ -n "$SKILLS_RESPONSE" ]; then
-        # Write simple skills to ~/.claude/skills/ and ~/.pi/agent/skills/
+        # Write simple skills to ~/.claude/skills/, ~/.pi/agent/skills/ and ~/.codex/skills/
+        SKILL_HOME=$(realpath -m -- "$HOME")
         echo "$SKILLS_RESPONSE" | jq -r '.skills[] | select(.isComplex == false) | select(.content != "") | @base64' 2>/dev/null | while read -r skill_b64; do
             SKILL_NAME=$(echo "$skill_b64" | base64 -d | jq -r '.name')
             SKILL_CONTENT=$(echo "$skill_b64" | base64 -d | jq -r '.content')
 
             if [ -n "$SKILL_NAME" ] && [ "$SKILL_NAME" != "null" ]; then
-                mkdir -p "$HOME/.claude/skills/$SKILL_NAME"
-                echo "$SKILL_CONTENT" > "$HOME/.claude/skills/$SKILL_NAME/SKILL.md"
-
-                mkdir -p "$HOME/.pi/agent/skills/$SKILL_NAME"
-                cp "$HOME/.claude/skills/$SKILL_NAME/SKILL.md" "$HOME/.pi/agent/skills/$SKILL_NAME/SKILL.md"
-
-                mkdir -p "$HOME/.codex/skills/$SKILL_NAME"
-                cp "$HOME/.claude/skills/$SKILL_NAME/SKILL.md" "$HOME/.codex/skills/$SKILL_NAME/SKILL.md"
+                # Same rule as the runner-side writer (src/utils/skill-fs-writer.ts).
+                SKILL_NAME=$(printf '%s' "$SKILL_NAME" | tr -c 'a-zA-Z0-9_-' '_')
+                for skill_dir in "$SKILL_HOME/.claude/skills/$SKILL_NAME" "$SKILL_HOME/.pi/agent/skills/$SKILL_NAME" "$SKILL_HOME/.codex/skills/$SKILL_NAME" "$SKILL_HOME/.gemini/config/skills/$SKILL_NAME"; do
+                    # The skill trees are worker-owned, so skip a path that resolves through a symlink.
+                    if [ "$(realpath -m -- "$skill_dir/SKILL.md")" != "$skill_dir/SKILL.md" ]; then
+                        echo "[entrypoint] Warning: not syncing ${skill_dir}/SKILL.md: it resolves through a symlink"
+                        continue
+                    fi
+                    mkdir -p "$skill_dir"
+                    echo "$SKILL_CONTENT" > "$skill_dir/SKILL.md"
+                done
                 echo "[entrypoint] Synced skill: $SKILL_NAME"
             fi
         done
 
         # Install legacy complex remote skills via npx. DB-backed complex skills
-        # are synced through /api/skills/sync-filesystem; this remains a safe
-        # fallback for sourceRepo-only skills.
-        echo "$SKILLS_RESPONSE" | jq -r '.skills[] | select(.isComplex == true) | [.id, (.sourceRepo // "")] | @tsv' 2>/dev/null | while IFS=$'\t' read -r skill_id repo; do
-            if [ -n "$repo" ]; then
-                npx skills add "$repo" -a claude-code -a pi -a codex -g -y 2>&1 || echo "[entrypoint] Warning: failed to install complex skill from $repo" >&2
-            else
-                echo "[entrypoint] Warning: complex skill ${skill_id:-unknown} has no sourceRepo; skipping npx install" >&2
-            fi
+        # (no sourceRepo, such as every seeded skill) are synced through
+        # /api/skills/sync-filesystem, so they need nothing here.
+        echo "$SKILLS_RESPONSE" | jq -r '.skills[] | select(.isComplex == true) | (.sourceRepo // "") | select(. != "")' 2>/dev/null | while read -r repo; do
+            npx skills add "$repo" -a claude-code -a pi -a codex -g -y 2>&1 || echo "[entrypoint] Warning: failed to install complex skill from $repo" >&2
         done
 
         echo "[entrypoint] Skill sync complete"
@@ -877,6 +1050,7 @@ fi
 chown -R worker:worker /home/worker/.claude/skills 2>/dev/null || true
 chown -R worker:worker /home/worker/.pi/agent/skills 2>/dev/null || true
 chown -R worker:worker /home/worker/.codex/skills 2>/dev/null || true
+chown -R worker:worker /home/worker/.gemini 2>/dev/null || true
 chown -R worker:worker /home/worker/.agents/skills 2>/dev/null || true
 
 echo ""
@@ -885,6 +1059,11 @@ echo ""
 # This entrypoint runs as root with HOME=/home/worker, so anything root wrote
 # into .local would otherwise block worker-side mkdir into .local/share.
 chown -R worker:worker /home/worker/.local 2>/dev/null || true
+
+# Reclaim the glab config for worker. `glab auth login` above runs as root and
+# creates this directory root-owned (0750, files 0600), so every glab call by
+# worker, even `glab --version`, fails with "permission denied".
+chown -R worker:worker /home/worker/.config/glab-cli 2>/dev/null || true
 
 # Reclaim /home/worker/.claude for worker before dropping privileges.
 # The harness runs `mkdir /home/worker/.claude/session-env/<session-id>` as the
@@ -897,11 +1076,11 @@ chown -R worker:worker /home/worker/.local 2>/dev/null || true
 # documentation of the skill-fs-writer intent.
 chown -R worker:worker /home/worker/.claude 2>/dev/null || true
 
-# Optional: initialize a local PostgreSQL 16 cluster before dropping privileges.
+# Optional: initialize a local PostgreSQL 18 cluster before dropping privileges.
 # command -v guard: postgres/redis servers only ship in the full image — on the
 # slim image these flags log a warning instead of killing the boot (set -e).
 if [ "${SWARM_DEP_POSTGRES_ENABLED:-false}" = "true" ]; then
-  if [ -x /usr/lib/postgresql/16/bin/initdb ]; then
+  if [ -x /usr/lib/postgresql/18/bin/initdb ]; then
     /usr/local/bin/init-local-postgres.sh
   else
     echo "WARNING: SWARM_DEP_POSTGRES_ENABLED=true but PostgreSQL is not installed (slim image?) - skipping"
@@ -1036,6 +1215,14 @@ run_startup_script() {
 
 run_startup_script
 
+# Secret config rows the startup script could use but the runner must not
+# inherit (computed by docker-entrypoint.sh). The runner re-resolves config
+# per task and hands each harness only the secrets it needs.
+for withheld_key in ${AGENT_SWARM_WITHHELD_ENV:-}; do
+    unset "$withheld_key"
+done
+unset AGENT_SWARM_WITHHELD_ENV withheld_key
+
 role="${AGENT_ROLE:-worker}"
 echo "Starting $role..."
 exec /usr/local/bin/agent-swarm "$role" "$@"
@@ -1053,4 +1240,4 @@ chown worker:worker "$WORKER_BOOTSTRAP" 2>/dev/null || true
 # PID 1, those orphans become unreaped zombies that accumulate for the life of
 # the container (one per orphaned grandchild, unbounded over uptime). tini
 # calls waitpid(-1) and reaps every orphan, and forwards signals to the worker.
-exec tini -- gosu worker "$WORKER_BOOTSTRAP" "$@"
+exec tini -- gosu worker env PATH="$WORKER_PATH" "$WORKER_BOOTSTRAP" "$@"

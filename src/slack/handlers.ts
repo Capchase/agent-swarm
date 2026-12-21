@@ -1,50 +1,91 @@
 import type { App } from "@slack/bolt";
 import type { WebClient } from "@slack/web-api";
+import { z } from "zod";
 import {
   getAgentById,
   getAgentWorkingOnThread,
+  getAllAgents,
   getLeadAgent,
   getMostRecentTaskInThread,
   getTasksByAgentId,
+  isExtensionAgent,
 } from "../be/db";
-import { resolveTemplate } from "../prompts/resolver";
+import { SteeringBlockedError } from "../be/steering";
+import { dispatchPre } from "../extensions/dispatcher";
 import { slackContextKey } from "../tasks/context-key";
+import { TaskCreationBlockedError } from "../tasks/errors";
+import { scrubSecrets } from "../utils/secret-scrubber";
 import { workflowEventBus } from "../workflows/event-bus";
 import { ackSlackMessage, reactionName } from "./ack";
 import { buildTreeBlocks, type TreeNode } from "./blocks";
-import { enrichSlackUserEmail, resolveSlackUserId, rewriteSlackMentions } from "./enrich";
+import {
+  enrichSlackUserEmail,
+  getSlackUserTeam,
+  isOurSlackTeam,
+  resolveSlackParticipant,
+  resolveSlackUserId,
+} from "./enrich";
 import { wasEventSeen } from "./event-dedup";
 import type { SlackFile } from "./files";
 import {
-  bufferedFileFailures,
+  ignoreSlackInbound,
+  isAdmittedSlackDelivery,
+  noteSlackInboundSideEffect,
+  reportSlackInboundFailure,
+} from "./inbound-dispatch";
+import {
   buildEffectiveText,
   createSlackTaskWithFiles,
   fetchSlackFiles,
   notifySlackFileFailures,
   type SlackFileFailure,
 } from "./inbound-files";
-import { extractTaskFromMessage, hasOtherUserMention, routeMessage } from "./router";
+import {
+  broadcastMatches,
+  extractTaskFromMessage,
+  isAddressedToOtherUser,
+  routeMessage,
+} from "./router";
+import type { AgentMatch } from "./types";
 // Side-effect import: registers all Slack event templates in the in-memory registry
 import "./templates";
 import { isEnvFlagEnabled } from "../utils/env-flag";
-import { extractSlackMessageText } from "./message-text";
-import { ensureSlackThreadTree, isSlackRenderV2Enabled } from "./render-v2";
-import { formatSlackSteeringAck, requestSlackThreadSteering } from "./steering";
+import {
+  getChannelBlockReason,
+  invalidateChannelExternality,
+  isBlockExternalEnabled,
+  leaveExternalChannel,
+  shouldBlockChannel,
+} from "./external-channel";
+import {
+  isSlackLeaveThreadCommand,
+  isSlackLeaveThreadDisabled,
+  leaveSlackThread,
+  SLACK_LEFT_THREAD_CONFIRMATION,
+  shouldSkipLeftSlackThread,
+} from "./left-threads";
+import { collectSlackMessageFiles, slackInboundMessageText } from "./message-text";
+import { ensureSlackThreadPresentation, isSlackRenderV2Enabled } from "./render-v2";
+import {
+  autoShareSteeredSession,
+  formatSlackSteeringAck,
+  requestSlackThreadSteering,
+} from "./steering";
 import { bufferThreadMessage, getBufferMessageCount, instantFlush } from "./thread-buffer";
+import { buildSlackThreadSnapshot, type SlackThreadSnapshot } from "./thread-participants";
 import { registerTreeMessage } from "./watcher";
+import { isSlackWorkflowBotAllowed } from "./workflow-bots";
 
-// User filtering configuration from environment variables
-const allowedEmailDomains = (process.env.SLACK_ALLOWED_EMAIL_DOMAINS || "")
-  .split(",")
-  .map((d) => d.trim().toLowerCase())
-  .filter(Boolean);
-
-const allowedUserIds = (process.env.SLACK_ALLOWED_USER_IDS || "")
-  .split(",")
-  .map((id) => id.trim())
-  .filter(Boolean);
-
-const filteringEnabled = allowedEmailDomains.length > 0 || allowedUserIds.length > 0;
+/** Runtime check for `pre.slack.route` modifications (mirrors `SlackRouteModify`). */
+const SlackRouteModifySchema = z
+  .object({
+    target: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("agent"), agentId: z.string().min(1) }).strict(),
+      z.object({ kind: z.literal("lead") }).strict(),
+      z.object({ kind: z.literal("broadcast") }).strict(),
+    ]),
+  })
+  .strict();
 
 /**
  * Configuration for user filtering.
@@ -52,6 +93,20 @@ const filteringEnabled = allowedEmailDomains.length > 0 || allowedUserIds.length
 export interface UserFilterConfig {
   allowedEmailDomains: string[];
   allowedUserIds: string[];
+}
+
+/** The SLACK_ALLOWED_* env vars, read on each call so a config reload applies at once. */
+function envUserFilterConfig(): UserFilterConfig {
+  return {
+    allowedEmailDomains: (process.env.SLACK_ALLOWED_EMAIL_DOMAINS || "")
+      .split(",")
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean),
+    allowedUserIds: (process.env.SLACK_ALLOWED_USER_IDS || "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean),
+  };
 }
 
 /**
@@ -100,42 +155,63 @@ export function checkUserAccess(
 }
 
 /**
+ * Pass as `isUserAllowed`'s `userTeam` for an event that carries no `user_team`: the
+ * sender's team is then read from `users.info`. `Symbol.for` keeps it equal across
+ * module copies.
+ */
+export const LOOKUP_USER_TEAM: unique symbol = Symbol.for("agent-swarm.slack.lookup-user-team");
+
+/**
  * Check if a user is allowed to interact with the swarm.
  * Returns true if filtering is disabled, user is in whitelist, or user's email domain is allowed.
+ * The allow/deny decision is `checkUserAccess`; this wrapper only adds the lazy email lookup
+ * and the deny logs. The config comes from the SLACK_ALLOWED_* env vars, read on each call.
  */
-async function isUserAllowed(client: WebClient, userId: string): Promise<boolean> {
-  // If no filtering configured, allow all users (backwards compatible)
-  if (!filteringEnabled) {
-    return true;
+export async function isUserAllowed(
+  client: WebClient,
+  userId: string,
+  userTeam?: string | typeof LOOKUP_USER_TEAM,
+): Promise<boolean> {
+  const config = envUserFilterConfig();
+  // Decide without an email first: filtering off and allowlisted IDs pass, and with no
+  // email domains configured an unlisted ID is denied. Only domain checks need a lookup.
+  const allowedWithoutEmail = checkUserAccess(userId, null, config);
+  if (allowedWithoutEmail || config.allowedEmailDomains.length === 0) {
+    return allowedWithoutEmail;
   }
 
-  // Check user ID whitelist first (fast path)
-  if (allowedUserIds.includes(userId)) {
-    return true;
+  // A sender from another Slack team (Slack Connect) carries a profile email its own
+  // team set, so the email domain does not admit it; only the user ID allowlist does.
+  // An unknown team on either side fails closed.
+  const team =
+    userTeam === LOOKUP_USER_TEAM ? (await getSlackUserTeam(client, userId))?.teamId : userTeam;
+  if (userTeam === LOOKUP_USER_TEAM && !team) {
+    console.log(`[Slack] User ${userId} has no readable Slack team, denying email-domain access`);
+    return false;
   }
-
-  // No email domains configured and not in user whitelist
-  if (allowedEmailDomains.length === 0) {
+  const sameTeam = team ? await isOurSlackTeam(client, team, userId) : true;
+  if (sameTeam !== true) {
+    console.log(
+      sameTeam === false
+        ? `[Slack] User ${userId} is from another Slack team, denying email-domain access`
+        : `[Slack] User ${userId}: our own Slack team is unknown, denying email-domain access`,
+    );
     return false;
   }
 
   // Check email domain — uses kv-backed enrichment (24h TTL, only success cached).
   const email = await enrichSlackUserEmail(client, userId);
+  const allowed = checkUserAccess(userId, email, config);
 
-  if (!email) {
-    console.log(`[Slack] User ${userId} has no email, denying access`);
-    return false;
-  }
-
-  const domain = email.split("@")[1]?.toLowerCase();
-  if (!domain) {
-    console.log(`[Slack] User ${userId} has invalid email format, denying access`);
-    return false;
-  }
-
-  const allowed = allowedEmailDomains.includes(domain);
   if (!allowed) {
-    console.log(`[Slack] User ${userId} email domain "${domain}" not in allowed list`);
+    const domain = email?.split("@")[1]?.toLowerCase();
+    if (!email) {
+      console.log(`[Slack] User ${userId} has no email, denying access`);
+    } else if (!domain) {
+      console.log(`[Slack] User ${userId} has invalid email format, denying access`);
+    } else {
+      console.log(`[Slack] User ${userId} email domain "${domain}" not in allowed list`);
+    }
   }
   return allowed;
 }
@@ -149,6 +225,9 @@ interface MessageEvent {
   channel: string;
   ts: string;
   thread_ts?: string;
+  /** The sender's Slack team; differs from ours for a Slack Connect guest. */
+  user_team?: string;
+  channel_type?: string;
   files?: SlackFile[];
   assistant_thread?: Record<string, unknown>;
 }
@@ -177,16 +256,6 @@ export function isBotMessage(
   if (event.bot_id) return true;
   if (botUserId && event.user === botUserId) return true;
   return false;
-}
-
-interface ThreadMessage {
-  user?: string;
-  bot_id?: string;
-  subtype?: string;
-  text?: string;
-  ts: string;
-  attachments?: Array<{ fallback?: string; text?: string; title?: string; pretext?: string }>;
-  blocks?: unknown[];
 }
 
 // Cache for bot's own user ID (avoids redundant auth.test calls)
@@ -286,61 +355,22 @@ async function hasSwarmThreadActivity(
 }
 
 /**
- * Fetch thread history and format as context for the task.
- * Returns empty string if not in a thread or no previous messages.
+ * Thread context and participants for a task triggered by `msg`. A top-level
+ * message has no context; its author is the only participant.
  */
-async function getThreadContext(
+function getThreadContext(
   client: WebClient,
-  channel: string,
-  threadTs: string | undefined,
-  currentTs: string,
+  msg: MessageEvent & { user: string },
   botUserId: string,
-): Promise<string> {
-  // Not in a thread - no context needed
-  if (!threadTs) return "";
-
-  try {
-    const result = await client.conversations.replies({
-      channel,
-      ts: threadTs,
-      limit: 20, // Last 20 messages max
-    });
-
-    const messages = (result.messages || []) as ThreadMessage[];
-    // Filter out the current message; include any message with extractable text
-    const previousMessages = messages.filter((m) => {
-      if (m.ts === currentTs) return false;
-      return extractSlackMessageText(m) !== "";
-    });
-
-    if (previousMessages.length === 0) return "";
-
-    // Format messages with user names or [Agent] for bot messages. Author
-    // identity is rendered via the identity primitive (resolved name or the
-    // UNKNOWN sentinel) — never a raw Slack API display name, and no
-    // `users.info` call.
-    const formattedMessages: string[] = [];
-    for (const m of previousMessages) {
-      // Check if this is a bot/agent message (multiple ways to identify)
-      const isBotMessage =
-        m.user === botUserId || m.bot_id !== undefined || m.subtype === "bot_message";
-
-      const text = extractSlackMessageText(m);
-      if (isBotMessage) {
-        // Bot/agent message - truncate if too long
-        const truncatedText = text.length > 500 ? `${text.slice(0, 500)}...` : text;
-        formattedMessages.push(`[Agent]: ${truncatedText}`);
-      } else {
-        const authorTag = m.user ? `<@${m.user}>` : "Unknown";
-        formattedMessages.push(`${authorTag}: ${text}`);
-      }
-    }
-
-    return await rewriteSlackMentions(formattedMessages.join("\n"), botUserId);
-  } catch (error) {
-    console.error("[Slack] Failed to fetch thread context:", error);
-    return "";
-  }
+): Promise<SlackThreadSnapshot> {
+  return buildSlackThreadSnapshot(client, {
+    channelId: msg.channel,
+    threadTs: msg.thread_ts,
+    excludeTs: new Set([msg.ts]),
+    botUserId,
+    senders: [{ userId: msg.user, text: msg.text ?? "", userTeam: msg.user_team }],
+    sampleEventType: "thread_participant",
+  });
 }
 
 // Message deduplication (prevents duplicate event processing)
@@ -383,21 +413,65 @@ function checkRateLimit(userId: string): boolean {
   return true;
 }
 
+/**
+ * A post from a bot listed in SLACK_WORKFLOW_BOT_IDS: emit the `slack.message`
+ * workflow event and stop. It keeps the dedupe, external-channel and
+ * left-thread gates of a human message, and never reaches mention routing,
+ * buffering or task creation.
+ */
+async function emitBotWorkflowEvent(
+  client: WebClient,
+  bot: MessageEvent,
+  body: unknown,
+): Promise<void> {
+  const messageKey = `${bot.channel}:${bot.ts}`;
+  if (!isAdmittedSlackDelivery() && isMessageProcessed(messageKey)) {
+    return ignoreSlackInbound("duplicate_message");
+  }
+  if (
+    await shouldBlockChannel(
+      client,
+      bot.channel,
+      (body as { is_ext_shared_channel?: boolean } | undefined)?.is_ext_shared_channel,
+    )
+  ) {
+    return ignoreSlackInbound("external_channel");
+  }
+  if (await shouldSkipLeftSlackThread(bot.channel, bot.thread_ts, false)) {
+    return ignoreSlackInbound("thread_left");
+  }
+  console.log(`[Slack] Bot ${bot.bot_id} in ${bot.channel}: workflow event only`);
+  noteSlackInboundSideEffect("workflow_event");
+  workflowEventBus.emit("slack.message", {
+    channel: bot.channel,
+    channelId: bot.channel,
+    text: bot.text ?? "",
+    user: bot.user,
+    userId: bot.user,
+    botId: bot.bot_id,
+    ts: bot.ts,
+    threadTs: bot.thread_ts,
+  });
+}
+
 export function registerMessageHandler(app: App): void {
   // Handle all message events
-  app.event("message", async ({ event, body, client, say }) => {
+  app.event("message", async ({ event, body, context, client, say }) => {
     // Slack retries deliveries on 3s timeout / 5xx. Drop the duplicates
-    // before any task-creation work runs (DES-293).
+    // before any task-creation work runs (DES-293). A delivery admitted from a
+    // durable receipt was already deduplicated by its unique key.
     const eventId = body?.event_id;
-    if (wasEventSeen(eventId)) {
-      console.log(`[Slack] dropping Slack retry: event_id=${eventId}`);
-      return;
+    if (!isAdmittedSlackDelivery() && wasEventSeen(eventId)) {
+      console.log(
+        `[Slack] dropping Slack retry: event_id=${eventId ?? "unknown"} channel=${event.channel ?? "unknown"} ts=${event.ts ?? "unknown"} thread_ts=${("thread_ts" in event ? event.thread_ts : undefined) ?? "unknown"} retry_num=${context?.retryNum ?? "unknown"} retry_reason=${context?.retryReason ?? "unknown"}`,
+      );
+      return ignoreSlackInbound("duplicate_event");
     }
 
     const msg = event as MessageEvent;
 
     // Ignore message_changed events
-    if (msg.subtype === "message_changed") return;
+    if (msg.subtype === "message_changed") return ignoreSlackInbound("message_changed");
 
     // Cache bot user ID on first message (avoids calling auth.test on every event)
     if (!cachedBotUserId) {
@@ -416,24 +490,88 @@ export function registerMessageHandler(app: App): void {
     // causing agent completion messages to be misidentified as human messages
     // and triggering duplicate task creation.
     if (isBotMessage(msg, cachedBotUserId)) {
-      return;
+      // SLACK_WORKFLOW_BOT_IDS: a listed bot (an alerting tool) may start
+      // `slack.message` workflows. It never reaches mention routing or tasks.
+      if (isSlackWorkflowBotAllowed(msg, { botId: cachedBotId, botUserId: cachedBotUserId })) {
+        return emitBotWorkflowEvent(client, msg, body);
+      }
+      return ignoreSlackInbound("bot_message");
     }
-    const hasText = !!msg.text?.trim();
-    const hasFiles = !!(msg.files && msg.files.length > 0);
+    // Task text: `msg.text`, plus any table block it leaves out. Mention and
+    // routing checks below keep reading `msg.text`.
+    const messageText = slackInboundMessageText(msg);
+    // Top-level files plus those of a shared/forwarded message.
+    const messageFiles = collectSlackMessageFiles<SlackFile>(msg);
+    const hasText = !!messageText.trim();
+    const hasFiles = messageFiles.length > 0;
 
     // Require either text or files, and always require a user
-    if ((!hasText && !hasFiles) || !msg.user) return;
+    if ((!hasText && !hasFiles) || !msg.user) return ignoreSlackInbound("empty_message");
 
-    // Deduplicate events (Slack can send same event twice)
+    // Deduplicate events (Slack can send same event twice). An admitted
+    // delivery skips this cache too: a retry of a receipt released after a
+    // pre-side-effect failure must not be dropped as its own duplicate.
     const messageKey = `${msg.channel}:${msg.ts}`;
-    if (isMessageProcessed(messageKey)) {
-      return;
+    if (!isAdmittedSlackDelivery() && isMessageProcessed(messageKey)) {
+      return ignoreSlackInbound("duplicate_message");
+    }
+
+    // Block external (Slack Connect) channels when SLACK_BLOCK_EXTERNAL_CHANNELS is on.
+    if (
+      await shouldBlockChannel(
+        client,
+        msg.channel,
+        (body as { is_ext_shared_channel?: boolean }).is_ext_shared_channel,
+      )
+    ) {
+      console.log(`[Slack] Ignoring message in external channel ${msg.channel}`);
+      return ignoreSlackInbound("external_channel");
     }
 
     // Check user authorization
-    if (!(await isUserAllowed(client, msg.user))) {
+    if (!(await isUserAllowed(client, msg.user, msg.user_team))) {
       console.log(`[Slack] Ignoring message from unauthorized user ${msg.user}`);
+      return ignoreSlackInbound("unauthorized_user");
+    }
+
+    // Check if bot was mentioned (in original text only)
+    const botMentioned = !!cachedBotUserId && !!msg.text?.includes(`<@${cachedBotUserId}>`);
+
+    // `!leave` in a thread the swarm is in: a human makes the swarm leave it,
+    // in code, with no workflow event, buffering, task, or model call.
+    // Any task bound to the thread counts, assigned or not, as does a thread
+    // the swarm started. Checked before the left-thread gate so `@bot !leave`
+    // leaves rather than rejoining. The confirmation is ephemeral, to the
+    // sender only.
+    if (
+      msg.thread_ts &&
+      !isSlackLeaveThreadDisabled() &&
+      isSlackLeaveThreadCommand(msg.text, cachedBotUserId) &&
+      ((await getMostRecentTaskInThread(msg.channel, msg.thread_ts)) !== null ||
+        (await wasThreadStartedBySwarm(client, msg.channel, msg.thread_ts)))
+    ) {
+      noteSlackInboundSideEffect("thread_leave");
+      await leaveSlackThread(msg.channel, msg.thread_ts, { slackUserId: msg.user });
+      console.log(`[Slack] Left thread ${msg.channel}/${msg.thread_ts}: !leave from ${msg.user}`);
+      try {
+        await client.chat.postEphemeral({
+          channel: msg.channel,
+          user: msg.user,
+          thread_ts: msg.thread_ts,
+          text: SLACK_LEFT_THREAD_CONFIRMATION,
+        });
+      } catch (error) {
+        console.error("[Slack] Failed to confirm !leave:", error);
+      }
       return;
+    }
+
+    // A thread the swarm left (slack-leave-thread or `!leave`) stays silent until someone
+    // @mentions the bot. Checked before the workflow event, buffering, routing,
+    // or any AI call.
+    if (await shouldSkipLeftSlackThread(msg.channel, msg.thread_ts, botMentioned)) {
+      console.log(`[Slack] Skipping message in left thread ${msg.channel}/${msg.thread_ts}`);
+      return ignoreSlackInbound("thread_left");
     }
 
     // Resolve canonical user identity via the three-step cascade:
@@ -443,75 +581,94 @@ export function registerMessageHandler(app: App): void {
     const requestedByUserId = await resolveSlackUserId(client, msg.user, {
       sampleEventType: "message",
       sampleContext: msg.text ?? "",
+      userTeam: msg.user_team,
     });
 
-    // Emit workflow trigger event for Slack messages
+    // Keep channel/user for legacy consumers and channelId/userId for the extension contract.
+    noteSlackInboundSideEffect("workflow_event");
     workflowEventBus.emit("slack.message", {
       channel: msg.channel,
+      channelId: msg.channel,
       text: msg.text,
       user: msg.user,
+      userId: msg.user,
       ts: msg.ts,
       threadTs: msg.thread_ts,
     });
 
     // Build effective text that includes attachment metadata
-    const effectiveText = buildEffectiveText(msg.text, msg.files);
+    const effectiveText = buildEffectiveText(msg.text, messageFiles);
 
     // Bot user ID (already cached from the bot message check above)
     if (!cachedBotUserId) {
       console.error(
         "[Slack] Bot user ID unavailable — skipping message to avoid silent misbehavior",
       );
-      return;
+      return reportSlackInboundFailure("bot_user_unavailable");
     }
     const botUserId = cachedBotUserId;
-
-    // Check if bot was mentioned (in original text only)
-    const botMentioned = !!msg.text?.includes(`<@${botUserId}>`);
 
     // Detect assistant thread context. Bolt's Assistant middleware claims DM thread
     // messages with no subtype or `file_share` (`isAssistantMessage` in @slack/bolt), so
     // those — file uploads included — are handled in assistant.ts. An assistant-thread
     // message that still lands here is treated as an implicit mention so it routes to
     // the lead agent rather than being silently dropped.
+    // A top-level message in a 1:1 DM with the bot is addressed to the bot too: it has no
+    // `thread_ts`, so the Assistant middleware lets it through to this handler. Group DMs
+    // (`mpim`) and DM thread replies keep their existing rules.
     // Guard: suppress implicit mention when the message @-mentions someone else but NOT us —
     // those messages are addressed to a different agent/user (e.g. Devin) and must not spawn.
     const isAssistantThread = !!msg.assistant_thread;
+    const isTopLevelDirectMessage = msg.channel_type === "im" && !msg.thread_ts;
     const isImplicitMention =
-      isAssistantThread && !botMentioned && !hasOtherUserMention(effectiveText, botUserId);
+      (isAssistantThread || isTopLevelDirectMessage) &&
+      !botMentioned &&
+      !isAddressedToOtherUser(effectiveText, botUserId);
 
     // ADDITIVE_SLACK: Check for !now command in threads
-    const additiveSlack = isEnvFlagEnabled("ADDITIVE_SLACK", false);
+    const additiveSlack = isEnvFlagEnabled("ADDITIVE_SLACK", true);
     const requireMentionForThreadFollowup = isEnvFlagEnabled(
       "SLACK_THREAD_FOLLOWUP_REQUIRE_MENTION",
       false,
     );
     if (additiveSlack && msg.thread_ts) {
-      // A !now follow-up is buffered too: its files ride along as marked `[File: …]` lines only.
-      const unattached = bufferedFileFailures(msg.files);
-      const stripped = buildEffectiveText(msg.text, msg.files, unattached)
-        .replace(/<@[A-Z0-9]+>/g, "")
-        .trim();
+      const stripped = (msg.text ?? "").replace(/<@[A-Z0-9]+>/g, "").trim();
       if (
         stripped.startsWith("!now") &&
         (await hasSwarmThreadActivity(client, msg.channel, msg.thread_ts))
       ) {
-        const nowMessage = stripped.replace(/^!now\s*/, "").trim();
+        // Detection reads `msg.text`; the buffered text is `messageText`, which
+        // keeps any table rows `msg.text` leaves out. Strip only the mentions
+        // before `!now` (the bot and any routing mentions); later mentions,
+        // including the bot's in a table cell, stay for rewriteSlackMentions.
+        const nowMessage = messageText
+          .trim()
+          .replace(/^(?:<@[A-Z0-9]+>\s*)*!now\s*/, "")
+          .trim();
         const threadKey = `${msg.channel}:${msg.thread_ts}`;
 
         console.log(
           `[Slack] !now command detected in thread ${threadKey}${nowMessage ? ` with message: "${nowMessage}"` : ""}`,
         );
 
-        if (nowMessage) {
-          bufferThreadMessage(msg.channel, msg.thread_ts, nowMessage, msg.user, msg.ts);
+        noteSlackInboundSideEffect("thread_flush");
+        if (nowMessage || hasFiles) {
+          await bufferThreadMessage(
+            msg.channel,
+            msg.thread_ts,
+            nowMessage,
+            msg.user,
+            msg.ts,
+            messageFiles,
+            botUserId,
+            msg.user_team,
+          );
         }
 
         // Instant flush — no dependency
         await instantFlush(threadKey);
 
         await ackSlackMessage(client, msg.channel, msg.ts, reactionName("now"), "now");
-        await notifySlackFileFailures(client, msg.channel, msg.thread_ts, unattached);
 
         return;
       }
@@ -520,13 +677,14 @@ export function registerMessageHandler(app: App): void {
     // ADDITIVE_SLACK: Buffer non-mention thread messages.
     // Skip if the message @-mentions someone other than our bot (e.g. "@Devin wdyt?"):
     // that message is directed at a different bot/user and must not be fed to
-    // the swarm as an implicit follow-up.
+    // the swarm as an implicit follow-up. SLACK_THREAD_WAKE_ON_ANY_MESSAGE=true
+    // turns this skip off.
     if (additiveSlack && !botMentioned && msg.thread_ts && !requireMentionForThreadFollowup) {
-      if (hasOtherUserMention(effectiveText, botUserId)) {
+      if (isAddressedToOtherUser(effectiveText, botUserId)) {
         console.log(
           `[Slack] Skipping ADDITIVE buffer in ${msg.channel}/${msg.thread_ts}: message mentions another user`,
         );
-        return;
+        return ignoreSlackInbound("other_user_mention");
       }
       // Treat the thread as having swarm activity if either:
       //  - a Slack task is already linked to it (someone started it via @mention), or
@@ -538,14 +696,16 @@ export function registerMessageHandler(app: App): void {
 
       if (hasSwarmActivity) {
         const threadKey = `${msg.channel}:${msg.thread_ts}`;
-        // Buffered follow-ups carry the `[File: …]` lines only; their files are not attached.
-        const unattached = bufferedFileFailures(msg.files);
-        bufferThreadMessage(
+        noteSlackInboundSideEffect("thread_buffer");
+        await bufferThreadMessage(
           msg.channel,
           msg.thread_ts,
-          buildEffectiveText(msg.text, msg.files, unattached),
+          messageText,
           msg.user,
           msg.ts,
+          messageFiles,
+          botUserId,
+          msg.user_team,
         );
 
         // Slack feedback: react with the accepted reaction on first buffer, buffered on appends
@@ -554,7 +714,6 @@ export function registerMessageHandler(app: App): void {
         const name = reactionName(event);
         console.log(`[Slack] Additive buffer: ${threadKey} (message #${count}, reaction: ${name})`);
         await ackSlackMessage(client, msg.channel, msg.ts, name, event);
-        await notifySlackFileFailures(client, msg.channel, msg.thread_ts, unattached);
 
         return; // Don't process further — buffer will flush
       }
@@ -565,17 +724,81 @@ export function registerMessageHandler(app: App): void {
     const routingThreadContext = msg.thread_ts
       ? { channelId: msg.channel, threadTs: msg.thread_ts }
       : undefined;
-    const matches = await routeMessage(
+    const routeResult = await dispatchPre(
+      "pre.slack.route",
+      {
+        channelId: msg.channel,
+        userId: msg.user,
+        text: routingText,
+        ...(msg.thread_ts ? { threadTs: msg.thread_ts } : {}),
+        botMentioned: botMentioned || isImplicitMention,
+        ...(routingThreadContext ? { threadContext: routingThreadContext } : {}),
+      },
+      {
+        // A runtime-invalid target (missing, null, unknown kind) is an extension
+        // failure, not a routing input; the built-in router keeps handling the message.
+        validateModify: (data) => {
+          const parsed = SlackRouteModifySchema.safeParse(data);
+          return parsed.success
+            ? { success: true, data: parsed.data }
+            : { success: false, error: new Error(parsed.error.message) };
+        },
+      },
+    );
+    if (routeResult.action === "block") {
+      console.info("[Slack] Extension blocked message routing:", scrubSecrets(routeResult.reason));
+      return ignoreSlackInbound("extension_blocked");
+    }
+
+    let matches: AgentMatch[] | undefined;
+    if (routeResult.action === "modify") {
+      const { target } = routeResult.data;
+      if (target.kind === "agent") {
+        const agent = await getAgentById(target.agentId);
+        if (agent && isExtensionAgent(agent)) {
+          console.warn(
+            "[Slack] Extension selected an extension-identity agent. Using the built-in router:",
+            scrubSecrets(target.agentId),
+          );
+        } else if (agent) {
+          matches = [{ agent, matchedText: "extension" }];
+        } else {
+          console.warn(
+            "[Slack] Extension selected an unknown agent. Using the built-in router:",
+            scrubSecrets(target.agentId),
+          );
+        }
+      } else if (target.kind === "lead") {
+        const leadAgent = await getLeadAgent();
+        if (leadAgent) {
+          matches = [{ agent: leadAgent, matchedText: "extension" }];
+        } else {
+          console.warn(
+            scrubSecrets(
+              "[Slack] Extension selected the lead, but no lead exists. Using the built-in router.",
+            ),
+          );
+        }
+      } else {
+        matches = broadcastMatches(await getAllAgents());
+      }
+    }
+    matches ??= await routeMessage(
       routingText,
       botUserId,
       botMentioned || isImplicitMention,
       routingThreadContext,
     );
 
-    if (matches.length === 0) {
-      if (!botMentioned && !isImplicitMention) return;
+    const slack = {
+      trigger: "mention" as const,
+      messages: [{ ts: msg.ts, userId: msg.user, text: msg.text ?? "" }],
+    };
 
-      // Bot was mentioned (or message is in assistant thread) but no online agents matched — queue the request
+    if (matches.length === 0) {
+      if (!botMentioned && !isImplicitMention) return ignoreSlackInbound("not_addressed");
+
+      // Bot was mentioned (or implicitly addressed) but no online agents matched — queue the request
       if (!checkRateLimit(msg.user)) {
         if (!isSlackRenderV2Enabled()) {
           await say({
@@ -583,11 +806,16 @@ export function registerMessageHandler(app: App): void {
             thread_ts: msg.thread_ts || msg.ts,
           });
         }
-        return;
+        return ignoreSlackInbound("rate_limited");
       }
 
-      await using inbound = await fetchSlackFiles(client, msg.files);
-      const taskText = buildEffectiveText(msg.text, inbound.files, inbound.failed);
+      await using inbound = await fetchSlackFiles(client, messageFiles, { transcribe: true });
+      const taskText = buildEffectiveText(
+        messageText,
+        inbound.files,
+        inbound.failed,
+        inbound.notes,
+      );
       const taskDescription = isImplicitMention
         ? taskText
         : extractTaskFromMessage(taskText, botUserId);
@@ -598,47 +826,43 @@ export function registerMessageHandler(app: App): void {
             thread_ts: msg.thread_ts || msg.ts,
           });
         }
-        return;
+        return ignoreSlackInbound("empty_task");
       }
 
       const threadTs = msg.thread_ts || msg.ts;
-      const threadContext = await getThreadContext(
+      const { threadContext, participants: slackParticipants } = await getThreadContext(
         client,
-        msg.channel,
-        msg.thread_ts,
-        msg.ts,
+        { ...msg, user: msg.user },
         botUserId,
       );
-      let fullTaskDescription: string;
-      if (threadContext) {
-        const ctxResult = resolveTemplate("slack.message.thread_context", {
-          thread_messages: threadContext,
-        });
-        fullTaskDescription = `${ctxResult.text}\n\n${taskDescription}`;
-      } else {
-        fullTaskDescription = taskDescription;
-      }
+      const fullTaskDescription = threadContext
+        ? `${threadContext}\n\n${taskDescription}`
+        : taskDescription;
 
       const lead = await getLeadAgent();
       const { task, unattached } = await createSlackTaskWithFiles(
         fullTaskDescription,
         {
           agentId: lead?.id,
+          routingReason: lead ? "skill" : undefined,
+          routingSource: lead ? "engine_default" : undefined,
           source: "slack",
           slackChannelId: msg.channel,
           slackThreadTs: threadTs,
           slackTriggerMessageTs: msg.ts,
           slackUserId: msg.user,
+          slackParticipants,
           requestedByUserId,
           contextKey: slackContextKey({ channelId: msg.channel, threadTs }),
         },
         inbound,
+        slack,
       );
       await ackSlackMessage(client, msg.channel, msg.ts, reactionName("accepted"), "accepted");
       await notifySlackFileFailures(client, msg.channel, threadTs, unattached);
 
       if (isSlackRenderV2Enabled()) {
-        await ensureSlackThreadTree([task.id]);
+        await ensureSlackThreadPresentation([task.id]);
       } else {
         await say({
           text: ":satellite: _No agents are online right now. Your request has been queued and will be processed when agents come back up._",
@@ -656,13 +880,13 @@ export function registerMessageHandler(app: App): void {
           thread_ts: msg.thread_ts || msg.ts,
         });
       }
-      return;
+      return ignoreSlackInbound("rate_limited");
     }
 
     // Extract task description (the text plus a `[File: …]` line per attachment)
-    await using inbound = await fetchSlackFiles(client, msg.files);
+    await using inbound = await fetchSlackFiles(client, messageFiles, { transcribe: true });
     const taskDescription = extractTaskFromMessage(
-      buildEffectiveText(msg.text, inbound.files, inbound.failed),
+      buildEffectiveText(messageText, inbound.files, inbound.failed, inbound.notes),
       botUserId,
     );
     if (!taskDescription) {
@@ -672,29 +896,21 @@ export function registerMessageHandler(app: App): void {
           thread_ts: msg.thread_ts || msg.ts,
         });
       }
-      return;
+      return ignoreSlackInbound("empty_task");
     }
 
     // Create tasks for each matched agent
     const threadTs = msg.thread_ts || msg.ts;
 
     // Fetch thread context if in a thread
-    const threadContext = await getThreadContext(
+    const { threadContext, participants: slackParticipants } = await getThreadContext(
       client,
-      msg.channel,
-      msg.thread_ts,
-      msg.ts,
+      { ...msg, user: msg.user },
       botUserId,
     );
-    let fullTaskDescription: string;
-    if (threadContext) {
-      const ctxResult = resolveTemplate("slack.message.thread_context", {
-        thread_messages: threadContext,
-      });
-      fullTaskDescription = `${ctxResult.text}\n\n${taskDescription}`;
-    } else {
-      fullTaskDescription = taskDescription;
-    }
+    const fullTaskDescription = threadContext
+      ? `${threadContext}\n\n${taskDescription}`
+      : taskDescription;
     const results: {
       assigned: Array<{ agentName: string; taskId: string }>;
       queued: Array<{ agentName: string; taskId: string }>;
@@ -716,6 +932,7 @@ export function registerMessageHandler(app: App): void {
         if (agent.isLead) {
           // Steering only carries text into the running session; a message with
           // files becomes a follow-up task so the files land as attachments.
+          if (msg.thread_ts && inbound.files.length === 0) noteSlackInboundSideEffect("steering");
           const steering =
             msg.thread_ts && inbound.files.length === 0
               ? await requestSlackThreadSteering({
@@ -724,9 +941,22 @@ export function registerMessageHandler(app: App): void {
                   message: taskDescription,
                   messageTimestamps: [msg.ts],
                   requestedByUserId,
+                  slackUserId: msg.user,
                 })
               : null;
           if (steering) {
+            // Trust needs the full resolution: an id alone can be an outside
+            // sender attributed by email. Unregistered senders skip the lookup.
+            const senderSlackId = msg.user;
+            await autoShareSteeredSession(steering.task.id, senderSlackId, async () =>
+              requestedByUserId
+                ? resolveSlackParticipant(client, senderSlackId, {
+                    sampleEventType: "message",
+                    sampleContext: msg.text ?? "",
+                    userTeam: msg.user_team,
+                  })
+                : undefined,
+            );
             await ackSlackMessage(client, msg.channel, msg.ts, reactionName("steered"), "steered");
             results.steered.push({
               agentName: agent.name,
@@ -739,16 +969,26 @@ export function registerMessageHandler(app: App): void {
             fullTaskDescription,
             {
               agentId: agent.id,
+              routingReason: "human_pinned",
+              routingSource: "engine_default",
               source: "slack",
               slackChannelId: msg.channel,
               slackThreadTs: threadTs,
               slackTriggerMessageTs: msg.ts,
               slackUserId: msg.user,
+              slackParticipants,
               parentTaskId: latestTask?.id,
+              // A human message in the thread: never answer it in the latest
+              // thread task's structured-output contract.
+              inheritParentOutputSchema: false,
+              // The sender owns this task; an unregistered one never inherits
+              // the parent's requester.
+              inheritParentRequester: false,
               requestedByUserId,
               contextKey: slackContextKey({ channelId: msg.channel, threadTs }),
             },
             inbound,
+            slack,
           );
           const { task } = created;
           unattached.push(...created.unattached);
@@ -762,15 +1002,19 @@ export function registerMessageHandler(app: App): void {
           fullTaskDescription,
           {
             agentId: agent.id,
+            routingReason: "human_pinned",
+            routingSource: "engine_default",
             source: "slack",
             slackChannelId: msg.channel,
             slackThreadTs: threadTs,
             slackTriggerMessageTs: msg.ts,
             slackUserId: msg.user,
+            slackParticipants,
             requestedByUserId,
             contextKey: slackContextKey({ channelId: msg.channel, threadTs }),
           },
           inbound,
+          slack,
         );
         const { task } = created;
         unattached.push(...created.unattached);
@@ -787,8 +1031,18 @@ export function registerMessageHandler(app: App): void {
         } else {
           results.assigned.push({ agentName: agent.name, taskId: task.id });
         }
-      } catch {
-        results.failed.push({ agentName: agent.name, reason: "error" });
+      } catch (error) {
+        // A policy block is an answered outcome; anything else is a failure the
+        // user sees as "could not assign" and the dispatcher must not call success.
+        const blocked =
+          error instanceof TaskCreationBlockedError || error instanceof SteeringBlockedError;
+        if (!blocked) {
+          reportSlackInboundFailure("task_creation_error");
+        }
+        results.failed.push({
+          agentName: agent.name,
+          reason: blocked ? error.reason : "error",
+        });
       }
     }
 
@@ -803,7 +1057,19 @@ export function registerMessageHandler(app: App): void {
         ({ taskId }) => taskId,
       );
       if (isSlackRenderV2Enabled()) {
-        if (successfulTaskIds.length > 0) await ensureSlackThreadTree(successfulTaskIds);
+        if (successfulTaskIds.length > 0) await ensureSlackThreadPresentation(successfulTaskIds);
+        // The tree only renders tasks that exist. A blocked or failed assignment must
+        // still be answered, or the user gets silence for a policy block.
+        if (results.failed.length > 0) {
+          const failedLines = results.failed
+            .map((f) => `⚠️ Could not assign to: *${f.agentName}* — ${f.reason}`)
+            .join("\n");
+          await say({
+            text: `Could not assign to: ${results.failed.map((f) => f.agentName).join(", ")}`,
+            blocks: [{ type: "context", elements: [{ type: "mrkdwn", text: failedLines }] }],
+            thread_ts: msg.thread_ts || msg.ts,
+          });
+        }
       } else {
         // Build initial tree nodes from assignment results
         const initialNodes: TreeNode[] = results.assigned.map(({ agentName, taskId }) => ({
@@ -890,5 +1156,47 @@ export function registerMessageHandler(app: App): void {
     // app_mention is already handled by the message event above
     // but we can add specific behavior here if needed
     console.log(`[Slack] App mentioned in channel ${event.channel}`);
+  });
+
+  // External (Slack Connect) channels: leave when the bot joins one, or when a
+  // channel the bot is in becomes shared. All no-ops unless
+  // SLACK_BLOCK_EXTERNAL_CHANNELS is on.
+  app.event("member_joined_channel", async ({ event, client }) => {
+    if (!isBlockExternalEnabled()) return ignoreSlackInbound("external_block_disabled");
+
+    if (!cachedBotUserId) {
+      try {
+        const authResult = await client.auth.test();
+        cachedBotUserId = authResult.user_id as string;
+        cachedBotId = (authResult.bot_id as string | undefined) ?? null;
+      } catch (error) {
+        console.error("[Slack] Failed to cache bot user ID:", error);
+      }
+    }
+    if (!cachedBotUserId || event.user !== cachedBotUserId) {
+      return ignoreSlackInbound("member_joined_not_bot");
+    }
+
+    invalidateChannelExternality(event.channel);
+    // Leave only on positive evidence; an unverified channel stays blocked by the guards.
+    if ((await getChannelBlockReason(client, event.channel)) !== "external") {
+      return ignoreSlackInbound("member_joined_internal");
+    }
+    await leaveExternalChannel(client, event.channel, "joined");
+  });
+
+  app.event("channel_shared", async ({ event, client }) => {
+    if (!isBlockExternalEnabled()) return ignoreSlackInbound("external_block_disabled");
+
+    invalidateChannelExternality(event.channel);
+    if ((await getChannelBlockReason(client, event.channel)) !== "external") {
+      return ignoreSlackInbound("channel_shared_internal");
+    }
+    await leaveExternalChannel(client, event.channel, "shared");
+  });
+
+  app.event("channel_unshared", async ({ event }) => {
+    if (!isBlockExternalEnabled()) return ignoreSlackInbound("external_block_disabled");
+    invalidateChannelExternality(event.channel);
   });
 }

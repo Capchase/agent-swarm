@@ -1,21 +1,16 @@
-import {
-  AlertCircle,
-  AlertTriangle,
-  ChevronDown,
-  ChevronRight,
-  Code2,
-  Loader2,
-  Timer,
-} from "lucide-react";
+import { AlertCircle, AlertTriangle, ChevronDown, ChevronRight, Code2, Timer } from "lucide-react";
 import { forwardRef, useState } from "react";
 import { Link } from "react-router-dom";
+import { useApprovalRequests } from "@/api/hooks/use-approval-requests";
+import { useWorkflow, useWorkflowRunSlim } from "@/api/hooks/use-workflows";
 import type { WorkflowNode, WorkflowRunStep } from "@/api/types";
+import { Spinner } from "@/components/kibo-ui/spinner";
 import { AgentLink } from "@/components/shared/agent-link";
+import { JsonTree } from "@/components/shared/json-tree";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { effectiveChildStatus } from "@/components/workflows/graph-utils";
-import { JsonTree } from "@/components/workflows/json-tree";
 import { foreachParentIds, parseSyntheticStepId } from "@/lib/synthetic-step-id";
 import { cn, formatElapsed, formatSmartTime } from "@/lib/utils";
 
@@ -28,6 +23,10 @@ export interface StepCardProps {
   onToggleExpand: () => void;
   /** Rendered inside a `foreach` group — the parent label is already on the group header. */
   inGroup?: boolean;
+  /** A foreach item's earlier attempt rows, oldest first. `step` is the latest attempt. */
+  earlierAttempts?: WorkflowRunStep[];
+  /** A linked step row (`?step=`): an earlier attempt it names opens and is marked. */
+  focusStepId?: string;
 }
 
 /** Format a byte count as a human-readable string (B, KB, MB). */
@@ -40,7 +39,8 @@ function formatBytes(bytes: number): string {
 /** Safely get the JSON string length of a value for byte-size display. */
 function jsonByteSize(value: unknown): number {
   try {
-    return typeof value === "string" ? value.length : JSON.stringify(value).length;
+    const str = typeof value === "string" ? value : JSON.stringify(value);
+    return new TextEncoder().encode(str).length;
   } catch {
     return 0;
   }
@@ -57,7 +57,20 @@ function parseDiagnostics(raw: string | undefined): { unresolvedTokens?: string[
 }
 
 export const StepCard = forwardRef<HTMLDivElement, StepCardProps>(
-  ({ step, workflowNodes, isSelected, isExpanded, onClick, onToggleExpand, inGroup }, ref) => {
+  (
+    {
+      step,
+      workflowNodes,
+      isSelected,
+      isExpanded,
+      onClick,
+      onToggleExpand,
+      inGroup,
+      earlierAttempts = [],
+      focusStepId,
+    },
+    ref,
+  ) => {
     // `foreach` children carry synthetic `<parentNodeId>#<itemKey>` ids — the definition only holds
     // the parent node, so label and config always resolve against the parent.
     const { parentNodeId, itemKey } = parseSyntheticStepId(
@@ -76,15 +89,15 @@ export const StepCard = forwardRef<HTMLDivElement, StepCardProps>(
     // matching the graph's classification and the group's ok/failed chip.
     const displayStatus = itemKey ? effectiveChildStatus(step) : step.status;
 
-    // Foreach children carry their zero-based iteration in step.input — badge them as
-    // `foreach #<iteration>` instead of the (always agent-task) executor type.
+    // Foreach children carry their zero-based iteration in step.input — badge them with the
+    // body's executor type plus the iteration: `<nodeType> · #<iteration>`.
     const iteration =
       itemKey && typeof step.input === "object" && step.input !== null
         ? (step.input as Record<string, unknown>).index
         : undefined;
     const typeBadge =
       itemKey != null
-        ? `foreach ${typeof iteration === "number" ? `#${iteration}` : "item"}`
+        ? `${step.nodeType} · ${typeof iteration === "number" ? `#${iteration}` : "item"}`
         : step.nodeType;
 
     return (
@@ -101,19 +114,25 @@ export const StepCard = forwardRef<HTMLDivElement, StepCardProps>(
       >
         {/* Header row - always visible */}
         <div className="w-full flex items-center gap-2 px-3 py-2">
-          {inGroup && itemKey ? (
-            <span className="text-sm font-medium font-mono truncate">{itemKey}</span>
-          ) : (
-            <>
-              <span className="text-sm font-medium truncate">{label}</span>
+          <button
+            type="button"
+            aria-pressed={isSelected}
+            className="flex min-w-0 items-center gap-2 rounded text-left focus-visible:outline-2 focus-visible:outline-ring"
+          >
+            {inGroup && itemKey ? (
+              <span className="text-sm font-medium font-mono truncate">{itemKey}</span>
+            ) : (
+              <>
+                <span className="text-sm font-medium truncate">{label}</span>
 
-              {itemKey && (
-                <span className="text-xs text-muted-foreground font-mono truncate">
-                  &middot; {itemKey}
-                </span>
-              )}
-            </>
-          )}
+                {itemKey && (
+                  <span className="text-xs text-muted-foreground font-mono truncate">
+                    &middot; {itemKey}
+                  </span>
+                )}
+              </>
+            )}
+          </button>
 
           <Badge
             variant="outline"
@@ -122,6 +141,15 @@ export const StepCard = forwardRef<HTMLDivElement, StepCardProps>(
               "shrink-0",
               (itemKey != null || step.nodeType === "foreach") &&
                 "border-action-foreach/40 text-action-foreach",
+              itemKey == null &&
+                step.nodeType === "sub-workflow" &&
+                "border-action-sub-workflow/40 text-action-sub-workflow",
+              itemKey == null &&
+                step.nodeType === "system-one-decision" &&
+                "border-action-system-one-decision/40 text-action-system-one-decision",
+              itemKey == null &&
+                step.nodeType === "system-one-extraction" &&
+                "border-action-system-one-extraction/40 text-action-system-one-extraction",
             )}
           >
             {typeBadge}
@@ -138,6 +166,16 @@ export const StepCard = forwardRef<HTMLDivElement, StepCardProps>(
           )}
 
           <StatusBadge status={displayStatus} className="shrink-0" />
+
+          {earlierAttempts.length > 0 && (
+            <Badge
+              variant="outline"
+              size="tag"
+              className="shrink-0 border-status-active/30 text-status-active-strong"
+            >
+              attempt {earlierAttempts.length + 1}
+            </Badge>
+          )}
 
           <div className="ml-auto flex items-center gap-1.5 shrink-0">
             {duration && (
@@ -230,6 +268,15 @@ export const StepCard = forwardRef<HTMLDivElement, StepCardProps>(
 
             {/* Output — smart rendering by nodeType */}
             <StepOutput step={step} node={node} />
+
+            {earlierAttempts.length > 0 && (
+              <AttemptHistory
+                attempts={earlierAttempts}
+                node={node}
+                focusStepId={focusStepId}
+                defaultOpen={earlierAttempts.some((attempt) => attempt.id === focusStepId)}
+              />
+            )}
           </div>
         )}
       </div>
@@ -253,6 +300,18 @@ function StepOutput({ step, node }: { step: WorkflowRunStep; node?: WorkflowNode
     return <ScriptOutput step={step} />;
   }
 
+  if (step.nodeType === "system-one-decision") {
+    return <SystemOneOutput step={step} node={node} />;
+  }
+
+  if (step.nodeType === "system-one-extraction") {
+    return <SystemOneExtractionOutput step={step} />;
+  }
+
+  if (step.nodeType === "sub-workflow") {
+    return <SubWorkflowOutput step={step} />;
+  }
+
   // Generic fallback for other step types
   return <GenericOutput step={step} />;
 }
@@ -265,7 +324,7 @@ function AgentTaskOutput({ step }: { step: WorkflowRunStep }) {
     if (step.status === "running" || step.status === "waiting" || step.status === "pending") {
       return (
         <div className="flex items-center gap-2 text-xs text-muted-foreground py-1">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          <Spinner className="size-3.5" />
           <span>Task in progress</span>
         </div>
       );
@@ -307,7 +366,7 @@ function HitlOutput({ step, node }: { step: WorkflowRunStep; node?: WorkflowNode
   const output = step.output as
     | {
         requestId: string;
-        status: "approved" | "rejected" | "timeout";
+        status: "approved" | "rejected" | "timeout" | "cancelled";
         responses: Record<string, unknown> | null;
       }
     | null
@@ -319,7 +378,7 @@ function HitlOutput({ step, node }: { step: WorkflowRunStep; node?: WorkflowNode
       return (
         <div className="flex items-center gap-2 text-xs text-status-active-strong py-1">
           <span className="relative flex h-2 w-2">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-status-active opacity-75" />
+            <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-status-active opacity-75" />
             <span className="relative inline-flex rounded-full h-2 w-2 bg-status-active" />
           </span>
           <span>Awaiting approval</span>
@@ -347,13 +406,17 @@ function HitlOutput({ step, node }: { step: WorkflowRunStep; node?: WorkflowNode
       ? "border-status-success/30 text-status-success-strong"
       : output.status === "rejected"
         ? "border-status-error/30 text-status-error-strong"
-        : "border-status-active/30 text-status-active-strong";
+        : output.status === "cancelled"
+          ? "border-border text-muted-foreground"
+          : "border-status-active/30 text-status-active-strong";
   const statusLabel =
     output.status === "approved"
       ? "Approved"
       : output.status === "rejected"
         ? "Rejected"
-        : "Timed out";
+        : output.status === "cancelled"
+          ? "Cancelled"
+          : "Timed out";
 
   return (
     <div className="space-y-2">
@@ -482,6 +545,507 @@ function GenericOutput({ step }: { step: WorkflowRunStep }) {
       <span className="text-xs text-muted-foreground uppercase tracking-wide">Output</span>
       <CollapsibleOutput label="output" data={step.output} />
       <RawJsonToggle data={step.output} />
+    </div>
+  );
+}
+
+type SystemOneAnswer =
+  | { type: "noul"; noul: number }
+  | { type: "choice"; choice: string; confidence: number }
+  | { type: "score"; score: number; confidence: number };
+
+type SystemOneReviewQuestion = {
+  confidence: number;
+  inBand: boolean;
+  decidedBy: "model" | "human";
+  modelAnswer?: string | number;
+};
+
+type SystemOneDecision = {
+  model: string;
+  answers: Record<string, SystemOneAnswer>;
+  usage?: { input_tokens: number; output_tokens: number };
+  routing?: { model: string };
+  review?: {
+    status: "not_required" | "pending" | "approved" | "rejected" | "timeout";
+    approvalRequestId?: string;
+    reason?: string;
+    questions: Record<string, SystemOneReviewQuestion>;
+  };
+};
+
+const REVIEW_STATUS: Record<string, { label: string; className: string }> = {
+  not_required: { label: "No review needed", className: "border-border text-muted-foreground" },
+  pending: {
+    label: "Awaiting review",
+    className: "border-status-active/30 text-status-active-strong",
+  },
+  approved: {
+    label: "Review approved",
+    className: "border-status-success/30 text-status-success-strong",
+  },
+  rejected: {
+    label: "Review rejected",
+    className: "border-status-error/30 text-status-error-strong",
+  },
+  timeout: {
+    label: "Review timed out",
+    className: "border-status-active/30 text-status-active-strong",
+  },
+};
+
+function formatAnswer(answer: SystemOneAnswer): string {
+  if (answer.type === "choice") return answer.choice;
+  if (answer.type === "score") return String(answer.score);
+  return answer.noul.toFixed(2);
+}
+
+/** The confidence shown for an answer: the review's tested number, else the answer's own. */
+function answerConfidence(
+  answer: SystemOneAnswer,
+  review?: SystemOneReviewQuestion,
+): number | null {
+  if (review) return review.confidence;
+  return answer.type === "noul" ? null : answer.confidence;
+}
+
+function ConfidenceBar({
+  value,
+  fill = "bg-action-system-one-decision",
+}: {
+  value: number;
+  fill?: string;
+}) {
+  const pct = Math.round(Math.min(Math.max(value, 0), 1) * 100);
+  return (
+    <div className="flex items-center gap-1.5" title={`confidence ${value}`}>
+      <div className="h-1.5 w-16 rounded-full bg-muted overflow-hidden">
+        <div className={cn("h-full", fill)} style={{ width: `${pct}%` }} />
+      </div>
+      <span className="text-[10px] font-mono text-muted-foreground">{pct}%</span>
+    </div>
+  );
+}
+
+/** A `system-one-decision` step: each question's answer, how sure the model was, and who decided. */
+function SystemOneOutput({ step, node }: { step: WorkflowRunStep; node?: WorkflowNode }) {
+  const output = step.output as SystemOneDecision | null | undefined;
+
+  if (output == null || typeof output !== "object" || !output.answers) {
+    if (step.status === "running" || step.status === "pending") {
+      return (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground py-1">
+          <Spinner className="size-3.5" />
+          <span>Asking the model</span>
+        </div>
+      );
+    }
+    return <GenericOutput step={step} />;
+  }
+
+  const review = output.review;
+  const reviewStatus = review ? REVIEW_STATUS[review.status] : undefined;
+  const model = output.routing?.model ?? output.model;
+
+  return (
+    <div className="space-y-2">
+      <span className="text-xs text-muted-foreground uppercase tracking-wide">Decision</span>
+      <div className="flex items-center gap-2 flex-wrap">
+        {reviewStatus && (
+          <Badge variant="outline" size="tag" className={reviewStatus.className}>
+            {reviewStatus.label}
+          </Badge>
+        )}
+        <Badge variant="outline" size="tag" className="font-mono">
+          {model}
+        </Badge>
+        {review?.approvalRequestId && (
+          <Link
+            to={`/approval-requests/${review.approvalRequestId}`}
+            className="text-primary hover:underline font-mono text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            &rarr; {review.approvalRequestId.slice(0, 8)}
+          </Link>
+        )}
+      </div>
+
+      {review?.status === "pending" && step.status === "waiting" && (
+        <PendingReview step={step} node={node} />
+      )}
+
+      {review?.reason && <p className="text-xs text-status-error-strong">{review.reason}</p>}
+
+      <div className="space-y-1.5">
+        {Object.entries(output.answers).map(([id, answer]) => {
+          const question = review?.questions[id];
+          const confidence = answerConfidence(answer, question);
+          const decidedBy = question?.decidedBy ?? "model";
+          return (
+            <div
+              key={id}
+              className="rounded-md border border-border/50 px-3 py-2 flex items-center gap-2 flex-wrap"
+            >
+              <span className="text-xs text-muted-foreground font-mono">{id}</span>
+              <span className="text-xs font-medium">{formatAnswer(answer)}</span>
+              {confidence != null && <ConfidenceBar value={confidence} />}
+              <Badge
+                variant="outline"
+                size="tag"
+                className={cn(
+                  "ml-auto",
+                  decidedBy === "human" && "border-status-info/30 text-status-info-strong",
+                )}
+              >
+                decided by {decidedBy}
+              </Badge>
+              {question?.inBand && decidedBy === "model" && (
+                <Badge
+                  variant="outline"
+                  size="tag"
+                  className="border-status-active/30 text-status-active-strong"
+                >
+                  in review band
+                </Badge>
+              )}
+              {decidedBy === "human" && question?.modelAnswer !== undefined && (
+                <span className="w-full text-[10px] text-muted-foreground">
+                  model said {String(question.modelAnswer)}
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {output.usage && (
+        <p className="text-[10px] text-muted-foreground font-mono">
+          {output.usage.input_tokens} in · {output.usage.output_tokens} out tokens
+        </p>
+      )}
+
+      <RawJsonToggle data={output} />
+    </div>
+  );
+}
+
+type ExtractionPoint = number | string;
+
+type SystemOneExtractionAnswer = {
+  type: string;
+  value: unknown;
+  guess?: unknown;
+  p_null?: number;
+  confidence?: number;
+  unit?: string;
+  median?: ExtractionPoint | ExtractionPoint[];
+  p10?: ExtractionPoint | ExtractionPoint[];
+  p90?: ExtractionPoint | ExtractionPoint[];
+};
+
+type SystemOneExtraction = {
+  model: string;
+  answers: Record<string, SystemOneExtractionAnswer>;
+  usage?: { input_tokens: number; output_tokens: number };
+  truncated?: boolean;
+};
+
+function showPoints(value: ExtractionPoint | ExtractionPoint[] | undefined): string {
+  if (value === undefined) return "?";
+  return Array.isArray(value) ? value.join(", ") : String(value);
+}
+
+/**
+ * An extracted value as one line: a list joined, a range for estimates and forecasts.
+ * An estimate's `value` (Clairic's rounded mean) can differ from its median, so both show.
+ */
+function formatExtracted(answer: SystemOneExtractionAnswer): string {
+  if (answer.type === "estimate" || answer.type === "forecast") {
+    const range = `p10 ${showPoints(answer.p10)} – p90 ${showPoints(answer.p90)}`;
+    if (
+      answer.type === "estimate" &&
+      (typeof answer.value === "number" || typeof answer.value === "string")
+    ) {
+      return `${answer.value} · median ${showPoints(answer.median)} (${range})`;
+    }
+    return `${showPoints(answer.median)} (${range})`;
+  }
+  if (Array.isArray(answer.value)) {
+    return answer.value.length > 0 ? answer.value.map(String).join(", ") : "(none)";
+  }
+  return String(answer.value);
+}
+
+/** A `system-one-extraction` step: each field's value, how sure the model was, and what it would have guessed. */
+export function SystemOneExtractionOutput({ step }: { step: WorkflowRunStep }) {
+  const output = step.output as SystemOneExtraction | null | undefined;
+
+  if (output == null || typeof output !== "object" || !output.answers) {
+    if (step.status === "running" || step.status === "pending") {
+      return (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground py-1">
+          <Spinner className="size-3.5" />
+          <span>Reading the input</span>
+        </div>
+      );
+    }
+    return <GenericOutput step={step} />;
+  }
+
+  return (
+    <div className="space-y-2">
+      <span className="text-xs text-muted-foreground uppercase tracking-wide">Extraction</span>
+      <div className="flex items-center gap-2 flex-wrap">
+        <Badge variant="outline" size="tag" className="font-mono">
+          {output.model}
+        </Badge>
+        {output.truncated && (
+          <Badge
+            variant="outline"
+            size="tag"
+            className="border-status-active/30 text-status-active-strong"
+          >
+            input truncated
+          </Badge>
+        )}
+      </div>
+
+      <div className="space-y-1.5">
+        {Object.entries(output.answers).map(([id, answer]) => {
+          const missing = answer.value === null;
+          return (
+            <div
+              key={id}
+              className="rounded-md border border-border/50 px-3 py-2 flex items-center gap-2 flex-wrap"
+            >
+              <span className="text-xs text-muted-foreground font-mono">{id}</span>
+              <Badge variant="outline" size="tag" className="font-mono">
+                {answer.type}
+              </Badge>
+              {missing ? (
+                <span className="text-xs text-muted-foreground italic">not in the input</span>
+              ) : (
+                <span className="text-xs font-medium break-all">
+                  {formatExtracted(answer)}
+                  {answer.unit ? ` ${answer.unit}` : ""}
+                </span>
+              )}
+              {answer.confidence != null && (
+                <span className="ml-auto">
+                  <ConfidenceBar value={answer.confidence} fill="bg-action-system-one-extraction" />
+                </span>
+              )}
+              {missing && answer.guess != null && (
+                <span className="w-full text-[10px] text-muted-foreground">
+                  best guess {String(answer.guess)}
+                  {answer.p_null != null ? ` · p(null) ${answer.p_null.toFixed(3)}` : ""}
+                </span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {output.usage && (
+        <p className="text-[10px] text-muted-foreground font-mono">
+          {output.usage.input_tokens} in · {output.usage.output_tokens} out tokens
+        </p>
+      )}
+
+      <RawJsonToggle data={output} />
+    </div>
+  );
+}
+
+/** The approval request a parked `system-one-decision` step is waiting on. */
+function PendingReview({ step, node }: { step: WorkflowRunStep; node?: WorkflowNode }) {
+  const { data: requests } = useApprovalRequests({ workflowRunId: step.runId });
+  const request = requests?.find((r) => r.workflowRunStepId === step.id && r.status === "pending");
+  const humanReview = node?.config?.humanReview as
+    | { band?: { min?: number; max?: number } }
+    | undefined;
+  const band = humanReview?.band;
+
+  return (
+    <div className="flex items-center gap-2 text-xs text-status-active-strong py-1 flex-wrap">
+      <span className="relative flex h-2 w-2">
+        <span className="animate-ping motion-reduce:animate-none absolute inline-flex h-full w-full rounded-full bg-status-active opacity-75" />
+        <span className="relative inline-flex rounded-full h-2 w-2 bg-status-active" />
+      </span>
+      <span>{request ? request.title : "Awaiting approval"}</span>
+      {request && (
+        <Link
+          to={`/approval-requests/${request.id}`}
+          className="text-primary hover:underline font-mono"
+          onClick={(e) => e.stopPropagation()}
+        >
+          &rarr; {request.id.slice(0, 8)}
+        </Link>
+      )}
+      {typeof band?.min === "number" && typeof band?.max === "number" && (
+        <span className="text-muted-foreground">
+          review band {band.min}–{band.max}
+        </span>
+      )}
+    </div>
+  );
+}
+
+type SubWorkflowStepOutput = {
+  runId: string;
+  outputs: Record<string, unknown>;
+  error?: string;
+};
+
+/** A `sub-workflow` step: the child run's status and each child node's result. */
+export function SubWorkflowOutput({ step }: { step: WorkflowRunStep }) {
+  const output = step.output as SubWorkflowStepOutput | null | undefined;
+  const runId = output && typeof output.runId === "string" ? output.runId : "";
+  // Only the child's status and step statuses are shown, so skip its context and step inputs.
+  const { data: childRun } = useWorkflowRunSlim(runId);
+  const { data: childWorkflow } = useWorkflow(childRun?.workflowId ?? "");
+
+  if (output == null || !runId) {
+    if (step.status === "running" || step.status === "waiting" || step.status === "pending") {
+      return (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground py-1">
+          <Spinner className="size-3.5" />
+          <span>Waiting for the child run</span>
+        </div>
+      );
+    }
+    return <GenericOutput step={step} />;
+  }
+
+  const nodes = childWorkflow?.definition.nodes;
+  // Latest step per node wins, as on the graph.
+  const childSteps = new Map((childRun?.steps ?? []).map((s) => [s.nodeId, s]));
+  // `run` is the engine's `{ id }` context entry, not a node result.
+  const results = Object.entries(output.outputs ?? {}).filter(([key]) => key !== "run");
+
+  return (
+    <div className="space-y-2">
+      <span className="text-xs text-muted-foreground uppercase tracking-wide">Child run</span>
+      <div className="flex items-center gap-2 flex-wrap">
+        {childRun && <StatusBadge status={childRun.status} />}
+        {childWorkflow && (
+          <Link
+            to={`/workflows/${childWorkflow.id}`}
+            className="text-xs hover:underline"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {childWorkflow.name}
+          </Link>
+        )}
+        <Link
+          to={`/workflow-runs/${runId}`}
+          className="text-primary hover:underline font-mono text-xs"
+          onClick={(e) => e.stopPropagation()}
+        >
+          &rarr; run {runId.slice(0, 8)}
+        </Link>
+      </div>
+
+      {output.error && (
+        <p className="text-xs text-status-error-strong">Partial failure: {output.error}</p>
+      )}
+
+      {results.length > 0 && (
+        <div className="space-y-1.5">
+          <span className="text-[10px] text-muted-foreground uppercase tracking-wide">
+            Node results ({results.length})
+          </span>
+          {results.map(([nodeId, value]) => {
+            const childNode = nodes?.find((n) => n.id === nodeId);
+            const childStep = childSteps.get(nodeId);
+            return (
+              <div key={nodeId} className="rounded-md border border-border/50 px-3 py-2 space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-medium">{childNode?.label || nodeId}</span>
+                  {childNode && (
+                    <Badge variant="outline" size="tag">
+                      {childNode.type}
+                    </Badge>
+                  )}
+                  {childStep && <StatusBadge status={childStep.status} className="ml-auto" />}
+                </div>
+                <CollapsibleOutput label="result" data={value} />
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <RawJsonToggle data={output} />
+    </div>
+  );
+}
+
+// --- Foreach attempt history ---
+
+/**
+ * A foreach item's earlier attempts behind a disclosure, oldest first: each with its status,
+ * error, finished time and the same task or child-run output as the latest attempt.
+ */
+export function AttemptHistory({
+  attempts,
+  node,
+  defaultOpen = false,
+  focusStepId,
+}: {
+  attempts: WorkflowRunStep[];
+  node?: WorkflowNode;
+  defaultOpen?: boolean;
+  /** The linked attempt row, outlined. */
+  focusStepId?: string;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className="space-y-1.5">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen(!open);
+        }}
+        className="flex items-center gap-1 text-xs text-muted-foreground uppercase tracking-wide hover:text-foreground transition-colors"
+      >
+        {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+        Earlier attempts ({attempts.length})
+      </button>
+      {open && (
+        <div className="space-y-1.5">
+          {attempts.map((attempt, i) => (
+            <div
+              key={attempt.id}
+              data-focused={attempt.id === focusStepId || undefined}
+              className={cn(
+                "rounded-md border border-border/50 px-3 py-2 space-y-2",
+                attempt.id === focusStepId && "border-primary ring-1 ring-primary/40",
+              )}
+            >
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-medium">attempt {i + 1}</span>
+                <StatusBadge status={effectiveChildStatus(attempt)} />
+                {attempt.finishedAt && (
+                  <span className="ml-auto text-xs text-muted-foreground">
+                    {formatSmartTime(attempt.finishedAt)}
+                  </span>
+                )}
+              </div>
+              {attempt.error && (
+                <Alert variant="destructive" className="py-2">
+                  <AlertCircle className="h-3.5 w-3.5" />
+                  <AlertDescription className="text-xs font-mono whitespace-pre-wrap">
+                    {attempt.error}
+                  </AlertDescription>
+                </Alert>
+              )}
+              <StepOutput step={attempt} node={node} />
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -676,7 +1240,11 @@ function RawJsonToggle({ data }: { data: unknown }) {
       </button>
       {showRaw && (
         <pre className="mt-1 whitespace-pre-wrap text-xs font-mono leading-relaxed rounded-md bg-muted p-3 text-muted-foreground max-h-[300px] overflow-y-auto">
-          {typeof data === "string" ? data : JSON.stringify(data, null, 2)}
+          {data === undefined
+            ? "No output"
+            : typeof data === "string"
+              ? data
+              : JSON.stringify(data, null, 2)}
         </pre>
       )}
     </div>

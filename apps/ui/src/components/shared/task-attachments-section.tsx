@@ -1,25 +1,45 @@
 import {
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Copy,
   Download,
   Expand,
   ExternalLink,
+  Eye,
+  EyeOff,
   File,
   FileText,
+  Film,
   Image as ImageIcon,
-  Loader2,
+  Link2,
+  PanelsTopLeft,
   Paperclip,
   Star,
   Trash2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchTaskAttachmentBlob, useDeleteAttachment, useTaskAttachments } from "@/api/fs";
-import type { TaskAttachment, TaskAttachmentKind } from "@/api/types";
+import type { AgentTaskStatus, TaskAttachment } from "@/api/types";
+import { Spinner } from "@/components/kibo-ui/spinner";
+import { useLinkPreviewClick } from "@/components/link-preview/link-preview-state";
 import { CollapsibleSection } from "@/components/shared/collapsible-section";
-import { AttachmentName, buildAgentFsLiveUrl } from "@/components/shared/task-attachment-link";
-import { Badge } from "@/components/ui/badge";
+import { CopyValueButton } from "@/components/shared/copy-value-button";
+import { InAppOrExternalLink } from "@/components/shared/in-app-or-external-link";
+import { SwarmLinkView, useSwarmLinkOrigins } from "@/components/shared/markdown-link-chip";
+import {
+  type AgentFsLinkContext,
+  AttachmentName,
+  agentFsAttachmentLinks,
+  resolveAgentFsLiveUrl,
+} from "@/components/shared/task-attachment-link";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -28,78 +48,39 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { MiddleTruncation } from "@/components/ui/middle-truncation";
+import { useOptionalAgentFs } from "@/contexts/agent-fs-context";
+import { formatBytes } from "@/lib/format-bytes";
+import { scrubSecretText } from "@/lib/scrub-secrets";
+import { parseSwarmLink, withoutLinkedUrls } from "@/lib/swarm-links";
 import { cn } from "@/lib/utils";
+import { TERMINAL_STATUSES } from "../../lib/task-activity";
+import { useSessionPaneActive } from "../sessions/session-pane-active";
 
 /**
  * Per-row resolution mirrors `resolveAttachmentDisplay` in `src/slack/blocks.ts`.
- * For `agent-fs` we build a public live-URL when the row carries `orgId` and
- * `driveId` on that same row; otherwise the row stays non-clickable and we
- * surface the raw path so users can copy it manually.
+ * For `agent-fs` we build a public live-URL from the row's `orgId` and
+ * `driveId` (or, while Comb is on, the swarm drive when the row has neither);
+ * otherwise the row stays non-clickable and we surface the raw path so users
+ * can copy it manually. `combTo` opens an agent-fs file in Comb (same tab)
+ * while Comb is connected; `href` then stays the "Open in agent-fs" action.
  */
-function resolveHref(a: TaskAttachment): string | null {
+function resolveLinks(
+  a: TaskAttachment,
+  agentFs: AgentFsLinkContext | null,
+): { href: string | null; combTo: string | null } {
   switch (a.kind) {
     case "url":
-      return a.url ?? null;
+      return { href: a.url ?? null, combTo: null };
     case "page":
       // SPA-relative — react-router handles `/pages/:id`. We still render as
       // an anchor with target="_blank" so the link survives copy/paste.
-      return a.pageId ? `/pages/${a.pageId}` : null;
+      return { href: a.pageId ? `/pages/${a.pageId}` : null, combTo: null };
     case "agent-fs":
-      return buildAgentFsLiveUrl({ path: a.path, orgId: a.orgId, driveId: a.driveId });
+      return agentFsAttachmentLinks(a, agentFs);
     case "shared-fs":
-      return null;
+      return { href: null, combTo: null };
   }
-}
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  if (kb < 1024) return `${kb.toFixed(1)} KB`;
-  const mb = kb / 1024;
-  if (mb < 1024) return `${mb.toFixed(1)} MB`;
-  return `${(mb / 1024).toFixed(2)} GB`;
-}
-
-function KindBadge({ kind }: { kind: TaskAttachmentKind }) {
-  return (
-    <Badge variant="outline" size="tag" className="text-muted-foreground">
-      {kind}
-    </Badge>
-  );
-}
-
-function ProviderBadge({ providerId }: { providerId?: string }) {
-  if (!providerId) return null;
-  return (
-    <Badge variant="secondary" size="tag" className="text-muted-foreground">
-      {providerId}
-    </Badge>
-  );
-}
-
-function CopyPathButton({ value }: { value: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <button
-      type="button"
-      aria-label={copied ? "Copied" : "Copy path"}
-      onClick={(e) => {
-        e.stopPropagation();
-        navigator.clipboard.writeText(value).then(() => {
-          setCopied(true);
-          window.setTimeout(() => setCopied(false), 1500);
-        });
-      }}
-      className={cn(
-        "inline-flex h-5 w-5 items-center justify-center rounded-md",
-        "border border-border bg-popover/60 text-muted-foreground",
-        "opacity-70 transition-opacity hover:opacity-100 hover:text-foreground",
-        copied && "opacity-100 text-status-success-strong",
-      )}
-    >
-      {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-    </button>
-  );
 }
 
 type PreviewKind = "image" | "video" | "pdf" | "text";
@@ -189,12 +170,76 @@ function PreviewIcon({ kind }: { kind: PreviewKind | null }) {
   return <File className="h-4 w-4 text-muted-foreground" />;
 }
 
-function scrubPreviewText(text: string): string {
-  return text
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/g, "$1[REDACTED]")
-    .replace(/\b([A-Z0-9_]*(?:API|TOKEN|SECRET|KEY)[A-Z0-9_]*\s*=\s*)[^\s"'`]+/gi, "$1[REDACTED]")
-    .replace(/\b(aswt_|sk-|af_)[A-Za-z0-9._-]{12,}/g, "$1[REDACTED]");
+/** A list row's icon: a page, or the file's type. Links render as chips (`UrlAttachmentChip`). */
+function KindIcon({
+  attachment,
+  previewKind,
+}: {
+  attachment: TaskAttachment;
+  previewKind: PreviewKind | null;
+}) {
+  const className = "size-4";
+  if (attachment.kind === "page") return <PanelsTopLeft className={className} />;
+  if (previewKind === "image") return <ImageIcon className={className} />;
+  if (previewKind === "video") return <Film className={className} />;
+  if (previewKind === "text" || previewKind === "pdf") return <FileText className={className} />;
+  return <File className={className} />;
 }
+
+/** "task-deliverable" reads "Task deliverable". A sentence stays as it is. */
+const SLUG_RE = /^[a-z0-9]+(?:[-_][a-z0-9]+)*$/;
+
+function humanizeSlug(slug: string): string {
+  const words = slug.replace(/[-_]/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function hostOf(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).host.replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A list row's one meta line: what the row is ("Page" or the file's
+ * type), its size, and a short intent ("Task
+ * deliverable"). A longer intent or description goes on its own line
+ * (`note`).
+ */
+function rowMeta(
+  attachment: TaskAttachment,
+  previewKind: PreviewKind | null,
+): { meta: string; note: string | null } {
+  // A file named without an extension ("Research report") keeps it in its path.
+  const extension = getExtension(attachment.name) || getExtension(attachment.path ?? "");
+  const what =
+    attachment.kind === "page"
+      ? "Page"
+      : extension
+        ? extension.toUpperCase()
+        : previewKind === "pdf"
+          ? "PDF"
+          : previewKind
+            ? previewKind.charAt(0).toUpperCase() + previewKind.slice(1)
+            : "File";
+  const descriptor = attachment.intent || attachment.description || null;
+  const shortIntent = descriptor && SLUG_RE.test(descriptor) ? humanizeSlug(descriptor) : null;
+  const meta = [
+    what,
+    attachment.sizeBytes != null ? formatBytes(attachment.sizeBytes) : null,
+    attachment.kind === "shared-fs" ? "shared-fs" : null,
+    shortIntent,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return { meta, note: shortIntent ? null : descriptor };
+}
+
+/** A list row's hover action: a 24 px ghost icon button. */
+const ROW_ACTION = "size-6 text-muted-foreground hover:text-foreground";
 
 function AttachmentRow({
   attachment,
@@ -211,23 +256,33 @@ function AttachmentRow({
   taskId: string;
   variant?: "card" | "prompt";
 }) {
-  const href = resolveHref(attachment);
-  const descriptor = attachment.intent || attachment.description;
-  const previewKind = getPreviewKind(attachment);
+  const agentFs = useOptionalAgentFs();
+  const { href, combTo } = resolveLinks(attachment, agentFs);
+  // On the task and session pages an agent-fs file or a page opens the preview
+  // panel. `href` uses the resolved live host (with a fallback when the server
+  // sets none), so detection must match that host, not only the configured one.
+  const linkOrigins = useSwarmLinkOrigins();
+  const liveUrl = agentFs?.liveUrl;
+  const origins = useMemo(
+    () => ({ ...linkOrigins, agentFsLive: resolveAgentFsLiveUrl(liveUrl) }),
+    [linkOrigins, liveUrl],
+  );
+  const previewClick = useLinkPreviewClick(href, origins);
+  // A worker-volume shared-fs path has no bytes behind the raw route: show
+  // the path only, with no preview or download that would 404.
+  const workerVolume = attachment.kind === "shared-fs" && attachment.providerId !== "local-fs";
+  const previewKind = workerVolume ? null : getPreviewKind(attachment);
   const [expanded, setExpanded] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [preview, setPreview] = useState<PreviewState>({ kind: "idle" });
   const previewStateRef = useRef<PreviewState["kind"]>("idle");
   const sourceKey = `${taskId}:${attachment.id}`;
   const previousSourceKeyRef = useRef(sourceKey);
-  // For agent-fs / shared-fs we show the raw path so users can at least copy
-  // it; for `page` and `url` the anchor itself communicates the target.
-  const pathDisplay =
-    attachment.kind === "shared-fs"
-      ? `shared-fs:${attachment.path ?? ""}`
-      : attachment.kind === "agent-fs"
-        ? `agent-fs:${attachment.path ?? ""}`
-        : null;
+  // Only drive files have bytes to download (the raw route 404s for `url`
+  // and `page`), and a path to copy. For `page` and `url` the name is the link.
+  const isFile = attachment.kind === "agent-fs" || attachment.kind === "shared-fs";
+  const canDownload = isFile && !workerVolume;
+  const pathDisplay = isFile ? `${attachment.kind}:${attachment.path ?? ""}` : null;
 
   useEffect(() => {
     if (previousSourceKeyRef.current === sourceKey) return;
@@ -265,7 +320,7 @@ function AttachmentRow({
             });
             return;
           }
-          const text = scrubPreviewText(await blob.text());
+          const text = scrubSecretText(await blob.text());
           previewStateRef.current = "text";
           setPreview({
             kind: "text",
@@ -275,7 +330,10 @@ function AttachmentRow({
           return;
         }
         previewStateRef.current = "url";
-        setPreview({ kind: "url", url: URL.createObjectURL(blob), contentType: previewKind });
+        // The iframe renders by the blob's type, which comes from the raw route and
+        // can differ from the stored mimeType that chose "pdf": frame only a PDF.
+        const framed = previewKind === "pdf" ? new Blob([blob], { type: "application/pdf" }) : blob;
+        setPreview({ kind: "url", url: URL.createObjectURL(framed), contentType: previewKind });
       })
       .catch((error) => {
         if (cancelled) return;
@@ -308,7 +366,7 @@ function AttachmentRow({
   if (variant === "prompt") {
     const openPreview = () => {
       if (!previewKind) {
-        onDownload(attachment);
+        if (canDownload) onDownload(attachment);
         return;
       }
       setExpanded(true);
@@ -334,7 +392,7 @@ function AttachmentRow({
             ) : (
               <span className="flex h-full w-full items-center justify-center text-muted-foreground">
                 {preview.kind === "loading" ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <Spinner className="size-4" />
                 ) : (
                   <ImageIcon className="h-5 w-5" />
                 )}
@@ -342,19 +400,21 @@ function AttachmentRow({
             )}
             <span className="absolute inset-x-0 bottom-0 flex items-center gap-1 bg-background/80 px-2 py-1 text-[10px] text-foreground opacity-0 backdrop-blur-sm transition group-hover:opacity-100">
               <ImageIcon className="h-3 w-3 shrink-0" />
-              <span className="truncate">{attachment.name}</span>
+              <MiddleTruncation>{attachment.name}</MiddleTruncation>
             </span>
           </button>
 
           <Dialog open={lightboxOpen} onOpenChange={setLightboxOpen}>
             <DialogContent className="max-h-[92vh] overflow-hidden p-4 sm:max-w-4xl">
               <DialogHeader className="pr-8">
-                <DialogTitle className="truncate text-base">{attachment.name}</DialogTitle>
+                <DialogTitle className="text-base">
+                  <MiddleTruncation>{attachment.name}</MiddleTruncation>
+                </DialogTitle>
                 <DialogDescription>{previewKindLabel(previewKind)}</DialogDescription>
               </DialogHeader>
               {preview.kind === "loading" ? (
                 <div className="flex h-48 items-center justify-center gap-2 rounded-md border border-dashed border-border bg-muted/20 text-sm text-muted-foreground">
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <Spinner className="size-4" />
                   Loading preview
                 </div>
               ) : preview.kind === "error" ? (
@@ -379,6 +439,102 @@ function AttachmentRow({
             ? "Text"
             : attachment.mimeType?.split("/")[1]?.toUpperCase() || attachment.kind;
 
+    if (href) {
+      const metadata = [
+        attachment.kind === "agent-fs" ? "Agent FS" : null,
+        label !== attachment.kind ? label : null,
+        attachment.sizeBytes != null ? formatBytes(attachment.sizeBytes) : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const filename = attachment.path?.split("/").filter(Boolean).at(-1);
+
+      return (
+        <div className="inline-flex w-[24rem] max-w-full items-center rounded-xl border border-border bg-background shadow-sm">
+          <InAppOrExternalLink
+            to={combTo}
+            href={href}
+            className="group flex min-w-0 flex-1 items-center gap-3 rounded-l-xl px-3 py-2.5 text-left hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
+            onClick={previewClick}
+            aria-label={combTo ? `Open ${attachment.name}` : `Open ${attachment.name} in a new tab`}
+            title={attachment.path || attachment.name}
+          >
+            <span className="hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-muted sm:flex">
+              <PreviewIcon kind={previewKind} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="line-clamp-2 break-words text-sm font-medium text-foreground group-hover:text-primary">
+                {attachment.name}
+              </span>
+              {metadata && <span className="block text-xs text-muted-foreground">{metadata}</span>}
+              {!attachment.mimeType && filename && filename !== attachment.name && (
+                <MiddleTruncation className="hidden font-mono text-xs text-muted-foreground sm:block">
+                  {filename}
+                </MiddleTruncation>
+              )}
+            </span>
+            {!combTo && (
+              <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted-foreground group-hover:text-primary" />
+            )}
+          </InAppOrExternalLink>
+          {combTo && (
+            <Button
+              asChild
+              variant="ghost"
+              size="icon-sm"
+              className="shrink-0 border-l border-border-subtle rounded-none text-muted-foreground"
+            >
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label={`Open ${attachment.name} in agent-fs`}
+                title="Open in agent-fs"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </Button>
+          )}
+          {/* A page has no bytes: the raw route serves only drive files. */}
+          {canDownload ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="mr-1 shrink-0 border-l border-border-subtle rounded-l-none text-muted-foreground"
+              onClick={() => onDownload(attachment)}
+              aria-label={`Download ${attachment.name}`}
+              title={`Download ${attachment.name}`}
+            >
+              <Download className="h-3.5 w-3.5" />
+            </Button>
+          ) : null}
+        </div>
+      );
+    }
+
+    if (workerVolume) {
+      // No bytes to preview or download: a plain chip that shows the path.
+      return (
+        <span
+          className="inline-flex max-w-[15rem] items-center gap-2 rounded-xl border border-border bg-background px-2.5 py-2 text-xs shadow-sm sm:max-w-[18rem]"
+          title={pathDisplay ?? attachment.name}
+        >
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+            <PreviewIcon kind={null} />
+          </span>
+          <span className="min-w-0 flex-1">
+            <MiddleTruncation className="font-medium text-foreground">
+              {attachment.name}
+            </MiddleTruncation>
+            <MiddleTruncation className="font-mono text-[10px] text-muted-foreground">
+              {pathDisplay ?? ""}
+            </MiddleTruncation>
+          </span>
+        </span>
+      );
+    }
+
     return (
       <>
         <button
@@ -398,10 +554,12 @@ function AttachmentRow({
             <PreviewIcon kind={previewKind} />
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block truncate font-medium text-foreground">{attachment.name}</span>
+            <MiddleTruncation className="font-medium text-foreground">
+              {attachment.name}
+            </MiddleTruncation>
             <span className="block truncate font-mono text-[10px] uppercase text-muted-foreground">
               {label}
-              {attachment.sizeBytes != null ? ` · ${formatSize(attachment.sizeBytes)}` : ""}
+              {attachment.sizeBytes != null ? ` · ${formatBytes(attachment.sizeBytes)}` : ""}
             </span>
           </span>
           {previewKind ? (
@@ -414,14 +572,16 @@ function AttachmentRow({
         <Dialog open={lightboxOpen} onOpenChange={setLightboxOpen}>
           <DialogContent className="max-h-[92vh] overflow-hidden p-4 sm:max-w-4xl">
             <DialogHeader className="pr-8">
-              <DialogTitle className="truncate text-base">{attachment.name}</DialogTitle>
+              <DialogTitle className="text-base">
+                <MiddleTruncation>{attachment.name}</MiddleTruncation>
+              </DialogTitle>
               <DialogDescription>
                 {previewKind ? previewKindLabel(previewKind) : ""}
               </DialogDescription>
             </DialogHeader>
             {preview.kind === "loading" ? (
               <div className="flex h-48 items-center justify-center gap-2 rounded-md border border-dashed border-border bg-muted/20 text-sm text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />
+                <Spinner className="size-4" />
                 Loading preview
               </div>
             ) : preview.kind === "error" ? (
@@ -442,137 +602,106 @@ function AttachmentRow({
     );
   }
 
+  const name = attachment.name;
+  const { meta, note } = rowMeta(attachment, previewKind);
   return (
-    <div className="rounded-md border border-border/70 bg-background">
-      <div className="flex items-start gap-3 p-3">
-        <button
-          type="button"
-          onClick={toggleExpanded}
-          disabled={!previewKind}
-          className={cn(
-            "mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-muted/40",
-            previewKind && "transition-colors hover:bg-muted",
-          )}
-          aria-label={
-            previewKind
-              ? `${expanded ? "Collapse" : "Expand"} ${attachment.name}`
-              : `${attachment.name} has no inline preview`
-          }
+    // One calm row: a kind icon, the name, one meta line. The actions show on
+    // hover or focus over the row's end. A touch screen shows them under the
+    // text, since it has no hover.
+    <div className="group/attachment hover-linger rounded-lg transition-colors hover:bg-muted focus-within:bg-muted">
+      <div className="relative flex items-start gap-2.5 px-2 py-1.5">
+        <span
+          aria-hidden
+          className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground group-hover/attachment:bg-background group-focus-within/attachment:bg-background"
         >
-          <PreviewIcon kind={previewKind} />
-        </button>
-
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex items-center gap-2">
+          <KindIcon attachment={attachment} previewKind={previewKind} />
+        </span>
+        <div className="min-w-0 flex-1" title={pathDisplay ?? undefined}>
+          <div className="flex min-w-0 items-center gap-1.5">
             {attachment.isPrimary && (
               <Star
-                className="h-3 w-3 shrink-0 text-status-active-strong"
+                className="size-3 shrink-0 text-status-active-strong"
                 aria-label="Primary attachment"
               />
             )}
-            <AttachmentName href={href} name={attachment.name} />
+            <AttachmentName href={href} to={combTo} name={name} onClick={previewClick} />
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <KindBadge kind={attachment.kind} />
-            <ProviderBadge providerId={attachment.providerId} />
+          {meta ? <p className="truncate text-xs text-muted-foreground">{meta}</p> : null}
+          {note ? <p className="line-clamp-2 text-xs text-muted-foreground">{note}</p> : null}
+          <div
+            className={cn(
+              "pointer-events-none absolute top-1 right-1 flex items-center gap-0.5 rounded-md bg-muted p-0.5 opacity-0 transition-opacity duration-150 ease-snappy",
+              "group-hover/attachment:pointer-events-auto group-hover/attachment:opacity-100 group-focus-within/attachment:pointer-events-auto group-focus-within/attachment:opacity-100",
+              "pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:-ml-1 pointer-coarse:mt-0.5 pointer-coarse:w-fit pointer-coarse:bg-transparent pointer-coarse:opacity-100",
+            )}
+          >
             {previewKind ? (
-              <Badge variant="secondary" size="tag" className="text-muted-foreground">
-                {previewKindLabel(previewKind)}
-              </Badge>
-            ) : (
-              <Badge variant="outline" size="tag" className="text-muted-foreground">
-                Download only
-              </Badge>
-            )}
-          </div>
-          {descriptor && (
-            <p className="line-clamp-2 text-xs italic text-muted-foreground">{descriptor}</p>
-          )}
-          {pathDisplay && (
-            <div className="flex items-center gap-1.5">
-              <code className="truncate rounded bg-muted/40 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                {pathDisplay}
-              </code>
-              <CopyPathButton value={attachment.path ?? ""} />
-            </div>
-          )}
-          {(attachment.mimeType || attachment.sizeBytes != null) && (
-            <p className="font-mono text-[10px] text-muted-foreground/70">
-              {[
-                attachment.mimeType,
-                attachment.sizeBytes != null ? formatSize(attachment.sizeBytes) : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </p>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          {previewKind ? (
-            <Button
-              type="button"
-              size="icon"
-              variant="ghost"
-              className="h-7 w-7"
-              onClick={toggleExpanded}
-              aria-label={`${expanded ? "Collapse" : "Expand"} ${attachment.name}`}
-              title={expanded ? "Collapse" : "Expand"}
-            >
-              {expanded ? (
-                <ChevronDown className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5" />
-              )}
-            </Button>
-          ) : href ? (
-            <Button type="button" size="icon" variant="ghost" className="h-7 w-7" asChild>
-              <a
-                href={href}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label={`Open ${attachment.name}`}
-                title="Open"
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                className={ROW_ACTION}
+                onClick={toggleExpanded}
+                aria-expanded={expanded}
+                aria-label={`${expanded ? "Hide" : "Show"} ${name} preview`}
+                title={expanded ? "Hide preview" : "Show preview"}
               >
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
-            </Button>
-          ) : null}
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            className="h-7 w-7"
-            onClick={() => onDownload(attachment)}
-            aria-label={`Download ${attachment.name}`}
-            title="Download"
-          >
-            <Download className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            className="h-7 w-7 text-status-error-strong hover:text-status-error-strong"
-            onClick={() => onDelete?.(attachment)}
-            disabled={deleting}
-            aria-label={`Delete ${attachment.name}`}
-            title="Delete"
-          >
-            {deleting ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Trash2 className="h-3.5 w-3.5" />
-            )}
-          </Button>
+                {expanded ? <EyeOff /> : <Eye />}
+              </Button>
+            ) : null}
+            {/* The name opens Comb, so the live link moves here as "Open in agent-fs". */}
+            {href && combTo ? (
+              <Button type="button" size="icon-xs" variant="ghost" className={ROW_ACTION} asChild>
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={`Open ${name} in agent-fs`}
+                  title="Open in agent-fs"
+                >
+                  <ExternalLink />
+                </a>
+              </Button>
+            ) : null}
+            {isFile && attachment.path ? (
+              <CopyValueButton
+                value={attachment.path}
+                label="Copy path"
+                size="icon-xs"
+                className={ROW_ACTION}
+                title="Copy path"
+              />
+            ) : null}
+            {canDownload ? (
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                className={ROW_ACTION}
+                onClick={() => onDownload(attachment)}
+                aria-label={`Download ${name}`}
+                title="Download"
+              >
+                <Download />
+              </Button>
+            ) : null}
+            {onDelete ? (
+              <DeleteAttachmentButton
+                attachment={attachment}
+                name={name}
+                deleting={deleting}
+                onDelete={onDelete}
+              />
+            ) : null}
+          </div>
         </div>
       </div>
 
       {expanded && previewKind ? (
-        <div className="border-t border-border bg-muted/20 p-3">
+        <div className="px-2 pb-2">
           {preview.kind === "loading" ? (
             <div className="flex h-28 items-center justify-center gap-2 rounded-md border border-dashed border-border bg-background text-xs text-muted-foreground">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <Spinner className="size-3.5" />
               Loading preview
             </div>
           ) : preview.kind === "error" ? (
@@ -605,14 +734,16 @@ function AttachmentRow({
       <Dialog open={lightboxOpen} onOpenChange={setLightboxOpen}>
         <DialogContent className="max-h-[92vh] overflow-hidden p-4 sm:max-w-4xl">
           <DialogHeader className="pr-8">
-            <DialogTitle className="truncate text-base">{attachment.name}</DialogTitle>
+            <DialogTitle className="text-base">
+              <MiddleTruncation>{attachment.name}</MiddleTruncation>
+            </DialogTitle>
             <DialogDescription>
               {previewKind ? previewKindLabel(previewKind) : ""}
             </DialogDescription>
           </DialogHeader>
           {preview.kind === "loading" ? (
             <div className="flex h-48 items-center justify-center gap-2 rounded-md border border-dashed border-border bg-muted/20 text-sm text-muted-foreground">
-              <Loader2 className="h-4 w-4 animate-spin" />
+              <Spinner className="size-4" />
               Loading preview
             </div>
           ) : preview.kind === "error" ? (
@@ -633,20 +764,146 @@ function AttachmentRow({
   );
 }
 
+/** The trash button with its confirm dialog, shared by file rows and link chips. */
+function DeleteAttachmentButton({
+  attachment,
+  name,
+  deleting,
+  onDelete,
+}: {
+  attachment: TaskAttachment;
+  name: string;
+  deleting?: boolean;
+  onDelete: (attachment: TaskAttachment) => void;
+}) {
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger asChild>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost"
+          className="size-6 text-muted-foreground hover:text-status-error-strong"
+          disabled={deleting}
+          aria-label={`Delete ${name}`}
+          title="Delete"
+        >
+          {deleting ? <Spinner className="size-3" /> : <Trash2 />}
+        </Button>
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete attachment</AlertDialogTitle>
+          <AlertDialogDescription>
+            This removes {name} from the task. This action cannot be undone.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Keep</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={() => onDelete(attachment)}>
+            Delete
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/**
+ * A link attachment as a chip, never a file card: a PR, an issue or a swarm
+ * link reads as its smart chip (`SwarmLinkView`, with its hover card), any
+ * other URL as a plain link chip with the attachment's name.
+ */
+function UrlAttachmentChip({
+  attachment,
+  onDelete,
+  deleting,
+}: {
+  attachment: TaskAttachment;
+  /** Task page only: the prompt bubble's chips stay read-only. */
+  onDelete?: (attachment: TaskAttachment) => void;
+  deleting?: boolean;
+}) {
+  const origins = useSwarmLinkOrigins();
+  const url = attachment.url ?? "";
+  const link = url ? parseSwarmLink(url, origins) : null;
+  const chip = link ? (
+    <SwarmLinkView link={link} className="text-sm" />
+  ) : (
+    <PlainUrlChip attachment={attachment} url={url} />
+  );
+  if (!onDelete) return chip;
+  return (
+    <span className="inline-flex max-w-full items-center gap-0.5">
+      {chip}
+      <DeleteAttachmentButton
+        attachment={attachment}
+        name={attachment.name || hostOf(url) || url}
+        deleting={deleting}
+        onDelete={onDelete}
+      />
+    </span>
+  );
+}
+
+function PlainUrlChip({ attachment, url }: { attachment: TaskAttachment; url: string }) {
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={url}
+      className="inline-flex max-w-full items-center gap-1 rounded-md bg-muted px-1.5 text-sm font-medium text-primary transition-colors outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/60"
+    >
+      <Link2 aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 truncate">{attachment.name || hostOf(url) || url}</span>
+    </a>
+  );
+}
+
+/**
+ * A file the person sent with their message: a dashboard composer upload, or
+ * a file shared with the bot in Slack or a chat channel. A legacy row with
+ * neither `intent` nor `agentId` was written by no agent, so it is the
+ * person's too. Every other row is the agent's: `store-progress` output, a
+ * Slack file an agent fetched (`intent: "slack-file"`), and agent rows with
+ * no intent.
+ */
+function isPersonUpload(attachment: TaskAttachment): boolean {
+  if (attachment.intent) return attachment.intent === "user-upload";
+  return !attachment.agentId;
+}
+
 export function TaskPromptAttachments({
   taskId,
+  status,
   attachments,
+  from,
+  linkedText,
   className,
 }: {
   taskId: string;
+  /** The task's status: a terminal task's list stops polling. */
+  status?: AgentTaskStatus;
   attachments: TaskAttachment[] | undefined;
+  /**
+   * Whose files to show: the person's uploads (right-aligned, above their
+   * bubble) or the agent's (left-aligned, with its reply). Omitted: all.
+   */
+  from?: "person" | "agent";
+  /** The message text: a link attachment it already links is left out. */
+  linkedText?: string | null;
   className?: string;
 }) {
-  const listQuery = useTaskAttachments(taskId, attachments);
-  const rows = useMemo(
-    () => listQuery.data?.attachments ?? attachments ?? [],
-    [attachments, listQuery.data?.attachments],
-  );
+  const paneActive = useSessionPaneActive();
+  const batchedTerminal =
+    status !== undefined && TERMINAL_STATUSES.has(status) && attachments !== undefined;
+  const listQuery = useTaskAttachments(taskId, attachments, { status, enabled: paneActive });
+  const rows = useMemo(() => {
+    const all = batchedTerminal ? attachments : (listQuery.data?.attachments ?? attachments ?? []);
+    const mine = from ? all.filter((a) => isPersonUpload(a) === (from === "person")) : all;
+    return withoutLinkedUrls(mine, linkedText);
+  }, [attachments, batchedTerminal, from, linkedText, listQuery.data?.attachments]);
 
   if (rows.length === 0) return null;
 
@@ -664,18 +921,26 @@ export function TaskPromptAttachments({
 
   return (
     <section
-      className={cn("flex max-w-full flex-wrap justify-end gap-2", className)}
-      aria-label="Prompt attachments"
+      className={cn(
+        "flex max-w-full flex-wrap gap-2",
+        from === "agent" ? "justify-start" : "justify-end",
+        className,
+      )}
+      aria-label={from === "agent" ? "Reply attachments" : "Prompt attachments"}
     >
-      {rows.map((a) => (
-        <AttachmentRow
-          key={a.id}
-          attachment={a}
-          onDownload={handleDownload}
-          taskId={taskId}
-          variant="prompt"
-        />
-      ))}
+      {rows.map((a) =>
+        a.kind === "url" ? (
+          <UrlAttachmentChip key={a.id} attachment={a} />
+        ) : (
+          <AttachmentRow
+            key={a.id}
+            attachment={a}
+            onDownload={handleDownload}
+            taskId={taskId}
+            variant="prompt"
+          />
+        ),
+      )}
     </section>
   );
 }
@@ -754,18 +1019,25 @@ function PreviewMedia({
 export function TaskAttachmentsSection({
   taskId,
   attachments,
+  variant = "card",
+  linkedText,
   className,
 }: {
   taskId: string;
   attachments: TaskAttachment[] | undefined;
+  /** `plain`: the rows only (the task page's details card names the list). */
+  variant?: "card" | "plain";
+  /** The task's output: a link attachment it already links is left out. */
+  linkedText?: string | null;
   className?: string;
 }) {
-  const listQuery = useTaskAttachments(taskId, attachments);
+  const paneActive = useSessionPaneActive();
+  const listQuery = useTaskAttachments(taskId, attachments, { enabled: paneActive });
   const remove = useDeleteAttachment(taskId);
 
   const rows = useMemo(
-    () => listQuery.data?.attachments ?? attachments ?? [],
-    [attachments, listQuery.data?.attachments],
+    () => withoutLinkedUrls(listQuery.data?.attachments ?? attachments ?? [], linkedText),
+    [attachments, linkedText, listQuery.data?.attachments],
   );
 
   if (rows.length === 0) {
@@ -788,6 +1060,42 @@ export function TaskAttachmentsSection({
     remove.mutate(attachment.id);
   };
 
+  // Links read as chips on one wrapping line; files keep their rows.
+  const links = rows.filter((a) => a.kind === "url");
+  const files = rows.filter((a) => a.kind !== "url");
+  const list = (
+    <div className={cn("space-y-1", variant === "plain" && className)}>
+      {links.length > 0 ? (
+        <div className="flex flex-wrap gap-1.5 px-2 py-1">
+          {links.map((a) => (
+            <UrlAttachmentChip
+              key={a.id}
+              attachment={a}
+              onDelete={handleDelete}
+              deleting={remove.isPending && remove.variables === a.id}
+            />
+          ))}
+        </div>
+      ) : null}
+      {files.length > 0 ? (
+        <ul className="space-y-0.5">
+          {files.map((a) => (
+            <li key={a.id}>
+              <AttachmentRow
+                attachment={a}
+                onDownload={handleDownload}
+                onDelete={handleDelete}
+                deleting={remove.isPending && remove.variables === a.id}
+                taskId={taskId}
+              />
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+  if (variant === "plain") return list;
+
   return (
     <CollapsibleSection
       variant="card"
@@ -799,20 +1107,7 @@ export function TaskAttachmentsSection({
       className={className}
       defaultOpen
     >
-      <div className="space-y-3">
-        <div className="max-h-[34rem] space-y-2 overflow-auto pr-1">
-          {rows.map((a) => (
-            <AttachmentRow
-              key={a.id}
-              attachment={a}
-              onDownload={handleDownload}
-              onDelete={handleDelete}
-              deleting={remove.isPending && remove.variables === a.id}
-              taskId={taskId}
-            />
-          ))}
-        </div>
-      </div>
+      <div className="-mx-2 max-h-[34rem] overflow-auto">{list}</div>
     </CollapsibleSection>
   );
 }

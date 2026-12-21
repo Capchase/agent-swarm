@@ -15,13 +15,13 @@ They are **not** interchangeable. Pick deliberately.
 
 **For worker skills, prefer path 1.** Seeded skills are live-updatable without an image rebuild, listed by the skills API, editable in the UI, per-agent toggleable, and version-tracked with user-edit preservation. Baked skills have none of that.
 
+> The `swarm-docs` skill body carries a generated docs index between the `docs-index` markers in its `content.md`. Edited a docs page's frontmatter, or added, moved or removed a page? Run `bun run build:docs-index` and commit the result. CI (`bun run check:docs-index`) rejects drift. [build-docs-index.ts](../scripts/build-docs-index.ts) validates the `agent` frontmatter and owns the accepted fields.
+
 > Paths 1 and 3 can coexist in the same directory. In that case, `SKILL.md` is a **generated artifact** of `config.json` + `content.md`; never hand-edit it. Run `bun run build:skill-md` and commit the result. CI (`bun run check:skill-md`) rejects drift.
 
 ## Public operator skills
 
 Keep `skills/agent-swarm/SKILL.md` valid and `skills/` nonempty. If priority discovery finds no public skill, the installer recursively scans the repository and exposes internal skills.
-
-Keep `swarm-local-e2e` canonical in `.claude/internal-skills/swarm-local-e2e/`. Symlinks in `.claude/skills/` and `.agents/skills/` preserve harness access without exposing it to the installer. Do not replace those symlinks with directories.
 
 Public skills use absolute GitHub blob or documentation URLs because installed copies exist outside the repository. The skill must instruct agents to re-fetch current files from `main` before acting. Place long procedures in `references/*.md`.
 
@@ -99,9 +99,11 @@ seeded skills are named by the prompt, five of them with a MUST pointer:
 | `slack-interaction` | MUST, before any Slack post | engine-owned posts, the one-message rule, tools, unknown users, standing orders |
 | `code-quality` | MUST, before push/PR/review (repository block) | gh/glab, PR checks, CI loop, merge policy, review rules, review-reply provenance |
 | `heartbeat-runbook` | MUST, lead heartbeat checklist | cap policy, lift triggers, checklist and boot-triage steps |
+| `swarm-docs` | lead, on demand: a request nothing the lead already has covers, or a where-is-it-documented question (`system.agent.lead.docs`, rendered only when the lead has the skill) | offer rules, page fetch and offline fallback, generated docs index |
 | `scheduling` | plain pointer | `create-schedule` target types, timing, verify and repair |
 | `pages`, `apps`, `agent-fs` | plain pointers (outputs block) | publishing, apps, the shared drive |
 | `workflow-iterate` | plain pointer (lead) | building workflows |
+| `workflow-suggestion` | lead, per task: `task.workflow_suggest` on a person's ask (same gate as the checklist nudge) | when to offer a workflow inside the reply, the `workflow-suggest-scan` call, the `workflow-suggest` KV ledger |
 
 Renaming or unseeding one of these breaks a prompt pointer. Change the template
 and the skill in the same PR. Skill descriptions are written as pointers: the
@@ -116,9 +118,11 @@ The source of truth for these seeded skills is
 generated directories under `templates/skills/`. The pinned commit, explicit
 exclude-list, transform report, and per-output-file SHA-256 hashes live in
 `templates/ai-toolbox.manifest.json`. `feedback` is deliberately excluded; all
-other `cc-plugin/base/skills/*` directories plus
-`cc-plugin/wts/skills/wts-expert` are discovered on each sync, so new upstream
-base skills are included by default.
+other `cc-plugin/base/skills/*` directories are discovered on each sync, so new
+upstream base skills are included by default. A skill that upstream removes
+disappears from `templates/skills/` on the next sync; add its name to
+`RETIRED_SEED_SKILLS` in `src/be/seed-skills/index.ts` so existing installs drop
+their pristine copy (edited copies are kept).
 
 Re-pin and regenerate with:
 
@@ -127,15 +131,21 @@ bun run sync:ai-toolbox-skills --ref <sha>
 bun run check:ai-toolbox-skills
 ```
 
+Against the default remote, pass the full 40-character SHA: `git fetch` cannot
+resolve an abbreviated one.
+
 Use `--repo <path-or-url>` to source a fetched local clone or a different
 transport. Manifest `source` remains the canonical upstream identity; when the
 transport differs, `syncedVia` records the local path or sanitized URL identity
 used for that sync (URL credentials, query, and fragment data are omitted). The
 commit SHA is the immutable content pin in both cases. The sync reads
-Git objects at that commit, strips supported frontmatter, drops inert hooks,
+Git objects at that commit, strips supported frontmatter, drops inert hooks and
+`argument-hint` (Claude Code slash-command UI only),
 rewrites prose references to skill-relative paths, rewrites executable and
 `${CLAUDE_PLUGIN_ROOT}` references to `~/.claude/skills/<name>/...`, and vendors
-sibling text files under `files/`. Executable text is retained but its
+sibling text files under `files/`. Bundled files get only the exact per-file
+rewrites in `PER_SKILL_REWRITE_RULES` (for example `babysit-pr/review-sweep.md`);
+any other plugin-root reference in them fails the sync. Executable text is retained but its
 executable bit is intentionally downgraded and reported; invoke such helpers
 with their interpreter, for example
 `bash ~/.claude/skills/delegate-work/scripts/codex-exec.sh`. Binaries and
@@ -143,34 +153,25 @@ unsupported frontmatter keys fail the sync. Never hand-edit vendored
 `config.json`, `content.md`, or `files/**`; update upstream, re-run the sync, and
 commit the manifest and output together.
 
+The sync also clarifies the Codex helper's sandbox-default comment while preserving
+every executable line. This exact, guarded comment transform is recorded under
+`transforms.bundledCommentRewrites`; the manifest retains the upstream commit and
+hashes the transformed output. If the upstream comment changes, review this
+transform before re-pinning. Rebuild the seeded bundle after syncing with
+`bun run build:seed-skill-files`.
+
 ## How versioning works
 
-The seeder never clobbers a user's edits. Per skill, per run:
-
-| Upstream state | Action |
-|---|---|
-| absent | create |
-| pristine, source changed | update |
-| pristine, source unchanged | no-op |
-| user-modified | **preserve** — never overwritten again |
-
-"Pristine" means the live DB copy still hashes to what the seeder last wrote (`seed_state`). Bundled files are part of that hash, so editing one is drift exactly like editing `content.md`.
+The generic [versioning rule](./seed-scripts.md#versioning-rule-pristine-vs-user-modified) governs skill updates.
+Bundled files contribute to the skill hash, so an edited file receives the same protection as an edited body.
 
 > **Do not change the hash format lightly.** The bundled-file section is appended **only when a skill has files**, so file-less skills hash byte-identically to the pre-bundled-files scheme. If every skill switched format at once, no `seed_state` row written by an earlier release would match, every already-seeded skill would be classified user-modified, and the seeder would silently stop updating them forever. `src/tests/seed-skills-bundled-files.test.ts` covers this upgrade path — keep it passing.
 
 ## What CI enforces
 
-`bun run check:skill-sources` (job: **Seeded Skills Check**):
-
-| Rule | Catches |
-|---|---|
-| `duplicate-delivery-path` | A name that is both seeded and baked — the collision above |
-| `name-mismatch` | `config.json` name ≠ directory name (bundled files are keyed by directory) |
-| `missing-content` | `runAllSeedersCandidate: true` with no `content.md` |
-| `not-wired` | A seeded template nobody imported — it would never reach an agent |
-| `missing-remote-skill` | An integrations-catalog `templatePath` with no `SKILL.md` — remote install would 404 |
-
-Also in that job: `bun run check:skill-md` (a generated `SKILL.md` that no longer matches `config.json` + `content.md`), `bun run check:seed-skill-files` (manifest freshness), and the skill seeder tests.
+The **Seeded Skills Check** job runs the checks listed in [ci.md](./ci.md#merge-gate-jobs-pr--main).
+[check-skill-sources.ts](../scripts/check-skill-sources.ts) owns the source invariants and names each violation in its diagnostics.
+Use the [commands below](#commands) to regenerate artifacts and run the skill tests.
 
 > The job is gated on its **own** change flag, not `lint`/`test`. Neither of those matches `templates/`, so without a dedicated flag a bundled-file-only PR would run nothing but the Docker build and could merge a stale manifest — shipping a compiled API that seeds old or missing files.
 

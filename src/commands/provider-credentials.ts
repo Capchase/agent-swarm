@@ -10,18 +10,35 @@
  * Used by:
  * - The worker boot loop (`src/commands/credential-wait.ts`) to decide
  *   whether the worker can claim tasks yet.
- * - The worker post-task hook (`src/commands/runner.ts`) to refresh on
- *   harness_provider changes.
+ * - The worker steady-state refresh (`src/commands/credential-refresh.ts`)
+ *   to check provider changes and recover blocked credentials.
  *
  * Reports flow worker → API as JSON via the existing PATCH /agents/:id
  * endpoint (see `AgentCredStatusSchema` in `src/types.ts`). The API never
  * runs the predicate itself — it just reads the agent row.
  */
 
+import {
+  openAICompatibleKeyVars,
+  openAICompatibleProvider,
+  openAICompatibleProviders,
+  providerBaseUrl,
+  providerKeyFromEnv,
+} from "@desplega/model-catalog";
+import { deriveDefaultRoute, validateRoute } from "@desplega/model-routing";
+import { ACP_TARGET_IDS, isAcpTarget } from "../providers/acp-target-catalog";
+import { checkAmpCredentials, liveTestAmpCredentials } from "../providers/amp-adapter";
+import { checkAntigravityCredentials } from "../providers/antigravity-adapter";
+import { hasAntigravityOAuthPoolSlots } from "../providers/antigravity-oauth/env-keys";
 import { checkClaudeCredentials } from "../providers/claude-adapter";
 import { checkClaudeManagedCredentials } from "../providers/claude-managed-adapter";
 import { checkCodexCredentials } from "../providers/codex-adapter";
+import { hasCodexOAuthPoolSlots } from "../providers/codex-oauth/env-keys";
+import { checkCursorCredentials } from "../providers/cursor-adapter";
 import { checkDevinCredentials } from "../providers/devin-adapter";
+import { checkDshCredentials } from "../providers/dsh-adapter";
+import { checkFxCredentials } from "../providers/fx-adapter";
+import { checkGrokCredentials } from "../providers/grok-adapter";
 import { checkOpencodeCredentials } from "../providers/opencode-adapter";
 import type { CredCheckOptions, CredStatus } from "../providers/types";
 import type {
@@ -31,8 +48,37 @@ import type {
   ProviderName,
   ReasoningEffort,
 } from "../types";
-import { getOpenRouterBaseUrl } from "../utils/openrouter-base-url";
+import {
+  CLAUDE_CREDENTIALS_HINT,
+  CREDENTIAL_POOL_VARS,
+  splitCredentialPool,
+} from "../utils/credentials";
+import { isEnvFlagEnabled, parseEnvFlag } from "../utils/env-flag";
+import {
+  checkAnthropicApiKey,
+  checkDeepSeekApiKey,
+  checkGeminiApiKey,
+  checkOpenAICompatibleProvider,
+  checkOpenAiApiKey,
+  checkOpenRouter,
+  checkXaiApiKey,
+  type LiveKeyResult,
+  type LiveValidationResult,
+  timedFetch,
+} from "../utils/provider-key-probes";
 import { scrubSecrets } from "../utils/secret-scrubber";
+
+export {
+  checkAnthropicApiKey,
+  checkDeepSeekApiKey,
+  checkGeminiApiKey,
+  checkOpenAICompatibleProvider,
+  checkOpenAiApiKey,
+  checkOpenRouter,
+  checkXaiApiKey,
+  type LiveKeyResult,
+  type LiveValidationResult,
+} from "../utils/provider-key-probes";
 
 export type SupportedProvider =
   | "claude"
@@ -41,7 +87,13 @@ export type SupportedProvider =
   | "devin"
   | "opencode"
   | "pi"
-  | "acp";
+  | "acp"
+  | "dsh"
+  | "cursor"
+  | "amp"
+  | "grok"
+  | "fx"
+  | "antigravity";
 
 /**
  * True when the pi harness authenticates against Bedrock rather than a provider
@@ -101,10 +153,22 @@ export const REQUIRED_CRED_VARS_BY_PROVIDER: Record<SupportedProvider, readonly 
   ],
   codex: ["OPENAI_API_KEY", "CODEX_OAUTH"],
   devin: ["DEVIN_API_KEY", "DEVIN_ORG_ID"],
-  opencode: ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
-  pi: ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"],
-  // The ACP target process owns its own auth, so the swarm requires nothing.
+  opencode: [
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENCODE_API_KEY",
+    ...openAICompatibleKeyVars(),
+  ],
+  pi: ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", ...openAICompatibleKeyVars()],
+  // The ACP target owns its auth; custom targets still need a command.
   acp: [],
+  dsh: ["DEEPSEEK_API_KEY", "OPENROUTER_API_KEY"],
+  amp: ["AMP_API_KEY"],
+  cursor: ["CURSOR_API_KEY"],
+  grok: ["XAI_API_KEY", "OPENROUTER_API_KEY"],
+  fx: ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "AI_GATEWAY_API_KEY"],
+  antigravity: ["ANTIGRAVITY_OAUTH", "GEMINI_API_KEY"],
 };
 
 type CredentialChecker = (
@@ -114,16 +178,45 @@ type CredentialChecker = (
 
 /** The handlers used by the credential-readiness dispatcher. */
 export const CREDENTIAL_PROVIDER_CHECKERS: Record<SupportedProvider, CredentialChecker> = {
+  dsh: (env) => checkDshCredentials(env),
+  amp: (env) => checkAmpCredentials(env),
+  cursor: (env) => checkCursorCredentials(env),
+  grok: (env) => checkGrokCredentials(env),
+  fx: (env) => checkFxCredentials(env),
+  antigravity: (env, opts) => checkAntigravityCredentials(env, opts),
   claude: (env) => checkClaudeCredentials(env),
   "claude-managed": (env) => checkClaudeManagedCredentials(env),
   codex: (env, opts) => checkCodexCredentials(env, opts),
   devin: (env) => checkDevinCredentials(env),
   opencode: (env, opts) => checkOpencodeCredentials(env, opts),
   pi: async (env, opts) => {
-    const { checkPiMonoCredentials } = await import("../providers/pi-mono-adapter");
-    return checkPiMonoCredentials(env, opts);
+    const { checkPiMonoCredentials, listPiOpencodeGoModelIds } = await import(
+      "../providers/pi-mono-adapter"
+    );
+    return {
+      ...(await checkPiMonoCredentials(env, opts)),
+      opencodeGoModels: listPiOpencodeGoModelIds(),
+    };
   },
-  acp: () => ({ ready: true, missing: [], satisfiedBy: "sdk-delegated" }),
+  acp: (env) => {
+    const target = env.ACP_TARGET?.trim().toLowerCase() || "custom";
+    if (!isAcpTarget(target)) {
+      return {
+        ready: false,
+        missing: ["ACP_TARGET"],
+        hint: `Set ACP_TARGET to one of: ${ACP_TARGET_IDS.join(", ")}.`,
+      };
+    }
+    const command = env.ACP_TARGET_COMMAND ?? env.ACP_COMMAND;
+    if (target === "custom" && !command?.trim()) {
+      return {
+        ready: false,
+        missing: ["ACP_TARGET_COMMAND"],
+        hint: "Set ACP_TARGET_COMMAND (or ACP_COMMAND) to an ACP-compatible executable, or select a preset with ACP_TARGET.",
+      };
+    }
+    return { ready: true, missing: [], satisfiedBy: "sdk-delegated" };
+  },
 };
 
 /**
@@ -157,44 +250,8 @@ export async function checkProviderCredentials(
 // Mirrors `checkProviderCredentials` but issues a real (cheapest possible)
 // upstream call so the user can flip the `harness` milestone to `verified`.
 //
-// Pure function — no DB writes. Lives here (not on `ProviderAdapter`) because
-// adapters are runtime-loaded by workers, while this dispatcher is API-server
-// safe. All errors run through `scrubSecrets` so we never leak the user's
-// own key shape back through the JSON response.
-
-const LIVE_TEST_TIMEOUT_MS = 5_000;
-
-export interface LiveValidationResult {
-  ok: boolean;
-  error?: string;
-  latency_ms: number;
-}
-
-async function timedFetch(
-  url: string,
-  init: RequestInit,
-): Promise<{ ok: boolean; status: number; bodyText: string; latency_ms: number }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), LIVE_TEST_TIMEOUT_MS);
-  const start = Date.now();
-  try {
-    const res = await fetch(url, { ...init, signal: controller.signal });
-    let bodyText = "";
-    try {
-      bodyText = await res.text();
-    } catch {
-      // ignore body read errors — status alone is enough for ok/not-ok
-    }
-    return {
-      ok: res.ok,
-      status: res.status,
-      bodyText,
-      latency_ms: Date.now() - start,
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
+// Worker-only dispatch uses the shared probes in `provider-key-probes.ts`.
+// The API imports those probes directly to avoid loading worker harnesses.
 
 function asLiveError(err: unknown, latency_ms: number): LiveValidationResult {
   const raw = err instanceof Error ? err.message : String(err);
@@ -205,6 +262,69 @@ function asLiveError(err: unknown, latency_ms: number): LiveValidationResult {
   };
 }
 
+/**
+ * Run `check` on every member of a comma pool in parallel. The pool passes
+ * when one key works (the runner skips a rejected key); `warning` names the
+ * keys that failed, and the check fails only when every key fails.
+ */
+export async function checkEachKey(
+  keyType: string,
+  value: string,
+  check: (key: string) => Promise<LiveValidationResult>,
+): Promise<LiveValidationResult> {
+  const members = splitCredentialPool(value);
+  if (members.length === 0) members.push(value.trim());
+  const results = await Promise.all(
+    members.map(async (member) => {
+      const startedAt = Date.now();
+      try {
+        return await check(member);
+      } catch (err) {
+        return asLiveError(err, Date.now() - startedAt);
+      }
+    }),
+  );
+  const latency_ms = Math.max(...results.map((result) => result.latency_ms));
+  if (results.every((result) => result.skipped)) return { ok: true, skipped: true, latency_ms };
+  const keys = results.map(
+    (result, index): LiveKeyResult => ({
+      keyType,
+      index,
+      suffix: members[index]!.slice(-5),
+      ok: result.ok,
+      ...(result.error !== undefined ? { error: result.error } : {}),
+      ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}),
+      latency_ms: result.latency_ms,
+    }),
+  );
+  const failed = keys.filter((key) => !key.ok);
+  if (failed.length === 0) return { ok: true, latency_ms, keys };
+  const failures = failed
+    .map(
+      (key) =>
+        `key ending ${key.suffix} (${key.httpStatus !== undefined ? `HTTP ${key.httpStatus}` : (key.error ?? "Unknown error")})`,
+    )
+    .join(", ");
+  if (failed.length < keys.length) {
+    return {
+      ok: true,
+      latency_ms,
+      keys,
+      warning: `${failed.length} of ${keys.length} keys failed: ${failures}.`,
+    };
+  }
+  if (keys.length === 1) {
+    return {
+      ok: false,
+      error: failed[0]!.error,
+      httpStatus: failed[0]!.httpStatus,
+      latency_ms,
+      keys,
+    };
+  }
+  return { ok: false, error: `All ${keys.length} keys failed: ${failures}.`, latency_ms, keys };
+}
+
 // ─── Per-endpoint live-call helpers ──────────────────────────────────────────
 // Each helper accepts the auth material it needs and returns a normalized
 // `LiveValidationResult`. The harness-level dispatcher below picks which
@@ -212,22 +332,10 @@ function asLiveError(err: unknown, latency_ms: number): LiveValidationResult {
 // users no longer see "ANTHROPIC_API_KEY is not set" when their adapter is
 // happily running off `CLAUDE_CODE_OAUTH_TOKEN`.
 
-async function checkAnthropicApiKey(apiKey: string): Promise<LiveValidationResult> {
-  const r = await timedFetch("https://api.anthropic.com/v1/models", {
-    method: "GET",
-    headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01" },
-  });
-  if (r.ok) return { ok: true, latency_ms: r.latency_ms };
-  return {
-    ok: false,
-    error: scrubSecrets(`HTTP ${r.status}: ${r.bodyText.slice(0, 200)}`),
-    latency_ms: r.latency_ms,
-  };
-}
-
 /**
- * OAuth credentials (Claude Pro/Max via `claude` CLI login, ChatGPT via Codex
- * OAuth) are treated as a presence check — we don't issue a live upstream call.
+ * Codex OAuth credentials (ChatGPT login) are treated as a presence check — we
+ * don't issue a live upstream call. (Claude subscription tokens get a real
+ * check through the route: see `claudeSubscriptionProvider`.)
  *
  * Why: OAuth flows include their own refresh logic (handled at adapter boot,
  * not here), the OAuth-bearer-with-/v1/models contract isn't a stable public
@@ -237,32 +345,6 @@ async function checkAnthropicApiKey(apiKey: string): Promise<LiveValidationResul
  */
 function presenceCheckOk(): LiveValidationResult {
   return { ok: true, latency_ms: 0 };
-}
-
-async function checkOpenAiApiKey(apiKey: string): Promise<LiveValidationResult> {
-  const r = await timedFetch("https://api.openai.com/v1/models", {
-    method: "GET",
-    headers: { Authorization: `Bearer ${apiKey}` },
-  });
-  if (r.ok) return { ok: true, latency_ms: r.latency_ms };
-  return {
-    ok: false,
-    error: scrubSecrets(`HTTP ${r.status}: ${r.bodyText.slice(0, 200)}`),
-    latency_ms: r.latency_ms,
-  };
-}
-
-async function checkOpenRouter(apiKey: string): Promise<LiveValidationResult> {
-  const r = await timedFetch(`${getOpenRouterBaseUrl()}/models`, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${apiKey}` },
-  });
-  if (r.ok) return { ok: true, latency_ms: r.latency_ms };
-  return {
-    ok: false,
-    error: scrubSecrets(`HTTP ${r.status}: ${r.bodyText.slice(0, 200)}`),
-    latency_ms: r.latency_ms,
-  };
 }
 
 /**
@@ -304,40 +386,80 @@ function parseCodexOAuthAccess(blob: string | undefined): string | null {
  *
  * | Harness          | Accepted credentials (in resolution order)                              | Endpoint                       |
  * |------------------|-------------------------------------------------------------------------|--------------------------------|
- * | `claude`         | `CLAUDE_CODE_OAUTH_TOKEN` (Pro/Max OAuth) → `ANTHROPIC_API_KEY`         | Anthropic `/v1/models`         |
+ * | `claude`         | default route: Foundry / Bedrock / Vertex → gateway (`ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`) → `CLAUDE_CODE_OAUTH_TOKEN` → `ANTHROPIC_API_KEY` | the route's own `/v1/models`; OAuth: `/api/oauth/profile` (403 scope = ok); cloud routes skipped |
  * | `claude-managed` | `ANTHROPIC_API_KEY` (managed agents always use API key + managed envs)  | Anthropic `/v1/models`         |
  * | `codex`          | `~/.codex/auth.json` (file) → `CODEX_OAUTH` (env OAuth) → `OPENAI_API_KEY` | OpenAI `/v1/models` (api-key path only) |
- * | `opencode`       | `OPENROUTER_API_KEY` → `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` (pi-style) | matching provider's `/v1/models` |
- * | `pi`             | `OPENROUTER_API_KEY` → `ANTHROPIC_API_KEY` → `OPENAI_API_KEY`           | matching provider's `/v1/models` |
+ * | `opencode`       | auth.json (file) → `OPENROUTER_API_KEY` → `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → each registry provider key (`NAN_API_KEY` or `HELMCODE_API_NAN`, `HELMCODE_API_KEY`) | file presence-only, otherwise OpenRouter `/key` or the provider's `/v1/models` |
+ * | `pi`             | auth.json (file) → provider API keys, including model-specific keys   | file/model-specific key presence-only, otherwise provider's `/v1/models` |
  * | `acp`            | target-specific (the ACP target process owns its own auth)              | presence-only (validated by the target process) |
  * | `pi` (bedrock)   | `MODEL_OVERRIDE=amazon-bedrock/*` → AWS SDK default credential chain    | presence-only (real check is the worker-side Bedrock enumeration) |
  * | `devin`          | `DEVIN_API_KEY` (+ `DEVIN_API_BASE_URL` override)                       | `${baseUrl}/v3/self`            |
+ * | `dsh`            | `DEEPSEEK_API_KEY` → `OPENROUTER_API_KEY`                               | DeepSeek `/models`, or OpenRouter `/key` |
+ * | `amp`            | `AMP_API_KEY`                                                           | `amp usage` (credit balance, no inference; 5s timeout) |
+ * | `fx`             | `OPENROUTER_API_KEY` → `OPENAI_API_KEY` → `AI_GATEWAY_API_KEY`          | OpenRouter `/key`, OpenAI `/v1/models`, or AI Gateway `/v1/models` |
  *
  * Returns `{ok: true, latency_ms}` on 2xx, `{ok: false, error, latency_ms}`
  * otherwise. Errors are scrubbed via `scrubSecrets` before being returned.
+ * Reports pass their existing presence result so pi/opencode do not repeat
+ * that check.
  */
-export async function validateProviderCredentials(provider: string): Promise<LiveValidationResult> {
-  const env = process.env;
+export async function validateProviderCredentials(
+  provider: string,
+  env: Record<string, string | undefined> = process.env,
+  presence?: CredStatus,
+): Promise<LiveValidationResult> {
   const startedAt = Date.now();
 
   try {
     switch (provider) {
       case "claude": {
-        // OAuth (Claude Pro/Max via `claude` CLI login) wins over API key —
-        // matches `claude-adapter.ts` and the docker entrypoint precedence.
-        // OAuth tokens get a presence check only (see `presenceCheckOk`).
-        if (env.CLAUDE_CODE_OAUTH_TOKEN) return presenceCheckOk();
-        if (env.ANTHROPIC_API_KEY) return checkAnthropicApiKey(env.ANTHROPIC_API_KEY);
-        return {
-          ok: false,
-          error: "Set either CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY.",
-          latency_ms: Date.now() - startedAt,
+        // The default route decides where the check goes: a gateway key is
+        // checked against the gateway only (scoped fetch), never against
+        // api.anthropic.com. A subscription token is checked against
+        // `/api/oauth/profile`; cloud routes have no free check and report
+        // `configured` (no live test).
+        const route = deriveDefaultRoute("claude", env);
+        if (!route) {
+          return {
+            ok: false,
+            error: CLAUDE_CREDENTIALS_HINT,
+            latency_ms: Date.now() - startedAt,
+          };
+        }
+        const checkRoute = async (
+          routeEnv: Record<string, string | undefined>,
+        ): Promise<LiveValidationResult> => {
+          const start = Date.now();
+          const result = await validateRoute(route, routeEnv);
+          const latency_ms = Date.now() - start;
+          if (result.status === "verified") return { ok: true, latency_ms };
+          if (result.status === "configured") return { ok: true, skipped: true, latency_ms };
+          return {
+            ok: false,
+            error: scrubSecrets(result.reason),
+            httpStatus: result.httpStatus,
+            latency_ms,
+          };
         };
+        const keyVar =
+          route.auth.kind === "subscription"
+            ? "CLAUDE_CODE_OAUTH_TOKEN"
+            : "secretKey" in route.auth
+              ? route.auth.secretKey
+              : undefined;
+        const value = keyVar ? env[keyVar] : undefined;
+        // Only pool vars are split: the runner never splits a gateway token.
+        if (keyVar && value && (CREDENTIAL_POOL_VARS as readonly string[]).includes(keyVar)) {
+          return checkEachKey(keyVar, value, (member) => checkRoute({ ...env, [keyVar]: member }));
+        }
+        return checkRoute(env);
       }
       case "claude-managed": {
         // Managed agents always run with an API key — OAuth not supported on
         // the managed-agents path today.
-        if (env.ANTHROPIC_API_KEY) return checkAnthropicApiKey(env.ANTHROPIC_API_KEY);
+        if (env.ANTHROPIC_API_KEY) {
+          return checkEachKey("ANTHROPIC_API_KEY", env.ANTHROPIC_API_KEY, checkAnthropicApiKey);
+        }
         return {
           ok: false,
           error: "ANTHROPIC_API_KEY is not set.",
@@ -345,13 +467,32 @@ export async function validateProviderCredentials(provider: string): Promise<Liv
         };
       }
       case "codex": {
+        // A gateway route is checked against the gateway only (scoped fetch
+        // to its own `/models`), never against api.openai.com, and wins over
+        // every OAuth / auth.json / OPENAI_API_KEY check below.
+        const gateway = deriveDefaultRoute("codex", env);
+        if (gateway) {
+          const result = await validateRoute(gateway, env);
+          const latency_ms = Date.now() - startedAt;
+          if (result.status === "verified") return { ok: true, latency_ms };
+          if (result.status === "configured") return { ok: true, skipped: true, latency_ms };
+          return {
+            ok: false,
+            error: scrubSecrets(result.reason),
+            httpStatus: result.httpStatus,
+            latency_ms,
+          };
+        }
         // Resolution order matches `checkCodexCredentials`:
         //   1) `~/.codex/auth.json` on disk (canonical state once `codex login`
         //      has run, or when the entrypoint pre-materialised it from
         //      CODEX_OAUTH / OPENAI_API_KEY). This is the OAuth-equivalent path
         //      for codex — refresh logic lives in the adapter, so we only do a
         //      presence check (no upstream call).
-        //   2) `CODEX_OAUTH` env blob — same OAuth treatment.
+        //   2) `CODEX_OAUTH` env blob, or a usable `codex_oauth_<N>` pool slot
+        //      (counted in `CODEX_OAUTH_POOL_SLOTS`; the slots themselves never
+        //      reach env, the runner materialises auth.json per task) — same
+        //      OAuth treatment.
         //   3) `OPENAI_API_KEY` env var — live-test against OpenAI `/v1/models`.
         //
         // Without (1), an agent that boots fresh from a credential pool whose
@@ -359,7 +500,10 @@ export async function validateProviderCredentials(provider: string): Promise<Liv
         // with "Set either CODEX_OAUTH or OPENAI_API_KEY" (observed in prod).
         if (codexAuthFileExists(env)) return presenceCheckOk();
         if (parseCodexOAuthAccess(env.CODEX_OAUTH)) return presenceCheckOk();
-        if (env.OPENAI_API_KEY) return checkOpenAiApiKey(env.OPENAI_API_KEY);
+        if (hasCodexOAuthPoolSlots(env)) return presenceCheckOk();
+        if (env.OPENAI_API_KEY) {
+          return checkEachKey("OPENAI_API_KEY", env.OPENAI_API_KEY, checkOpenAiApiKey);
+        }
         return {
           ok: false,
           error:
@@ -379,16 +523,41 @@ export async function validateProviderCredentials(provider: string): Promise<Liv
         if (provider === "pi" && isBedrockMode(env)) {
           return presenceCheckOk();
         }
-        // Both pi-mono and opencode resolve credentials in the same order:
-        // OPENROUTER → ANTHROPIC → OPENAI. Live-test against the matching
-        // provider's models endpoint.
-        if (env.OPENROUTER_API_KEY) return checkOpenRouter(env.OPENROUTER_API_KEY);
-        if (env.ANTHROPIC_API_KEY) return checkAnthropicApiKey(env.ANTHROPIC_API_KEY);
-        if (env.OPENAI_API_KEY) return checkOpenAiApiKey(env.OPENAI_API_KEY);
+        const status = presence ?? (await checkProviderCredentials(provider, env));
+        // The adapters prefer their auth.json over env keys. Reuse that
+        // decision, including any injected filesystem probe used by reports.
+        if (status.ready && status.satisfiedBy === "file") return presenceCheckOk();
+        // Preserve the live-probe order for supported env keys:
+        // OPENROUTER → ANTHROPIC → OPENAI, then the OpenAI-compatible
+        // registry providers in declaration order (NaN, canonical key or
+        // alias → Helmcode) at their `<ID>_BASE_URL`, so existing env
+        // combinations keep their probe.
+        if (env.OPENROUTER_API_KEY) {
+          return checkEachKey("OPENROUTER_API_KEY", env.OPENROUTER_API_KEY, checkOpenRouter);
+        }
+        if (env.ANTHROPIC_API_KEY) {
+          return checkEachKey("ANTHROPIC_API_KEY", env.ANTHROPIC_API_KEY, checkAnthropicApiKey);
+        }
+        if (env.OPENAI_API_KEY) {
+          return checkEachKey("OPENAI_API_KEY", env.OPENAI_API_KEY, checkOpenAiApiKey);
+        }
+        for (const direct of openAICompatibleProviders()) {
+          const key = providerKeyFromEnv(direct, env);
+          if (key) {
+            return checkEachKey(direct.envVar, key, (member) =>
+              checkOpenAICompatibleProvider(direct, member, providerBaseUrl(direct, env)),
+            );
+          }
+        }
+        // Model-specific keys (e.g. GEMINI_API_KEY) can satisfy readiness
+        // without a probeable endpoint. The harness validates them at inference.
+        if (status.ready) return presenceCheckOk();
         return {
           ok: false,
-          error:
-            "No usable credential found (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY).",
+          error: `No usable credential found (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, ${openAICompatibleProviders()
+            .map((p) => p.envVar)
+            .join(", ")
+            .replace(/, (?=[^,]*$)/, ", or ")}).`,
           latency_ms: Date.now() - startedAt,
         };
       }
@@ -402,18 +571,130 @@ export async function validateProviderCredentials(provider: string): Promise<Liv
           };
         }
         const baseUrl = env.DEVIN_API_BASE_URL ?? "https://api.devin.ai";
-        const r = await timedFetch(`${baseUrl.replace(/\/+$/, "")}/v3/self`, {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-          },
+        return checkEachKey("DEVIN_API_KEY", apiKey, async (member) => {
+          const r = await timedFetch(`${baseUrl.replace(/\/+$/, "")}/v3/self`, {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${member}`,
+              "Content-Type": "application/json",
+            },
+          });
+          if (r.ok) return { ok: true, latency_ms: r.latency_ms };
+          return {
+            ok: false,
+            error: scrubSecrets(`HTTP ${r.status}: ${r.bodyText.slice(0, 200)}`),
+            httpStatus: r.status,
+            latency_ms: r.latency_ms,
+          };
         });
-        if (r.ok) return { ok: true, latency_ms: r.latency_ms };
+      }
+      case "dsh": {
+        // Same precedence as `checkDshCredentials`: the DeepSeek key, then OpenRouter.
+        const deepseekKey = env.DEEPSEEK_API_KEY?.trim();
+        if (deepseekKey) return checkEachKey("DEEPSEEK_API_KEY", deepseekKey, checkDeepSeekApiKey);
+        const openRouterKey = env.OPENROUTER_API_KEY?.trim();
+        if (openRouterKey)
+          return checkEachKey("OPENROUTER_API_KEY", openRouterKey, checkOpenRouter);
         return {
           ok: false,
-          error: scrubSecrets(`HTTP ${r.status}: ${r.bodyText.slice(0, 200)}`),
-          latency_ms: r.latency_ms,
+          error: "Set DEEPSEEK_API_KEY or OPENROUTER_API_KEY for dsh.",
+          latency_ms: Date.now() - startedAt,
+        };
+      }
+      case "amp": {
+        if (!checkAmpCredentials(env).ready) {
+          return {
+            ok: false,
+            error: "AMP_API_KEY is not set.",
+            latency_ms: Date.now() - startedAt,
+          };
+        }
+        // `amp usage` reads the credit balance and runs no inference.
+        return checkEachKey("AMP_API_KEY", env.AMP_API_KEY!, async (member) => {
+          const start = Date.now();
+          const live = await liveTestAmpCredentials({ ...env, AMP_API_KEY: member });
+          return live.ok
+            ? { ok: true, latency_ms: Date.now() - start }
+            : {
+                ok: false,
+                error: live.error ?? "amp usage failed",
+                latency_ms: Date.now() - start,
+              };
+        });
+      }
+      case "cursor": {
+        const apiKey = env.CURSOR_API_KEY?.trim();
+        if (!apiKey) {
+          return {
+            ok: false,
+            error: "CURSOR_API_KEY is not set.",
+            latency_ms: Date.now() - startedAt,
+          };
+        }
+        const { liveTestCursorKey } = await import("../providers/cursor-adapter");
+        return checkEachKey("CURSOR_API_KEY", apiKey, async (member) => {
+          const start = Date.now();
+          const result = await liveTestCursorKey(member);
+          return result.ok
+            ? { ok: true, latency_ms: Date.now() - start }
+            : { ok: false, error: result.error, latency_ms: Date.now() - start };
+        });
+      }
+      case "grok": {
+        const apiKey = env.XAI_API_KEY?.trim();
+        if (apiKey) return checkEachKey("XAI_API_KEY", apiKey, checkXaiApiKey);
+        const openRouterKey = env.OPENROUTER_API_KEY?.trim();
+        if (openRouterKey) {
+          return checkEachKey("OPENROUTER_API_KEY", openRouterKey, checkOpenRouter);
+        }
+        return {
+          ok: false,
+          error: "Set XAI_API_KEY or OPENROUTER_API_KEY for grok.",
+          latency_ms: Date.now() - startedAt,
+        };
+      }
+      case "fx": {
+        // Same keys as `checkFxCredentials`, probed in route-table order.
+        const openRouterKey = env.OPENROUTER_API_KEY?.trim();
+        if (openRouterKey) {
+          return checkEachKey("OPENROUTER_API_KEY", openRouterKey, checkOpenRouter);
+        }
+        const openAiKey = env.OPENAI_API_KEY?.trim();
+        if (openAiKey) return checkEachKey("OPENAI_API_KEY", openAiKey, checkOpenAiApiKey);
+        const gatewayKey = env.AI_GATEWAY_API_KEY?.trim();
+        const gateway = openAICompatibleProvider("vercel");
+        if (gatewayKey && gateway) {
+          return checkEachKey("AI_GATEWAY_API_KEY", gatewayKey, (member) =>
+            checkOpenAICompatibleProvider(gateway, member),
+          );
+        }
+        return {
+          ok: false,
+          error: "Set OPENROUTER_API_KEY, OPENAI_API_KEY or AI_GATEWAY_API_KEY for fx.",
+          latency_ms: Date.now() - startedAt,
+        };
+      }
+      case "antigravity": {
+        if (hasAntigravityOAuthPoolSlots(env) || env.ANTIGRAVITY_OAUTH?.trim()) {
+          return presenceCheckOk();
+        }
+        const geminiKey = env.GEMINI_API_KEY?.trim();
+        if (geminiKey) {
+          return checkEachKey("GEMINI_API_KEY", geminiKey, (member) =>
+            checkGeminiApiKey(member, { env }),
+          );
+        }
+        if (parseEnvFlag(env.AGY_ADC_AUTH, false)) {
+          return presenceCheckOk();
+        }
+        if (checkAntigravityCredentials(env).ready) {
+          return presenceCheckOk();
+        }
+        return {
+          ok: false,
+          error:
+            "Sign in with Google Antigravity, set GEMINI_API_KEY, or enable AGY_ADC_AUTH=true.",
+          latency_ms: Date.now() - startedAt,
         };
       }
       case "acp":
@@ -421,7 +702,7 @@ export async function validateProviderCredentials(provider: string): Promise<Liv
       default:
         return {
           ok: false,
-          error: `Unknown provider "${provider}". Supported: claude, claude-managed, codex, devin, opencode, pi, acp.`,
+          error: `Unknown provider "${provider}". Supported: claude, claude-managed, codex, devin, opencode, pi, acp, dsh, cursor, amp, grok, fx, antigravity.`,
           latency_ms: Date.now() - startedAt,
         };
     }
@@ -442,7 +723,7 @@ export async function validateProviderCredentials(provider: string): Promise<Liv
  * the dashboard surfaces "unreported".
  */
 export function isCredCheckDisabled(env: NodeJS.ProcessEnv): boolean {
-  return env.CRED_CHECK_DISABLE === "1";
+  return isEnvFlagEnabled("CRED_CHECK_DISABLE", false, env);
 }
 
 /**
@@ -462,13 +743,15 @@ export async function buildCredStatusReport(
 ): Promise<AgentCredStatus> {
   const presence = await checkProviderCredentials(provider, env, opts);
   let liveTest: AgentCredStatus["liveTest"] = null;
-  if (presence.ready) {
-    const live = await validateProviderCredentials(provider);
+  const live = presence.ready ? await validateProviderCredentials(provider, env, presence) : null;
+  if (live && !live.skipped) {
     liveTest = {
       ok: live.ok,
       error: live.error ?? null,
       latency_ms: live.latency_ms,
       testedAt: Date.now(),
+      ...(live.warning !== undefined ? { warning: live.warning } : {}),
+      ...(live.keys !== undefined ? { keys: live.keys } : {}),
     };
   }
   // Include the Bedrock enumeration block when the pi probe ran in Bedrock SDK
@@ -483,6 +766,19 @@ export async function buildCredStatusReport(
           error: presence.ready ? undefined : (presence.hint ?? undefined),
         }
       : null;
+  const opencodeGo: AgentCredStatus["opencodeGo"] =
+    presence.opencodeGoModels !== undefined
+      ? { probedAt: Date.now(), models: presence.opencodeGoModels }
+      : null;
+  let piModelIds: string[] | undefined;
+  if (provider === "pi") {
+    try {
+      const { listPiPickerModelIds } = await import("../providers/pi-mono-adapter");
+      piModelIds = await listPiPickerModelIds(env);
+    } catch (err) {
+      console.warn(scrubSecrets(`[pi-mono] Could not list picker models: ${err}`));
+    }
+  }
   return {
     ready: presence.ready,
     missing: presence.missing ?? [],
@@ -493,6 +789,8 @@ export async function buildCredStatusReport(
     reportedAt: Date.now(),
     reportKind: kind,
     bedrock,
+    opencodeGo,
+    piModelIds,
     acp: null,
   };
 }
@@ -534,29 +832,6 @@ export async function sendCredStatusReport(
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw new Error(`credential-status report failed: ${res.status} ${body}`.trim());
-  }
-}
-
-/**
- * Fire-and-forget wrapper around {@link sendCredStatusReport}. Used by the
- * post-task cache-miss path (`runner.ts`), where a stale dashboard is
- * acceptable and blocking the worker is not.
- */
-export async function reportCredStatus(
-  apiUrl: string,
-  apiKey: string,
-  agentId: string,
-  runtimeInstanceId: string | undefined,
-  credStatus: AgentCredStatus,
-): Promise<void> {
-  try {
-    await sendCredStatusReport(apiUrl, apiKey, agentId, runtimeInstanceId, {
-      ready: credStatus.ready,
-      missing: credStatus.missing,
-      credStatus,
-    });
-  } catch (err) {
-    console.warn(`[cred-status] POST failed (non-fatal): ${err}`);
   }
 }
 
@@ -602,6 +877,25 @@ export async function reportAcpStatus(
   } catch (err) {
     console.warn(`[acp-status] POST failed (non-fatal): ${err}`);
   }
+}
+
+/**
+ * The model the task itself selected (a pin, a tier or a task profile), for
+ * `buildLatestModelReport({ taskModel })`. Claim resolution also returns the
+ * agent's own default profile (`profile:agent-default`); that model comes from the
+ * agent's settings, not the task, so it must not report as task-selected.
+ */
+export function taskSelectedModelForReport(opts: {
+  /** Server claim-time resolution (`task.resolvedModel`). */
+  resolvedModel?: string;
+  modelSource?: string;
+  /** Local resolution from the task's own pin/tier. */
+  localModel?: string;
+}): string | undefined {
+  if (opts.resolvedModel) {
+    return opts.modelSource === "profile:agent-default" ? undefined : opts.resolvedModel;
+  }
+  return opts.localModel || undefined;
 }
 
 export function buildLatestModelReport(opts: {

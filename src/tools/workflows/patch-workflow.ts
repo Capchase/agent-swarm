@@ -3,17 +3,22 @@ import { z } from "zod";
 import { authorizeAssetKeyWrite } from "@/be/asset-key-auth";
 import { resolveTaskAuditUserId } from "@/be/audit-user";
 import type { updateWorkflow } from "@/be/db";
+import { assertCanWriteWorkflow, patchWorkflowFor } from "@/be/resources/workflows";
+import { writePrincipal } from "@/http/request-principal";
 import {
   createToolRegistrar,
   findLongScriptTimeoutHint,
+  resourceErrorToToolErr,
   swarmToolOutputSchema,
   toolErr,
   toolOk,
 } from "@/tools/utils";
 import type { WorkflowPatch } from "@/types";
 import { AssetKeySchema, WorkflowNodePatchSchema } from "@/types";
+import { getCurrentRequestAuth } from "@/utils/request-auth-context";
 import { getExecutorRegistry } from "@/workflows";
-import { patchWorkflowDefinition } from "@/workflows/patch-definition";
+import { agentMaySetServerRefInput } from "@/workflows/input";
+import { withSaveWarnings, workflowSaveWarnings } from "@/workflows/readiness";
 
 export const registerPatchWorkflowTool = (server: McpServer) => {
   createToolRegistrar(server)(
@@ -78,16 +83,32 @@ export const registerPatchWorkflowTool = (server: McpServer) => {
         nodesCreated: z.number().optional(),
         nodesUpdated: z.number().optional(),
         nodesDeleted: z.number().optional(),
+        warnings: z.array(z.string()).optional(),
       }),
     },
     async ({ id, key, update, delete: del, create, onNodeFailure, triggerSchema }, requestInfo) => {
+      const principal = await writePrincipal(
+        getCurrentRequestAuth(),
+        requestInfo.agentId,
+        "anonymous-agent",
+      );
+      try {
+        assertCanWriteWorkflow(principal, "mcp");
+      } catch (err) {
+        const refused = resourceErrorToToolErr(err, { yourAgentId: requestInfo.agentId });
+        if (refused) return refused;
+        throw err;
+      }
       try {
         const updatedBy =
-          (await resolveTaskAuditUserId(requestInfo.sourceTaskId, requestInfo.agentId)) ??
+          (await resolveTaskAuditUserId(requestInfo.auditSourceTaskId, requestInfo.agentId)) ??
           undefined;
         const updates: Omit<Parameters<typeof updateWorkflow>[1], "definition"> = {};
         if (key !== undefined) {
-          updates.key = await authorizeAssetKeyWrite(key, updatedBy);
+          updates.key = await authorizeAssetKeyWrite(
+            key,
+            await resolveTaskAuditUserId(requestInfo.sourceTaskId, requestInfo.agentId),
+          );
         }
         if (triggerSchema !== undefined) {
           updates.triggerSchema = triggerSchema;
@@ -96,23 +117,29 @@ export const registerPatchWorkflowTool = (server: McpServer) => {
           updates.updatedBy = updatedBy;
         }
 
-        const result = await patchWorkflowDefinition({
-          id,
-          patch: {
-            update,
-            delete: del,
-            create: create as WorkflowPatch["create"],
-            onNodeFailure,
+        const result = await patchWorkflowFor(
+          principal,
+          {
+            id,
+            patch: {
+              update,
+              delete: del,
+              create: create as WorkflowPatch["create"],
+              onNodeFailure,
+            },
+            registry: getExecutorRegistry(),
+            snapshotAgentId: requestInfo.agentId,
+            serverRefInputAllowed:
+              !!requestInfo.agentId && (await agentMaySetServerRefInput(requestInfo.agentId)),
+            updates,
           },
-          registry: getExecutorRegistry(),
-          snapshotAgentId: requestInfo.agentId,
-          updates,
-        });
+          { source: "mcp" },
+        );
         if (!result.ok) {
-          if (result.reason === "not_found") return toolErr(`Workflow not found: ${id}`);
           if (result.reason === "patch") {
             return toolErr(`Patch errors: ${result.errors.join("; ")}`);
           }
+          if (result.reason === "forbidden") return toolErr(result.errors.join("; "));
           return toolErr(`Invalid definition: ${result.errors.join("; ")}`);
         }
         const { workflow, version } = result;
@@ -133,18 +160,25 @@ export const registerPatchWorkflowTool = (server: McpServer) => {
         );
         const longScriptTimeoutHint = findLongScriptTimeoutHint(authoredFinalNodes);
 
-        return toolOk(`Patched workflow "${workflow.name}".`, {
-          details: `Patched workflow "${workflow.name}" (${id}). Version ${version} snapshot created.`,
+        const warnings = await workflowSaveWarnings(result.definition, getExecutorRegistry());
+        return toolOk(withSaveWarnings(`Patched workflow "${workflow.name}".`, warnings), {
+          details: withSaveWarnings(
+            `Patched workflow "${workflow.name}" (${id}). Version ${version} snapshot created.`,
+            warnings,
+          ),
           data: {
             workflow,
             versionCreated: version ?? undefined,
             nodesCreated: create?.length ?? 0,
             nodesUpdated: update?.length ?? 0,
             nodesDeleted: del?.length ?? 0,
+            ...(warnings.length > 0 ? { warnings } : {}),
             ...(longScriptTimeoutHint ? { longScriptTimeoutHint } : {}),
           },
         });
       } catch (err) {
+        const refused = resourceErrorToToolErr(err, { yourAgentId: requestInfo.agentId });
+        if (refused) return refused;
         return toolErr(String(err));
       }
     },

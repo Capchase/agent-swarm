@@ -6,7 +6,8 @@
 //
 //   1. request auth kind "operator" (swarm key)  → allow — BEFORE any agent check,
 //      so an operator bearer with a non-owner X-Agent-ID is still allowed.
-//   2. request auth kind "user" (aswt_ token)    → allow.
+//   2. request auth kind "user" (aswt_ token)    → allow, unless it names an
+//      agent in X-Agent-ID: `handleCore` refuses that pair before any handler.
 //   3. otherwise (auth context unset): lead OR task-assignee OR task-creator
 //      → allow; anything else → 403 {"error":"Caller cannot mutate this task's files"}.
 //
@@ -31,8 +32,10 @@ import {
   createServer as createHttpServer,
   type IncomingMessage,
   type Server,
-  type ServerResponse,
+  ServerResponse,
 } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   closeDb,
   createAgent,
@@ -45,12 +48,22 @@ import { type IdentityActor, mintToken } from "../be/users";
 import { resetFileStorageProviderForTests } from "../fs/registry";
 import { handleCore } from "../http/core";
 import { handleFs } from "../http/fs";
+import {
+  agentFirstPrincipal,
+  authUser,
+  authUserId,
+  isOperatorAuth,
+  requestPrincipal,
+  requireAuthKind,
+  resolveRequestPrincipal,
+} from "../http/request-principal";
 import { getPathSegments, parseQueryParams } from "../http/utils";
+import { setRequestAuth } from "../utils/request-auth-context";
 import { listenOnFreePort } from "./test-net";
 
 const TEST_DB_PATH = "./test-rbac-charact-http.sqlite";
-const TEST_FS_DIR = "./test-rbac-charact-http-data";
-const API_KEY = "test-rbac-http-key";
+const TEST_FS_DIR = join(tmpdir(), `agent-swarm-test-rbac-charact-http-data-${process.pid}`);
+const API_KEY = "example-test-rbac-http-key";
 const ACTOR: IdentityActor = { kind: "operator", id: "test" };
 
 async function removeDbFiles(path: string): Promise<void> {
@@ -205,9 +218,9 @@ describe("canMutateTask — real pipeline (handleCore auth → handleFs)", () =>
     expect(res.status).toBe(201);
   });
 
-  test("authenticated user with a non-owner X-Agent-ID is still allowed", async () => {
+  test("authenticated user naming an agent in X-Agent-ID is refused before the handler", async () => {
     const res = await pipelineUpload({ bearer: userToken, agentId: outsiderId });
-    expect(res.status).toBe(201);
+    expect(res.status).toBe(403);
   });
 });
 
@@ -264,5 +277,49 @@ describe("canMutateTask — agent-identity branches (auth context unset)", () =>
     });
     expect(res.status).toBe(204);
     expect(await getTaskAttachments(taskId)).toEqual([]);
+  });
+});
+
+describe("centralized request principal helpers", () => {
+  const fakeReq = () => ({ headers: {} }) as unknown as IncomingMessage;
+
+  test("operator-first vs agent-first precedence and fallback options", async () => {
+    const opReq = fakeReq();
+    setRequestAuth(opReq, { kind: "operator", fingerprint: "fp" });
+
+    expect(await requestPrincipal(opReq, assigneeId)).toEqual({ kind: "operator" });
+    expect(await agentFirstPrincipal(opReq, assigneeId)).toEqual({
+      kind: "agent",
+      agentId: assigneeId,
+      isLead: false,
+    });
+
+    const unauthReq = fakeReq();
+    expect(await requestPrincipal(unauthReq, undefined)).toBeNull();
+    expect(
+      await requestPrincipal(unauthReq, undefined, { unauthenticatedFallback: "operator" }),
+    ).toEqual({ kind: "operator" });
+    expect(
+      await resolveRequestPrincipal(unauthReq, undefined, {
+        unauthenticatedFallback: "anonymous-agent",
+      }),
+    ).toEqual({ kind: "agent", agentId: "", isLead: false });
+  });
+
+  test("requireAuthKind narrows allowed kinds and writes 403 otherwise", () => {
+    const req = fakeReq();
+    setRequestAuth(req, { kind: "guest" });
+    const res = new ServerResponse(req);
+    expect(requireAuthKind(req, res, ["operator", "user"])).toBeNull();
+    expect(res.statusCode).toBe(403);
+
+    const opReq = fakeReq();
+    setRequestAuth(opReq, { kind: "operator", fingerprint: "fp" });
+    const opRes = new ServerResponse(opReq);
+    const narrowed = requireAuthKind(opReq, opRes, ["operator", "user"]);
+    expect(narrowed).toEqual({ kind: "operator", fingerprint: "fp" });
+    expect(isOperatorAuth(narrowed)).toBe(true);
+    expect(authUserId(narrowed)).toBeUndefined();
+    expect(authUser(narrowed)).toBeUndefined();
   });
 });

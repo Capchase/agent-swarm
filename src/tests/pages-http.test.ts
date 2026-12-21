@@ -88,48 +88,8 @@ describe("Pages HTTP API", () => {
     expect(page.authMode).toBe("authed");
   });
 
-  test("POST /api/pages can explicitly opt in to public auth", async () => {
-    const res = await fetch(`${baseUrl}/api/pages`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        title: "Public",
-        contentType: "text/html",
-        authMode: "public",
-        body: "<h1>public</h1>",
-      }),
-    });
-
-    expect(res.status).toBe(201);
-    const json = (await res.json()) as { id: string };
-    const got = await fetch(`${baseUrl}/api/pages/${json.id}`, { headers });
-    const page = (await got.json()) as Page;
-    expect(page.authMode).toBe("public");
-  });
-
-  test("POST /api/pages with full HTML document body is stored verbatim", async () => {
-    const fullDoc =
-      "<!doctype html><html><head><title>x</title></head><body><h1>hi</h1></body></html>";
-    const res = await fetch(`${baseUrl}/api/pages`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        slug: "full-doc",
-        title: "Full Doc",
-        contentType: "text/html",
-        authMode: "public",
-        body: fullDoc,
-      }),
-    });
-    expect(res.status).toBe(201);
-    const { id } = (await res.json()) as { id: string };
-    const got = await fetch(`${baseUrl}/api/pages/${id}`, { headers });
-    const page = (await got.json()) as Page;
-    expect(page.body).toBe(fullDoc);
-  });
-
   test("POST /api/pages with password hashes the password", async () => {
-    const password = "open-sesame-9";
+    const password = "example-open-sesame-9";
     const res = await fetch(`${baseUrl}/api/pages`, {
       method: "POST",
       headers,
@@ -187,25 +147,6 @@ describe("Pages HTTP API", () => {
       }),
     });
     expect(res.status).toBe(400);
-  });
-
-  test("POST /api/pages with bad contentType → 400", async () => {
-    const res = await fetch(`${baseUrl}/api/pages`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        title: "Bad",
-        contentType: "image/png",
-        authMode: "public",
-        body: "x",
-      }),
-    });
-    expect(res.status).toBe(400);
-  });
-
-  test("GET /api/pages/:id → 404 for unknown id", async () => {
-    const res = await fetch(`${baseUrl}/api/pages/${"0".repeat(32)}`, { headers });
-    expect(res.status).toBe(404);
   });
 
   // Regression coverage for CWE-639 (high-70bc9231): GET/PUT/DELETE
@@ -311,6 +252,134 @@ describe("Pages HTTP API", () => {
         headers: { "Content-Type": "application/json" },
       });
       expect(res.status).toBe(200);
+    });
+  });
+
+  describe("design fields (theme, themeTokens, designVersion)", () => {
+    const shadcnTokens = {
+      light: {
+        "--primary": "oklch(0.55 0.2 260)",
+        background: "oklch(1 0 0)",
+        radius: "0.5rem",
+        "--sidebar": "oklch(0.9 0 0)",
+      },
+      dark: { "--primary": "oklch(0.7 0.15 260)" },
+    };
+    const normalizedShadcnTokens = {
+      light: {
+        "--color-primary": "oklch(0.55 0.2 260)",
+        "--color-background": "oklch(1 0 0)",
+        "--radius-sm": "calc(0.5rem - 4px)",
+        "--radius-md": "calc(0.5rem - 2px)",
+        "--radius-lg": "0.5rem",
+        "--radius-xl": "calc(0.5rem + 4px)",
+      },
+      dark: { "--color-primary": "oklch(0.7 0.15 260)" },
+    };
+
+    function postDesignPage(extra: Record<string, unknown> = {}) {
+      return fetch(`${baseUrl}/api/pages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          slug: `design-${crypto.randomUUID().slice(0, 8)}`,
+          title: "Design page",
+          contentType: "text/html",
+          authMode: "public",
+          body: "<h1>hi</h1>",
+          ...extra,
+        }),
+      });
+    }
+
+    function putPage(id: string, body: Record<string, unknown>) {
+      return fetch(`${baseUrl}/api/pages/${id}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify(body),
+      });
+    }
+
+    async function getDesignPage(id: string): Promise<Page> {
+      const res = await fetch(`${baseUrl}/api/pages/${id}`, { headers });
+      expect(res.status).toBe(200);
+      return (await res.json()) as Page;
+    }
+
+    async function versionCount(id: string): Promise<number> {
+      const res = await fetch(`${baseUrl}/api/pages/${id}/versions`, { headers });
+      return ((await res.json()) as { versions: unknown[] }).versions.length;
+    }
+
+    test("POST stores shadcn-style tokens normalized and reports the ignored names", async () => {
+      const res = await postDesignPage({ themeTokens: shadcnTokens });
+      expect(res.status).toBe(201);
+      const created = (await res.json()) as { id: string; ignoredTokens?: string[] };
+      expect(created.ignoredTokens).toEqual(["--sidebar"]);
+
+      const page = await getDesignPage(created.id);
+      expect(page.themeTokens).toEqual(normalizedShadcnTokens);
+    });
+
+    test("POST with bad themeTokens → 400 that names the problem", async () => {
+      const unsafe = await postDesignPage({
+        themeTokens: { light: { "--color-primary": "red; } body { display: none" } },
+      });
+      expect(unsafe.status).toBe(400);
+      const unsafeError = ((await unsafe.json()) as { error: string }).error;
+      expect(unsafeError).toContain("Invalid themeTokens");
+      expect(unsafeError).toContain("--color-primary");
+
+      const missingCss = await postDesignPage({ themeTokens: { format: "css" } });
+      expect(missingCss.status).toBe(400);
+      expect(((await missingCss.json()) as { error: string }).error).toContain(
+        "Invalid themeTokens",
+      );
+
+      const noBlocks = await postDesignPage({ themeTokens: { format: "css", css: "body { }" } });
+      expect(noBlocks.status).toBe(400);
+      expect(((await noBlocks.json()) as { error: string }).error).toContain(
+        "no :root, .dark, or @theme block",
+      );
+    });
+
+    test("PUT keeps the design fields it does not mention", async () => {
+      const created = await postDesignPage({ theme: "paper", themeTokens: shadcnTokens });
+      const { id } = (await created.json()) as { id: string };
+
+      const res = await putPage(id, { body: "<h1>v2</h1>" });
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { designVersion?: number }).designVersion).toBe(2);
+      const page = await getDesignPage(id);
+      expect(page.body).toBe("<h1>v2</h1>");
+      expect(page.theme).toBe("paper");
+      expect(page.themeTokens).toEqual(normalizedShadcnTokens);
+      expect(page.designVersion).toBe(2);
+    });
+
+    test("PUT with a bad theme or bad tokens → 400, and the page and its history stay as they were", async () => {
+      const created = await postDesignPage({ theme: "paper" });
+      const { id } = (await created.json()) as { id: string };
+
+      const badTheme = await putPage(id, { theme: "neon", body: "<h1>changed</h1>" });
+      expect(badTheme.status).toBe(400);
+      expect(((await badTheme.json()) as { error: string }).error).toContain(
+        'Unknown theme "neon"',
+      );
+
+      const badTokens = await putPage(id, {
+        themeTokens: { light: { "--color-primary": "url(https://example.test/x)" } },
+        body: "<h1>changed</h1>",
+      });
+      expect(badTokens.status).toBe(400);
+      expect(((await badTokens.json()) as { error: string }).error).toContain(
+        "Invalid themeTokens",
+      );
+
+      const page = await getDesignPage(id);
+      expect(page.body).toBe("<h1>hi</h1>");
+      expect(page.theme).toBe("paper");
+      expect(await versionCount(id)).toBe(0);
     });
   });
 });

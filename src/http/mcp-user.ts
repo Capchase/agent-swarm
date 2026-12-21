@@ -2,11 +2,18 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { resolveUserByToken } from "@/be/users";
+import { resolveUserToken } from "@/be/users";
 import { createUserServer } from "@/server-user";
 import type { User } from "@/types";
 import { setRequestAuth } from "@/utils/request-auth-context";
-import { closeIdleMcpTransports, type McpTransportActivity, markMcpTransportActivity } from "./mcp";
+import { isActiveUser } from "./auth";
+import {
+  closeIdleMcpTransports,
+  type McpTransportActivity,
+  markMcpTransportActivity,
+  respondNoMcpSession,
+} from "./mcp";
+import { MCP_BODY_ANSWERED, readMcpBody } from "./mcp-body";
 
 function unauthorized(res: ServerResponse): true {
   res.writeHead(401, { "Content-Type": "application/json" });
@@ -21,12 +28,14 @@ function extractBearer(req: IncomingMessage): string | null {
   return token.startsWith("aswt_") ? token : null;
 }
 
-async function resolveActiveUser(req: IncomingMessage): Promise<User | null> {
+async function resolveActiveUser(
+  req: IncomingMessage,
+): Promise<{ user: User; tokenId: string } | null> {
   const token = extractBearer(req);
   if (!token) return null;
-  const user = await resolveUserByToken(token);
-  if (!user || user.status !== "active") return null;
-  return user;
+  const resolved = await resolveUserToken(token);
+  if (!resolved || !isActiveUser(resolved.user)) return null;
+  return { user: resolved.user, tokenId: resolved.tokenId };
 }
 
 export async function handleMcpUser(
@@ -42,8 +51,9 @@ export async function handleMcpUser(
     return false;
   }
 
-  const user = await resolveActiveUser(req);
-  if (!user) return unauthorized(res);
+  const resolved = await resolveActiveUser(req);
+  if (!resolved) return unauthorized(res);
+  const { user, tokenId } = resolved;
   // Install the resolved user as the request's ambient auth so DB audit
   // columns (created_by on tasks made through the user MCP) attribute to the
   // human behind the token instead of NULL.
@@ -54,11 +64,8 @@ export async function handleMcpUser(
   }
 
   if (req.method === "POST") {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(chunk);
-    }
-    const body = JSON.parse(Buffer.concat(chunks).toString());
+    const body = await readMcpBody(req, res);
+    if (body === MCP_BODY_ANSWERED) return true;
 
     let transport: StreamableHTTPServerTransport;
 
@@ -88,18 +95,10 @@ export async function handleMcpUser(
         }
       };
 
-      const server = createUserServer(user);
+      const server = createUserServer(user, tokenId);
       await server.connect(transport);
     } else {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          error: { code: -32000, message: "Invalid session" },
-          id: null,
-        }),
-      );
-      return true;
+      return respondNoMcpSession(res, sessionId);
     }
 
     await transport.handleRequest(req, res, body);
@@ -113,9 +112,7 @@ export async function handleMcpUser(
       await transports[sessionId].handleRequest(req, res);
       return true;
     }
-    res.writeHead(400);
-    res.end("Invalid session");
-    return true;
+    return respondNoMcpSession(res, sessionId);
   }
 
   res.writeHead(405);

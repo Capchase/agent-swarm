@@ -1,6 +1,8 @@
 ---
 title: Feature Development
 description: Take feature requests from Slack or a Linear ticket and turn them into pull requests, end to end — with research, planning, implementation, review, and merge handled by specialized agents that hand context off via agent-fs.
+agent:
+  when: "Someone wants feature requests from Slack or Linear turned into reviewed pull requests end to end"
 ---
 
 <JsonLd
@@ -23,7 +25,7 @@ description: Take feature requests from Slack or a Linear ticket and turn them i
 
 Take a feature request from [Slack](https://slack.com) or a [Linear](https://linear.app) ticket and turn it into a merged pull request without losing context across the handoffs.
 
-<Mermaid chart={`flowchart LR
+<Mermaid title="Feature development: a Slack request or Linear ticket goes to the Lead, then Researcher, Plan and Coder, then Reviewer. Approved PRs with green CI are squash-merged, and requested changes return to the Coder." chart={`flowchart LR
   S["Slack request / Linear ticket"] --> L["Lead<br/>triage + route"]
   L --> R["Researcher<br/>research"]
   R --> P["Plan<br/>implementation plan"]
@@ -55,7 +57,8 @@ A request arrives in Slack or as a [Linear](https://linear.app) ticket. The [lea
 
 ### From ai-toolbox
 
-- **Research → plan → implement command chains** — optional [Claude Code](https://www.anthropic.com/claude-code) command wrappers can enforce "research before plan before code" and persist artifacts in [agent-fs](https://github.com/desplega-ai/agent-fs).
+- **`researching` → `planning` → `implementing`** — seeded skills that enforce "research before plan before code". The same chain runs as [Claude Code](https://www.anthropic.com/claude-code) commands in the `desplega` plugin, and agents persist the artifacts in [agent-fs](https://github.com/desplega-ai/agent-fs).
+- **`babysit-pr`** — keeps a PR moving until it is clean on its head commit: CI fixes, the review-thread sweep, rebases, and re-requested reviews.
 
 ### Custom (swarm-managed)
 
@@ -79,3 +82,4 @@ A request arrives in Slack or as a [Linear](https://linear.app) ticket. The [lea
 - **One reviewer per PR** — a single reviewer can (and should) review multiple times across revisions. What you want to avoid is *multiple different* reviewers on the same PR, which creates conflicting requests.
 - Pin code-implementing schedules to a specific code-capable agent (`targetAgentId`). Pool dispatch can land on a worker without the right harness.
 - Stacked PRs are great for breaking a big ticket into reviewable chunks — but the drain/merge loop only works if each PR is independently mergeable.
+- The same intake-and-triage shape works for work that needs a person's approval rather than a merge: [routing employee access requests](https://www.agent-swarm.dev/blog/omnia/ai-employee-access-request-handoffs) shows the lead agent preparing the record, both named approvers deciding, and IT provisioning outside the workflow.

@@ -15,6 +15,11 @@ export const TTL_DEFAULTS: Record<AgentMemorySource, number | null> = {
   manual: null,
 };
 
+// TTL (in days) of a `/learnings/*` memory, whatever its source. A learning is
+// raw material: one worth keeping is distilled into `/longterm` (a move there
+// clears the expiry); the rest age out.
+export const LEARNING_TTL_DAYS = 30;
+
 // Per-source recency decay half-life (in days).
 // manual = Infinity (no decay — curated knowledge stays relevant forever).
 // A global MEMORY_RECENCY_HALF_LIFE_DAYS override forces ALL sources to the
@@ -51,10 +56,39 @@ export const SOURCE_QUALITY_MULTIPLIER: Record<AgentMemorySource, number> = {
   session_summary: 0.5,
 };
 
+// Path-weight multiplier for reranking, keyed by logical memory path (the
+// `key` column; see key-paths.ts). The longest matching root wins. A key under
+// no listed root (auto keys, file paths, anything outside /longterm) is inbox
+// material and weighs 1.0.
+export const PATH_WEIGHT: Readonly<Record<string, number>> = {
+  "/longterm/company-story": 1.4,
+  "/longterm/entities": 1.3,
+  "/longterm/facts": 1.2,
+  "/longterm/decisions": 1.1,
+  "/longterm/timeline": 0.8,
+};
+
+// A decision tagged `superseded` ranks low but stays findable.
+export const DECISIONS_ROOT = "/longterm/decisions";
+export const SUPERSEDED_DECISION_WEIGHT = 0.3;
+
 // Minimum raw cosine similarity to keep a candidate. Below this, the result is noise.
 export function minSimilarity(): number {
   return numEnv("MEMORY_MIN_SIMILARITY", 0.1);
 }
+
+// Raw cosine at or above which a store-progress learning is a near duplicate of
+// an existing swarm memory and is not stored. Measured on production
+// `/learnings` rows: a confirmed twin pair scored 0.877, the closest distinct
+// pair 0.705.
+export const LEARNING_DUPLICATE_MIN_SIMILARITY = 0.8;
+
+// Most eligible rows an exhaustive search scores per call, newest `updatedAt`
+// first. The learning dedup runs it on every store-progress learning (once per
+// prefix), so its cost must not grow with the corpus. Below the cap the scan is
+// exact; past it, older rows are not scored and the search logs `capped=true`.
+// Production holds about 1,260 `/learnings` + `/longterm` rows.
+export const EXHAUSTIVE_SEARCH_MAX_ROWS = 10_000;
 
 // Reranking parameters
 export function accessBoostMaxMultiplier(): number {
@@ -82,5 +116,6 @@ export const EMBEDDING_DIMENSIONS = numEnv("EMBEDDING_DIMENSIONS", 512);
 export const DEFAULT_EMBEDDING_DIMENSIONS = EMBEDDING_DIMENSIONS;
 export const DEFAULT_EMBEDDING_MODEL = "openai/text-embedding-3-small";
 
-// Manual memories must NEVER be deleted by automated processes (curator, GC, etc.)
+// Manual memories must NEVER be deleted by automated processes (curator, GC, etc.).
+// The one exception is the expiry purge of `/learnings/*` rows (LEARNING_TTL_DAYS).
 export const PROTECTED_SOURCES: ReadonlySet<AgentMemorySource> = new Set(["manual"]);

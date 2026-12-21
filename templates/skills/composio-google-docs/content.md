@@ -67,7 +67,7 @@ agent-swarm x composio POST /tools/execute/GOOGLEDOCS_CREATE_DOCUMENT_MARKDOWN \
 2. Write the converted content to your own agent-fs namespace with a short
    provenance header naming the source document and import method.
 3. Resolve the destination org and drive from the environment or
-   `agent-fs stat <path> --json`; the `artifacts` skill documents the canonical
+   `agent-fs stat <path> --json`; the `agent-fs` skill documents the canonical
    storage and share-link workflow. Never copy org or drive IDs from an example.
 4. Read the stored file back and assert several markers: the title, a middle
    phrase, and the final sentence. A successful byte-count response alone does
@@ -79,6 +79,16 @@ features matter, use `GOOGLEDOCS_GET_DOCUMENT_BY_ID` for structured JSON or a
 Google Drive export, then preserve or reconstruct the structure explicitly.
 There is no `GET_DOCUMENT_MARKDOWN` tool; markdown exists on create/update, not
 on read.
+
+## Comments
+
+Doc comments are a Drive feature, not a Docs one: there is no `GOOGLEDOCS_*`
+comment slug. List them with `GOOGLEDRIVE_LIST_COMMENTS` (replies:
+`GOOGLEDRIVE_LIST_REPLIES`) from the `googledrive` toolkit, so resolve the
+user's `googledrive` connected account instead of their `googledocs` one.
+Listing only works when the Drive read scopes are authorized on that account.
+`GOOGLEDRIVE_CREATE_COMMENT` and the update/delete tools are write actions,
+only on explicit request.
 
 ## Gotchas
 

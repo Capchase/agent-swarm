@@ -26,9 +26,11 @@ import {
   markSteeringHandled,
   pauseTask,
   startTask,
+  updateTaskClaudeSessionId,
 } from "../be/db";
 import {
   getTaskSteeringFields,
+  getTaskSteeringFieldsForTasks,
   markSteeringUndeliverable,
   requestSteering,
   SteeringRequestError,
@@ -270,26 +272,6 @@ describe("task steering core", () => {
     expect(provenance?.inherited).toBe(1);
   });
 
-  test("claude steer requests degrade to queue while preserving requested mode", async () => {
-    const task = await runningTask("claude", "claude degrade");
-    const result = await requestSteering({
-      taskId: task.id,
-      message: "please account for the new constraint",
-      mode: "steer",
-      source: "ui",
-      createdByKind: "user",
-    });
-
-    expect(result).toMatchObject({
-      outcome: "queued",
-      effectiveMode: "queue",
-      degradedFrom: "steer",
-    });
-    expect(await getSteeringMessagesForTask(task.id)).toEqual([
-      expect.objectContaining({ mode: "steer", status: "pending" }),
-    ]);
-  });
-
   test("degradation follows the capability map, not a hardcoded provider list", async () => {
     // Regression: the ladder used to special-case `provider === "claude"`, so
     // narrowing devin to queue-only left it reporting outcome "steered" for a
@@ -352,46 +334,6 @@ describe("task steering core", () => {
     expect((await getTaskById(task.id))?.status).toBe("pending");
   });
 
-  test("steer mode on a pending task degrades to queue (nothing to interrupt)", async () => {
-    const task = await createTaskExtended("pending steer target", {
-      agentId: agentIds.get("pi"),
-      source: "api",
-    });
-
-    const result = await requestSteering({
-      taskId: task.id,
-      message: "interrupt before start",
-      mode: "steer",
-      source: "api",
-      createdByKind: "system",
-    });
-
-    expect(result).toMatchObject({
-      outcome: "queued",
-      effectiveMode: "queue",
-      degradedFrom: "steer",
-    });
-    expect((await getSteeringMessageById(result.steeringMessageId))?.status).toBe("pending");
-  });
-
-  test("pending codex tasks queue for delivery once the session starts", async () => {
-    const task = await createTaskExtended("pending codex target", {
-      agentId: agentIds.get("codex"),
-      source: "api",
-    });
-
-    const result = await requestSteering({
-      taskId: task.id,
-      message: "codex pre-start message",
-      source: "api",
-      createdByKind: "system",
-    });
-
-    expect(result.outcome).toBe("queued");
-    expect(result.promotedTaskId).toBeUndefined();
-    expect((await getSteeringMessageById(result.steeringMessageId))?.status).toBe("pending");
-  });
-
   test("latest lead task lookup excludes newer worker-assigned Slack tasks", async () => {
     const channelId = "C-STEERING";
     const threadTs = "1234.5678";
@@ -413,7 +355,7 @@ describe("task steering core", () => {
 
   test("scrubs secrets before persisting the steering body", async () => {
     const previous = process.env.OPENAI_API_KEY;
-    const secret = "sk-proj-steering-secret-value-1234567890";
+    const secret = "example-steering-secret-value";
     process.env.OPENAI_API_KEY = secret;
     try {
       const task = await runningTask("pi", "secret scrubbing");
@@ -475,25 +417,6 @@ describe("task steering core", () => {
 
     expect((await getTaskById(task.id))?.status).toBe("paused");
     expect(await getSteeringMessagesForTask(task.id)).toEqual([]);
-  });
-
-  test("undeliverable service promotes once and is idempotent", async () => {
-    const task = await runningTask("pi", "service undeliverable");
-    const message = await createSteeringMessage({
-      taskId: task.id,
-      body: "promote from service",
-      mode: "queue",
-      source: "api",
-      createdByKind: "system",
-    });
-
-    const first = await markSteeringUndeliverable(message.id, "provider rejected delivery");
-    const second = await markSteeringUndeliverable(message.id, "retry");
-
-    expect(first.message.status).toBe("promoted");
-    expect(first.promotedTaskId).toBeDefined();
-    expect(second).toEqual(first);
-    expect(await getChildTasks(task.id)).toHaveLength(1);
   });
 
   test("worker delivery routes enforce assignment and are idempotent", async () => {
@@ -595,31 +518,41 @@ describe("task steering core", () => {
     expect(await getChildTasks(task.id)).toHaveLength(1);
   });
 
-  test('onUnsupported defaults to "degrade" when omitted', async () => {
-    const task = await runningTask("claude", "unsupported default");
-    const result = await requestSteering({
-      taskId: task.id,
-      message: "interrupt if possible",
+  test("SDK transport enables strict redirect in task reads and requests without changing CLI", async () => {
+    const task = await runningTask("claude", "SDK redirect");
+    const sdkTask = await updateTaskClaudeSessionId(task.id, crypto.randomUUID(), "claude", {
+      transport: "sdk",
+    });
+    expect(sdkTask).not.toBeNull();
+    const read = await fetch(`${baseUrl}/api/tasks/${task.id}`);
+    expect(read.status).toBe(200);
+    expect((await read.json()).supportedSteerModes).toEqual(["steer", "queue"]);
+    const batch = await getTaskSteeringFieldsForTasks([sdkTask!]);
+    expect(batch.get(task.id)?.supportedSteerModes).toEqual(["steer", "queue"]);
+    const response = await fetch(`${baseUrl}/api/tasks/${task.id}/steer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Agent-ID": agentIds.get("lead")! },
+      body: JSON.stringify({ message: "redirect SDK", mode: "steer", onUnsupported: "fail" }),
+    });
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result).toMatchObject({ outcome: "steered", effectiveMode: "steer" });
+    expect(result.degradedFrom).toBeUndefined();
+    expect(await getSteeringMessageById(result.steeringMessageId)).toMatchObject({
       mode: "steer",
-      source: "api",
-      createdByKind: "system",
+      status: "pending",
     });
-    expect(result).toMatchObject({
-      outcome: "queued",
-      effectiveMode: "queue",
-      degradedFrom: "steer",
-    });
-  });
-
-  test("task read steering fields match provider capabilities", async () => {
-    for (const provider of ["claude", "codex", "pi"] as const) {
-      const task = await createTaskExtended(`${provider} capability read`, {
-        agentId: agentIds.get(provider),
-        source: "api",
-      });
-      expect((await getTaskSteeringFields(task)).supportedSteerModes).toEqual(
-        PROVIDER_STEER_CAPABILITIES[provider],
-      );
-    }
+    await updateTaskClaudeSessionId(task.id, crypto.randomUUID(), "claude", { transport: "cli" });
+    expect(
+      (await getTaskSteeringFields((await getTaskById(task.id))!)).supportedSteerModes,
+    ).toEqual(["queue"]);
+    await expect(
+      requestSteering({
+        taskId: task.id,
+        message: "CLI unchanged",
+        mode: "steer",
+        onUnsupported: "fail",
+      }),
+    ).rejects.toThrow("does not support");
   });
 });

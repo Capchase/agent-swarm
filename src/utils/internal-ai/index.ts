@@ -14,18 +14,35 @@
 
 export {
   type CompleteStructuredOptions,
+  type CompleteStructuredResult,
   completeStructured,
+  completeStructuredWithModel,
 } from "./complete-structured.js";
 export {
+  CREDENTIAL_KIND_PRECEDENCE,
   type CredentialKind,
   DEFAULT_MODEL,
   type ResolveCredentialOptions,
+  type ResolveCredentialsOptions,
   type ResolvedCredential,
   resolveCredential,
+  resolveCredentials,
 } from "./credentials.js";
-export { parseModelStr, resolveModelString } from "./models.js";
+export {
+  MEMORY_RATER_DEFAULT_MODEL,
+  parseModelStr,
+  resolveRaterModelString,
+} from "./models.js";
 export {
   type SummarizeSessionOptions,
+  type SummarizeSessionResult,
   summarizeSession,
   summaryToolSchema,
 } from "./summarize-session.js";
+export {
+  type GenerateTaskTitleOptions,
+  type GenerateTaskTitleResult,
+  generateTaskTitle,
+  TASK_TITLE_MODEL_CANDIDATES,
+  TASK_TITLE_MODEL_ENV,
+} from "./task-title.js";

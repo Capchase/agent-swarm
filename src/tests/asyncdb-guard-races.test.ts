@@ -5,24 +5,21 @@ import {
   closeDb,
   createScriptRun,
   createTaskExtended,
-  createWorkflow,
   getDbClient,
   getScriptRun,
-  getWorkflow,
   initDb,
   updateScriptRun,
   updateScriptRunIfNotTerminal,
   upsertPromptTemplate,
   upsertSwarmConfig,
 } from "../be/db";
-import type { WorkflowDefinition } from "../types";
-import { patchWorkflowDefinition } from "../workflows/patch-definition";
 
 // Guard-then-write races that the async DB seam opened: each helper below
 // reads a guard, awaits (releasing the FIFO lock), then writes. The tests fire
 // two callers concurrently in one process, which is exactly the interleaving
 // production hits (two Linear webhook deliveries, two config saves, a cancel
-// racing a status post, two node patches).
+// racing a status post). Two concurrent workflow node patches are covered in
+// resource-workflows.test.ts.
 
 const TEST_DB_PATH = "./test-asyncdb-guard-races.sqlite";
 
@@ -124,58 +121,11 @@ describe("updateScriptRunIfNotTerminal", () => {
   });
 });
 
-describe("patchWorkflowDefinition", () => {
-  const def: WorkflowDefinition = {
-    nodes: [
-      { id: "a", type: "script", config: {}, next: "b" },
-      { id: "b", type: "script", config: {} },
-    ],
-  };
-
-  test("concurrent patches of two nodes keep both edits", async () => {
-    const workflow = await createWorkflow({
-      name: `race-patch-${crypto.randomUUID()}`,
-      definition: def,
-    });
-
-    await Promise.all([
-      patchWorkflowDefinition({
-        id: workflow.id,
-        patch: { update: [{ nodeId: "a", node: { label: "A edited" } }] },
-      }),
-      patchWorkflowDefinition({
-        id: workflow.id,
-        patch: { update: [{ nodeId: "b", node: { label: "B edited" } }] },
-      }),
-    ]);
-
-    const after = await getWorkflow(workflow.id);
-    const nodes = after?.definition.nodes ?? [];
-    // A blind read-merge-write drops whichever edit committed first.
-    expect(nodes.find((n) => n.id === "a")?.label).toBe("A edited");
-    expect(nodes.find((n) => n.id === "b")?.label).toBe("B edited");
-  });
-
-  test("a patch error leaves the definition untouched", async () => {
-    const workflow = await createWorkflow({
-      name: `race-patch-invalid-${crypto.randomUUID()}`,
-      definition: def,
-    });
-    const result = await patchWorkflowDefinition({
-      id: workflow.id,
-      patch: { update: [{ nodeId: "ghost", node: { label: "nope" } }] },
-    });
-    expect(result.ok).toBe(false);
-    const after = await getWorkflow(workflow.id);
-    expect(after?.definition.nodes.find((n) => n.id === "a")?.label).toBeUndefined();
-  });
-});
-
 describe("checkoutPromptTemplate", () => {
   test("two concurrent checkouts take distinct versions", async () => {
     const eventType = `race.checkout.${crypto.randomUUID().slice(0, 8)}`;
-    const created = upsertPromptTemplate({ eventType, scope: "global", body: "v1" });
-    upsertPromptTemplate({ eventType, scope: "global", body: "v2" });
+    const created = await upsertPromptTemplate({ eventType, scope: "global", body: "v1" });
+    await upsertPromptTemplate({ eventType, scope: "global", body: "v2" });
 
     await Promise.all([
       checkoutPromptTemplate(created.id, 1),

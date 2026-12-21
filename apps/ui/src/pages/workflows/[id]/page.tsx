@@ -6,21 +6,23 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  FolderGit2,
-  GitBranch,
   Mail,
   Maximize2,
   MessageSquare,
+  MoreHorizontal,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
+  Star,
   Trash2,
-  User,
   Webhook,
   X,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
-import { api, TriggerSchemaApiError } from "@/api/client";
+import { api, ManagedAssetError, TriggerSchemaApiError } from "@/api/client";
+import { LIVE_POLL_MS } from "@/api/hooks/live-poll";
 import { useFavoriteToggle } from "@/api/hooks/use-favorites";
 import { useScheduledTasks } from "@/api/hooks/use-schedules";
 import {
@@ -30,6 +32,7 @@ import {
   useUpdateWorkflow,
   useWorkflow,
   useWorkflowRuns,
+  useWorkflows,
   useWorkflowVersions,
 } from "@/api/hooks/use-workflows";
 import type {
@@ -37,17 +40,28 @@ import type {
   TriggerConfig,
   WebhookVerification,
   WorkflowNode,
-  WorkflowRun,
   WorkflowRunStatus,
+  WorkflowRunSummary,
   WorkflowVersion,
 } from "@/api/types";
 import { AutomationParamsFields } from "@/components/automations/automation-params-fields";
+import {
+  WorkflowSavingsHeaderAmount,
+  WorkflowSavingsTab,
+} from "@/components/savings/workflow-savings";
 import { AgentLink } from "@/components/shared/agent-link";
-import { CollapsibleDescription } from "@/components/shared/collapsible-description";
+import { AnimatedReveal } from "@/components/shared/animated-reveal";
 import { CopyableField, CopyIconButton, SecretField } from "@/components/shared/copyable-fields";
 import { DataGrid } from "@/components/shared/data-grid";
 import { FavoriteButton } from "@/components/shared/favorite-button";
+import { JsonTree } from "@/components/shared/json-tree";
+import { ListPager, resolveListPage } from "@/components/shared/list-pager";
 import { StatusBadge } from "@/components/shared/status-badge";
+import {
+  showVersionUpdatedToast,
+  useVersionUpdateToast,
+} from "@/components/shared/version-update-notice";
+import { AlertCallout } from "@/components/ui/alert-callout";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -62,31 +76,115 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { JsonTree } from "@/components/workflows/json-tree";
+import { subWorkflowTargetId } from "@/components/workflows/node-summary";
 import { WorkflowGraph } from "@/components/workflows/workflow-graph";
+import { useLocalToggle } from "@/hooks/use-local-toggle";
+import { useIsPhone } from "@/hooks/use-mobile";
 import { useTheme } from "@/hooks/use-theme";
-import { readBooleanParam, readStringParam, useUrlSearchState } from "@/hooks/use-url-search-state";
+import {
+  readBooleanParam,
+  readNumberParam,
+  readStringParam,
+  useUrlSearchState,
+} from "@/hooks/use-url-search-state";
+import { useVersionedValue } from "@/hooks/use-versioned-value";
 import { isAutomationSetupError } from "@/lib/automation-setup";
 import { getConfig } from "@/lib/config";
 import { modelTierLabel } from "@/lib/model-tiers";
-import { monacoDarkTheme, monacoLightTheme } from "@/lib/monaco-themes";
+import { defineGithubThemes, MONACO_GITHUB_THEME } from "@/lib/monaco-themes";
 import { formatElapsed, formatSmartTime } from "@/lib/utils";
+import { ManagedByBadge } from "../../../components/shared/managed-by-badge";
+import { ManagedNotice } from "../../../components/shared/managed-notice";
+import { canEditField, isManaged } from "../../../lib/managed-assets";
+import { PhoneDefinition, PhoneGraphDialog, PhoneNodeSheet } from "./phone-definition";
+import { PhoneRunsList } from "./phone-runs";
+import { ScrollTabsList } from "./scroll-tabs-list";
+import { WorkflowInfoPopover } from "./workflow-info-popover";
+
+const RUNS_PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
+const DEFAULT_RUNS_PAGE_SIZE = 20;
 
 export default function WorkflowDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { data: workflow, isLoading } = useWorkflow(id!);
-  const { data: runs, isLoading: runsLoading } = useWorkflowRuns(id!);
+  const isPhone = useIsPhone();
+  const { searchParams, setParam, setParams } = useUrlSearchState();
+  const runsPage = readNumberParam(searchParams, "workflowRunsPage", 0, { min: 0 });
+  const runsPageSize = readNumberParam(
+    searchParams,
+    "workflowRunsPageSize",
+    DEFAULT_RUNS_PAGE_SIZE,
+    {
+      allowed: RUNS_PAGE_SIZE_OPTIONS,
+    },
+  );
+  const { data: latestWorkflow, isLoading } = useWorkflow(id!, { refetchInterval: LIVE_POLL_MS });
+  const [autoReload] = useLocalToggle("entity-auto-reload", false);
+  const workflowRevision =
+    latestWorkflow &&
+    JSON.stringify([
+      latestWorkflow.definition,
+      latestWorkflow.triggers,
+      latestWorkflow.cooldown,
+      latestWorkflow.input,
+      latestWorkflow.requiredParams,
+      latestWorkflow.requires,
+    ]);
+  const [paramsDraft, setParamsDraft] = useState(false);
+  const workflowVersion = useVersionedValue(id, latestWorkflow, workflowRevision, autoReload, {
+    draft: paramsDraft,
+    onAutoApply: () => showVersionUpdatedToast(),
+  });
+  useVersionUpdateToast({
+    entityKey: `workflow:${id}`,
+    latestRevision: workflowRevision,
+    pending: workflowVersion.pending,
+    editing: workflowVersion.editing,
+    autoReload,
+    canAutoReload: workflowVersion.canAutoReload,
+    onLoad: workflowVersion.apply,
+  });
+  const workflow =
+    latestWorkflow && workflowVersion.value
+      ? {
+          ...latestWorkflow,
+          definition: workflowVersion.value.definition,
+          triggers: workflowVersion.value.triggers,
+          cooldown: workflowVersion.value.cooldown,
+          input: workflowVersion.value.input,
+          requiredParams: workflowVersion.value.requiredParams,
+          requires: workflowVersion.value.requires,
+        }
+      : latestWorkflow;
+  const { data: runsData, isLoading: runsLoading } = useWorkflowRuns(id!, {
+    limit: runsPageSize,
+    offset: runsPage * runsPageSize,
+  });
+  // A stale or hand-edited ?workflowRunsPage= past the last page moves back to
+  // the last one once the total is known.
+  const { page: runsListPage, stale: runsPageStale } = resolveListPage(
+    runsPage,
+    runsPageSize,
+    runsData?.page.total,
+  );
+  useEffect(() => {
+    if (runsPageStale) setParam("workflowRunsPage", runsListPage, { defaultValue: "0" });
+  }, [runsListPage, runsPageStale, setParam]);
   const updateWorkflow = useUpdateWorkflow();
   const deleteWorkflow = useDeleteWorkflow();
   const triggerWorkflow = useTriggerWorkflow();
   const favoriteToggle = useFavoriteToggle("workflow");
-  const { searchParams, setParam } = useUrlSearchState();
   const activeTab = readStringParam(searchParams, "tab", "definition");
   const selectedNodeId = readStringParam(searchParams, "node") || null;
   const focusedParam = readStringParam(searchParams, "param") || undefined;
@@ -104,18 +202,43 @@ export default function WorkflowDetailPage() {
     [setParam],
   );
   const [deleteOpen, setDeleteOpen] = useState(false);
+  // A write that the managed lock refused: the notice shows it with Detach.
+  const [refusal, setRefusal] = useState<ManagedAssetError | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(() => Boolean(selectedNodeId));
+  const prevSelectedNodeIdRef = useRef(selectedNodeId);
 
   const selectedNode = useMemo(() => {
     if (!selectedNodeId || !workflow) return null;
     return workflow.definition.nodes.find((n) => n.id === selectedNodeId) ?? null;
   }, [selectedNodeId, workflow]);
 
+  useEffect(() => {
+    const prev = prevSelectedNodeIdRef.current;
+    prevSelectedNodeIdRef.current = selectedNodeId;
+    if (selectedNodeId && selectedNodeId !== prev) {
+      setInspectorOpen(true);
+    } else if (!selectedNodeId && prev) {
+      setInspectorOpen(false);
+    }
+  }, [selectedNodeId]);
+
   const handleNodeClick = useCallback(
     (nodeId: string) => {
-      setSelectedNodeId(selectedNodeId === nodeId ? null : nodeId);
+      if (selectedNodeId === nodeId && inspectorOpen) {
+        setSelectedNodeId(null);
+        setInspectorOpen(false);
+        return;
+      }
+      setSelectedNodeId(nodeId);
+      setInspectorOpen(true);
     },
-    [selectedNodeId, setSelectedNodeId],
+    [inspectorOpen, selectedNodeId, setSelectedNodeId],
   );
+
+  const closeInspector = useCallback(() => {
+    setSelectedNodeId(null);
+    setInspectorOpen(false);
+  }, [setSelectedNodeId]);
 
   useEffect(() => {
     if (
@@ -132,13 +255,13 @@ export default function WorkflowDetailPage() {
     if (activeTab !== "setup") setActiveTab("setup");
   }, [activeTab, focusedParam, setActiveTab, workflow?.requiredParams]);
 
-  const runColumns = useMemo<ColDef<WorkflowRun>[]>(
+  const runColumns = useMemo<ColDef<WorkflowRunSummary>[]>(
     () => [
       {
         field: "status",
         headerName: "Status",
         width: 130,
-        cellRenderer: (params: { value: WorkflowRunStatus; data?: WorkflowRun }) =>
+        cellRenderer: (params: { value: WorkflowRunStatus; data?: WorkflowRunSummary }) =>
           isAutomationSetupError(params.data?.error) ? (
             <Badge
               variant="outline"
@@ -179,7 +302,7 @@ export default function WorkflowDetailPage() {
   );
 
   const onRunRowClicked = useCallback(
-    (event: RowClickedEvent<WorkflowRun>) => {
+    (event: RowClickedEvent<WorkflowRunSummary>) => {
       if (event.data) void navigate(`/workflow-runs/${event.data.id}`);
     },
     [navigate],
@@ -198,177 +321,347 @@ export default function WorkflowDetailPage() {
     return <p className="text-muted-foreground">Workflow not found.</p>;
   }
 
+  // An extension manages it: no Delete, and the trigger schema is read-only.
+  const managed = isManaged(workflow.managedBy);
+  const onWriteError = (error: Error) => {
+    if (error instanceof ManagedAssetError) setRefusal(error);
+    else toast.error(error.message);
+  };
+  const toggleEnabled = (checked: boolean) =>
+    updateWorkflow.mutate(
+      { id: workflow.id, data: { enabled: checked } },
+      { onError: onWriteError },
+    );
+
+  const tabTriggers = (
+    <>
+      <TabsTrigger value="definition">Definition</TabsTrigger>
+      <TabsTrigger value="setup">Setup ({workflow.requiredParams?.length ?? 0})</TabsTrigger>
+      <TabsTrigger value="triggers">Triggers ({workflow.triggers.length})</TabsTrigger>
+      <TabsTrigger value="runs">Runs ({runsData?.page.total ?? 0})</TabsTrigger>
+      <TabsTrigger value="savings">Savings</TabsTrigger>
+      <TabsTrigger value="versions">Versions</TabsTrigger>
+    </>
+  );
+
   return (
-    <div className="flex flex-col flex-1 min-h-0 gap-4">
+    <div ref={workflowVersion.scopeRef} className="flex flex-col flex-1 min-h-0 gap-4">
       {/* Header */}
-      <div className="shrink-0 space-y-3">
-        <button
-          type="button"
-          onClick={() => navigate("/workflows")}
-          className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground transition-colors"
-        >
-          <ArrowLeft className="h-4 w-4" /> Back to Workflows
-        </button>
-
-        <div className="flex items-center gap-3 flex-wrap">
-          <h1 className="text-xl font-semibold">{workflow.name}</h1>
-          <div className="flex items-center gap-2">
-            <Switch
-              checked={workflow.enabled}
-              onCheckedChange={(checked) =>
-                updateWorkflow.mutate({
-                  id: workflow.id,
-                  data: { enabled: checked },
-                })
-              }
-            />
-            <span className="text-xs text-muted-foreground">
-              {workflow.enabled ? "Enabled" : "Disabled"}
-            </span>
+      <div className="shrink-0">
+        {isPhone ? (
+          // Phone: back, name, Trigger and one overflow menu on a single row
+          // (star and Delete live in the menu), then one status row with the
+          // info popover trigger.
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="-ml-2 size-9 shrink-0"
+                onClick={() => navigate("/workflows")}
+                aria-label="Back to Workflows"
+              >
+                <ArrowLeft className="h-4 w-4" />
+              </Button>
+              <h1 className="min-w-0 flex-1 text-lg font-semibold leading-tight line-clamp-2 break-words">
+                {workflow.name}
+              </h1>
+              <TopBarTriggerButton
+                workflowId={workflow.id}
+                enabled={workflow.enabled}
+                triggerSchema={workflow.triggerSchema}
+                triggerWorkflow={triggerWorkflow}
+                onSchemaRequired={() => setActiveTab("triggers")}
+              />
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="icon"
+                    className="size-9 shrink-0"
+                    aria-label="More actions"
+                  >
+                    <MoreHorizontal className="h-4 w-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem
+                    disabled={favoriteToggle.isPending}
+                    onSelect={() =>
+                      favoriteToggle.mutate({
+                        itemId: workflow.id,
+                        favorite: !workflow.favorite,
+                      })
+                    }
+                  >
+                    <Star className={workflow.favorite ? "fill-current" : undefined} />
+                    {workflow.favorite ? "Remove favorite" : "Add favorite"}
+                  </DropdownMenuItem>
+                  {!managed && (
+                    <DropdownMenuItem variant="destructive" onSelect={() => setDeleteOpen(true)}>
+                      <Trash2 className="h-4 w-4" /> Delete workflow
+                    </DropdownMenuItem>
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <Switch
+                checked={workflow.enabled}
+                aria-label={workflow.enabled ? "Disable workflow" : "Enable workflow"}
+                onCheckedChange={toggleEnabled}
+              />
+              <span className="text-xs text-muted-foreground">
+                {workflow.enabled ? "Enabled" : "Disabled"}
+              </span>
+              <ManagedByBadge managedBy={workflow.managedBy} />
+              <Badge variant="outline" size="tag">
+                {workflow.definition.nodes.length} nodes · {workflow.definition.edges?.length ?? 0}{" "}
+                edges
+              </Badge>
+              <WorkflowSavingsHeaderAmount
+                workflowId={workflow.id}
+                onOpen={() => setActiveTab("savings")}
+              />
+              <WorkflowInfoPopover
+                description={workflow.description}
+                createdByAgentId={workflow.createdByAgentId}
+                dir={workflow.dir}
+                vcsRepo={workflow.vcsRepo}
+              />
+            </div>
           </div>
-          <Badge variant="outline" size="tag">
-            {workflow.definition.nodes.length} nodes
-          </Badge>
-          <Badge variant="outline" size="tag">
-            {workflow.definition.edges?.length ?? 0} edges
-          </Badge>
-          <div className="ml-auto flex items-center gap-1.5 shrink-0">
-            <FavoriteButton
-              favorite={workflow.favorite}
-              disabled={favoriteToggle.isPending}
-              onToggle={() =>
-                favoriteToggle.mutate({
-                  itemId: workflow.id,
-                  favorite: !workflow.favorite,
-                })
-              }
-            />
-            <TopBarTriggerButton
+        ) : (
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <div className="flex items-center gap-1 min-w-0">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="-ml-1.5 shrink-0 text-muted-foreground hover:text-foreground"
+                    onClick={() => navigate("/workflows")}
+                    aria-label="Back to Workflows"
+                  >
+                    <ArrowLeft className="h-4 w-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Back to Workflows</TooltipContent>
+              </Tooltip>
+              <h1 className="text-xl font-semibold min-w-0 truncate">{workflow.name}</h1>
+              <ManagedByBadge managedBy={workflow.managedBy} />
+              <WorkflowInfoPopover
+                description={workflow.description}
+                createdByAgentId={workflow.createdByAgentId}
+                dir={workflow.dir}
+                vcsRepo={workflow.vcsRepo}
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <Switch
+                checked={workflow.enabled}
+                aria-label={workflow.enabled ? "Disable workflow" : "Enable workflow"}
+                onCheckedChange={toggleEnabled}
+              />
+              <span className="text-xs text-muted-foreground">
+                {workflow.enabled ? "Enabled" : "Disabled"}
+              </span>
+            </div>
+            <Badge variant="outline" size="tag">
+              {workflow.definition.nodes.length} nodes
+            </Badge>
+            <Badge variant="outline" size="tag">
+              {workflow.definition.edges?.length ?? 0} edges
+            </Badge>
+            <WorkflowSavingsHeaderAmount
               workflowId={workflow.id}
-              enabled={workflow.enabled}
-              triggerSchema={workflow.triggerSchema}
-              triggerWorkflow={triggerWorkflow}
-              onSchemaRequired={() => setActiveTab("triggers")}
+              onOpen={() => setActiveTab("savings")}
             />
-            <Button variant="destructive-outline" size="sm" onClick={() => setDeleteOpen(true)}>
-              <Trash2 className="h-3 w-3 mr-1" /> Delete
-            </Button>
-          </div>
-        </div>
-
-        {workflow.description && (
-          <CollapsibleDescription
-            text={workflow.description}
-            textClassName="text-muted-foreground"
-          />
-        )}
-
-        {/* Created by + Workspace info */}
-        {(workflow.createdByAgentId || workflow.dir || workflow.vcsRepo) && (
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-            {workflow.createdByAgentId && (
-              <div className="flex items-center gap-1.5">
-                <User className="h-3.5 w-3.5 text-muted-foreground" />
-                <span className="text-xs text-muted-foreground">Created by:</span>
-                <AgentLink agentId={workflow.createdByAgentId} />
-              </div>
-            )}
-            {workflow.dir && (
-              <div className="flex items-center gap-1.5">
-                <FolderGit2 className="h-3.5 w-3.5 text-muted-foreground" />
-                <span className="text-xs text-muted-foreground">Dir:</span>
-                <span className="font-mono text-xs">{workflow.dir}</span>
-              </div>
-            )}
-            {workflow.vcsRepo && (
-              <div className="flex items-center gap-1.5">
-                <GitBranch className="h-3.5 w-3.5 text-muted-foreground" />
-                <span className="text-xs text-muted-foreground">Repo:</span>
-                <span className="font-mono text-xs">{workflow.vcsRepo}</span>
-              </div>
-            )}
+            <div className="ml-auto flex items-center gap-1.5 shrink-0">
+              <FavoriteButton
+                favorite={workflow.favorite}
+                disabled={favoriteToggle.isPending}
+                onToggle={() =>
+                  favoriteToggle.mutate({
+                    itemId: workflow.id,
+                    favorite: !workflow.favorite,
+                  })
+                }
+              />
+              <TopBarTriggerButton
+                workflowId={workflow.id}
+                enabled={workflow.enabled}
+                triggerSchema={workflow.triggerSchema}
+                triggerWorkflow={triggerWorkflow}
+                onSchemaRequired={() => setActiveTab("triggers")}
+              />
+              {!managed && (
+                <Button variant="destructive-outline" size="sm" onClick={() => setDeleteOpen(true)}>
+                  <Trash2 className="h-3 w-3 mr-1" /> Delete
+                </Button>
+              )}
+            </div>
           </div>
         )}
+        <ManagedNotice
+          className="mt-3"
+          kind="workflow"
+          id={workflow.id}
+          name={workflow.name}
+          managedBy={workflow.managedBy}
+          refusal={refusal}
+          onDetached={() => setRefusal(null)}
+        />
       </div>
 
       {/* Tabs */}
       <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col flex-1 min-h-0">
-        <TabsList className="shrink-0">
-          <TabsTrigger value="definition">Definition</TabsTrigger>
-          <TabsTrigger value="setup">Setup ({workflow.requiredParams?.length ?? 0})</TabsTrigger>
-          <TabsTrigger value="triggers">Triggers ({workflow.triggers.length})</TabsTrigger>
-          <TabsTrigger value="runs">Runs ({runs?.length ?? 0})</TabsTrigger>
-          <TabsTrigger value="versions">Versions</TabsTrigger>
-        </TabsList>
+        {isPhone ? (
+          <ScrollTabsList activeValue={activeTab}>{tabTriggers}</ScrollTabsList>
+        ) : (
+          <TabsList className="shrink-0">{tabTriggers}</TabsList>
+        )}
 
         {/* Definition tab */}
         <TabsContent value="definition" className="flex flex-col flex-1 min-h-0 gap-4">
-          {/* Single-line summary; full detail lives in the Triggers tab */}
-          <WorkflowMetaSummary
-            triggers={workflow.triggers}
-            cooldown={workflow.cooldown}
-            input={workflow.input}
-            triggerSchema={workflow.triggerSchema}
-          />
-
-          {/* Split view: graph + inspector */}
-          <div className="flex flex-col md:flex-row flex-1 min-h-0 gap-4">
-            {/* Graph panel */}
-            <div className="relative flex-[3] min-h-[300px] md:min-h-0">
-              <WorkflowGraph
-                definition={workflow.definition}
-                onNodeClick={handleNodeClick}
-                selectedNodeId={selectedNodeId}
-                className="h-full min-h-[300px]"
+          {isPhone ? (
+            // Phone: one card fills the screen (graph or step list); the node
+            // inspector is a bottom sheet (see PhoneNodeSheet below).
+            <PhoneDefinition
+              definition={workflow.definition}
+              selectedNodeId={selectedNodeId}
+              onSelectNode={setSelectedNodeId}
+              onExpand={() => setGraphMaximized(true)}
+              footer={
+                <WorkflowMetaSummary
+                  triggers={workflow.triggers}
+                  cooldown={workflow.cooldown}
+                  input={workflow.input}
+                  triggerSchema={workflow.triggerSchema}
+                />
+              }
+            />
+          ) : (
+            <>
+              {/* Single-line summary; full detail lives in the Triggers tab */}
+              <WorkflowMetaSummary
+                triggers={workflow.triggers}
+                cooldown={workflow.cooldown}
+                input={workflow.input}
+                triggerSchema={workflow.triggerSchema}
               />
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                onClick={() => setGraphMaximized(true)}
-                aria-label="Expand graph"
-                title="Expand graph"
-                className="absolute top-2 right-2 h-7 w-7 bg-background/80 backdrop-blur-sm shadow-sm"
-              >
-                <Maximize2 className="h-3.5 w-3.5" />
-              </Button>
-            </div>
 
-            {/* Node inspector panel */}
-            <div className="flex-[2] min-h-0 flex flex-col rounded-lg border bg-card">
-              <div className="shrink-0 px-4 py-3 border-b flex items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold">
-                  {selectedNode ? "Node Inspector" : "Inspector"}
-                </h2>
-                {selectedNode && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-6 w-6"
-                    onClick={() => setSelectedNodeId(null)}
-                    aria-label="Close inspector"
-                    title="Close inspector"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </Button>
-                )}
-              </div>
-              {selectedNode ? (
-                <NodeInspector node={selectedNode} allNodes={workflow.definition.nodes} />
-              ) : (
-                <div className="flex-1 flex items-center justify-center p-4">
-                  <p className="text-sm text-muted-foreground">
-                    Click a node to inspect its definition
-                  </p>
+              {/* Split view: graph + collapsible inspector */}
+              <div className="flex flex-row flex-1 min-h-0">
+                {/* Graph panel */}
+                <div className="relative flex-1 min-w-0 min-h-[300px] md:min-h-0">
+                  <WorkflowGraph
+                    definition={workflow.definition}
+                    onNodeClick={handleNodeClick}
+                    selectedNodeId={selectedNodeId}
+                    fitViewTrigger={inspectorOpen}
+                    className="h-full min-h-[300px]"
+                  />
+                  <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => setInspectorOpen((open) => !open)}
+                          aria-label={inspectorOpen ? "Collapse inspector" : "Open inspector"}
+                          aria-expanded={inspectorOpen}
+                          data-testid="toggle-inspector-button"
+                          className="h-7 gap-1.5 px-2 bg-background shadow-xs"
+                        >
+                          {inspectorOpen ? (
+                            <PanelRightClose className="h-3.5 w-3.5" />
+                          ) : (
+                            <PanelRightOpen className="h-3.5 w-3.5" />
+                          )}
+                          <span>Inspector</span>
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">
+                        {inspectorOpen ? "Collapse inspector" : "Open inspector"}
+                      </TooltipContent>
+                    </Tooltip>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="icon"
+                          onClick={() => setGraphMaximized(true)}
+                          aria-label="Expand graph"
+                          className="h-7 w-7 bg-background shadow-xs"
+                        >
+                          <Maximize2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">Expand graph</TooltipContent>
+                    </Tooltip>
+                  </div>
                 </div>
-              )}
-            </div>
-          </div>
+
+                {/* Collapsible node inspector panel */}
+                <AnimatedReveal
+                  open={inspectorOpen}
+                  axis="x"
+                  className="shrink-0 flex flex-col min-h-0"
+                >
+                  <aside
+                    aria-label="Node inspector"
+                    data-testid="workflow-inspector-panel"
+                    className="pl-4 w-[356px] lg:w-[416px] xl:w-[456px] flex-1 min-h-0 flex flex-col"
+                  >
+                    <div className="flex-1 min-h-0 flex flex-col overflow-hidden rounded-lg border bg-card">
+                      <div className="shrink-0 px-4 py-3 border-b flex items-center justify-between gap-2">
+                        <h2 className="text-sm font-semibold">
+                          {selectedNode ? "Node Inspector" : "Inspector"}
+                        </h2>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          className="text-muted-foreground hover:text-foreground"
+                          onClick={closeInspector}
+                          aria-label="Close inspector"
+                          title="Close inspector"
+                          data-testid="close-inspector-button"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                      {selectedNode ? (
+                        <NodeInspector node={selectedNode} allNodes={workflow.definition.nodes} />
+                      ) : (
+                        <div className="flex-1 flex items-center justify-center p-4">
+                          <p className="text-sm text-muted-foreground">
+                            Click a node to inspect its definition
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  </aside>
+                </AnimatedReveal>
+              </div>
+            </>
+          )}
         </TabsContent>
 
         <TabsContent value="setup" className="flex flex-col flex-1 min-h-0">
-          <WorkflowSetupPanel workflow={workflow} focusParam={focusedParam} />
+          <WorkflowSetupPanel
+            key={workflow.id}
+            workflow={workflow}
+            focusParam={focusedParam}
+            onDraftChange={setParamsDraft}
+            onWriteError={onWriteError}
+          />
         </TabsContent>
 
         {/* Triggers tab */}
@@ -379,19 +672,45 @@ export default function WorkflowDetailPage() {
             cooldown={workflow.cooldown}
             input={workflow.input}
             triggerSchema={workflow.triggerSchema}
+            schemaEditable={canEditField("workflow", workflow.managedBy, "triggerSchema")}
+            onWriteError={onWriteError}
           />
         </TabsContent>
 
         {/* Runs tab */}
-        <TabsContent value="runs" className="flex flex-col flex-1 min-h-0">
-          <DataGrid
-            rowData={runs ?? []}
-            columnDefs={runColumns}
-            onRowClicked={onRunRowClicked}
-            loading={runsLoading}
-            emptyMessage="No runs yet"
-            paginationQueryKey="workflowRuns"
+        <TabsContent value="runs" className="flex flex-col flex-1 min-h-0 gap-3">
+          {isPhone ? (
+            <PhoneRunsList runs={runsData?.runs ?? []} loading={runsLoading || runsPageStale} />
+          ) : (
+            <DataGrid
+              rowData={runsData?.runs ?? []}
+              columnDefs={runColumns}
+              onRowClicked={onRunRowClicked}
+              loading={runsLoading || runsPageStale}
+              emptyMessage="No runs yet"
+              getRowId={(p) => p.data.id}
+              pagination={false}
+            />
+          )}
+          <ListPager
+            page={runsListPage}
+            pageSize={runsPageSize}
+            total={runsData?.page.total ?? 0}
+            pageSizeOptions={RUNS_PAGE_SIZE_OPTIONS}
+            onPageChange={(next) => setParam("workflowRunsPage", next, { defaultValue: "0" })}
+            onPageSizeChange={(size) =>
+              setParam("workflowRunsPageSize", String(size), {
+                defaultValue: String(DEFAULT_RUNS_PAGE_SIZE),
+                reset: ["workflowRunsPage"],
+              })
+            }
+            emptyLabel="0 runs"
           />
+        </TabsContent>
+
+        {/* Savings tab */}
+        <TabsContent value="savings" className="flex flex-col flex-1 min-h-0">
+          <WorkflowSavingsTab workflowId={workflow.id} />
         </TabsContent>
 
         {/* Versions tab */}
@@ -400,8 +719,8 @@ export default function WorkflowDetailPage() {
         </TabsContent>
       </Tabs>
 
-      {/* Delete dialog */}
-      <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
+      {/* Delete dialog. A managed workflow has no Delete. */}
+      <AlertDialog open={deleteOpen && !managed} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Workflow</AlertDialogTitle>
@@ -417,6 +736,7 @@ export default function WorkflowDetailPage() {
               onClick={() => {
                 deleteWorkflow.mutate(workflow.id, {
                   onSuccess: () => navigate("/workflows"),
+                  onError: onWriteError,
                 });
               }}
             >
@@ -427,21 +747,45 @@ export default function WorkflowDetailPage() {
       </AlertDialog>
 
       {/* Maximized graph dialog */}
-      <Dialog open={graphMaximized} onOpenChange={setGraphMaximized}>
-        <DialogContent className="max-w-[95vw] w-[95vw] sm:max-w-[95vw] h-[95vh] p-0 gap-0 flex flex-col">
-          <DialogHeader className="shrink-0 px-4 py-3 border-b">
-            <DialogTitle className="text-sm font-semibold">{workflow.name}</DialogTitle>
-          </DialogHeader>
-          <div className="flex-1 min-h-0 p-4">
-            <WorkflowGraph
-              definition={workflow.definition}
-              onNodeClick={handleNodeClick}
-              selectedNodeId={selectedNodeId}
-              className="h-full border-0"
-            />
-          </div>
-        </DialogContent>
-      </Dialog>
+      {isPhone ? (
+        <PhoneGraphDialog
+          open={graphMaximized}
+          onOpenChange={setGraphMaximized}
+          title={workflow.name}
+          definition={workflow.definition}
+          // A tap closes the dialog and shows that node in the inspector sheet.
+          onSelectNode={(nodeId) => setParams({ node: nodeId, graph: "" })}
+        />
+      ) : (
+        <Dialog open={graphMaximized} onOpenChange={setGraphMaximized}>
+          <DialogContent className="max-w-[95vw] w-[95vw] sm:max-w-[95vw] h-[95vh] p-0 gap-0 flex flex-col">
+            <DialogHeader className="shrink-0 px-4 py-3 border-b">
+              <DialogTitle className="text-sm font-semibold">{workflow.name}</DialogTitle>
+            </DialogHeader>
+            <div className="flex-1 min-h-0 p-4">
+              <WorkflowGraph
+                definition={workflow.definition}
+                onNodeClick={handleNodeClick}
+                selectedNodeId={selectedNodeId}
+                className="h-full border-0"
+              />
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {/* Phone: the node inspector is a bottom sheet opened by tapping a node. */}
+      {isPhone && (
+        <PhoneNodeSheet
+          open={selectedNode != null && !graphMaximized}
+          onClose={() => setSelectedNodeId(null)}
+          title={selectedNode ? (selectedNode.label ?? selectedNode.id) : ""}
+        >
+          {selectedNode && (
+            <NodeInspector node={selectedNode} allNodes={workflow.definition.nodes} />
+          )}
+        </PhoneNodeSheet>
+      )}
     </div>
   );
 }
@@ -449,6 +793,8 @@ export default function WorkflowDetailPage() {
 function WorkflowSetupPanel({
   workflow,
   focusParam,
+  onDraftChange,
+  onWriteError,
 }: {
   workflow: {
     id: string;
@@ -456,11 +802,30 @@ function WorkflowSetupPanel({
     params?: Record<string, unknown>;
   };
   focusParam?: string;
+  onDraftChange?: (dirty: boolean) => void;
+  /** A refused save: the page shows a managed-lock refusal as its notice. */
+  onWriteError: (error: Error) => void;
 }) {
   const updateWorkflow = useUpdateWorkflow();
   const [params, setParams] = useState<Record<string, unknown>>(workflow.params ?? {});
+  const [dirty, setDirty] = useState(false);
+  const [baseParams, setBaseParams] = useState(() => JSON.stringify(workflow.params ?? {}));
+  const paramsRef = useRef(params);
+  paramsRef.current = params;
+  const paramsChangedRemotely = dirty && baseParams !== JSON.stringify(workflow.params ?? {});
 
-  useEffect(() => setParams(workflow.params ?? {}), [workflow.params]);
+  // A parameter draft holds new workflow versions until it is saved or reset.
+  useEffect(() => {
+    onDraftChange?.(dirty);
+    return () => onDraftChange?.(false);
+  }, [dirty, onDraftChange]);
+
+  useEffect(() => {
+    if (!dirty) {
+      setParams(workflow.params ?? {});
+      setBaseParams(JSON.stringify(workflow.params ?? {}));
+    }
+  }, [workflow.params, dirty]);
 
   return (
     <Card className="max-w-2xl">
@@ -471,26 +836,42 @@ function WorkflowSetupPanel({
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
+        {paramsChangedRemotely && (
+          <AlertCallout
+            tone="warning"
+            action={
+              <Button size="sm" variant="outline" onClick={() => setDirty(false)}>
+                Load saved parameters
+              </Button>
+            }
+          >
+            The saved parameters changed while you were editing. Load them before saving.
+          </AlertCallout>
+        )}
         <AutomationParamsFields
           requiredParams={workflow.requiredParams}
           params={params}
           focusParam={focusParam}
-          onChange={setParams}
+          onChange={(next) => {
+            setParams(next);
+            setDirty(true);
+          }}
         />
         {workflow.requiredParams?.length ? (
           <Button
             type="button"
             size="sm"
-            disabled={updateWorkflow.isPending}
+            disabled={updateWorkflow.isPending || paramsChangedRemotely}
             onClick={() =>
               updateWorkflow.mutate(
                 { id: workflow.id, data: { params } },
                 {
-                  onSuccess: () => toast.success("Workflow parameters saved"),
-                  onError: (error) =>
-                    toast.error(
-                      error instanceof Error ? error.message : "Failed to save parameters",
-                    ),
+                  onSuccess: () => {
+                    if (JSON.stringify(paramsRef.current) === JSON.stringify(params))
+                      setDirty(false);
+                    toast.success("Workflow parameters saved");
+                  },
+                  onError: onWriteError,
                 },
               )
             }
@@ -569,6 +950,8 @@ function NodeInspector({ node, allNodes }: { node: WorkflowNode; allNodes: Workf
           <NotifyNodeConfig config={node.config} />
         ) : node.type === "property-match" ? (
           <PropertyMatchConfig config={node.config} />
+        ) : node.type === "sub-workflow" ? (
+          <SubWorkflowConfig config={node.config} />
         ) : Object.keys(node.config ?? {}).length > 0 ? (
           <InspectorSection label="Configuration">
             <JsonTree data={node.config} defaultExpandDepth={2} maxHeight="250px" />
@@ -667,6 +1050,8 @@ function AgentTaskConfig({ config }: { config: Record<string, unknown> }) {
   const vcsRepo = typeof config.vcsRepo === "string" ? config.vcsRepo : null;
   const model = typeof config.model === "string" ? config.model : null;
   const modelTier = typeof config.modelTier === "string" ? config.modelTier : null;
+  const profile = typeof config.profile === "string" ? config.profile : null;
+  const modelGroup = typeof config.modelGroup === "string" ? config.modelGroup : null;
 
   return (
     <InspectorSection label="Configuration">
@@ -680,7 +1065,13 @@ function AgentTaskConfig({ config }: { config: Record<string, unknown> }) {
           </div>
         )}
 
-        {(tags || priority != null || offerMode != null || model || modelTier) && (
+        {(tags ||
+          priority != null ||
+          offerMode != null ||
+          model ||
+          modelTier ||
+          profile ||
+          modelGroup) && (
           <div className="flex flex-wrap gap-1.5">
             {tags?.map((tag) => (
               <Badge key={tag} variant="outline" size="tag">
@@ -705,6 +1096,16 @@ function AgentTaskConfig({ config }: { config: Record<string, unknown> }) {
             {modelTier && (
               <Badge variant="outline" size="tag">
                 tier: {modelTierLabel(modelTier)}
+              </Badge>
+            )}
+            {profile && (
+              <Badge variant="outline" size="tag">
+                profile: {profile}
+              </Badge>
+            )}
+            {modelGroup && (
+              <Badge variant="outline" size="tag">
+                group: {modelGroup}
               </Badge>
             )}
           </div>
@@ -784,12 +1185,11 @@ function ScriptConfig({ config }: { config: Record<string, unknown> }) {
             </div>
             <Editor
               language={language}
-              theme={theme === "dark" ? "github-dark" : "github-light"}
+              theme={MONACO_GITHUB_THEME[theme]}
               value={code}
               height={`${editorHeight}px`}
               beforeMount={(monaco) => {
-                monaco.editor.defineTheme("github-light", monacoLightTheme);
-                monaco.editor.defineTheme("github-dark", monacoDarkTheme);
+                defineGithubThemes(monaco);
               }}
               options={{
                 readOnly: true,
@@ -849,6 +1249,37 @@ function runtimeToLanguage(runtime: string | null, code: string): string {
   if (trimmed.startsWith("#!/usr/bin/env bun") || trimmed.startsWith("#!/usr/bin/env ts"))
     return "typescript";
   return "shell";
+}
+
+function SubWorkflowConfig({ config }: { config: Record<string, unknown> }) {
+  const workflowId = subWorkflowTargetId(config);
+  const { data: workflows, isLoading } = useWorkflows();
+  const target = workflowId ? workflows?.find((w) => w.id === workflowId) : undefined;
+  const inputs = config.inputs != null && typeof config.inputs === "object" ? config.inputs : null;
+
+  return (
+    <InspectorSection label="Configuration">
+      <div className="space-y-3">
+        {workflowId && (
+          <div className="text-xs space-y-0.5">
+            <span className="text-muted-foreground">Runs workflow: </span>
+            <Link to={`/workflows/${workflowId}`} className="text-primary hover:underline">
+              {target?.name ?? (isLoading ? "…" : "Unknown workflow")}
+            </Link>
+            <div className="font-mono text-[10px] text-muted-foreground">{workflowId}</div>
+          </div>
+        )}
+        {inputs && Object.keys(inputs).length > 0 && (
+          <div className="space-y-1">
+            <span className="text-[10px] text-muted-foreground uppercase tracking-wide">
+              Child inputs
+            </span>
+            <JsonTree data={inputs} defaultExpandDepth={2} maxHeight="200px" />
+          </div>
+        )}
+      </div>
+    </InspectorSection>
+  );
 }
 
 function RawLlmConfig({ config }: { config: Record<string, unknown> }) {
@@ -1270,12 +1701,17 @@ function TriggersDetailPanel({
   cooldown,
   input,
   triggerSchema,
+  schemaEditable,
+  onWriteError,
 }: {
   workflowId: string;
   triggers: TriggerConfig[];
   cooldown?: CooldownConfig;
   input?: Record<string, string>;
   triggerSchema?: Record<string, unknown>;
+  /** False on a managed workflow: the extension owns the schema. */
+  schemaEditable: boolean;
+  onWriteError: (error: Error) => void;
 }) {
   return (
     <ScrollArea className="flex-1 min-h-0">
@@ -1316,7 +1752,12 @@ function TriggersDetailPanel({
           </section>
         )}
 
-        <TriggerSchemaSection workflowId={workflowId} triggerSchema={triggerSchema} />
+        <TriggerSchemaSection
+          workflowId={workflowId}
+          triggerSchema={triggerSchema}
+          editable={schemaEditable}
+          onWriteError={onWriteError}
+        />
       </div>
     </ScrollArea>
   );
@@ -1345,13 +1786,12 @@ function JsonMonacoEditor({
     <div className="rounded-md overflow-hidden border border-border" data-testid={testId}>
       <Editor
         language="json"
-        theme={theme === "dark" ? "github-dark" : "github-light"}
+        theme={MONACO_GITHUB_THEME[theme]}
         value={value}
         height={`${height}px`}
         onChange={(v) => onChange(v ?? "")}
         beforeMount={(monaco) => {
-          monaco.editor.defineTheme("github-light", monacoLightTheme);
-          monaco.editor.defineTheme("github-dark", monacoDarkTheme);
+          defineGithubThemes(monaco);
         }}
         options={{
           readOnly,
@@ -1427,9 +1867,14 @@ function sampleFromSchema(schema: unknown): unknown {
 function TriggerSchemaSection({
   workflowId,
   triggerSchema,
+  editable,
+  onWriteError,
 }: {
   workflowId: string;
   triggerSchema?: Record<string, unknown>;
+  /** False shows the schema read-only, with no Edit and no Clear schema. */
+  editable: boolean;
+  onWriteError: (error: Error) => void;
 }) {
   const updateWorkflow = useUpdateWorkflow();
   const triggerWorkflow = useTriggerWorkflow();
@@ -1526,9 +1971,7 @@ function TriggerSchemaSection({
           toast.success("Trigger schema saved");
           setEditing(false);
         },
-        onError: (err) => {
-          toast.error(err instanceof Error ? err.message : "Failed to save trigger schema");
-        },
+        onError: onWriteError,
       },
     );
   }
@@ -1543,7 +1986,8 @@ function TriggerSchemaSection({
           setEditing(false);
         },
         onError: (err) => {
-          toast.error(err instanceof Error ? err.message : "Failed to clear trigger schema");
+          setConfirmClear(false);
+          onWriteError(err);
         },
       },
     );
@@ -1589,7 +2033,7 @@ function TriggerSchemaSection({
     <section className="space-y-2">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">Trigger schema</h3>
-        {!editing && (
+        {!editing && editable && (
           <div className="flex items-center gap-1.5">
             <Button variant="outline" size="sm" onClick={startEdit}>
               Edit
@@ -1610,7 +2054,7 @@ function TriggerSchemaSection({
         JSON-Schema keywords are silently ignored.
       </p>
 
-      {editing ? (
+      {editing && editable ? (
         <div className="space-y-2">
           <JsonMonacoEditor
             value={draft}
@@ -1644,8 +2088,13 @@ function TriggerSchemaSection({
         </div>
       ) : (
         <div className="rounded-lg border border-dashed bg-card p-3 text-xs text-muted-foreground">
-          No trigger schema set — this workflow accepts any payload. Click{" "}
-          <span className="font-medium">Edit</span> to add one.
+          No trigger schema set. This workflow accepts any payload.
+          {editable && (
+            <>
+              {" "}
+              Click <span className="font-medium">Edit</span> to add one.
+            </>
+          )}
         </div>
       )}
 
@@ -1923,6 +2372,43 @@ function getWebhookVerificationDisplay(trigger: TriggerConfig): {
             {signatureKey}=&lt;hex&gt;
           </code>
           .
+        </>
+      ),
+    };
+  }
+
+  if (verification.format === "standard-webhooks") {
+    return {
+      formatLabel: "standard-webhooks",
+      header: "webhook-signature",
+      toleranceSeconds: verification.toleranceSeconds ?? 300,
+      secretLabel: "Signing secret",
+      hint: (
+        <>
+          Standard Webhooks sender: sign{" "}
+          <code className="font-mono">
+            &lt;webhook-id&gt;.&lt;webhook-timestamp&gt;.&lt;raw body&gt;
+          </code>{" "}
+          with HMAC-SHA256 keyed by the base64 secret (<code className="font-mono">whsec_</code>{" "}
+          prefix optional), then send{" "}
+          <code className="font-mono">webhook-signature: v1,&lt;base64&gt;</code> with the{" "}
+          <code className="font-mono">webhook-id</code> and{" "}
+          <code className="font-mono">webhook-timestamp</code> headers.
+        </>
+      ),
+    };
+  }
+
+  if (verification.format === "hmac-sha1") {
+    const header = verification.header ?? "X-Hub-Signature";
+    return {
+      formatLabel: "hmac-sha1",
+      header,
+      secretLabel: "HMAC secret",
+      hint: (
+        <>
+          Sign the raw request body with HMAC-SHA1 using the secret, then send the digest as{" "}
+          <code className="font-mono">{header}: sha1=&lt;hex&gt;</code> or bare hex.
         </>
       ),
     };

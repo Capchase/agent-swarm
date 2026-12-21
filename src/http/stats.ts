@@ -1,9 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import {
-  getAllAgents,
+  getAgentStatusCounts,
   getAllLogs,
-  getAllServices,
   getConcurrentContext,
   getLogsByAgentId,
   getScheduledTasks,
@@ -12,12 +11,16 @@ import {
   withFavoriteFlags,
 } from "../be/db";
 import { getDbRetentionStats } from "../be/db-retention";
+import { withManagedBy } from "../be/extensions/ownership";
 import { isSteeringEnabled } from "../be/steering";
 import type { AgentLog } from "../types";
-import { AgentLogSchema, ScheduledTaskSchema, ServiceSchema } from "../types";
+import { AgentLogSchema, ManagedBySchema, ScheduledTaskSchema } from "../types";
+import { isEnvFlagEnabled } from "../utils/env-flag";
 import { isMultiRuntimeEnabled } from "../utils/multi-runtime";
 import { resolveHttpFavoriteOwner } from "./favorite-owner";
 import { route } from "./route-def";
+import { scheduleSummaryWithFavoriteSchema } from "./schedules";
+import { readableByFor, resolveSessionActor } from "./session-access";
 
 // ─── Response schemas ────────────────────────────────────────────────────────
 
@@ -50,6 +53,7 @@ const DashboardStatsSchema = z.object({
   tasks: TaskCountsSchema,
   steeringEnabled: z.boolean(),
   multiRuntimeEnabled: z.boolean(),
+  devMode: z.boolean(),
 });
 
 /** Mirrors `DbRetentionTableStats` (src/be/db-retention.ts). */
@@ -82,7 +86,9 @@ const SwarmMetricsSchema = z.object({
     sessionLogs: RetentionTableStatsSchema.optional(),
     agentLog: RetentionTableStatsSchema.optional(),
     events: RetentionTableStatsSchema.optional(),
-    taskContextSnapshots: RetentionTableStatsSchema.optional(),
+    contextVersions: RetentionTableStatsSchema.optional(),
+    scriptRuns: RetentionTableStatsSchema.optional(),
+    sessionTokens: RetentionTableStatsSchema.optional(),
   }),
 });
 
@@ -163,27 +169,13 @@ const getMetrics = route({
   },
 });
 
-const listServices = route({
-  method: "get",
-  path: "/api/services",
-  pattern: ["api", "services"],
-  summary: "List all registered services",
-  tags: ["Stats"],
-  query: z.object({
-    status: z.string().optional(),
-    agentId: z.string().optional(),
-    name: z.string().optional(),
-  }),
-  responses: {
-    200: { description: "Service list", schema: z.object({ services: z.array(ServiceSchema) }) },
-  },
-});
-
 const listScheduledTasks = route({
   method: "get",
   path: "/api/scheduled-tasks",
   pattern: ["api", "scheduled-tasks"],
   summary: "List scheduled tasks",
+  description:
+    "Returns full schedules by default. Pass `fields=slim` for the list-view shape, which swaps the full `taskTemplate` for a bounded `taskTemplatePreview`. Fetch one schedule in full via `GET /api/schedules/{id}`.",
   tags: ["Stats"],
   query: z.object({
     enabled: z.enum(["true", "false"]).optional(),
@@ -193,11 +185,19 @@ const listScheduledTasks = route({
     targetType: z.enum(["agent-task", "workflow", "script"]).optional(),
     workflowId: z.string().uuid().optional(),
     scriptName: z.string().optional(),
+    limit: z.coerce.number().int().min(1).max(500).optional(),
+    /** `slim` is the list-view shape (no full `taskTemplate`); default is full. */
+    fields: z.enum(["full", "slim"]).optional(),
   }),
   responses: {
     200: {
       description: "Scheduled tasks list",
-      schema: z.object({ scheduledTasks: z.array(ScheduledTaskSchema) }),
+      schema: z.object({
+        scheduledTasks: z.union([
+          z.array(ScheduledTaskSchema.safeExtend({ managedBy: ManagedBySchema.optional() })),
+          z.array(scheduleSummaryWithFavoriteSchema),
+        ]),
+      }),
     },
   },
 });
@@ -227,27 +227,23 @@ export async function handleStats(
     if (!parsed) return true;
     const limit = parsed.query.limit ?? 100;
     const agentId = parsed.query.agentId;
+    const readableBy = readableByFor(await resolveSessionActor(req, myAgentId));
     let logs: AgentLog[] = [];
     if (agentId) {
-      logs = (await getLogsByAgentId(agentId)).slice(0, limit);
+      logs = (await getLogsByAgentId(agentId, readableBy)).slice(0, limit);
     } else {
-      logs = await getAllLogs(limit);
+      logs = await getAllLogs(limit, readableBy);
     }
     listLogs.respond(res, 200, { logs });
     return true;
   }
 
   if (getStats.match(req.method, pathSegments)) {
-    const agents = await getAllAgents();
+    const agents = await getAgentStatusCounts();
     const taskStats = await getTaskStats();
 
     const stats = {
-      agents: {
-        total: agents.length,
-        idle: agents.filter((a) => a.status === "idle").length,
-        busy: agents.filter((a) => a.status === "busy").length,
-        offline: agents.filter((a) => a.status === "offline").length,
-      },
+      agents,
       tasks: {
         total: taskStats.total,
         unassigned: taskStats.unassigned,
@@ -262,6 +258,7 @@ export async function handleStats(
       // Authenticated home for the steering feature flag — deliberately NOT on
       // the unauthenticated /health endpoint (config must not leak).
       steeringEnabled: isSteeringEnabled(),
+      devMode: isEnvFlagEnabled("SWARM_DEV_MODE", false),
       // Same authenticated home, for the same reason. Read through the helper
       // the server itself branches on, and read PER REQUEST rather than
       // captured at module load, so the reported value tracks a `swarm_config`
@@ -287,22 +284,10 @@ export async function handleStats(
     return true;
   }
 
-  if (listServices.match(req.method, pathSegments)) {
-    const parsed = await listServices.parse(req, res, pathSegments, queryParams);
-    if (!parsed) return true;
-    const services = await getAllServices({
-      status: (parsed.query.status as import("../types").ServiceStatus) || undefined,
-      agentId: parsed.query.agentId || undefined,
-      name: parsed.query.name || undefined,
-    });
-    listServices.respond(res, 200, { services });
-    return true;
-  }
-
   if (listScheduledTasks.match(req.method, pathSegments)) {
     const parsed = await listScheduledTasks.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    const scheduledTasks = await getScheduledTasks({
+    const filters = {
       enabled: parsed.query.enabled !== undefined ? parsed.query.enabled === "true" : undefined,
       name: parsed.query.name || undefined,
       scheduleType: (parsed.query.scheduleType as "recurring" | "one_time") || undefined,
@@ -313,19 +298,34 @@ export async function handleStats(
       targetType: parsed.query.targetType,
       workflowId: parsed.query.workflowId,
       scriptName: parsed.query.scriptName,
-    });
+      limit: parsed.query.limit,
+    };
     const favoriteScope = (await resolveHttpFavoriteOwner(req, myAgentId))?.scope;
+    const favoriteOpts = { favoriteScope, itemType: "schedule" as const };
+    // Opt-in: API, MCP and script callers that don't ask keep the full rows. Each row names
+    // the extension that owns it (`managedBy`), as on `GET /api/schedules`.
     listScheduledTasks.respond(res, 200, {
-      scheduledTasks: await withFavoriteFlags(scheduledTasks, {
-        favoriteScope,
-        itemType: "schedule",
-      }),
+      scheduledTasks:
+        parsed.query.fields === "slim"
+          ? await withManagedBy(
+              "schedule",
+              await withFavoriteFlags(
+                await getScheduledTasks(filters, { slim: true }),
+                favoriteOpts,
+              ),
+            )
+          : await withManagedBy(
+              "schedule",
+              await withFavoriteFlags(await getScheduledTasks(filters), favoriteOpts),
+            ),
     });
     return true;
   }
 
   if (getConcurrentContextRoute.match(req.method, pathSegments)) {
-    const context = await getConcurrentContext();
+    const context = await getConcurrentContext(
+      readableByFor(await resolveSessionActor(req, myAgentId)),
+    );
     getConcurrentContextRoute.respond(res, 200, context);
     return true;
   }

@@ -7,6 +7,10 @@
  * completion, then grades the outcome (LLM judge + deterministic checks).
  */
 
+import type { ReasoningEffortLevel } from "@desplega/model-catalog";
+
+export type { ReasoningEffortLevel };
+
 export type HarnessProvider = "claude" | "pi" | "codex" | "opencode";
 
 export type ModelTier = "smol" | "regular" | "smart" | "ultra";
@@ -17,10 +21,24 @@ export interface HarnessConfig {
   id: string;
   label?: string;
   provider: HarnessProvider;
-  /** Concrete model override (MODEL_OVERRIDE for the worker). */
+  /** Concrete model override (MODEL_OVERRIDE for the worker). Exclusive with `modelAlias`. */
   model?: string;
+  /**
+   * Moving model alias (`latest:anthropic/opus`, `latest:openrouter/deepseek/deepseek-v4*`).
+   * Resolved once at run creation; the concrete id goes to MODEL_OVERRIDE and
+   * `eval_run_configs`. Exclusive with `model`. See src/cost/resolve-alias.ts.
+   */
+  modelAlias?: string;
   /** Portable tier intent; resolved by the worker at claim time. */
   modelTier?: ModelTier;
+  /**
+   * Reasoning effort the worker runs at (REASONING_EFFORT_OVERRIDE). Must be a
+   * level the harness + resolved model accept, per the shared catalog rule
+   * (`reasoningLevelsForModel`). A run snapshots the effective value in
+   * `eval_runs.efforts_json` (a per-run override wins over this default).
+   * Unset = the harness default, unchanged.
+   */
+  reasoningEffort?: ReasoningEffortLevel;
   /** Extra env vars for the worker container (merged over defaults). */
   env?: Record<string, string>;
 }
@@ -76,6 +94,21 @@ export interface ConfigPreset {
   description: string;
   /** Catalog config ids (HarnessConfig.id); every entry must resolve. */
   configIds: string[];
+  /**
+   * Run plan this preset implies (Phase 3). Applied by the CLI and by POST
+   * /api/runs when the caller names the preset and leaves these fields unset.
+   */
+  runDefaults?: {
+    attemptsPerCell: number;
+    /** Hard cap on metered spend for the run, USD. */
+    maxMeteredUsd: number;
+  };
+  /**
+   * Scenario set POST /api/runs runs when the caller names this preset and no
+   * scenarios (Phase 9). `suite` (default) = every scenario in the suite manifest;
+   * `canary` = the public single-run scenarios only (no held-out, no `-solo`).
+   */
+  scenarioSet?: "canary" | "suite";
 }
 
 export interface TaskSpec {
@@ -115,6 +148,12 @@ export interface ScenarioSeed {
    */
   sqlDump?: string;
   /**
+   * Reusable scripts upserted (agent scope, as worker 0) through
+   * `POST /api/scripts/upsert` before tasks start, so the real API typechecks and
+   * embeds them. `sourceFile` is a bare filename under evals/scenarios/fixtures/.
+   */
+  scripts?: { name: string; description: string; intent: string; sourceFile: string }[];
+  /**
    * Failure-injection primitive (swarm-mechanics evals): deterministically break
    * a CHOSEN worker (not just worker 0) at seed time so the scenario can grade
    * whether the SWARM recovers from a poisoned/disabled teammate.
@@ -138,6 +177,13 @@ export interface ScenarioSeed {
     /** Optional human label for logs/artifacts ("delete-input", "poison-result"). */
     label?: string;
   }[];
+  /**
+   * Per-worker seeding: shell `commands` run in `workers[entry.worker]`'s sandbox
+   * after `exec`, before `workerFailures`. Unlike `exec` (worker 0 only) this
+   * gives each teammate its own files, e.g. a reviewer's spec the coder never
+   * sees. Strict like `exec`: a non-zero exit fails the attempt as infra.
+   */
+  workerExec?: { worker: number; commands: string[] }[];
 }
 
 export interface LlmJudgeSpec {
@@ -302,11 +348,68 @@ export interface WorkerSpec {
   model?: string;
   /** Reserved runtime keys (AGENT_ID, API_KEY, HARNESS_PROVIDER, …) are rejected. */
   env?: Record<string, string>;
+  /**
+   * Declared profile, written by the runner through `PUT /api/agents/{id}/profile`
+   * after the stack boots and before any task exists. It is what a lead reads in
+   * `get-swarm` when it routes work (capability-routing). A failed write fails
+   * the attempt as infra, never as a model failure.
+   */
+  profile?: WorkerProfile;
+}
+
+export interface WorkerProfile {
+  role?: string;
+  description?: string;
+  capabilities?: string[];
+  /**
+   * Boot with the live Lead's claudeMd/soulMd/identityMd, read from
+   * EVALS_SWARM_API_URL at seed time (src/swarm/live-lead-profile.ts). Lead only.
+   * An unset or unreadable source fails the attempt as infra.
+   */
+  liveLead?: boolean;
+}
+
+/**
+ * Canned human for scenarios that expect `request-human-input` (human-in-loop).
+ * While tasks run, the runner answers every pending approval request of the
+ * attempt with this reply (see src/runner/human-input.ts for the per-question
+ * mapping), then keeps waiting until the follow-up work settles.
+ */
+export interface HumanInputSpec {
+  reply: string;
+  /**
+   * Scenario-owned answer for a structured question (select, boolean), so the
+   * canned human never contradicts its own reply (e.g. picks "include" on an
+   * email question because the reply says "do not include"). Return undefined,
+   * or a value the respond route would reject, to fall back to the generic
+   * mapping; the artifact marks every fallback.
+   */
+  answer?: (question: HumanQuestion) => unknown;
+}
+
+/** One `request-human-input` question (root src/tools/request-human-input.ts QuestionSchema). */
+export interface HumanQuestion {
+  id: string;
+  type: "approval" | "text" | "single-select" | "multi-select" | "boolean";
+  label: string;
+  required?: boolean;
+  description?: string;
+  options?: { value: string; label: string; description?: string }[];
+  minSelections?: number;
+  maxSelections?: number;
 }
 
 export interface Scenario {
   /** Stable slug, e.g. "memory-seeded-recall". */
   id: string;
+  /**
+   * Scenario version, a positive integer. Bump on ANY change to the prompt, a
+   * fixture or a check that could move a score. `scenarios/scenario-hashes.ts`
+   * pins a content hash per version and `scenarios/versioning.test.ts` fails when
+   * the content changes without a bump. Recorded on every attempt as
+   * `scenario_version`. See `scenarios/CHANGELOG.md`.
+   */
+  version: number;
   name: string;
   description?: string;
   seed?: ScenarioSeed;
@@ -315,6 +418,13 @@ export interface Scenario {
   outcome: OutcomeSpec;
   /** Per-attempt wall clock budget. Default 10 minutes. */
   timeoutMs?: number;
+  /**
+   * After the upfront tasks go terminal, keep waiting (inside the same
+   * `timeoutMs` budget) until every runtime-spawned run task is terminal too.
+   * Needed when the lead delegates and defers: defer-task completes the upfront
+   * task at once, so grading it then sees the chain half done.
+   */
+  awaitSpawnedTasks?: boolean;
   /**
    * Cost budget in USD for the deterministic `efficiency` dimension (v8.0 §5).
    * When set (> 0, validated), an `efficiency` dimension with no checks/judge is
@@ -344,6 +454,20 @@ export interface Scenario {
    * the lead like any member. The lead does NOT count toward the 3-worker cap.
    */
   lead?: WorkerSpec;
+  /**
+   * Single-agent baseline pairing (swarm-evals plan Q6). Set on a `<id>-solo`
+   * variant to the id of the swarm scenario it baselines: same brief and answer
+   * key, one worker, no lead, the same timeout and budgets, and a rubric made of
+   * the swarm scenario's outcome dimensions only. Build it with `soloVariant()`
+   * (scenarios/orchestration-utils.ts); `validateBaselinePairs` (src/registry.ts)
+   * rejects a pairing that drifts. See src/baseline.ts for the comparison.
+   */
+  baselineOf?: string;
+  /**
+   * Answer `request-human-input` with a canned reply (human-in-loop). Requires
+   * `awaitSpawnedTasks`: the answer arrives as a `hitl-follow-up` task.
+   */
+  humanInput?: HumanInputSpec;
 }
 
 /** Worker count for either `Scenario.workers` shape (v7 §9). */
@@ -397,6 +521,15 @@ export interface JudgeContext {
  * dependents as "skipped" (v6 §0.12 — FROZEN; the UI duplicates this source string).
  */
 export const CASCADE_SKIP_RE = /^Blocked dependency [0-9a-f]{8} was /;
+
+/**
+ * Task text the runner sends for a scenario task. The runner sets no `title`, so a
+ * live task's `title` is the server's (null, or an auto-generated one), never
+ * `spec.title`: graders find a scenario task by this text instead.
+ */
+export function scenarioTaskText(spec: Pick<TaskSpec, "title" | "description">): string {
+  return `${spec.title}\n\n${spec.description}`;
+}
 
 /** Minimal shape of a swarm task as the eval system consumes it. */
 export interface SwarmTask {
@@ -624,6 +757,12 @@ export interface SandboxWorkerInfo {
   configId?: string | null;
   provider?: HarnessProvider | null;
   model?: string | null;
+  /**
+   * How the credential this member booted with bills: "subscription" (claude
+   * OAuth token, codex ChatGPT auth.json) or "metered" (an API key). Null/absent
+   * on rows written before it was recorded.
+   */
+  billing?: "subscription" | "metered" | null;
 }
 
 /**
@@ -659,6 +798,14 @@ export interface WorkerRosterEntry {
    */
   configId: string | null;
   model: string | null;
+  /** Effort this member was launched with (REASONING_EFFORT_OVERRIDE); null = harness default. */
+  reasoningEffort?: ReasoningEffortLevel | null;
+  /**
+   * Effort the member's harness reported applying (agent `latestModel`); null
+   * when it reported none. A launched effort with no matching applied value
+   * means the harness ignored it (unsupported pair, or it never reported).
+   */
+  appliedReasoningEffort?: ReasoningEffortLevel | null;
   /** Worker build version (copied from boot capture). */
   version: string | null;
   /** Task ids of this attempt assigned to this member. */
@@ -688,7 +835,25 @@ export interface SandboxInfo {
   apiStartedAt: string | null;
   /** Swarm API version from the sandbox /health response. Null = not captured. */
   apiVersion: string | null;
+  /** The api extension installed in the sandbox API (opt-in run option); absent when none. */
+  apiExtension?: { id: string; name: string; version: number | null; sha256: string };
   workers: SandboxWorkerInfo[];
+}
+
+/**
+ * Opt-in run option: install one extension bundle into every attempt's sandbox API
+ * before the workers boot. Default off. Stored on the run so a resume repeats it.
+ */
+export interface ApiExtensionPlan {
+  /** Bundle directory (manifest.json + hooks, or install-payload.json) or a payload JSON file. */
+  path: string;
+  /** Merged over the bundle's own extension config, for example `{"mode":"enforce"}`. */
+  config?: Record<string, unknown>;
+  /**
+   * Env var names copied into the sandbox API as global swarm_config rows of the same
+   * name (never exported to worker env). For a decision-model credential an extension reads.
+   */
+  configFromEnv?: string[];
 }
 
 /** Per-phase wall-clock timings in ms. All nullable (phase may not have run). */
@@ -808,6 +973,15 @@ export interface JudgeTrace {
 
 export type AttemptStatus = "pending" | "running" | "judging" | "passed" | "failed" | "error";
 
+/**
+ * Why an `error` attempt is excluded from scores (attempts.exclusion):
+ *   "cancelled"     - the attempt never finished because its run died, was cancelled or hit
+ *                     the metered cost cap; it says nothing about the model.
+ *   "harness-error" - the harness crashed (context overflow, provider error, no agent output
+ *                     before the timeout); a harness fault, not a model failure.
+ */
+export type AttemptExclusion = "cancelled" | "harness-error";
+
 export type RunStatus = "pending" | "running" | "done" | "failed" | "cancelled";
 
 export interface EvalRunRow {
@@ -820,6 +994,32 @@ export interface EvalRunRow {
   concurrency: number;
   /** Run-level judge model override (scenario-level model still wins). */
   judgeModel: string | null;
+  /**
+   * Effective reasoning effort per config id, snapshotted at run creation (a
+   * per-run override over the config default). Configs without an effort are
+   * absent. Null on runs created before efforts existed.
+   */
+  efforts?: Record<string, ReasoningEffortLevel> | null;
+  /**
+   * Hard cap on the run's metered spend in USD (see src/cost/billing.ts). Once
+   * finished attempts reach it, the runner starts no new attempt and marks the
+   * rest cancelled. Null = no cap (pre-cap runs).
+   */
+  maxMeteredUsd?: number | null;
+  /**
+   * Preset the run was started from via POST /api/runs (Phase 9). A run of a
+   * scheduled preset gets the regression check and one Slack summary when it
+   * finishes; null on runs started any other way and on pre-Phase-9 rows.
+   */
+  preset?: string | null;
+  /** Set on the automatic reruns of a flagged cell: the scheduled run they confirm. */
+  rerunOf?: string | null;
+  /** Opt-in api extension installed in each attempt's sandbox API; null = none. */
+  apiExtension?: ApiExtensionPlan | null;
+  /** When the run's Slack summary was posted; null until then (dedupe for resume). */
+  summaryPostedAt?: string | null;
+  /** Times boot resumed the run after a restart cut it (capped by MAX_AUTO_RESUMES). */
+  autoResumes?: number;
   createdAt: string;
   finishedAt: string | null;
 }
@@ -831,6 +1031,20 @@ export interface AttemptRow {
   configId: string;
   attemptIndex: number;
   status: AttemptStatus;
+  /** Scenario version the attempt ran (or was scheduled) at; null on pre-versioning rows. */
+  scenarioVersion?: number | null;
+  /**
+   * Suite version (e.g. "1.0") when the scenario at that version is a member of
+   * the suite manifest; null for off-suite runs and pre-versioning rows.
+   */
+  suiteVersion?: string | null;
+  /**
+   * Set when an attempt carries no signal about the model, so score and pass
+   * rate aggregates skip it. Always paired with `status = "error"` because the
+   * `attempts.status` CHECK constraint cannot take a new value additively.
+   * See {@link AttemptExclusion}. Null on scored attempts and pre-hygiene rows.
+   */
+  exclusion?: AttemptExclusion | null;
   retries: number;
   sandboxId: string | null;
   apiUrl: string | null;
@@ -843,6 +1057,10 @@ export interface AttemptRow {
   /** Aggregate judge LLM cost (harness overhead) — NEVER included in costUsd. */
   judgeCostUsd: number | null;
   tokens: TokenTotals | null;
+  /** Effort the attempt's worker was launched with; null = harness default (and pre-effort rows). */
+  reasoningEffort?: ReasoningEffortLevel | null;
+  /** Effort the cell config's harness reported applying; null = none reported. */
+  appliedReasoningEffort?: ReasoningEffortLevel | null;
   sandbox: SandboxInfo | null;
   /** v7 §10: per-worker roster + cost (`workers_json`). Null on pre-v7 rows. */
   workers?: WorkerRosterEntry[] | null;
@@ -939,6 +1157,10 @@ export interface AnalyticsGroupRollup {
   minCostUsd: number | null;
   maxCostUsd: number | null;
   avgDurationMs: number | null;
+  /** Mean agent time: time spent waiting on the swarm's tasks (`timings.tasksMs`), sandbox boot and seeding excluded. Null when no attempt has it. */
+  avgAgentMs: number | null;
+  /** Median of the same per-attempt agent times. */
+  medianAgentMs: number | null;
   tokens: AnalyticsTokenSums | null;
 }
 
@@ -955,6 +1177,10 @@ export interface AnalyticsScatterPoint {
   avgScore: number | null;
   avgCostUsd: number | null;
   avgDurationMs: number | null;
+  /** Mean agent time: time spent waiting on the swarm's tasks (`timings.tasksMs`), sandbox boot and seeding excluded. Null when no attempt has it. */
+  avgAgentMs: number | null;
+  /** Median of the same per-attempt agent times. */
+  medianAgentMs: number | null;
   /** x axis: mean total tokens per token-bearing attempt; null → UI omits the point. */
   avgTotalTokens: number | null;
   totalTokens: number;
@@ -988,6 +1214,10 @@ export interface AnalyticsCell {
   avgJudgeCostUsd: number | null;
   /** Mean over attempts with durationMs !== null. */
   avgDurationMs: number | null;
+  /** Mean agent time: time spent waiting on the swarm's tasks (`timings.tasksMs`), sandbox boot and seeding excluded. Null when no attempt has it. */
+  avgAgentMs: number | null;
+  /** Median of the same per-attempt agent times. */
+  medianAgentMs: number | null;
   /** Mean over attempts with score !== null. */
   avgScore: number | null;
   /** Newest run.createdAt touching this cell. */
@@ -997,6 +1227,8 @@ export interface AnalyticsCell {
   maxCostUsd?: number | null;
   /** v7 §11: token sums over the cell's token-bearing attempts. */
   tokens?: AnalyticsTokenSums | null;
+  /** Resolved model keys the cell spans (same keys as the models rollup). */
+  models?: string[];
 }
 
 /** Per-model rollup (model key: tokens.model → registry config.model → "(configId)"). */
@@ -1022,11 +1254,17 @@ export interface AnalyticsModel {
   /** $ per minute of work: Σcost / (Σduration/60000) over attempts having BOTH fields. */
   costPerMinute: number | null;
   avgDurationMs: number | null;
+  /** Mean agent time: time spent waiting on the swarm's tasks (`timings.tasksMs`), sandbox boot and seeding excluded. Null when no attempt has it. */
+  avgAgentMs: number | null;
+  /** Median of the same per-attempt agent times. */
+  medianAgentMs: number | null;
   /** v7 §6: min/max costUsd over priced attempts; null when 0 priced. */
   minCostUsd?: number | null;
   maxCostUsd?: number | null;
   /** v7 §7: model vendor (anthropic/openai/…); "(unknown)" fallback. */
   vendor?: string;
+  /** Distinct effort keys the model's attempts ran at (`ANALYTICS_NO_EFFORT` = the harness default). */
+  efforts?: string[];
   /** v7 §11: token sums over the model's token-bearing attempts. */
   tokens?: AnalyticsTokenSums | null;
 }
@@ -1045,6 +1283,10 @@ export interface AnalyticsSeriesPoint {
   avgCostUsd: number | null;
   avgJudgeCostUsd: number | null;
   avgDurationMs: number | null;
+  /** Mean agent time: time spent waiting on the swarm's tasks (`timings.tasksMs`), sandbox boot and seeding excluded. Null when no attempt has it. */
+  avgAgentMs: number | null;
+  /** Median of the same per-attempt agent times. */
+  medianAgentMs: number | null;
   /** First non-null among the cell's attempts, cleanVersion()ed. */
   apiVersion: string | null;
   workerVersion: string | null;
@@ -1088,6 +1330,8 @@ export interface AnalyticsSeries {
 export interface AnalyticsFilter {
   harnesses: string[];
   configIds: string[];
+  /** Effort keys (`ANALYTICS_NO_EFFORT` = the harness default). Optional: absent = no filter. */
+  efforts?: string[];
 }
 
 /**
@@ -1098,6 +1342,8 @@ export interface AnalyticsFilter {
 export interface AnalyticsFilterOptions {
   harnesses: string[];
   configIds: string[];
+  /** Distinct effort keys, canonical low→high order, the default key last. */
+  efforts?: string[];
 }
 
 export interface AnalyticsResponse {
@@ -1115,6 +1361,8 @@ export interface AnalyticsResponse {
   harnesses?: AnalyticsGroupRollup[];
   /** v7 §7: rollups by model vendor, sorted by attempts desc. */
   vendors?: AnalyticsGroupRollup[];
+  /** Rollups by reasoning effort (`ANALYTICS_NO_EFFORT` = the harness default), sorted by attempts desc. */
+  efforts?: AnalyticsGroupRollup[];
   /** v7 §7/§11: one point per model key (scatter: accuracy vs tokens). */
   scatter?: AnalyticsScatterPoint[];
   /** v7.6 §C3: pre-filter option lists. Optional for old cached payloads; the v7.6 server always fills it. */

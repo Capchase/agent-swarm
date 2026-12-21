@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { scrollBehavior } from "../lib/scroll-behavior";
 
 interface UseAutoScrollResult {
   /** Whether auto-scroll is currently following new content */
   isFollowing: boolean;
   /** Manually scroll to bottom and re-enable auto-follow */
   scrollToBottom: () => void;
+  /** Read the position again after a layout change that fired no scroll event (a block opened). */
+  recheck: () => void;
 }
 
 /**
  * Auto-scroll hook that scrolls to bottom when dependencies change,
  * but only if the user was already at/near the bottom.
  * If user has scrolled up to read history, it won't interrupt them.
+ * A view at the bottom also stays there when the element gets shorter.
  *
  * Returns state and controls to show a "Follow" button when auto-scroll is disabled.
  *
@@ -27,7 +31,7 @@ export function useAutoScroll(
 
   // Track scroll position to determine if user is near bottom
   const handleScroll = useCallback(() => {
-    if (element) {
+    if (element && element.clientHeight > 0) {
       const { scrollTop, scrollHeight, clientHeight } = element;
       // Consider "near bottom" if within 100px of the bottom
       const nearBottom = scrollHeight - scrollTop - clientHeight < 100;
@@ -40,7 +44,7 @@ export function useAutoScroll(
     if (element) {
       element.scrollTo({
         top: element.scrollHeight,
-        behavior: "smooth",
+        behavior: scrollBehavior(),
       });
       setIsFollowing(true);
     }
@@ -54,15 +58,34 @@ export function useAutoScroll(
     return () => element.removeEventListener("scroll", handleScroll);
   }, [element, handleScroll]);
 
+  // The view gets shorter (the composer grows, the keyboard opens): a view at
+  // the end stays at the end, so its last lines do not go under the new edge.
+  useEffect(() => {
+    if (!element) return;
+    let height = element.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const next = element.clientHeight;
+      if (next === 0) return;
+      const before = height;
+      height = next;
+      if (before === 0 || height >= before) return;
+      const fromEnd = element.scrollHeight - element.scrollTop - before;
+      if (fromEnd < 100) element.scrollTop = element.scrollHeight;
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element]);
+
   // Auto-scroll when dependencies change
   useEffect(() => {
     if (!element) return;
 
     const doScrollToBottom = () => {
       setTimeout(() => {
+        if (element.clientHeight === 0) return;
         element.scrollTo({
           top: element.scrollHeight,
-          behavior: hasInitializedRef.current ? "smooth" : "instant",
+          behavior: hasInitializedRef.current ? scrollBehavior() : "instant",
         });
       }, 50);
     };
@@ -78,5 +101,5 @@ export function useAutoScroll(
     }
   }, [element, isFollowing, ...deps]);
 
-  return { isFollowing, scrollToBottom };
+  return { isFollowing, scrollToBottom, recheck: handleScroll };
 }

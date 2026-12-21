@@ -8,17 +8,20 @@
  * intact (`scripts/check-db-boundary.sh`).
  */
 
+import type { RuntimeInstanceRow } from "@desplega/storage";
 import type { Agent, RuntimeInstance, RuntimeInstanceStatus, SwarmConfig } from "../types";
 import { isMultiRuntimeEnabled } from "../utils/multi-runtime";
+import { scrubSecrets } from "../utils/secret-scrubber";
 import {
   getActiveTaskCount,
   getAgentById,
-  getDbClient,
   getSwarmConfigs,
   updateAgentMaxTasks,
   updateAgentStatus,
   upsertSwarmConfig,
 } from "./db";
+import { getStorage } from "./storage";
+import { revokeRuntimeTokensForRuntime } from "./users";
 
 // ─── Logical task policy ─────────────────────────────────────────────────────
 
@@ -110,7 +113,7 @@ export async function upsertSwarmConfigWithPolicyMirror(
   if (!scopeId || data.key !== AGENT_MAX_TASKS_CONFIG_KEY) {
     return upsertSwarmConfig(data);
   }
-  return await getDbClient().transaction(async () => {
+  return await getStorage().transaction(async () => {
     const row = await upsertSwarmConfig(data);
     // Guard, not validation — both write paths already ran validateConfigValue.
     const value = parseAgentMaxTasksValue(data.value);
@@ -121,19 +124,7 @@ export async function upsertSwarmConfigWithPolicyMirror(
 
 // ─── Runtime instances ───────────────────────────────────────────────────────
 
-interface RuntimeInstanceRow {
-  id: string;
-  agent_id: string;
-  status: string;
-  reported_slots: number;
-  credential_ready: number | null;
-  metadata: string | null;
-  last_seen_at: string;
-  created_at: string;
-  updated_at: string;
-  created_by: string | null;
-  updated_by: string | null;
-}
+const runtimes = () => getStorage().repos.runtimePools;
 
 function rowToRuntimeInstance(row: RuntimeInstanceRow): RuntimeInstance {
   let metadata: Record<string, unknown> | null = null;
@@ -147,6 +138,17 @@ function rowToRuntimeInstance(row: RuntimeInstanceRow): RuntimeInstance {
   return {
     id: row.id,
     agentId: row.agent_id,
+    poolId: row.pool_id ?? null,
+    controllerId: row.controller_id ?? null,
+    externalHandle: row.external_handle ? JSON.parse(row.external_handle) : null,
+    provisionAttempts: row.provision_attempts ?? 0,
+    provisionError: row.provision_error ?? null,
+    provisionRequestedAt: row.provision_requested_at ?? null,
+    draining: row.draining === 1,
+    idleSince: row.idle_since ?? null,
+    leaseExpiresAt: row.lease_expires_at ?? null,
+    taskId: row.task_id ?? null,
+    workspaceSlot: row.workspace_slot ?? null,
     status: row.status as RuntimeInstanceStatus,
     reportedSlots: row.reported_slots,
     credentialReady: row.credential_ready === null ? null : row.credential_ready === 1,
@@ -162,9 +164,16 @@ function rowToRuntimeInstance(row: RuntimeInstanceRow): RuntimeInstance {
  * pings every poll iteration (~2s), so this is a wide margin that will not
  * expire a healthy idle worker; it matches the "worker clearly dead" window
  * the stalled-task classifier already uses.
+ *
+ * This reads the raw env var, so it also covers paths the operator config
+ * guard never sees (`RUNTIME_STALE_THRESHOLD_MIN=-1` in docker-compose or the
+ * shell): a non-finite, zero or negative value would put the liveness cutoff
+ * in the future and expire every healthy instance, so those fall back to the
+ * default (#2802).
  */
 export function runtimeStaleThresholdMinutes(): number {
-  return Number(process.env.RUNTIME_STALE_THRESHOLD_MIN) || 5;
+  const minutes = Number(process.env.RUNTIME_STALE_THRESHOLD_MIN);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes : 5;
 }
 
 function runtimeLivenessCutoff(): string {
@@ -188,28 +197,68 @@ export async function upsertRuntimeInstance(instance: {
   metadata?: Record<string, unknown> | null;
 }): Promise<RuntimeInstance | null> {
   const metadataJson = instance.metadata ? JSON.stringify(instance.metadata) : null;
-  const row = await getDbClient().get<RuntimeInstanceRow>(
-    `INSERT INTO runtime_instances (id, agent_id, status, reported_slots, metadata)
-     VALUES (?, ?, 'active', ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       status = 'active',
-       reported_slots = excluded.reported_slots,
-       metadata = COALESCE(excluded.metadata, runtime_instances.metadata),
-       last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-       updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-     WHERE runtime_instances.agent_id = excluded.agent_id
-     RETURNING *`,
-    [instance.id, instance.agentId, instance.reportedSlots, metadataJson],
-  );
+  const repo = runtimes();
+  const row = await getStorage().transaction(async () => {
+    const provisioning = await repo.isProvisioningRuntimeOf(instance.id, instance.agentId);
+    const row = await repo.upsertActiveRuntime({
+      id: instance.id,
+      agentId: instance.agentId,
+      reportedSlots: instance.reportedSlots,
+      metadata: metadataJson,
+    });
+    if (row?.pool_id && provisioning) {
+      await repo.resetProvisionRetry(row.agent_id);
+      await repo.resetPoolCircuit(row.pool_id);
+    }
+    return row;
+  });
   return row ? rowToRuntimeInstance(row) : null;
 }
 
 export async function getRuntimeInstanceById(id: string): Promise<RuntimeInstance | null> {
-  const row = await getDbClient().get<RuntimeInstanceRow>(
-    "SELECT * FROM runtime_instances WHERE id = ?",
-    [id],
-  );
+  const row = await runtimes().findRuntimeInstance(id);
   return row ? rowToRuntimeInstance(row) : null;
+}
+
+export async function insertProvisioningRuntime(instance: {
+  id: string;
+  agentId: string;
+  poolId: string;
+  controllerId: string;
+  reportedSlots?: number;
+  workspaceSlot?: number | null;
+}): Promise<RuntimeInstance> {
+  const row = await runtimes().insertProvisioningRuntime({
+    id: instance.id,
+    agentId: instance.agentId,
+    poolId: instance.poolId,
+    controllerId: instance.controllerId,
+    reportedSlots: instance.reportedSlots ?? 1,
+    workspaceSlot: instance.workspaceSlot ?? null,
+    now: new Date().toISOString(),
+  });
+  return rowToRuntimeInstance(row!);
+}
+
+/** Lowest workspace slot no live runtime of this agent holds. Call inside the insert transaction. */
+export async function nextFreeWorkspaceSlot(agentId: string): Promise<number> {
+  const taken = new Set(await runtimes().listWorkspaceSlotsInUse(agentId));
+  let slot = 0;
+  while (taken.has(slot)) slot++;
+  return slot;
+}
+
+export async function markRuntimeTerminated(id: string, reason: string): Promise<void> {
+  await getStorage().transaction(async () => {
+    const runtime = await getRuntimeInstanceById(id);
+    if (!runtime) return;
+    await markRuntimeInstanceOffline(id, runtime.agentId);
+    if (runtime.status === "provisioning") {
+      await runtimes().overwriteProvisionError(id, scrubSecrets(reason));
+    }
+    await reconcileAgentStatusFromRuntimes(runtime.agentId);
+    await revokeRuntimeTokensForRuntime(id);
+  });
 }
 
 /**
@@ -221,14 +270,20 @@ export async function getRuntimeInstanceById(id: string): Promise<RuntimeInstanc
  * when nothing matched, which callers use as "this identity is not live".
  */
 export async function touchRuntimeInstance(id: string, agentId: string): Promise<boolean> {
-  const result = await getDbClient().run(
-    `UPDATE runtime_instances
-     SET last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-     WHERE id = ? AND agent_id = ? AND status = 'active' AND last_seen_at >= ?`,
-    [id, agentId, runtimeLivenessCutoff()],
-  );
-  return result.changes > 0;
+  // A workspace runtime can register before the supervisor checks its mount. It
+  // gets no work until the supervisor stores the verified handle.
+  return runtimes().touchLiveRuntime(id, agentId, runtimeLivenessCutoff());
+}
+
+/**
+ * Read-only twin of `touchRuntimeInstance` for the idle poll: true when the
+ * runtime is live and was touched within a tenth of the stale threshold
+ * (30 s at the 5 min default). Every liveness reader compares against the
+ * full threshold, so skipping the touch then changes nothing they see.
+ */
+export async function isRuntimeInstanceFresh(id: string, agentId: string): Promise<boolean> {
+  const freshCutoff = new Date(Date.now() - runtimeStaleThresholdMinutes() * 6_000).toISOString();
+  return runtimes().isLiveConfirmedRuntime(id, agentId, freshCutoff);
 }
 
 /** Mark one runtime instance offline (scoped to its agent, like touch). */
@@ -236,12 +291,7 @@ export async function markRuntimeInstanceOffline(
   id: string,
   agentId: string,
 ): Promise<RuntimeInstance | null> {
-  const row = await getDbClient().get<RuntimeInstanceRow>(
-    `UPDATE runtime_instances
-     SET status = 'offline', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-     WHERE id = ? AND agent_id = ? RETURNING *`,
-    [id, agentId],
-  );
+  const row = await runtimes().markRuntimeOffline(id, agentId);
   return row ? rowToRuntimeInstance(row) : null;
 }
 
@@ -251,12 +301,7 @@ export async function markRuntimeInstanceOffline(
  * liveness is therefore the conjunction of status and a fresh `last_seen_at`.
  */
 export async function countActiveRuntimeInstancesForAgent(agentId: string): Promise<number> {
-  const result = await getDbClient().get<{ count: number }>(
-    `SELECT COUNT(*) as count FROM runtime_instances
-     WHERE agent_id = ? AND status = 'active' AND last_seen_at >= ?`,
-    [agentId, runtimeLivenessCutoff()],
-  );
-  return result?.count ?? 0;
+  return runtimes().countLiveRuntimes(agentId, runtimeLivenessCutoff());
 }
 
 /**
@@ -267,13 +312,7 @@ export async function countActiveRuntimeInstancesForAgent(agentId: string): Prom
 export async function listRuntimeInstancesForAgent(
   agentId: string,
 ): Promise<Array<RuntimeInstance & { isLive: boolean }>> {
-  const rows = await getDbClient().query<RuntimeInstanceRow & { is_live: number }>(
-    `SELECT *, (status = 'active' AND last_seen_at >= ?) AS is_live
-     FROM runtime_instances
-     WHERE agent_id = ?
-     ORDER BY created_at ASC, id ASC`,
-    [runtimeLivenessCutoff(), agentId],
-  );
+  const rows = await runtimes().listRuntimesForAgent(agentId, runtimeLivenessCutoff());
   return rows.map((row) => ({ ...rowToRuntimeInstance(row), isLive: row.is_live === 1 }));
 }
 
@@ -287,12 +326,7 @@ export async function isRuntimeInstanceLive(
   agentId: string,
 ): Promise<boolean> {
   if (!id) return false;
-  const row = await getDbClient().get<{ c: number }>(
-    `SELECT COUNT(*) c FROM runtime_instances
-     WHERE id = ? AND agent_id = ? AND status = 'active' AND last_seen_at >= ?`,
-    [id, agentId, runtimeLivenessCutoff()],
-  );
-  return (row?.c ?? 0) > 0;
+  return runtimes().isLiveConfirmedRuntime(id, agentId, runtimeLivenessCutoff());
 }
 
 /**
@@ -304,13 +338,7 @@ export async function setRuntimeCredentialReady(
   agentId: string,
   ready: boolean,
 ): Promise<boolean> {
-  const result = await getDbClient().run(
-    `UPDATE runtime_instances
-     SET credential_ready = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-     WHERE id = ? AND agent_id = ? AND status = 'active' AND last_seen_at >= ?`,
-    [ready ? 1 : 0, id, agentId, runtimeLivenessCutoff()],
-  );
-  return result.changes > 0;
+  return runtimes().setRuntimeCredentialReady(id, agentId, ready, runtimeLivenessCutoff());
 }
 
 /**
@@ -319,13 +347,7 @@ export async function setRuntimeCredentialReady(
  * stay dispatchable.
  */
 export async function hasReadyLiveRuntime(agentId: string): Promise<boolean> {
-  const row = await getDbClient().get<{ c: number }>(
-    `SELECT COUNT(*) c FROM runtime_instances
-     WHERE agent_id = ? AND status = 'active' AND last_seen_at >= ?
-       AND (credential_ready IS NULL OR credential_ready = 1)`,
-    [agentId, runtimeLivenessCutoff()],
-  );
-  return (row?.c ?? 0) > 0;
+  return runtimes().hasReadyLiveRuntime(agentId, runtimeLivenessCutoff());
 }
 
 /**
@@ -341,7 +363,7 @@ export async function reconcileAgentStatusFromRuntimes(agentId: string): Promise
   // Reads and the status write commit together: register and retire are
   // overlapping HTTP events, and a stale computation writing last would park
   // an agent offline while a live runtime is serving it.
-  await getDbClient().transaction(async () => {
+  await getStorage().transaction(async () => {
     const agent = await getAgentById(agentId);
     if (!agent) return;
     if ((await countActiveRuntimeInstancesForAgent(agentId)) === 0) {
@@ -367,12 +389,28 @@ export async function reconcileAgentStatusFromRuntimes(agentId: string): Promise
  * the task.
  */
 export async function agentsWithLiveRuntime(): Promise<Set<string>> {
-  const rows = await getDbClient().query<{ agent_id: string }>(
-    `SELECT DISTINCT agent_id FROM runtime_instances
-     WHERE status = 'active' AND last_seen_at >= ?`,
-    [runtimeLivenessCutoff()],
+  return new Set(await runtimes().listAgentIdsWithLiveRuntime(runtimeLivenessCutoff()));
+}
+
+/**
+ * How each agent's live runtimes authenticate: true for a runtime token, false
+ * for the shared API key. Registration binds a runtime token to its runtime id,
+ * so a live runtime with no unrevoked, unexpired token row uses the shared key.
+ * Draining runtimes stay in: MCP poll-task can still start a pending task on one.
+ */
+export async function liveRuntimeAuthModes(): Promise<Map<string, boolean[]>> {
+  const now = new Date().toISOString();
+  const rows = await getStorage().repos.runtimePools.listLiveRuntimeAuthModes(
+    now,
+    runtimeLivenessCutoff(),
   );
-  return new Set(rows.map((r) => r.agent_id));
+  const modes = new Map<string, boolean[]>();
+  for (const row of rows) {
+    const list = modes.get(row.agent_id) ?? [];
+    list.push(row.runtime_token === 1);
+    modes.set(row.agent_id, list);
+  }
+  return modes;
 }
 
 /**
@@ -383,15 +421,15 @@ export async function agentsWithLiveRuntime(): Promise<Set<string>> {
  * refreshing their rows, and expiring them would offline agents that are
  * running perfectly well under legacy semantics.
  *
- * Deleting the retired rows rather than keeping them is deliberate. Runtime
- * identity is per boot, so retaining them would grow the table once per boot
- * per agent forever; nothing reads a runtime after it stops being live.
+ * Stale offline pool rows retain the existing pruning behavior. Active pooled
+ * rows and provisioning rows stay available for infrastructure reconciliation.
  *
  * Expiry deliberately does NOT touch active_sessions. Runtime liveness and
  * in-flight work liveness answer different questions: a stale runtime row is
- * enough to stop NEW dispatch, but sessions are heartbeated by tool activity
- * only — a healthy worker inside a long model call or shell command can be
- * quiet past this cutoff — so it is not evidence the CURRENT work is dead.
+ * enough to stop NEW dispatch, but a session's heartbeat only moves on tool
+ * activity or provider output — a healthy worker inside a long shell command
+ * or a model call that is not streaming can be quiet past this cutoff — so it
+ * is not evidence the CURRENT work is dead.
  * Crash classification stays owned by the heartbeat's stalled-task
  * remediation, which requires both a stale session heartbeat and a stale
  * task before reclaiming (and cleans the session when it does); the sweep's
@@ -406,22 +444,17 @@ export async function expireStaleRuntimeInstances(): Promise<{
     return { expired: 0, agentsOffline: 0, pruned: 0 };
   }
 
-  return await getDbClient().transaction(async (tx) => {
+  const repo = runtimes();
+  return await getStorage().transaction(async () => {
     const cutoff = runtimeLivenessCutoff();
     // Still-active rows past the window never reached /close; retiring them
     // removes the process from new-work eligibility. Whether its in-flight
     // work is dead is decided separately (see doc comment above).
-    const stale = await tx.query<{ id: string; agent_id: string }>(
-      `SELECT id, agent_id FROM runtime_instances
-       WHERE status = 'active' AND last_seen_at < ?`,
-      [cutoff],
-    );
+    const stale = await repo.listStaleUnpooledRuntimes(cutoff);
 
-    // Prune every row past the window, closed ones included. Runtime identity
-    // is per boot, so keeping them would add a row per boot per agent forever
-    // and nothing reads a runtime once it stops being live.
-    const pruned = (await tx.run("DELETE FROM runtime_instances WHERE last_seen_at < ?", [cutoff]))
-      .changes;
+    // Active pool rows retain handles for supervisor infrastructure reconciliation.
+    // Provisioning rows use the supervisor timeout rather than the ping cutoff.
+    const pruned = await repo.pruneStaleRuntimes(cutoff);
 
     // Recompute every affected agent from what survived: losing the only
     // ready runtime has to park the agent even though a waiting sibling is
@@ -433,4 +466,14 @@ export async function expireStaleRuntimeInstances(): Promise<{
     }
     return { expired: stale.length, agentsOffline, pruned };
   });
+}
+
+export async function listRuntimeInstancesForPool(poolId: string): Promise<RuntimeInstance[]> {
+  return (await runtimes().listRuntimesForPool(poolId)).map(rowToRuntimeInstance);
+}
+
+export async function listRuntimeInstancesForPools(
+  poolIds: readonly string[],
+): Promise<RuntimeInstance[]> {
+  return (await runtimes().listRuntimesForPools(poolIds)).map(rowToRuntimeInstance);
 }

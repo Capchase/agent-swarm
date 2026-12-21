@@ -1,17 +1,27 @@
 import type { ColDef, ICellRendererParams, RowClickedEvent } from "ag-grid-community";
-import { Workflow as WorkflowIcon } from "lucide-react";
+import { Star, Workflow as WorkflowIcon } from "lucide-react";
 import { useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
+import { ALL_WORKFLOW_RUNS_PER_WORKFLOW } from "@/api/client";
 import { useAgents } from "@/api/hooks/use-agents";
 import { useFavoriteToggle } from "@/api/hooks/use-favorites";
+import { useWorkflowsSavings } from "@/api/hooks/use-savings";
 import { useAllWorkflowRuns, useUpdateWorkflow, useWorkflows } from "@/api/hooks/use-workflows";
-import type { WorkflowRun, WorkflowRunStatus, WorkflowSummary } from "@/api/types";
+import type {
+  SavingsJobRow,
+  WorkflowRunStatus,
+  WorkflowRunSummary,
+  WorkflowSummary,
+} from "@/api/types";
 import { useStatusContext } from "@/app/status-context";
 import { findAutomation, NeedsSetupBadge } from "@/components/automations/needs-setup-badge";
-import { DataGrid } from "@/components/shared/data-grid";
+import { DataGridColumnsMenu } from "@/components/shared/columns-menu";
+import { DataGrid, HIDE_WHEN_COMPACT, useDataGridColumns } from "@/components/shared/data-grid";
 import { EmptyState } from "@/components/shared/empty-state";
 import { FavoriteButton } from "@/components/shared/favorite-button";
+import { FAVORITE_COLUMN } from "@/components/shared/favorite-column";
 import { ListFilterBar } from "@/components/shared/list-filter-bar";
+import { MobileList, MobileListRow } from "@/components/shared/mobile-list";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,9 +36,15 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { readBooleanParam, readStringParam, useUrlSearchState } from "@/hooks/use-url-search-state";
 import { isAutomationSetupError } from "@/lib/automation-setup";
-import { formatElapsed, formatSmartTime } from "@/lib/utils";
+import { isRowNavigationSuppressed } from "@/lib/grid-row-click";
+import { matchesSearchTerms, searchText } from "@/lib/list-search";
+import { cn, formatElapsed, formatSmartTime } from "@/lib/utils";
+import { formatUsd } from "@/pages/usage/usage-format";
+import { ManagedByBadge } from "../../components/shared/managed-by-badge";
+import { isManaged } from "../../lib/managed-assets";
 
 function formatDuration(startedAt: string, finishedAt?: string): string {
   if (!finishedAt) return "—";
@@ -53,9 +69,20 @@ export default function WorkflowsPage() {
   const workflowFilter = readStringParam(searchParams, "workflow", "all");
 
   const { data: workflows, isLoading: wfLoading } = useWorkflows();
+  const { data: savings } = useWorkflowsSavings();
+  // One request for the whole list, joined by workflow id.
+  const savingsById = useMemo(() => {
+    const m = new Map<string, SavingsJobRow>();
+    if (savings?.valid)
+      for (const row of savings.rows) if (row.workflowId) m.set(row.workflowId, row);
+    return m;
+  }, [savings]);
   const { data: status } = useStatusContext();
   const { data: agents } = useAgents();
-  const { data: allRuns, isLoading: runsLoading } = useAllWorkflowRuns();
+  const { data: allRunsData, isLoading: runsLoading } = useAllWorkflowRuns({
+    enabled: activeTab === "runs",
+  });
+  const allRuns = allRunsData?.runs;
   const updateWorkflow = useUpdateWorkflow();
   const favoriteToggle = useFavoriteToggle("workflow");
   const workflowRows = useMemo(() => {
@@ -71,10 +98,23 @@ export default function WorkflowsPage() {
         if (enabledFilter === "disabled" && workflow.enabled) return false;
         if (creatorFilter !== "all" && workflow.createdByAgentId !== creatorFilter) return false;
         if (favoritesOnly && !workflow.favorite) return false;
+        // One search for both widths, so a phone finds the same rows as the grid.
+        if (search.trim()) {
+          return matchesSearchTerms(searchText([workflow.name, workflow.description]), search);
+        }
         return true;
       }),
-    [creatorFilter, enabledFilter, favoritesOnly, workflowRows],
+    [creatorFilter, enabledFilter, favoritesOnly, search, workflowRows],
   );
+  const isMobile = useIsMobile();
+  const needsSetup = useCallback(
+    (workflow: WorkflowSummary) =>
+      findAutomation(status?.automations, "workflow", workflow.key, workflow.name)?.state ===
+      "needs_setup",
+    [status?.automations],
+  );
+  // The Setup column only earns its 190px when some workflow needs setup.
+  const anyNeedsSetup = useMemo(() => workflowRows.some(needsSetup), [needsSetup, workflowRows]);
 
   const workflowMap = useMemo(() => {
     const m = new Map<string, string>();
@@ -90,20 +130,21 @@ export default function WorkflowsPage() {
   );
 
   // Workflows tab columns
+  const gridColumns = useDataGridColumns("workflows");
+  const runGridColumns = useDataGridColumns("workflow-runs");
   const workflowColumns = useMemo<ColDef<WorkflowSummary>[]>(
     () => [
       {
-        headerName: "",
-        width: 52,
-        sortable: false,
-        filter: false,
+        ...FAVORITE_COLUMN,
         cellRenderer: (params: ICellRendererParams<WorkflowSummary>) => {
           const workflow = params.data;
           if (!workflow) return null;
           return (
             <FavoriteButton
               favorite={workflow.favorite}
-              disabled={favoriteToggle.isPending}
+              disabled={
+                favoriteToggle.isPending && favoriteToggle.variables?.itemId === workflow.id
+              }
               onToggle={() =>
                 favoriteToggle.mutate({
                   itemId: workflow.id,
@@ -119,42 +160,75 @@ export default function WorkflowsPage() {
         headerName: "Name",
         flex: 1,
         minWidth: 200,
-        cellRenderer: (params: { value: string }) => (
-          <span className="font-semibold">{params.value}</span>
+        cellRenderer: (params: ICellRendererParams<WorkflowSummary>) => (
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="max-w-full shrink-0 truncate font-semibold" title={params.value}>
+              {params.value}
+            </span>
+            <ManagedByBadge managedBy={params.data?.managedBy} />
+          </span>
         ),
       },
       {
         field: "description",
         headerName: "Description",
+        context: HIDE_WHEN_COMPACT,
         flex: 1,
         minWidth: 200,
         cellRenderer: (params: { value?: string }) => (
           <span className="text-muted-foreground truncate">{params.value || "—"}</span>
         ),
       },
+      ...(anyNeedsSetup
+        ? [
+            {
+              colId: "setup",
+              headerName: "Setup",
+              context: HIDE_WHEN_COMPACT,
+              width: 190,
+              minWidth: 190,
+              cellRenderer: (params: ICellRendererParams<WorkflowSummary>) => {
+                const workflow = params.data;
+                if (!workflow) return null;
+                return (
+                  <NeedsSetupBadge
+                    automation={findAutomation(
+                      status?.automations,
+                      "workflow",
+                      workflow.key,
+                      workflow.name,
+                    )}
+                  />
+                );
+              },
+            } satisfies ColDef<WorkflowSummary>,
+          ]
+        : []),
       {
-        headerName: "Setup",
-        width: 190,
-        minWidth: 190,
-        cellRenderer: (params: ICellRendererParams<WorkflowSummary>) => {
-          const workflow = params.data;
-          if (!workflow) return null;
-          return (
-            <NeedsSetupBadge
-              automation={findAutomation(
-                status?.automations,
-                "workflow",
-                workflow.key,
-                workflow.name,
-              )}
-            />
-          );
-        },
-      },
-      {
+        colId: "nodes",
         headerName: "Nodes",
+        context: HIDE_WHEN_COMPACT,
         width: 100,
         valueGetter: (params) => params.data?.nodeCount ?? 0,
+      },
+      {
+        colId: "saved30d",
+        headerName: "Saved (30d)",
+        context: HIDE_WHEN_COMPACT,
+        width: 130,
+        // Sorts by the p50; workflows without a saving sort below every amount.
+        valueGetter: (params) =>
+          params.data ? (savingsById.get(params.data.id)?.savingUsd.p50 ?? null) : null,
+        cellRenderer: (params: ICellRendererParams<WorkflowSummary>) => {
+          const row = params.data ? savingsById.get(params.data.id) : undefined;
+          if (!row) return <span className="text-muted-foreground">—</span>;
+          const range = `${formatUsd(row.savingUsd.p10)} to ${formatUsd(row.savingUsd.p90)} (80% range), ${row.substitutedRuns.toLocaleString("en-US")} of ${row.runs.toLocaleString("en-US")} runs${row.capApplied ? ", capped at 24 a day" : ""}${row.enabledOnlyRule ? ", only runs with an effect count" : ""}`;
+          return (
+            <span className="font-mono tabular-nums" title={range}>
+              {formatUsd(row.savingUsd.p50)}
+            </span>
+          );
+        },
       },
       {
         field: "enabled",
@@ -177,17 +251,17 @@ export default function WorkflowsPage() {
       {
         field: "createdAt",
         headerName: "Created",
+        context: HIDE_WHEN_COMPACT,
         width: 150,
         valueFormatter: (params) => (params.value ? formatSmartTime(params.value) : ""),
       },
     ],
-    [favoriteToggle, handleToggleEnabled, status?.automations],
+    [anyNeedsSetup, favoriteToggle, handleToggleEnabled, savingsById, status?.automations],
   );
 
   const onWorkflowRowClicked = useCallback(
     (event: RowClickedEvent<WorkflowSummary>) => {
-      const target = event.event?.target as HTMLElement | null;
-      if (target?.closest('a, [data-slot="switch"], button')) return;
+      if (isRowNavigationSuppressed(event.event?.target)) return;
       if (event.data) void navigate(`/workflows/${event.data.id}`);
     },
     [navigate],
@@ -203,7 +277,7 @@ export default function WorkflowsPage() {
     });
   }, [allRuns, statusFilter, workflowFilter]);
 
-  const runColumns = useMemo<ColDef<WorkflowRun>[]>(
+  const runColumns = useMemo<ColDef<WorkflowRunSummary>[]>(
     () => [
       {
         headerName: "Workflow",
@@ -218,7 +292,7 @@ export default function WorkflowsPage() {
         field: "status",
         headerName: "Status",
         width: 130,
-        cellRenderer: (params: { value: WorkflowRunStatus; data?: WorkflowRun }) =>
+        cellRenderer: (params: { value: WorkflowRunStatus; data?: WorkflowRunSummary }) =>
           isAutomationSetupError(params.data?.error) ? (
             <Badge
               variant="outline"
@@ -238,7 +312,9 @@ export default function WorkflowsPage() {
         valueFormatter: (params) => (params.value ? formatSmartTime(params.value) : ""),
       },
       {
+        colId: "duration",
         headerName: "Duration",
+        context: HIDE_WHEN_COMPACT,
         width: 120,
         valueGetter: (params) =>
           params.data ? formatDuration(params.data.startedAt, params.data.finishedAt) : "—",
@@ -246,6 +322,7 @@ export default function WorkflowsPage() {
       {
         field: "error",
         headerName: "Error",
+        context: HIDE_WHEN_COMPACT,
         flex: 1,
         cellRenderer: (params: { value?: string }) =>
           params.value ? (
@@ -257,7 +334,7 @@ export default function WorkflowsPage() {
   );
 
   const onRunRowClicked = useCallback(
-    (event: RowClickedEvent<WorkflowRun>) => {
+    (event: RowClickedEvent<WorkflowRunSummary>) => {
       if (event.data) void navigate(`/workflow-runs/${event.data.id}`);
     },
     [navigate],
@@ -440,33 +517,126 @@ export default function WorkflowsPage() {
               )}
             </div>
           )}
-          <TabsList className="ml-auto shrink-0">
+          {isMobile ? null : (
+            <div className="ml-auto">
+              <DataGridColumnsMenu
+                state={activeTab === "workflows" ? gridColumns : runGridColumns}
+              />
+            </div>
+          )}
+          <TabsList className={cn("shrink-0", isMobile && "ml-auto")}>
             <TabsTrigger value="workflows">Workflows</TabsTrigger>
             <TabsTrigger value="runs">Runs</TabsTrigger>
           </TabsList>
         </div>
 
         <TabsContent value="workflows" className="flex flex-col flex-1 min-h-0 mt-2 gap-3">
-          <DataGrid
-            rowData={filteredWorkflowRows}
-            columnDefs={workflowColumns}
-            quickFilterText={search}
-            onRowClicked={onWorkflowRowClicked}
-            loading={wfLoading}
-            emptyMessage="No workflows match the current filters"
-            paginationQueryKey="workflows"
-          />
+          {isMobile ? (
+            <MobileList
+              label="Workflows"
+              loading={wfLoading}
+              emptyMessage="No workflows match the current filters"
+            >
+              {filteredWorkflowRows.map((workflow) => (
+                <MobileListRow
+                  key={workflow.id}
+                  to={`/workflows/${workflow.id}`}
+                  title={
+                    <>
+                      {workflow.favorite ? (
+                        <Star
+                          className="mr-1 inline size-3 -translate-y-px fill-current text-muted-foreground"
+                          role="img"
+                          aria-label="Favorite"
+                        />
+                      ) : null}
+                      {workflow.name}
+                    </>
+                  }
+                  status={
+                    !workflow.enabled ? (
+                      <Badge variant="outline" size="tag">
+                        Disabled
+                      </Badge>
+                    ) : needsSetup(workflow) ? (
+                      <Badge
+                        variant="outline"
+                        size="tag"
+                        className="border-status-pending/30 text-status-pending-strong"
+                      >
+                        Needs setup
+                      </Badge>
+                    ) : null
+                  }
+                  meta={[
+                    workflow.description,
+                    `${workflow.nodeCount ?? 0} ${workflow.nodeCount === 1 ? "node" : "nodes"}`,
+                    isManaged(workflow.managedBy) ? (
+                      <ManagedByBadge key="managed" managedBy={workflow.managedBy} asLink={false} />
+                    ) : null,
+                  ]}
+                />
+              ))}
+            </MobileList>
+          ) : (
+            <DataGrid
+              rowData={filteredWorkflowRows}
+              columnDefs={workflowColumns}
+              columns={gridColumns}
+              onRowClicked={onWorkflowRowClicked}
+              loading={wfLoading}
+              emptyMessage="No workflows match the current filters"
+              paginationQueryKey="workflows"
+            />
+          )}
         </TabsContent>
 
         <TabsContent value="runs" className="flex flex-col flex-1 min-h-0 mt-2 gap-3">
-          <DataGrid
-            rowData={filteredRuns}
-            columnDefs={runColumns}
-            onRowClicked={onRunRowClicked}
-            loading={runsLoading}
-            emptyMessage="No workflow runs"
-            paginationQueryKey="workflowRuns"
-          />
+          {allRunsData?.capped && (
+            <p className="text-xs text-muted-foreground">
+              Showing the latest {ALL_WORKFLOW_RUNS_PER_WORKFLOW} runs of each workflow. Open a
+              workflow for its full run history.
+            </p>
+          )}
+          {isMobile ? (
+            <MobileList label="Workflow runs" loading={runsLoading} emptyMessage="No workflow runs">
+              {filteredRuns.map((run) => (
+                <MobileListRow
+                  key={run.id}
+                  to={`/workflow-runs/${run.id}`}
+                  live={run.status === "running"}
+                  title={workflowMap.get(run.workflowId) ?? "Unknown"}
+                  status={
+                    isAutomationSetupError(run.error) ? (
+                      <Badge
+                        variant="outline"
+                        size="tag"
+                        className="border-status-pending/30 text-status-pending-strong"
+                      >
+                        Needs setup
+                      </Badge>
+                    ) : (
+                      <StatusBadge status={run.status} />
+                    )
+                  }
+                  meta={[
+                    run.startedAt ? formatSmartTime(run.startedAt) : null,
+                    run.finishedAt ? formatDuration(run.startedAt, run.finishedAt) : null,
+                  ]}
+                />
+              ))}
+            </MobileList>
+          ) : (
+            <DataGrid
+              rowData={filteredRuns}
+              columnDefs={runColumns}
+              columns={runGridColumns}
+              onRowClicked={onRunRowClicked}
+              loading={runsLoading}
+              emptyMessage="No workflow runs"
+              paginationQueryKey="workflowRuns"
+            />
+          )}
         </TabsContent>
       </Tabs>
     </div>

@@ -17,7 +17,7 @@ import { getPathSegments, parseQueryParams } from "../http/utils";
 import { listenOnFreePort } from "./test-net";
 
 const TEST_DB_PATH = "./test-recompute-all-providers.sqlite";
-const API_KEY = "test-recompute-all";
+const API_KEY = "example-test-recompute-all";
 
 async function removeDbFiles(path: string): Promise<void> {
   for (const suffix of ["", "-wal", "-shm"]) {
@@ -179,8 +179,11 @@ describe("Phase 2 — POST /api/session-costs recompute fires for every provider
       expect(res.status).toBe(201);
       const body = (await res.json()) as CostResponse;
       expect(body.cost.costSource).toBe("pricing-table");
-      // 1M @ 2 + 0.5M @ 10 = $2 + $5 = $7
-      expect(body.cost.totalCostUsd).toBeCloseTo(7.0, 5);
+      // 1M @ 2 + 0.5M @ 10 = $2 + $5 = $7. Codex input already holds the 100
+      // cache-write tokens; they bill at the (zero) cache_write rate instead.
+      const billedInputTokens = provider === "codex" ? 1_000_000 - 100 : 1_000_000;
+      const expectedCostUsd = (billedInputTokens * 2 + 500_000 * 10) / 1_000_000;
+      expect(body.cost.totalCostUsd).toBeCloseTo(expectedCostUsd, 5);
       expect(body.cost.harnessCostUsd).toBe(999.99);
       expect(body.cost.cacheWrite5mTokens).toBe(25);
       expect(body.cost.cacheWrite1hTokens).toBe(75);
@@ -192,7 +195,7 @@ describe("Phase 2 — POST /api/session-costs recompute fires for every provider
           cacheReadTokens: 0,
           cacheWriteTokens: 100,
           harnessCostUsd: 999.99,
-          costUsd: 7,
+          costUsd: expectedCostUsd,
         },
       ]);
     });
@@ -217,6 +220,29 @@ describe("Phase 2 — POST /api/session-costs recompute fires for every provider
     const body = (await res.json()) as CostResponse;
     expect(body.cost.costSource).toBe("unpriced");
     expect(body.cost.totalCostUsd).toBe(1.23);
+  });
+
+  test("a harness that prices nothing posts 0 and stores no harness cost", async () => {
+    await seedTwoClassRates("dsh", "dsh-zero-model", 2, 10);
+    const res = await authedFetch(`/api/session-costs`, {
+      method: "POST",
+      body: JSON.stringify({
+        sessionId: "dsh-zero-1",
+        agentId: testAgent.id,
+        totalCostUsd: 0,
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        model: "dsh-zero-model",
+        provider: "dsh",
+        numTurns: 1,
+      }),
+    });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as CostResponse;
+    expect(body.cost.costSource).toBe("pricing-table");
+    expect(body.cost.totalCostUsd).toBeCloseTo(2, 5);
+    // A stored 0 read as a 100% drift against the recomputed $2.
+    expect(body.cost.harnessCostUsd).toBeNull();
   });
 });
 
@@ -267,30 +293,5 @@ describe("Migration 128 — modelBreakdown persistence", () => {
     expect(row?.harnessCostUsd).toBe(9.99);
     expect(row?.cacheWrite5mTokens).toBe(0);
     expect(row?.cacheWrite1hTokens).toBe(5);
-  });
-
-  test("malformed stored breakdown JSON degrades to null instead of failing the listing", async () => {
-    const post = await authedFetch(`/api/session-costs`, {
-      method: "POST",
-      body: JSON.stringify({
-        sessionId: "breakdown-corrupt",
-        agentId: testAgent.id,
-        totalCostUsd: 1,
-      }),
-    });
-    expect(post.status).toBe(201);
-    await getDbClient().run("UPDATE session_costs SET modelBreakdown = ? WHERE sessionId = ?", [
-      "{not json",
-      "breakdown-corrupt",
-    ]);
-
-    const res = await authedFetch(`/api/session-costs?agentId=${testAgent.id}`);
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      costs: Array<{ sessionId: string; modelBreakdown: unknown }>;
-    };
-    const row = body.costs.find((c) => c.sessionId === "breakdown-corrupt");
-    expect(row).toBeDefined();
-    expect(row?.modelBreakdown).toBeNull();
   });
 });

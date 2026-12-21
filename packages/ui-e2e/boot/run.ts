@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { assertAllowedTarget, readTarget } from "./policy";
+import { balanceShardArgs } from "./shard";
 
 const packageRoot = resolve(import.meta.dir, "..");
 const repoRoot = resolve(packageRoot, "../..");
@@ -48,7 +49,13 @@ async function main(): Promise<void> {
   }
 
   if (!noBuild && !process.env.E2E_UI_URL) {
-    const buildExit = await run(["bun", "run", "build"], resolve(repoRoot, "apps/ui"), {
+    // Coverage maps the bundle back to apps/ui/src, so that build needs sourcemaps. bun run
+    // appends the flag to the script's last command, `vite build`.
+    const coverage = process.env.UI_E2E_COVERAGE === "1" ? ["--sourcemap"] : [];
+    // UI_E2E_SKIP_TYPECHECK=1 (the CI shards) builds the bundle without `tsc -b`: Merge Gate's
+    // UI Lint and Type Check job runs it once, in parallel, whenever the shards run.
+    const script = process.env.UI_E2E_SKIP_TYPECHECK === "1" ? "build:bundle" : "build";
+    const buildExit = await run(["bun", "run", script, ...coverage], resolve(repoRoot, "apps/ui"), {
       ...process.env,
       VITE_API_URL: "",
       VITE_API_KEY: "",
@@ -58,7 +65,7 @@ async function main(): Promise<void> {
   }
 
   const playwrightExit = await run(
-    [await findPlaywrightBin(), "test", ...passthrough],
+    [await findPlaywrightBin(), "test", ...(await balanceShardArgs(passthrough))],
     packageRoot,
   );
   process.exit(playwrightExit);

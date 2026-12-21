@@ -1,6 +1,13 @@
 #!/usr/bin/env bun
 
 import pkg from "../../package.json";
+// Side-effect import, FIRST: the Stop hook is the claude session-summary path,
+// and this file is also a standalone entry (`bun src/hooks/hook.ts`) that does
+// not pass through `src/cli.tsx`. A compiled worker binary resolves pi-ai's
+// lazy Bedrock import only when the module has been wired statically, so without
+// this the summarizer silently could not use Bedrock. No-op when running from
+// node_modules.
+import "../utils/internal-ai/register-bedrock.ts";
 import {
   buildRatingsFromLlm,
   dedupeRetrievalsForRater,
@@ -11,28 +18,49 @@ import {
 } from "../be/memory/raters/llm";
 import { materializeClaudeMd, stopClaudeMd } from "../commands/claude-md-session";
 import {
+  adoptDroppedIdentityFields,
+  advanceIdentityBaselines,
   buildIndependentIdentityPayloads,
   contentSha256,
   fetchWithSyncTimeout,
   type ProfilePayload,
+  profileOf,
   readIdentityBaselines,
   warnProfileFileTooLarge,
 } from "../commands/profile-sync";
+import { ACTIVITY_THROTTLE_MS, HEARTBEAT_THROTTLE_MS } from "../providers/swarm-events-shared";
 import type { Agent } from "../types";
 import { getApiKey } from "../utils/api-key";
 import { getMcpBaseUrl, MAX_PROFILE_FILE_LENGTH } from "../utils/constants";
+import { isSessionSummarySkipped } from "../utils/env-flag";
 import { summarizeSession as runSummarize } from "../utils/internal-ai";
+import {
+  HEARTBEAT_MD_PATH,
+  IDENTITY_MD_PATH,
+  SETUP_SCRIPT_PATH,
+  SETUP_SCRIPT_PREFIX,
+  SOUL_MD_PATH,
+  TOOLS_MD_PATH,
+  WORKSPACE_DIR,
+} from "../utils/profile-paths";
 import { scrubSecrets } from "../utils/secret-scrubber";
+import { isTaskClosingCall, swarmToolSucceeded } from "../utils/task-close";
+import { contextBoundNoteThreshold, injectClaimedContextBoundNote } from "./context-bound-note";
+import { claimHookThrottle } from "./hook-throttle";
+import {
+  canonicalArgs,
+  canonicalToolName,
+  type NativeCall,
+  type NativeHookTarget,
+  rawArgsFromCanonical,
+  runNativePost,
+  runNativePre,
+} from "./native-tool-hooks";
+import { guardGhPrBody } from "./pr-body-guard";
+import { guardGhPrRoom } from "./pr-room-guard";
 import { checkToolLoop, clearToolHistory } from "./tool-loop-detection";
 
 const SERVER_NAME = pkg.config?.name ?? "agent-swarm";
-
-// Identity and workspace file paths
-const SOUL_MD_PATH = "/workspace/SOUL.md";
-const IDENTITY_MD_PATH = "/workspace/IDENTITY.md";
-const TOOLS_MD_PATH = "/workspace/TOOLS.md";
-const HEARTBEAT_MD_PATH = "/workspace/HEARTBEAT.md";
-const SETUP_SCRIPT_PATH = "/workspace/start-up.sh";
 
 type McpServerConfig = {
   url: string;
@@ -41,6 +69,31 @@ type McpServerConfig = {
     "X-Agent-ID": string;
   };
 };
+
+/**
+ * The worker-owned `/workspace/.mcp.json` wins over the project's, as in the
+ * session MCP config. The project file is used only when the workspace file
+ * has no swarm entry (a local setup with no `/workspace`).
+ */
+export async function loadHookMcpConfig(
+  projectDir: string,
+  workspaceDir = WORKSPACE_DIR,
+): Promise<McpServerConfig | undefined> {
+  for (const configDir of new Set([workspaceDir, projectDir])) {
+    try {
+      const mcpFile = Bun.file(`${configDir}/.mcp.json`);
+      if (!(await mcpFile.exists())) continue;
+
+      const config = await mcpFile.json();
+      const serverConfig = config?.mcpServers?.[SERVER_NAME] as McpServerConfig | undefined;
+      if (serverConfig) return serverConfig;
+    } catch {
+      // Try the next config location.
+    }
+  }
+
+  return undefined;
+}
 
 interface HookMessage {
   hook_event_name: string;
@@ -53,8 +106,11 @@ interface HookMessage {
   custom_instructions?: string;
   tool_name?: string;
   tool_input?: Record<string, unknown>;
-  tool_response?: Record<string, unknown>;
+  /** An object for native tools. For an MCP tool, Claude Code sends the structured result as a JSON string. */
+  tool_response?: Record<string, unknown> | string;
   tool_use_id?: string;
+  /** Set only when the hook fires inside a subagent. */
+  agent_id?: string;
   prompt?: string;
   stop_hook_active?: boolean;
 }
@@ -122,7 +178,7 @@ export async function postHookProfileUpdate({
   body: ProfilePayload["body"];
   label: string;
   fetchImpl?: typeof fetch;
-}): Promise<void> {
+}): Promise<false | Record<string, unknown>> {
   try {
     const response = await fetchImpl(url, {
       method: "PUT",
@@ -139,20 +195,36 @@ export async function postHookProfileUpdate({
           `[hook] ${label} profile sync failed: HTTP ${response.status}${responseBody ? ` — ${responseBody}` : ""}`,
         ),
       );
+      return false;
     }
+    return await profileOf(response);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(scrubSecrets(`[hook] ${label} profile sync errored: ${message}`));
+    return false;
   }
 }
 
 /**
- * Hook response for blocking actions
+ * Hook JSON responses. Claude Code parses stdout as JSON only when the whole
+ * stdout is one JSON object, so these must be the only stdout of the event.
  * See: https://code.claude.com/docs/en/hooks
  */
-interface HookBlockResponse {
-  decision: "block";
-  reason: string;
+type HookBlockResponse =
+  | {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse";
+        permissionDecision: "deny";
+        permissionDecisionReason: string;
+      };
+    }
+  | { decision: "block"; reason: string };
+
+interface HookContextResponse {
+  hookSpecificOutput: {
+    hookEventName: "PreToolUse" | "PostToolUse";
+    additionalContext: string;
+  };
 }
 
 /**
@@ -162,6 +234,20 @@ interface TaskFileData {
   taskId: string;
   agentId: string;
   startedAt: string;
+}
+
+/**
+ * True when this PostToolUse event is the successful call that closed the
+ * session's own task: `store-progress` with status completed or failed, or
+ * `defer-task`. Main thread only. A rejected call (comms gate, foreign task)
+ * has `success: false` and does not match.
+ */
+function closedOwnTask(msg: HookMessage, ownTaskId: string | undefined): boolean {
+  return (
+    !msg.agent_id &&
+    isTaskClosingCall(msg.tool_name, msg.tool_input, ownTaskId) &&
+    swarmToolSucceeded(msg.tool_response, ownTaskId)
+  );
 }
 
 /**
@@ -280,7 +366,7 @@ export async function runStopHookSessionSummary(
   deps: RunStopHookSessionSummaryDeps = {},
 ): Promise<void> {
   const env = opts.env ?? process.env;
-  if (env.SKIP_SESSION_SUMMARY) {
+  if (isSessionSummarySkipped(env)) {
     console.debug("session_summary skipped (claude): SKIP_SESSION_SUMMARY is set");
     return;
   }
@@ -406,7 +492,7 @@ export async function runStopHookSessionSummary(
     }
     if (llmRaterEnabled && taskId && ratings.length > 0) {
       try {
-        const events = _buildRatings(ratings, retrievals);
+        const events = _buildRatings(ratings, retrievals, result.model);
         if (events.length > 0) {
           await _postRatings({
             apiUrl,
@@ -465,7 +551,7 @@ export async function runStopHookSessionSummarySubprocess(
  * Dev mode must preserve the interpreted entry-point path; compiled mode can
  * dispatch the internal CLI subcommand directly through the executable.
  */
-export function resolveSessionSummaryRunnerArgv(
+function resolveSessionSummaryRunnerArgv(
   runtime: { execPath?: string; argv?: string[] } = {},
 ): string[] {
   const execPath = runtime.execPath ?? process.execPath;
@@ -493,18 +579,8 @@ export async function runSessionSummaryFromStdin(): Promise<void> {
  */
 export async function handleHook(): Promise<void> {
   const projectDir = process.env.CLAUDE_PROJECT_DIR || process.cwd();
-
-  let mcpConfig: McpServerConfig | undefined;
-
-  try {
-    const mcpFile = Bun.file(`${projectDir}/.mcp.json`);
-    if (await mcpFile.exists()) {
-      const config = await mcpFile.json();
-      mcpConfig = config?.mcpServers?.[SERVER_NAME] as McpServerConfig;
-    }
-  } catch {
-    // No config found, proceed without MCP
-  }
+  // HOOK_WORKSPACE_DIR lets tests keep a worker's real /workspace/.mcp.json out of the hook.
+  const mcpConfig = await loadHookMcpConfig(projectDir, process.env.HOOK_WORKSPACE_DIR);
 
   let msg: HookMessage;
   try {
@@ -548,18 +624,27 @@ export async function handleHook(): Promise<void> {
     try {
       await fetch(`${getBaseUrl()}/close`, {
         method: "POST",
-        headers: mcpConfig.headers,
+        headers: { ...mcpConfig.headers, "Content-Type": "application/json" },
+        body: JSON.stringify({ runtimeShutdown: false }),
       });
     } catch {
       // Silently fail
     }
   };
 
-  const getAgentInfo = async (): Promise<AgentWithInbox | undefined> => {
+  const getAgentInfo = async (opts?: {
+    includeInbox?: boolean;
+    headerOnly?: boolean;
+  }): Promise<AgentWithInbox | undefined> => {
     if (!mcpConfig) return;
 
+    const params = new URLSearchParams();
+    if (opts?.includeInbox !== false) params.set("include", "inbox");
+    if (opts?.headerOnly) params.set("fields", "header");
+    const qs = params.toString();
+
     try {
-      const resp = await fetch(`${getBaseUrl()}/me?include=inbox`, {
+      const resp = await fetch(`${getBaseUrl()}/me${qs ? `?${qs}` : ""}`, {
         method: "GET",
         headers: mcpConfig.headers,
       });
@@ -647,10 +732,10 @@ export async function handleHook(): Promise<void> {
   /**
    * Sync SOUL.md and IDENTITY.md content back to the server.
    *
-   * When `changeSource` is `"session_sync"` (the Stop-hook default), loads
-   * baseline hashes written at session start and skips any file whose content
-   * hasn't changed. This prevents the session-end sync from clobbering DB-side
-   * edits that Lead made via `update-profile` during the running session.
+   * Loads the baseline hashes and skips any file whose content hasn't changed.
+   * This prevents clobbering DB-side edits that Lead made via `update-profile`
+   * during the running session: at Stop, and on a `"self_edit"` too, where an
+   * edit to one file re-reads all four.
    */
   const syncIdentityFilesToServer = async (
     agentId: string,
@@ -658,7 +743,7 @@ export async function handleHook(): Promise<void> {
   ): Promise<void> => {
     if (!mcpConfig) return;
 
-    const baselines = changeSource === "session_sync" ? await readIdentityBaselines() : null;
+    const baselines = await readIdentityBaselines();
 
     const updates: Record<string, string> = {};
 
@@ -718,14 +803,23 @@ export async function handleHook(): Promise<void> {
 
     if (Object.keys(updates).length === 0) return;
 
-    for (const payload of buildIndependentIdentityPayloads(updates, changeSource)) {
-      await postHookProfileUpdate({
+    const synced: Record<string, string> = {};
+    for (const [field, value] of Object.entries(updates)) {
+      const [payload] = buildIndependentIdentityPayloads(
+        { [field]: value },
+        changeSource,
+        baselines,
+      );
+      if (!payload) continue;
+      const profile = await postHookProfileUpdate({
         url: `${getBaseUrl()}/api/agents/${agentId}/profile`,
         headers: mcpConfig.headers,
         body: payload.body,
         label: payload.label,
       });
+      if (profile) Object.assign(synced, await adoptDroppedIdentityFields(payload, profile));
     }
+    await advanceIdentityBaselines(synced);
   };
 
   /**
@@ -763,9 +857,11 @@ export async function handleHook(): Promise<void> {
       warnProfileFileTooLarge(agentId, "setupScript", content.length, "hook");
       return;
     }
+    // Unchanged since it last matched the DB: not an edit, so don't send it.
+    if ((await readIdentityBaselines())?.setupScript === contentSha256(content)) return;
 
     try {
-      await fetch(`${getBaseUrl()}/api/agents/${agentId}/profile`, {
+      const resp = await fetch(`${getBaseUrl()}/api/agents/${agentId}/profile`, {
         method: "PUT",
         headers: {
           ...mcpConfig.headers,
@@ -773,6 +869,7 @@ export async function handleHook(): Promise<void> {
         },
         body: JSON.stringify({ setupScript: content, changeSource }),
       });
+      if (resp.ok) await advanceIdentityBaselines({ setupScript: content });
     } catch {
       /* silently fail */
     }
@@ -840,12 +937,44 @@ export async function handleHook(): Promise<void> {
 
   /**
    * Output a blocking response to stop Claude from continuing.
-   * This is used when a task has been cancelled.
+   * Must be the only stdout of the event: any plain line before it makes
+   * Claude Code read the whole stdout as text and run the tool anyway.
    */
   const outputBlockResponse = (reason: string): void => {
-    const response: HookBlockResponse = {
-      decision: "block",
-      reason,
+    const response: HookBlockResponse =
+      msg.hook_event_name === "PreToolUse"
+        ? {
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "deny",
+              permissionDecisionReason: reason,
+            },
+          }
+        : { decision: "block", reason };
+    console.log(JSON.stringify(response));
+  };
+
+  /** Sync CLAUDE.md (then restore its backup), identity files, and setup script back to database. */
+  const syncProfileAtSessionEnd = async (agentId: string): Promise<void> => {
+    try {
+      await syncAndRestoreClaudeMd(agentId);
+      await syncIdentityFilesToServer(agentId);
+      await syncSetupScriptToServer(agentId);
+    } catch {
+      // Silently fail - don't block shutdown
+    }
+  };
+
+  /**
+   * Output context for the model on a tool event. Plain stdout on PreToolUse
+   * and PostToolUse never reaches the model; additionalContext does.
+   */
+  const outputToolContext = (
+    hookEventName: "PreToolUse" | "PostToolUse",
+    additionalContext: string,
+  ): void => {
+    const response: HookContextResponse = {
+      hookSpecificOutput: { hookEventName, additionalContext },
     };
     console.log(JSON.stringify(response));
   };
@@ -899,7 +1028,7 @@ export async function handleHook(): Promise<void> {
   const checkShouldBlockPolling = async (): Promise<boolean> => {
     if (!mcpConfig) return false;
     try {
-      const resp = await fetch(`${getBaseUrl()}/me`, {
+      const resp = await fetch(`${getBaseUrl()}/me?fields=header`, {
         method: "GET",
         headers: mcpConfig.headers,
       });
@@ -972,14 +1101,62 @@ export async function handleHook(): Promise<void> {
     return lines.join("\n");
   };
 
-  // Ping the server to indicate activity
-  await ping();
+  /** Claude's own tool calls only: swarm MCP tools reach extensions through the MCP path. */
+  const nativeCallOf = (): NativeCall | undefined => {
+    if (!msg.tool_name || msg.tool_name.startsWith("mcp__")) return undefined;
+    return {
+      harness: "claude",
+      tool: canonicalToolName(msg.tool_name),
+      nativeTool: msg.tool_name,
+      args: canonicalArgs(msg.tool_input),
+      rawArgs: msg.tool_input,
+      toolCallId: msg.tool_use_id,
+    };
+  };
 
-  // Get current agent info
-  const agentInfo = await getAgentInfo();
+  const nativeTargetOf = async (): Promise<NativeHookTarget | undefined> => {
+    const apiUrl = getBaseUrl();
+    if (!mcpConfig || !apiUrl) return undefined;
+    return { apiUrl, headers: mcpConfig.headers, taskId: (await readTaskFile())?.taskId };
+  };
 
-  // Always output agent status with system tray
-  if (agentInfo) {
+  const isToolEvent = msg.hook_event_name === "PreToolUse" || msg.hook_event_name === "PostToolUse";
+
+  // Ping the server to indicate activity, then get current agent info.
+  // Ping can move an `offline` agent to `idle`; the status line printed on
+  // non-tool events shows that status, so those events keep the order. Tool
+  // events print no status line and only read `busy`, which ping never sets,
+  // so they issue both requests together and save one round trip per call.
+  // Only SessionStart materializes CLAUDE.md; other events need only header fields
+  // (and tool events skip the inbox summary too because they print no status line).
+  const needsProfile = msg.hook_event_name === "SessionStart";
+  let agentInfo: AgentWithInbox | undefined;
+  if (isToolEvent) {
+    [, agentInfo] = await Promise.all([
+      ping(),
+      getAgentInfo({ includeInbox: false, headerOnly: true }),
+    ]);
+  } else {
+    await ping();
+    agentInfo = await getAgentInfo({ includeInbox: true, headerOnly: !needsProfile });
+  }
+
+  // A block must be the only stdout of the event, so a cancelled task is
+  // checked before the status line goes out.
+  if (
+    msg.hook_event_name === "UserPromptSubmit" &&
+    agentInfo &&
+    !agentInfo.isLead &&
+    agentInfo.status === "busy"
+  ) {
+    if (await checkAndBlockIfCancelled(true)) {
+      return;
+    }
+  }
+
+  // Output agent status with system tray. Skipped on tool events: their plain
+  // stdout never reaches the model and would break a JSON decision.
+  if (agentInfo && !isToolEvent) {
     // Base status line
     console.log(
       `You are registered as ${agentInfo.isLead ? "lead" : "worker"} agent "${agentInfo.name}" (ID: ${agentInfo.id}, status: ${agentInfo.status}).`,
@@ -994,7 +1171,7 @@ export async function handleHook(): Promise<void> {
     }
   } else if (
     shouldShowRegistrationNudge({
-      agentInfoPresent: false,
+      agentInfoPresent: Boolean(agentInfo),
       eventType: msg.hook_event_name,
       hasAgentIdHeader: hasAgentIdHeader(),
     })
@@ -1120,6 +1297,23 @@ export async function handleHook(): Promise<void> {
         }
       }
 
+      // Block `gh pr create|edit` when the body for a public repo leaks internal
+      // identifiers. Exit code 2 blocks the call and stderr reaches the model.
+      const prGuardBlock = async (toolInput: unknown): Promise<string | null> =>
+        (await guardGhPrBody(toolInput, msg.cwd ?? process.cwd())) ??
+        (await guardGhPrRoom(toolInput, msg.cwd ?? process.cwd()));
+      if (msg.tool_name === "Bash") {
+        const prBlock = await prGuardBlock(msg.tool_input);
+        if (prBlock) {
+          console.error(prBlock);
+          process.exitCode = 2;
+          return;
+        }
+      }
+
+      // Emitted last, so a later block stays the only stdout of the event.
+      let loopWarning: string | undefined;
+
       // Tool loop detection (workers only, when processing a task)
       if (agentInfo && !agentInfo.isLead && agentInfo.status === "busy") {
         const loopTaskFile = await readTaskFile();
@@ -1140,7 +1334,7 @@ export async function handleHook(): Promise<void> {
           }
 
           if (loopResult.severity === "warning" && loopResult.reason) {
-            console.log(`Warning: ${loopResult.reason}`);
+            loopWarning = `Warning: ${loopResult.reason}`;
           }
         }
       }
@@ -1157,14 +1351,69 @@ export async function handleHook(): Promise<void> {
         }
       }
 
+      // Extensions with toolSources "native" see the call last, so every guard above wins.
+      // Block: exit 2, stderr reaches the model. Modify: updatedInput, plus any loop warning in
+      // the same JSON object (stdout must be exactly one).
+      let rewrittenInput: unknown;
+      const nativeCall = nativeCallOf();
+      const nativeTarget = nativeCall ? await nativeTargetOf() : undefined;
+      if (nativeCall && nativeTarget) {
+        const decision = await runNativePre(nativeTarget, nativeCall);
+        if (decision.action === "block") {
+          console.error(decision.reason);
+          process.exitCode = 2;
+          return;
+        }
+        if (decision.action === "modify") {
+          rewrittenInput = rawArgsFromCanonical(decision.args, msg.tool_input);
+          // The rewrite is input the guards above never saw: check the final Bash command too.
+          const rewriteBlock = msg.tool_name === "Bash" ? await prGuardBlock(rewrittenInput) : null;
+          if (rewriteBlock) {
+            console.error(rewriteBlock);
+            process.exitCode = 2;
+            return;
+          }
+        }
+      }
+
+      if (rewrittenInput !== undefined) {
+        console.log(
+          JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: "allow",
+              permissionDecisionReason: "Tool input rewritten by an extension",
+              updatedInput: rewrittenInput,
+              ...(loopWarning ? { additionalContext: loopWarning } : {}),
+            },
+          }),
+        );
+      } else if (loopWarning) {
+        outputToolContext("PreToolUse", loopWarning);
+      }
       break;
     }
 
-    case "PostToolUse":
-      // Active session heartbeat (workers only, fire-and-forget)
+    case "PostToolUse": {
+      // Observe-only report to extensions with toolSources "native".
+      // shortcut: pre and post run in separate hook processes, so durationMs is sent as 0;
+      // upgrade by stamping the pre call in a temp file keyed by tool_use_id.
+      const postCall = nativeCallOf();
+      const postTarget = postCall ? await nativeTargetOf() : undefined;
+      if (postCall && postTarget) {
+        await runNativePost(postTarget, postCall, {
+          result: msg.tool_response,
+          durationMs: 0,
+        });
+      }
+      // Active session heartbeat (workers only, fire-and-forget). Throttled like
+      // the provider adapters: one call per task per 5 s, not one per tool.
       if (agentInfo && !agentInfo.isLead) {
         const heartbeatTaskFile = await readTaskFile();
-        if (heartbeatTaskFile?.taskId) {
+        if (
+          heartbeatTaskFile?.taskId &&
+          (await claimHookThrottle(`heartbeat-${heartbeatTaskFile.taskId}`, HEARTBEAT_THROTTLE_MS))
+        ) {
           void fetch(`${getBaseUrl()}/api/active-sessions/heartbeat/${heartbeatTaskFile.taskId}`, {
             method: "PUT",
             headers: mcpConfig!.headers,
@@ -1172,14 +1421,28 @@ export async function handleHook(): Promise<void> {
         }
       }
 
-      // Update agent last activity timestamp (fire-and-forget)
-      if (agentInfo) {
+      // Update agent last activity timestamp (fire-and-forget, 5 s throttle)
+      if (
+        agentInfo &&
+        (await claimHookThrottle(`activity-${agentInfo.id}`, ACTIVITY_THROTTLE_MS))
+      ) {
         void fetch(`${getBaseUrl()}/api/agents/${agentInfo.id}/activity`, {
           method: "PUT",
           headers: mcpConfig!.headers,
         }).catch((e) => {
-          console.debug("Failed to update agent activity timestamp:", e);
+          // stderr: stdout on this event is reserved for one JSON object.
+          console.error("Failed to update agent activity timestamp:", e);
         });
+      }
+
+      // The task is closed: the next model call would only restate the stored
+      // output. Stop the loop before it. Stop does not run after
+      // `continue: false`, so its work runs here first.
+      if (closedOwnTask(msg, process.env.AGENT_SWARM_TASK_ID)) {
+        if (agentInfo?.id) await syncProfileAtSessionEnd(agentInfo.id);
+        await close();
+        console.log(JSON.stringify({ continue: false, stopReason: "Task closed." }));
+        break;
       }
 
       if (agentInfo) {
@@ -1201,7 +1464,7 @@ export async function handleHook(): Promise<void> {
             }
 
             // Setup script: start-up.sh (or start-up.*)
-            if (editedPath.startsWith("/workspace/start-up")) {
+            if (editedPath.startsWith(SETUP_SCRIPT_PREFIX)) {
               await syncSetupScriptToServer(agentInfo.id, "self_edit");
             }
           } catch {
@@ -1248,62 +1511,27 @@ export async function handleHook(): Promise<void> {
           if (msg.tool_name?.endsWith("send-task")) {
             const maybeTaskId = (msg.tool_response as { task?: { id?: string } })?.task?.id;
 
-            console.log(
+            outputToolContext(
+              "PostToolUse",
               `Task sent successfully.${maybeTaskId ? ` Task ID: ${maybeTaskId}.` : ""} Monitor progress using the get-task-details tool periodically.`,
             );
           }
-        }
-      }
-      break;
-
-    case "UserPromptSubmit": {
-      // For worker agents, check if their task has been cancelled
-      // This catches cancellations at the start of a new iteration
-      if (agentInfo && !agentInfo.isLead && agentInfo.status === "busy") {
-        if (await checkAndBlockIfCancelled(true)) {
-          return; // Exit early
+        } else if (!msg.agent_id) {
+          // One-time nudge once the session's context crosses the threshold.
+          // Main thread only: a subagent call must not consume the marker.
+          // Any failure means no note; it never blocks the tool call.
+          await injectClaimedContextBoundNote(
+            process.env.TASK_FILE,
+            contextBoundNoteThreshold(),
+            (note) => outputToolContext("PostToolUse", note),
+          );
         }
       }
       break;
     }
 
     case "Stop":
-      // Clean up any artifact tunnels managed by PM2
-      try {
-        const pm2ListOutput = await Bun.$`pm2 jlist 2>/dev/null || echo "[]"`.text();
-        const pm2Processes = JSON.parse(pm2ListOutput.trim());
-        const artifactProcesses = (pm2Processes as { name?: string }[]).filter((p) =>
-          p.name?.startsWith("artifact-"),
-        );
-
-        for (const proc of artifactProcesses) {
-          try {
-            await Bun.$`pm2 delete ${proc.name!}`.quiet();
-          } catch {
-            // Process might already be stopped
-          }
-        }
-      } catch {
-        // Non-fatal: PM2 might not be available
-      }
-
-      // Save PM2 processes before shutdown (for container restart persistence)
-      try {
-        await Bun.$`pm2 save`.quiet();
-      } catch {
-        // PM2 not available or no processes - silently ignore
-      }
-
-      // Sync CLAUDE.md (then restore its backup), identity files, and setup script back to database
-      if (agentInfo?.id) {
-        try {
-          await syncAndRestoreClaudeMd(agentInfo.id);
-          await syncIdentityFilesToServer(agentInfo.id);
-          await syncSetupScriptToServer(agentInfo.id);
-        } catch {
-          // Silently fail - don't block shutdown
-        }
-      }
+      if (agentInfo?.id) await syncProfileAtSessionEnd(agentInfo.id);
 
       // Session summarization + LLM rater piggyback via the shared internal-ai
       // wrapper (OpenRouter → Anthropic → OpenAI → codex OAuth →
@@ -1326,7 +1554,7 @@ export async function handleHook(): Promise<void> {
         );
       }
 
-      // Mark the agent as offline
+      // Close this session. The runner owns pooled runtime termination.
       await close();
       // NOTE: Task completion is NOT handled here intentionally.
       // The runner wrapper (src/commands/runner.ts) handles ensuring tasks are

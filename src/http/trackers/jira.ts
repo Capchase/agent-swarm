@@ -12,9 +12,21 @@ import { getJiraAuthorizationUrl } from "../../jira/oauth";
 import { handleJiraWebhook } from "../../jira/webhook";
 import { deleteJiraWebhook, registerJiraWebhook } from "../../jira/webhook-lifecycle";
 import { forceRefreshAuthorizationOrThrow } from "../../oauth/ensure-token";
+import { requestSecretReadScope } from "../config";
 import { completeGenericOAuthCallback } from "../oauth-callback";
+import { refuseAgentTokenWithout } from "../request-principal";
 import { route } from "../route-def";
-import { deriveApiBaseUrl, parseQueryParams } from "../utils";
+import {
+  allowedCredentialRedirect,
+  deriveApiBaseUrl,
+  parseQueryParams,
+  readWebhookBody,
+} from "../utils";
+import {
+  ensureTrackerAuthorizeAdmin,
+  TrackerAuthorizeQuerySchema,
+  TrackerAuthorizeUrlSchema,
+} from "./authorize-gate";
 
 const MANUAL_WEBHOOK_INSTRUCTIONS =
   "See docs-site/.../integrations/jira.mdx for manual webhook registration steps.";
@@ -80,11 +92,20 @@ const jiraAuthorize = route({
   method: "get",
   path: "/api/trackers/jira/authorize",
   pattern: ["api", "trackers", "jira", "authorize"],
-  summary: "Redirect to Atlassian OAuth consent screen",
+  summary: "Start the Jira OAuth flow (admin): redirect to the consent screen, or return its URL",
   tags: ["Trackers"],
-  auth: { apiKey: false },
+  // Bearer-required (route default) and gated on oauth-authorization.manage:
+  // the grant lands on the swarm-wide default authorization. Only the
+  // provider callback below stays public.
+  query: TrackerAuthorizeQuerySchema,
+  rbac: { permission: "oauth-authorization.manage" },
   responses: {
+    200: {
+      description: "Consent URL (format=json), for clients that navigate themselves",
+      schema: TrackerAuthorizeUrlSchema,
+    },
     302: { description: "Redirect to Atlassian OAuth" },
+    403: { description: "Caller lacks oauth-authorization.manage" },
     500: { description: "Failed to generate authorization URL" },
     503: { description: "Jira integration not configured" },
   },
@@ -141,6 +162,7 @@ const jiraRefresh = route({
     500: { description: "Refresh failed (e.g. revoked grant, network error)" },
     503: { description: "Jira integration not configured" },
   },
+  rbac: { permission: "oauth-authorization.manage" },
 });
 
 const jiraWebhook = route({
@@ -155,8 +177,10 @@ const jiraWebhook = route({
   responses: {
     200: { description: "Event accepted", schema: JiraWebhookEventResultSchema },
     401: { description: "Invalid URL token" },
+    413: { description: "Body exceeds 5 MiB" },
     503: { description: "Jira webhook handler not configured" },
   },
+  rbac: { ungated: "inbound Jira webhook: the URL token is the credential, no bearer principal" },
 });
 
 // Admin: register a new dynamic webhook with Atlassian. apiKey is required
@@ -171,6 +195,7 @@ const jiraWebhookRegister = route({
   body: z.object({
     jqlFilter: z.string().min(1),
   }),
+  rbac: { permission: "oauth-authorization.manage" },
   responses: {
     200: { description: "Webhook registered", schema: JiraWebhookRegisteredSchema },
     400: { description: "Invalid jqlFilter" },
@@ -189,6 +214,7 @@ const jiraWebhookDelete = route({
   params: z.object({
     id: z.coerce.number().int().positive(),
   }),
+  rbac: { permission: "oauth-authorization.manage" },
   responses: {
     200: { description: "Webhook deleted", schema: JiraWebhookDeletedSchema },
     400: { description: "Invalid webhook id" },
@@ -206,6 +232,7 @@ const jiraDisconnect = route({
   pattern: ["api", "trackers", "jira", "disconnect"],
   summary: "Fully disconnect Jira: delete all webhooks, drop tokens, clear metadata",
   tags: ["Trackers"],
+  rbac: { permission: "oauth-authorization.manage" },
   responses: {
     200: { description: "Disconnected", schema: JiraDisconnectResultSchema },
     503: { description: "Jira not configured" },
@@ -214,8 +241,15 @@ const jiraDisconnect = route({
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-function getWebhookUrl(req: IncomingMessage): string {
-  const token = process.env.JIRA_WEBHOOK_TOKEN ?? "<unset>";
+// The path token is the only credential of the inbound Jira webhook. Only a
+// caller that may read every config secret gets it; everyone else sees a mask.
+async function getWebhookUrl(req: IncomingMessage): Promise<string> {
+  const configured = process.env.JIRA_WEBHOOK_TOKEN;
+  const token = !configured
+    ? "<unset>"
+    : (await requestSecretReadScope(req)) === "all"
+      ? configured
+      : "<redacted>";
   return `${deriveApiBaseUrl(req)}/api/trackers/jira/webhook/${token}`;
 }
 
@@ -245,7 +279,7 @@ async function buildJiraStatusPayload(req: IncomingMessage): Promise<JiraStatusP
     scope,
     hasManageWebhookScope,
     webhookTokenConfigured: Boolean(process.env.JIRA_WEBHOOK_TOKEN),
-    webhookUrl: getWebhookUrl(req),
+    webhookUrl: await getWebhookUrl(req),
     redirectUri: getRedirectUri(req),
     webhookIds: meta.webhookIds ?? [],
   };
@@ -269,6 +303,11 @@ export async function handleJiraTracker(
 ): Promise<boolean> {
   // GET /api/trackers/jira/authorize — redirect to Atlassian OAuth consent
   if (jiraAuthorize.match(req.method, pathSegments)) {
+    const queryParams = parseQueryParams(req.url || "");
+    const parsed = await jiraAuthorize.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+    const initiator = await ensureTrackerAuthorizeAdmin(req, res, "Jira");
+    if (!initiator) return true;
     if (!isJiraEnabled()) {
       res.writeHead(503, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Jira integration not configured" }));
@@ -276,13 +315,20 @@ export async function handleJiraTracker(
     }
 
     try {
-      const url = await getJiraAuthorizationUrl();
+      const url = await getJiraAuthorizationUrl(
+        allowedCredentialRedirect(parsed.query.redirect),
+        initiator.userId,
+      );
       if (!url) {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Failed to generate authorization URL" }));
         return true;
       }
 
+      if (parsed.query.format === "json") {
+        jiraAuthorize.respond(res, 200, { authorizeUrl: url });
+        return true;
+      }
       res.writeHead(302, { Location: url });
       res.end();
     } catch (err) {
@@ -377,13 +423,15 @@ export async function handleJiraTracker(
     // Read raw body using the same chunk-assembly pattern as
     // src/http/trackers/linear.ts:166-171 — we don't trust the framework to
     // hand us a parsed body for webhook routes.
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(chunk);
-    }
-    const rawBody = Buffer.concat(chunks).toString();
+    const rawBody = await readWebhookBody(req, res);
+    if (rawBody === null) return true;
 
-    const result = await handleJiraWebhook(parsed.params.token, rawBody);
+    const identifier = req.headers["x-atlassian-webhook-identifier"];
+    const result = await handleJiraWebhook(
+      parsed.params.token,
+      rawBody,
+      typeof identifier === "string" ? identifier : undefined,
+    );
 
     // 401 with empty body — no info leak about valid-vs-missing token.
     if (result.status === 401) {
@@ -404,6 +452,7 @@ export async function handleJiraTracker(
 
   // POST /api/trackers/jira/webhook-register — admin: register a dynamic webhook.
   if (jiraWebhookRegister.match(req.method, pathSegments)) {
+    if (await refuseAgentTokenWithout(req, res, "oauth-authorization.manage")) return true;
     if (!isJiraEnabled()) {
       res.writeHead(503, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Jira integration not configured" }));
@@ -435,6 +484,7 @@ export async function handleJiraTracker(
   // Note: this pattern overlaps the POST /webhook/:token path; the matcher
   // disambiguates by HTTP method.
   if (jiraWebhookDelete.match(req.method, pathSegments)) {
+    if (await refuseAgentTokenWithout(req, res, "oauth-authorization.manage")) return true;
     if (!isJiraEnabled()) {
       res.writeHead(503, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Jira integration not configured" }));
@@ -459,6 +509,7 @@ export async function handleJiraTracker(
 
   // DELETE /api/trackers/jira/disconnect — full cleanup.
   if (jiraDisconnect.match(req.method, pathSegments)) {
+    if (await refuseAgentTokenWithout(req, res, "oauth-authorization.manage")) return true;
     if (!isJiraEnabled()) {
       res.writeHead(503, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Jira integration not configured" }));

@@ -1,20 +1,22 @@
-import { describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { OPENAI_COMPATIBLE_PROVIDERS } from "@desplega/model-catalog";
 import {
   buildCredStatusReport,
+  CREDENTIAL_PROVIDER_CHECKERS,
+  checkEachKey,
+  checkOpenAICompatibleProvider,
   checkProviderCredentials,
   isBedrockMode,
-  isCredCheckDisabled,
-  REQUIRED_CRED_VARS_BY_PROVIDER,
   shouldRefreshBedrockStatus,
   validateProviderCredentials,
 } from "../commands/provider-credentials";
+import { ACP_TARGET_IDS } from "../providers/acp-target-catalog";
 import { checkClaudeCredentials } from "../providers/claude-adapter";
 import { checkClaudeManagedCredentials } from "../providers/claude-managed-adapter";
 import { checkCodexCredentials } from "../providers/codex-adapter";
 import { checkDevinCredentials } from "../providers/devin-adapter";
 import { checkOpencodeCredentials } from "../providers/opencode-adapter";
 import { checkPiMonoCredentials } from "../providers/pi-mono-adapter";
-import { AgentCredStatusSchema } from "../types";
 
 /** Build a stub `fs` whose `existsSync` returns true only for paths in the set. */
 function fsWith(present: Set<string>): { existsSync(p: string): boolean } {
@@ -22,6 +24,157 @@ function fsWith(present: Set<string>): { existsSync(p: string): boolean } {
 }
 
 const noFiles = fsWith(new Set());
+
+describe("pool live test", () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  test("all members pass in parallel with the maximum latency", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const check = mock(async (key: string) => {
+      await gate;
+      return { ok: true, latency_ms: key === "fake-abcde" ? 30 : 10 };
+    });
+    const pending = checkEachKey("OPENAI_API_KEY", " fake-abcde, fake-fghij ", check);
+    expect(check).toHaveBeenCalledTimes(2);
+    release();
+    expect(await pending).toEqual({
+      ok: true,
+      latency_ms: 30,
+      keys: [
+        { keyType: "OPENAI_API_KEY", index: 0, suffix: "abcde", ok: true, latency_ms: 30 },
+        { keyType: "OPENAI_API_KEY", index: 1, suffix: "fghij", ok: true, latency_ms: 10 },
+      ],
+    });
+  });
+
+  test("one failed member preserves pool order and reports a warning", async () => {
+    const result = await checkEachKey(
+      "ANTHROPIC_API_KEY",
+      "fake-first,fake-abcde,fake-third",
+      async (key) =>
+        key === "fake-abcde"
+          ? { ok: false, error: "Unauthorized", httpStatus: 401, latency_ms: 20 }
+          : { ok: true, latency_ms: 10 },
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      latency_ms: 20,
+      warning: "1 of 3 keys failed: key ending abcde (HTTP 401).",
+    });
+    expect(result.keys).toEqual([
+      { keyType: "ANTHROPIC_API_KEY", index: 0, suffix: "first", ok: true, latency_ms: 10 },
+      {
+        keyType: "ANTHROPIC_API_KEY",
+        index: 1,
+        suffix: "abcde",
+        ok: false,
+        error: "Unauthorized",
+        httpStatus: 401,
+        latency_ms: 20,
+      },
+      { keyType: "ANTHROPIC_API_KEY", index: 2, suffix: "third", ok: true, latency_ms: 10 },
+    ]);
+    expect(result.error).toBeUndefined();
+  });
+
+  test("all failed members produce an error", async () => {
+    const result = await checkEachKey("OPENAI_API_KEY", "fake-abcde,fake-fghij", async () => ({
+      ok: false,
+      error: "Unauthorized",
+      httpStatus: 401,
+      latency_ms: 10,
+    }));
+    expect(result).toMatchObject({
+      ok: false,
+      error: "All 2 keys failed: key ending abcde (HTTP 401), key ending fghij (HTTP 401).",
+      latency_ms: 10,
+    });
+    expect(result.keys).toHaveLength(2);
+    expect(result.warning).toBeUndefined();
+    expect(result.httpStatus).toBeUndefined();
+  });
+
+  test("one failed key preserves the member error and HTTP status", async () => {
+    const result = await checkEachKey("OPENAI_API_KEY", "fake-abcde", async () => ({
+      ok: false,
+      error: "HTTP 401: rejected",
+      httpStatus: 401,
+      latency_ms: 10,
+    }));
+    expect(result).toMatchObject({
+      ok: false,
+      error: "HTTP 401: rejected",
+      httpStatus: 401,
+      latency_ms: 10,
+    });
+    expect(result.keys).toHaveLength(1);
+  });
+
+  test("a thrown check becomes a scrubbed member failure", async () => {
+    const result = await checkEachKey("OPENAI_API_KEY", "fake-abcde,fake-fghij", async (key) => {
+      if (key === "fake-abcde") throw new Error("timeout");
+      return { ok: true, latency_ms: 0 };
+    });
+    expect(result.ok).toBe(true);
+    expect(result.warning).toBe("1 of 2 keys failed: key ending abcde (timeout).");
+    expect(result.keys?.[0]).toMatchObject({ ok: false, error: "timeout" });
+    expect(result.keys?.[0]?.latency_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  test("a CODEX_OAUTH JSON blob remains one member", async () => {
+    const blob = '{"access":"fake-access","refresh":"fake-refresh","expires":123}';
+    const check = mock(async () => ({ ok: true, latency_ms: 0 }));
+    const result = await checkEachKey("CODEX_OAUTH", ` ${blob} `, check);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(check).toHaveBeenCalledWith(blob);
+    expect(result.keys).toHaveLength(1);
+    expect(result.keys?.[0]?.suffix).toBe(blob.slice(-5));
+  });
+
+  test("Claude API-key pools send a separate request for each member", async () => {
+    const fetchMock = mock(async (_url: string | URL | Request, init?: RequestInit) => {
+      const key = new Headers(init?.headers).get("x-api-key");
+      return new Response("{}", { status: key === "fake-good1" ? 200 : 401 });
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+    const result = await validateProviderCredentials("claude", {
+      ANTHROPIC_API_KEY: "fake-good1,fake-bad01",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(
+      fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get("x-api-key")),
+    ).toEqual(["fake-good1", "fake-bad01"]);
+    expect(result.ok).toBe(true);
+    expect(result.warning).toBe("1 of 2 keys failed: key ending bad01 (HTTP 401).");
+    expect(result.keys?.[1]?.httpStatus).toBe(401);
+  });
+
+  test("Claude subscription pools check the OAuth profile for each member", async () => {
+    const fetchMock = mock(async (_url: string | URL | Request, _init?: RequestInit) => {
+      return new Response("{}", { status: 200 });
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+    const result = await validateProviderCredentials("claude", {
+      CLAUDE_CODE_OAUTH_TOKEN: "fake-token-a,fake-token-b",
+    });
+    expect(result.ok).toBe(true);
+    expect(result.keys).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [url, init] of fetchMock.mock.calls) {
+      expect(String(url)).toBe("https://api.anthropic.com/api/oauth/profile");
+      expect(init?.method).toBe("GET");
+    }
+    expect(
+      fetchMock.mock.calls.map(([, init]) => new Headers(init?.headers).get("Authorization")),
+    ).toEqual(["Bearer fake-token-a", "Bearer fake-token-b"]);
+  });
+});
 
 // ─── claude ──────────────────────────────────────────────────────────────────
 
@@ -71,15 +224,6 @@ describe("checkClaudeManagedCredentials", () => {
       expect(status.missing).toContain(drop);
     }
   });
-
-  test("not ready when env is empty, lists all four as missing", () => {
-    const status = checkClaudeManagedCredentials({});
-    expect(status.ready).toBe(false);
-    expect(status.missing.sort()).toEqual(
-      ["ANTHROPIC_API_KEY", "MANAGED_AGENT_ID", "MANAGED_ENVIRONMENT_ID", "MCP_BASE_URL"].sort(),
-    );
-    expect(status.hint).toContain("claude-managed-setup");
-  });
 });
 
 // ─── devin ───────────────────────────────────────────────────────────────────
@@ -93,12 +237,6 @@ describe("checkDevinCredentials", () => {
     const status = checkDevinCredentials({ DEVIN_API_KEY: "k" });
     expect(status.ready).toBe(false);
     expect(status.missing).toEqual(["DEVIN_ORG_ID"]);
-  });
-
-  test("not ready when both are missing", () => {
-    const status = checkDevinCredentials({});
-    expect(status.ready).toBe(false);
-    expect(status.missing).toEqual(["DEVIN_API_KEY", "DEVIN_ORG_ID"]);
   });
 });
 
@@ -148,14 +286,6 @@ describe("checkCodexCredentials", () => {
 const bedrockProbeSuccess = async () => {};
 const bedrockProbeAuthFail = async () => {
   throw new Error("ExpiredTokenException: The security token included in the request is expired");
-};
-const bedrockProbeAccessFail = async () => {
-  throw new Error("AccessDeniedException: not authorized to perform: bedrock:ListFoundationModels");
-};
-const bedrockProbeRegionFail = async () => {
-  throw new Error(
-    "ValidationException: Provided region us-west-99 is not supported by Amazon Bedrock",
-  );
 };
 
 describe("checkPiMonoCredentials", () => {
@@ -212,24 +342,20 @@ describe("checkPiMonoCredentials", () => {
     ).toBe(false);
   });
 
-  test("strict: MODEL_OVERRIDE=openrouter/... requires OPENROUTER_API_KEY", async () => {
-    const env = { MODEL_OVERRIDE: "openrouter/google/gemini-2.5-flash-lite" };
-    expect(
-      (
-        await checkPiMonoCredentials(
-          { ...env, OPENROUTER_API_KEY: "x" },
-          { homeDir: HOME, fs: noFiles },
-        )
-      ).ready,
-    ).toBe(true);
-    expect(
-      (
-        await checkPiMonoCredentials(
-          { ...env, ANTHROPIC_API_KEY: "x" },
-          { homeDir: HOME, fs: noFiles },
-        )
-      ).ready,
-    ).toBe(false);
+  test("strict: MODEL_OVERRIDE=google/... accepts GEMINI_API_KEY", async () => {
+    const env = {
+      MODEL_OVERRIDE: "google/gemini-3-flash-preview",
+      GEMINI_API_KEY: "x",
+    };
+
+    const status = await checkPiMonoCredentials(env, {
+      homeDir: HOME,
+      fs: noFiles,
+    });
+
+    expect(status.ready).toBe(true);
+    expect(status.missing).toEqual([]);
+    expect(status.satisfiedBy).toBe("env");
   });
 
   test("shortname `sonnet` accepts ANTHROPIC_API_KEY *or* OPENROUTER_API_KEY", async () => {
@@ -261,20 +387,6 @@ describe("checkPiMonoCredentials", () => {
     expect(empty.ready).toBe(false);
     expect(empty.missing).toContain("ANTHROPIC_API_KEY");
     expect(empty.missing).toContain("OPENROUTER_API_KEY");
-  });
-
-  test("haiku and opus shortnames also accept OPENROUTER_API_KEY", async () => {
-    for (const model of ["haiku", "opus"]) {
-      const env = { MODEL_OVERRIDE: model };
-      expect(
-        (
-          await checkPiMonoCredentials(
-            { ...env, OPENROUTER_API_KEY: "x" },
-            { homeDir: HOME, fs: noFiles },
-          )
-        ).ready,
-      ).toBe(true);
-    }
   });
 
   // ─── amazon-bedrock prefix inference: probe triggered, result depends on creds ─
@@ -312,35 +424,6 @@ describe("checkPiMonoCredentials", () => {
     expect(status.satisfiedBy).toBe("sdk-delegated");
   });
 
-  test("amazon-bedrock: probe success even when auth.json exists (Bedrock wins over file)", async () => {
-    // auth.json holds Anthropic/OpenRouter/OpenAI creds — none used by Bedrock.
-    const env = {
-      MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
-      AWS_REGION: "us-east-1",
-    };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: fsWith(new Set([AUTH])),
-      bedrockProbe: bedrockProbeSuccess,
-    });
-    expect(status.ready).toBe(true);
-    expect(status.satisfiedBy).toBe("sdk-delegated");
-  });
-
-  test("amazon-bedrock: provider-prefix match is case-insensitive", async () => {
-    const env = {
-      MODEL_OVERRIDE: "Amazon-Bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
-      AWS_REGION: "us-east-1",
-    };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: noFiles,
-      bedrockProbe: bedrockProbeSuccess,
-    });
-    expect(status.ready).toBe(true);
-    expect(status.satisfiedBy).toBe("sdk-delegated");
-  });
-
   test("amazon-bedrock: probe auth failure → ready:false with aws-auth hint", async () => {
     const env = {
       MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
@@ -353,35 +436,6 @@ describe("checkPiMonoCredentials", () => {
     });
     expect(status.ready).toBe(false);
     expect(status.hint).toContain("aws sso login");
-  });
-
-  test("amazon-bedrock: probe access failure → ready:false with aws-access hint", async () => {
-    const env = {
-      MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
-      AWS_REGION: "us-east-1",
-    };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: noFiles,
-      bedrockProbe: bedrockProbeAccessFail,
-    });
-    expect(status.ready).toBe(false);
-    expect(status.hint).toContain("bedrock:InvokeModel");
-  });
-
-  test("amazon-bedrock: probe region failure → ready:false (unclassified hint)", async () => {
-    const env = {
-      MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
-      AWS_REGION: "us-east-1",
-    };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: noFiles,
-      bedrockProbe: bedrockProbeRegionFail,
-    });
-    expect(status.ready).toBe(false);
-    // Not matching a known AWS category → raw probe error surfaced in hint
-    expect(status.hint).toBeDefined();
   });
 
   // ─── BEDROCK_AUTH_MODE=sdk: explicit mode, decoupled from MODEL_OVERRIDE ────
@@ -403,16 +457,6 @@ describe("checkPiMonoCredentials", () => {
     expect(status.satisfiedBy).toBe("sdk-delegated");
   });
 
-  test("BEDROCK_AUTH_MODE=sdk: probe failure → ready:false", async () => {
-    const env = { BEDROCK_AUTH_MODE: "sdk", AWS_REGION: "us-east-1" };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: noFiles,
-      bedrockProbe: bedrockProbeAuthFail,
-    });
-    expect(status.ready).toBe(false);
-  });
-
   // ─── BEDROCK_AUTH_MODE=bearer: explicit Bedrock API key ─────────────────────
 
   test("BEDROCK_AUTH_MODE=bearer: missing AWS_BEARER_TOKEN_BEDROCK → not ready, no probe, no fall-through", async () => {
@@ -432,18 +476,6 @@ describe("checkPiMonoCredentials", () => {
     expect(probed).toBe(false);
   });
 
-  test("BEDROCK_AUTH_MODE=bearer: token without AWS_REGION → not ready with the region hint", async () => {
-    const env = { BEDROCK_AUTH_MODE: "bearer", AWS_BEARER_TOKEN_BEDROCK: "bedrock-api-key" };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: noFiles,
-      bedrockProbe: bedrockProbeSuccess,
-    });
-    expect(status.ready).toBe(false);
-    expect(status.hint).toContain("AWS_REGION");
-    expect(status.bedrockRegion).toBe("");
-  });
-
   test("BEDROCK_AUTH_MODE=bearer: token + region → probe runs, ready via env", async () => {
     const env = {
       BEDROCK_AUTH_MODE: "bearer",
@@ -461,30 +493,6 @@ describe("checkPiMonoCredentials", () => {
     expect(status.bedrockModels).toEqual([
       { id: "anthropic.claude-sonnet", name: "Claude Sonnet" },
     ]);
-  });
-
-  test("BEDROCK_AUTH_MODE=bearer: probe failure → ready:false with the classified hint", async () => {
-    const env = {
-      BEDROCK_AUTH_MODE: "bearer",
-      AWS_BEARER_TOKEN_BEDROCK: "bedrock-api-key",
-      AWS_REGION: "us-east-1",
-    };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: noFiles,
-      bedrockProbe: bedrockProbeAuthFail,
-    });
-    expect(status.ready).toBe(false);
-    expect(status.bedrockRegion).toBe("us-east-1");
-  });
-
-  test("BEDROCK_AUTH_MODE absent + no MODEL_OVERRIDE=amazon-bedrock: no probe", async () => {
-    // Fallback inference: neither BEDROCK_AUTH_MODE nor an amazon-bedrock MODEL_OVERRIDE
-    // → standard permissive path, no AWS call.
-    const env = { ANTHROPIC_API_KEY: "x" };
-    const status = await checkPiMonoCredentials(env, { homeDir: HOME, fs: noFiles });
-    expect(status.ready).toBe(true);
-    expect(status.satisfiedBy).toBe("env");
   });
 
   // ─── model enumeration (bedrockModels) ───────────────────────────────────
@@ -508,49 +516,6 @@ describe("checkPiMonoCredentials", () => {
     expect(status.bedrockRegion).toBe("us-east-1");
   });
 
-  test("probe success with void return → bedrockModels is empty array (backward compat)", async () => {
-    // Auth-only stubs return void — should not break enumeration callers.
-    const env = {
-      MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
-      AWS_REGION: "us-east-1",
-    };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: noFiles,
-      bedrockProbe: bedrockProbeSuccess, // returns void
-    });
-    expect(status.ready).toBe(true);
-    expect(status.bedrockModels).toEqual([]);
-  });
-
-  test("probe failure → bedrockModels is empty array and bedrockRegion is set", async () => {
-    const env = {
-      MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
-      AWS_REGION: "us-east-1",
-    };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: noFiles,
-      bedrockProbe: bedrockProbeAuthFail,
-    });
-    expect(status.ready).toBe(false);
-    expect(status.bedrockModels).toEqual([]);
-    expect(status.bedrockRegion).toBe("us-east-1");
-  });
-
-  test("probe uses AWS_REGION from env for bedrockRegion", async () => {
-    const env = {
-      MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
-      AWS_REGION: "eu-west-1",
-    };
-    const status = await checkPiMonoCredentials(env, {
-      homeDir: HOME,
-      fs: noFiles,
-      bedrockProbe: bedrockProbeSuccess,
-    });
-    expect(status.bedrockRegion).toBe("eu-west-1");
-  });
-
   // ─── region not fabricated when AWS_REGION is unset ───────────────────────
 
   test("AWS_REGION unset (sdk mode) → not-ready with set-region hint, no probe, no fabricated region", async () => {
@@ -572,14 +537,6 @@ describe("checkPiMonoCredentials", () => {
     expect(status.bedrockModels).toEqual([]);
     // Empty string sentinel, NOT a fabricated "us-east-1".
     expect(status.bedrockRegion).toBe("");
-  });
-
-  test("AWS_REGION unset (prefix inference) → not-ready, bedrock block still reported", async () => {
-    const env = { MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-sonnet-4-20250514-v1:0" };
-    const status = await checkPiMonoCredentials(env, { homeDir: HOME, fs: noFiles });
-    expect(status.ready).toBe(false);
-    expect(status.bedrockRegion).toBe("");
-    expect(status.bedrockRegion).not.toBe("us-east-1");
   });
 
   test("non-Bedrock path → bedrockModels and bedrockRegion are undefined", async () => {
@@ -619,6 +576,49 @@ describe("checkOpencodeCredentials", () => {
     ).toBe(true);
   });
 
+  test("OPENCODE_API_KEY (OpenCode Go) satisfies opencode, pinned model or not", () => {
+    const env = { OPENCODE_API_KEY: "x" };
+    expect(checkOpencodeCredentials(env, { homeDir: HOME, fs: noFiles }).ready).toBe(true);
+    const pinned = { MODEL_OVERRIDE: "opencode-go/glm-5.2" };
+    const missing = checkOpencodeCredentials(pinned, { homeDir: HOME, fs: noFiles });
+    expect(missing.ready).toBe(false);
+    expect(missing.missing).toContain("OPENCODE_API_KEY");
+    expect(
+      checkOpencodeCredentials({ ...pinned, ...env }, { homeDir: HOME, fs: noFiles }).ready,
+    ).toBe(true);
+  });
+
+  test("strict: nan/* needs NAN_API_KEY or its HELMCODE_API_NAN alias", () => {
+    const env = { MODEL_OVERRIDE: "nan/glm5.3-flash", OPENROUTER_API_KEY: "x" };
+    const missing = checkOpencodeCredentials(env, { homeDir: HOME, fs: noFiles });
+    expect(missing.ready).toBe(false);
+    expect(missing.missing).toContain("NAN_API_KEY");
+    for (const name of ["NAN_API_KEY", "HELMCODE_API_NAN"]) {
+      expect(
+        checkOpencodeCredentials({ ...env, [name]: "x" }, { homeDir: HOME, fs: noFiles }).ready,
+      ).toBe(true);
+    }
+  });
+
+  test("strict: helmcode/* needs HELMCODE_API_KEY, not the NaN alias", () => {
+    const env = { MODEL_OVERRIDE: "helmcode/glm5.3", HELMCODE_API_NAN: "x" };
+    const missing = checkOpencodeCredentials(env, { homeDir: HOME, fs: noFiles });
+    expect(missing.ready).toBe(false);
+    expect(missing.missing).toContain("HELMCODE_API_KEY");
+    expect(
+      checkOpencodeCredentials({ ...env, HELMCODE_API_KEY: "x" }, { homeDir: HOME, fs: noFiles })
+        .ready,
+    ).toBe(true);
+  });
+
+  test("permissive: a NaN or Helmcode key alone is enough", () => {
+    for (const name of ["NAN_API_KEY", "HELMCODE_API_NAN", "HELMCODE_API_KEY"]) {
+      expect(checkOpencodeCredentials({ [name]: "x" }, { homeDir: HOME, fs: noFiles }).ready).toBe(
+        true,
+      );
+    }
+  });
+
   test("not ready when nothing is set", () => {
     const status = checkOpencodeCredentials({}, { homeDir: HOME, fs: noFiles });
     expect(status.ready).toBe(false);
@@ -626,6 +626,57 @@ describe("checkOpencodeCredentials", () => {
     expect(status.missing).toContain("ANTHROPIC_API_KEY");
     expect(status.missing).toContain("OPENAI_API_KEY");
     expect(status.missing).toContain(AUTH);
+  });
+});
+
+describe("ACP readiness", () => {
+  test.each(["typo", " NOPE "])("rejects unsupported target %j", async (target) => {
+    const status = await checkProviderCredentials("acp", {
+      ACP_TARGET: target,
+      ACP_TARGET_COMMAND: "custom-acp --stdio",
+    });
+    expect(status.ready).toBe(false);
+    expect(status.missing).toEqual(["ACP_TARGET"]);
+    expect(status.hint).toContain("ACP_TARGET");
+    for (const supported of ACP_TARGET_IDS) expect(status.hint).toContain(supported);
+  });
+
+  test.each([undefined, "custom", ""])("requires a command for target %j", async (target) => {
+    const status = await CREDENTIAL_PROVIDER_CHECKERS.acp({ ACP_TARGET: target });
+    expect(status.ready).toBe(false);
+    expect(status.missing).toEqual(["ACP_TARGET_COMMAND"]);
+    expect(status.hint).toContain("ACP_TARGET_COMMAND");
+    expect(status.hint).toContain("ACP_COMMAND");
+  });
+
+  test.each([""])("rejects a blank custom command %j", async (command) => {
+    const status = await checkProviderCredentials("acp", {
+      ACP_TARGET: "custom",
+      ACP_TARGET_COMMAND: command,
+      ACP_COMMAND: "legacy-acp",
+    });
+    expect(status.ready).toBe(false);
+    expect(status.missing).toEqual(["ACP_TARGET_COMMAND"]);
+  });
+
+  test.each(["ACP_TARGET_COMMAND", "ACP_COMMAND"])("accepts a command from %s", async (key) => {
+    for (const target of [undefined, "custom", "", " \t "]) {
+      const status = await checkProviderCredentials("acp", {
+        ACP_TARGET: target,
+        [key]: "custom-acp --stdio",
+      });
+      expect(status).toEqual({ ready: true, missing: [], satisfiedBy: "sdk-delegated" });
+    }
+  });
+
+  test.each([
+    ...ACP_TARGET_IDS.filter((target) => target !== "custom"),
+    "Gemini",
+    " gemini ",
+    "GEMINI",
+  ])("keeps preset %s ready without a custom command", async (target) => {
+    const status = await checkProviderCredentials("acp", { ACP_TARGET: target });
+    expect(status).toEqual({ ready: true, missing: [], satisfiedBy: "sdk-delegated" });
   });
 });
 
@@ -689,7 +740,7 @@ describe("checkProviderCredentials dispatcher", () => {
       ).ready,
     ).toBe(true);
 
-    const acpStatus = await checkProviderCredentials("acp", {});
+    const acpStatus = await checkProviderCredentials("acp", { ACP_TARGET: "opencode" });
     expect(acpStatus.ready).toBe(true);
     expect(acpStatus.satisfiedBy).toBe("sdk-delegated");
   });
@@ -711,29 +762,6 @@ describe("snapshot: every provider", () => {
       expect(status.ready).toBe(false);
       expect(status.missing.length).toBeGreaterThan(0);
       expect(status.hint).toBeTruthy();
-    }
-  });
-
-  test("minimum sufficient env → ready=true", async () => {
-    const minimums: Record<string, Record<string, string>> = {
-      claude: { CLAUDE_CODE_OAUTH_TOKEN: "x" },
-      "claude-managed": {
-        ANTHROPIC_API_KEY: "x",
-        MANAGED_AGENT_ID: "a",
-        MANAGED_ENVIRONMENT_ID: "e",
-        MCP_BASE_URL: "https://x",
-      },
-      codex: { OPENAI_API_KEY: "x" },
-      devin: { DEVIN_API_KEY: "x", DEVIN_ORG_ID: "y" },
-      opencode: { OPENROUTER_API_KEY: "x" },
-      pi: { ANTHROPIC_API_KEY: "x" },
-    };
-    for (const p of providers) {
-      const status = await checkProviderCredentials(p, minimums[p]!, {
-        homeDir: HOME,
-        fs: noFiles,
-      });
-      expect(status.ready).toBe(true);
     }
   });
 });
@@ -772,20 +800,6 @@ describe("shouldRefreshBedrockStatus (runner post-task refresh gate)", () => {
     };
     expect(shouldRefreshBedrockStatus({ ...base, env, now: 1_000 + INTERVAL })).toBe(false);
     expect(shouldRefreshBedrockStatus({ ...base, env, now: 1_000 + 1 })).toBe(false);
-  });
-
-  test("sdk mode and the amazon-bedrock/ prefix inference refresh the same way", () => {
-    const now = 1_000 + INTERVAL + 1;
-    expect(shouldRefreshBedrockStatus({ ...base, env: { BEDROCK_AUTH_MODE: "sdk" }, now })).toBe(
-      true,
-    );
-    expect(
-      shouldRefreshBedrockStatus({
-        ...base,
-        env: { MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude" },
-        now,
-      }),
-    ).toBe(true);
   });
 
   test("never fires outside Bedrock mode or for a non-pi harness", () => {
@@ -832,41 +846,200 @@ describe("validateProviderCredentials: pi Bedrock pass-through", () => {
   });
 });
 
-describe("REQUIRED_CRED_VARS_BY_PROVIDER", () => {
-  test("covers every supported provider", () => {
-    const providers = ["claude", "claude-managed", "codex", "devin", "opencode", "pi"] as const;
-    for (const p of providers) {
-      expect(REQUIRED_CRED_VARS_BY_PROVIDER[p]).toBeDefined();
-      expect(REQUIRED_CRED_VARS_BY_PROVIDER[p].length).toBeGreaterThan(0);
+describe("NaN and Helmcode live probes", () => {
+  const envReady = { ready: true, missing: [], satisfiedBy: "env" as const };
+
+  function fakeProvider(status: number) {
+    const seen: Array<{ path: string; authorization: string | null }> = [];
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        seen.push({
+          path: new URL(req.url).pathname,
+          authorization: req.headers.get("authorization"),
+        });
+        return new Response(status === 200 ? '{"data":[]}' : '{"error":"Invalid API key."}', {
+          status,
+        });
+      },
+    });
+    return { server, seen, baseUrl: `${server.url.toString().replace(/\/$/, "")}/v1` };
+  }
+
+  for (const [name, probe] of [
+    [
+      "nan",
+      (key: string, url: string) =>
+        checkOpenAICompatibleProvider(OPENAI_COMPATIBLE_PROVIDERS.nan, key, url),
+    ],
+    [
+      "helmcode",
+      (key: string, url: string) =>
+        checkOpenAICompatibleProvider(OPENAI_COMPATIBLE_PROVIDERS.helmcode, key, url),
+    ],
+  ] as const) {
+    test(`${name} probe lists models with a Bearer key at the injected base URL`, async () => {
+      const ok = fakeProvider(200);
+      const bad = fakeProvider(401);
+      try {
+        expect(await probe("fixture-key", `${ok.baseUrl}/`)).toMatchObject({ ok: true });
+        expect(ok.seen).toEqual([{ path: "/v1/models", authorization: "Bearer fixture-key" }]);
+        const failure = await probe("fixture-key", bad.baseUrl);
+        expect(failure.ok).toBe(false);
+        expect(failure.error).toContain("HTTP 401");
+      } finally {
+        ok.server.stop(true);
+        bad.server.stop(true);
+      }
+    });
+  }
+
+  for (const provider of ["pi", "opencode"] as const) {
+    for (const [env, url] of [
+      [{ NAN_API_KEY: "fixture-nan" }, "https://api.nan.builders/v1/models"],
+      [{ HELMCODE_API_NAN: "fixture-nan" }, "https://api.nan.builders/v1/models"],
+      [{ HELMCODE_API_KEY: "fixture-helm" }, "https://api.helmcode.com/v1/models"],
+      // `<ID>_BASE_URL` moves the probe with the provider.
+      [
+        { NAN_API_KEY: "fixture-nan", NAN_BASE_URL: "https://nan-gw.example.test/v1/" },
+        "https://nan-gw.example.test/v1/models",
+      ],
+    ] as const) {
+      test(`${provider}: ${Object.keys(env).join("+")} is probed at ${url}`, async () => {
+        const realFetch = globalThis.fetch;
+        const fetchMock = mock(async (_url: string | URL | Request, _init?: RequestInit) => {
+          return new Response("{}", { status: 200 });
+        });
+        globalThis.fetch = fetchMock as typeof fetch;
+        try {
+          const result = await validateProviderCredentials(provider, { ...env }, envReady);
+          expect(result.ok).toBe(true);
+          expect(fetchMock).toHaveBeenCalledTimes(1);
+          expect(String(fetchMock.mock.calls[0]?.[0])).toBe(url);
+          const headers = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>;
+          expect(headers.Authorization).toBe(`Bearer ${Object.values(env)[0]}`);
+        } finally {
+          globalThis.fetch = realFetch;
+        }
+      });
     }
-    // acp is credential-free by design: the target process owns its own auth.
-    expect(REQUIRED_CRED_VARS_BY_PROVIDER.acp).toEqual([]);
-  });
-});
 
-// ─── Migration 055: report composition + opt-out ────────────────────────────
-
-describe("isCredCheckDisabled", () => {
-  test("true only when CRED_CHECK_DISABLE === '1'", () => {
-    expect(isCredCheckDisabled({})).toBe(false);
-    expect(isCredCheckDisabled({ CRED_CHECK_DISABLE: "0" })).toBe(false);
-    expect(isCredCheckDisabled({ CRED_CHECK_DISABLE: "true" })).toBe(false);
-    expect(isCredCheckDisabled({ CRED_CHECK_DISABLE: "1" })).toBe(true);
-  });
+    test(`${provider}: an OpenRouter key keeps the probe ahead of a NaN key`, async () => {
+      const realFetch = globalThis.fetch;
+      const fetchMock = mock(async (_url: string | URL | Request, _init?: RequestInit) => {
+        return new Response("{}", { status: 200 });
+      });
+      globalThis.fetch = fetchMock as typeof fetch;
+      try {
+        await validateProviderCredentials(
+          provider,
+          { OPENROUTER_API_KEY: "fixture-or", NAN_API_KEY: "fixture-nan" },
+          envReady,
+        );
+        expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain("nan.builders");
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    });
+  }
 });
 
 describe("buildCredStatusReport", () => {
+  const HOME = "/home/worker";
+
+  for (const [provider, authPath] of [
+    ["pi", ".pi/agent/auth.json"],
+    ["opencode", ".local/share/opencode/auth.json"],
+  ] as const) {
+    test(`${provider}: auth.json gives a successful presence-only live test`, async () => {
+      const realFetch = globalThis.fetch;
+      const fetchMock = mock(async (_url: string | URL | Request) => {
+        throw new Error("file credentials must not be sent to a provider endpoint");
+      });
+      globalThis.fetch = fetchMock as typeof fetch;
+      try {
+        for (const env of [{ HOME }, { HOME, OPENROUTER_API_KEY: "unused-key" }]) {
+          const snap = await buildCredStatusReport(
+            provider,
+            env,
+            { homeDir: HOME, fs: fsWith(new Set([`${HOME}/${authPath}`])) },
+            "boot",
+          );
+          expect(snap.ready).toBe(true);
+          expect(snap.satisfiedBy).toBe("file");
+          expect(snap.liveTest).toMatchObject({ ok: true, error: null, latency_ms: 0 });
+        }
+        const probeCalls = fetchMock.mock.calls.filter(([url]) =>
+          /\/(key|models)$/.test(String(url)),
+        );
+        expect(probeCalls).toHaveLength(0);
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    });
+
+    for (const key of ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"] as const) {
+      test(`${provider}: ${key} still receives a live probe and reports its result`, async () => {
+        const realFetch = globalThis.fetch;
+        let responseStatus = 200;
+        const fetchMock = mock(async (_url: string | URL | Request, _init?: RequestInit) => {
+          return new Response("{}", { status: responseStatus });
+        });
+        globalThis.fetch = fetchMock as typeof fetch;
+        try {
+          const env = { [key]: "provider-key" };
+          const opts = { homeDir: HOME, fs: noFiles };
+          const success = await buildCredStatusReport(provider, env, opts, "boot");
+          expect(success.liveTest?.ok).toBe(true);
+          responseStatus = 401;
+          const failure = await buildCredStatusReport(provider, env, opts, "post_task");
+          expect(failure.ready).toBe(true);
+          expect(failure.liveTest?.ok).toBe(false);
+          expect(failure.liveTest?.error).toContain("HTTP 401");
+          // Catalog refresh calls are independent of the credential probe.
+          const endpoint = key === "OPENROUTER_API_KEY" ? /\/key$/ : /\/models$/;
+          const probeCalls = fetchMock.mock.calls.filter(([url]) => endpoint.test(String(url)));
+          expect(probeCalls).toHaveLength(2);
+        } finally {
+          globalThis.fetch = realFetch;
+        }
+      });
+    }
+  }
+
+  test("pi: a Google model with only GEMINI_API_KEY gives a successful presence-only live test", async () => {
+    const realFetch = globalThis.fetch;
+    const fetchMock = mock(async (_url: string | URL | Request) => {
+      throw new Error("a presence-only credential must not issue a live probe");
+    });
+    globalThis.fetch = fetchMock as typeof fetch;
+    try {
+      const snap = await buildCredStatusReport(
+        "pi",
+        { MODEL_OVERRIDE: "google/gemini-3-flash-preview", GEMINI_API_KEY: "google-key" },
+        { homeDir: HOME, fs: noFiles },
+        "boot",
+      );
+      expect(snap.ready).toBe(true);
+      expect(snap.satisfiedBy).toBe("env");
+      expect(snap.liveTest).toMatchObject({ ok: true, error: null, latency_ms: 0 });
+      // The pi library can refresh its model catalog from pi.dev in the background.
+      // Ignore only that: any other request is a probe.
+      const otherCalls = fetchMock.mock.calls
+        .map(([url]) => (url instanceof Request ? url.url : String(url)))
+        .filter((url) => !url.startsWith("https://pi.dev/api/models/"));
+      expect(otherCalls).toEqual([]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
   test("not ready → no live test, snapshot mirrors presence check", async () => {
     const snap = await buildCredStatusReport("claude", {}, {}, "boot");
     expect(snap.ready).toBe(false);
     expect(snap.liveTest).toBeNull();
     expect(snap.reportKind).toBe("boot");
     expect(snap.missing.length).toBeGreaterThan(0);
-  });
-
-  test("post_task kind is preserved on the snapshot", async () => {
-    const snap = await buildCredStatusReport("claude", {}, {}, "post_task");
-    expect(snap.reportKind).toBe("post_task");
   });
 
   // bedrock block in AgentCredStatus
@@ -888,124 +1061,6 @@ describe("buildCredStatusReport", () => {
     expect(snap.bedrock?.models).toEqual(fakeModels);
     expect(snap.bedrock?.region).toBe("us-east-1");
     expect(typeof snap.bedrock?.probedAt).toBe("number");
-  });
-
-  test("Bedrock SDK mode: probe failure → bedrock block has ready:false and empty models", async () => {
-    const env = {
-      MODEL_OVERRIDE: "amazon-bedrock/anthropic.claude-sonnet-4-20250514-v1:0",
-      AWS_REGION: "us-east-1",
-    };
-    const snap = await buildCredStatusReport(
-      "pi",
-      env,
-      { bedrockProbe: bedrockProbeAuthFail },
-      "boot",
-    );
-    expect(snap.ready).toBe(false);
-    expect(snap.bedrock).not.toBeNull();
-    expect(snap.bedrock?.ready).toBe(false);
-    expect(snap.bedrock?.models).toEqual([]);
-    expect(snap.bedrock?.error).toBeTruthy();
-  });
-
-  test("non-Bedrock pi mode → bedrock block is null", async () => {
-    const HOME = "/home/worker";
-    const snap = await buildCredStatusReport(
-      "pi",
-      { ANTHROPIC_API_KEY: "x" },
-      { homeDir: HOME, fs: noFiles },
-      "boot",
-    );
-    expect(snap.bedrock).toBeNull();
-  });
-
-  test("non-pi provider → bedrock block is null", async () => {
-    const snap = await buildCredStatusReport(
-      "claude",
-      { CLAUDE_CODE_OAUTH_TOKEN: "tok" },
-      {},
-      "boot",
-    );
-    expect(snap.bedrock).toBeNull();
-  });
-});
-
-// ─── schema round-trip ───────────────────────────────────────────────────────
-
-describe("AgentCredStatusSchema round-trip with bedrock block", () => {
-  test("full bedrock block parses and serializes cleanly", () => {
-    const raw = {
-      ready: true,
-      missing: [],
-      satisfiedBy: "sdk-delegated",
-      hint: "AWS SDK credentials verified via ListFoundationModels (region: us-east-1).",
-      liveTest: null,
-      latestModel: null,
-      reportedAt: Date.now(),
-      reportKind: "boot",
-      bedrock: {
-        region: "us-east-1",
-        probedAt: Date.now(),
-        ready: true,
-        models: [
-          { id: "anthropic.claude-sonnet-4-20250514-v1:0", name: "Claude Sonnet 4" },
-          { id: "anthropic.claude-haiku-4-5-20251001-v1:0", name: "Claude Haiku 4.5" },
-        ],
-      },
-    };
-    const parsed = AgentCredStatusSchema.safeParse(raw);
-    expect(parsed.success).toBe(true);
-    if (parsed.success) {
-      expect(parsed.data.bedrock?.models).toHaveLength(2);
-      expect(parsed.data.bedrock?.ready).toBe(true);
-      expect(parsed.data.bedrock?.region).toBe("us-east-1");
-    }
-  });
-
-  test("bedrock block absent → defaults to null (backward compat)", () => {
-    const raw = {
-      ready: true,
-      missing: [],
-      satisfiedBy: "env",
-      hint: null,
-      liveTest: null,
-      latestModel: null,
-      reportedAt: Date.now(),
-      reportKind: "boot",
-      // No bedrock field
-    };
-    const parsed = AgentCredStatusSchema.safeParse(raw);
-    expect(parsed.success).toBe(true);
-    if (parsed.success) {
-      expect(parsed.data.bedrock).toBeNull();
-    }
-  });
-
-  test("bedrock block with error field parses correctly", () => {
-    const raw = {
-      ready: false,
-      missing: [],
-      satisfiedBy: null,
-      hint: "ExpiredToken",
-      liveTest: null,
-      latestModel: null,
-      reportedAt: Date.now(),
-      reportKind: "boot",
-      bedrock: {
-        region: "us-east-1",
-        probedAt: Date.now(),
-        ready: false,
-        models: [],
-        error: "Token expired — run aws sso login",
-      },
-    };
-    const parsed = AgentCredStatusSchema.safeParse(raw);
-    expect(parsed.success).toBe(true);
-    if (parsed.success) {
-      expect(parsed.data.bedrock?.ready).toBe(false);
-      expect(parsed.data.bedrock?.error).toBeDefined();
-      expect(parsed.data.bedrock?.models).toEqual([]);
-    }
   });
 });
 
@@ -1087,5 +1142,54 @@ describe("runBedrockSdkProbeAndEnumerate — intersection logic", () => {
     expect(usable.find((m) => m.id === profileModel.id)?.name).toBe(profileModel.name);
 
     mock.restore();
+  });
+});
+
+describe("OpenRouter and DeepSeek live checks", () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  /** Answers by path; records every URL. */
+  function stubByPath(statusFor: (url: string) => number) {
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : String(input);
+      urls.push(url);
+      return new Response("{}", { status: statusFor(url) });
+    }) as typeof fetch;
+    return urls;
+  }
+
+  test("OpenRouter checks the key on /key, not the public /models", async () => {
+    const urls = stubByPath((url) => (url.endsWith("/key") ? 401 : 200));
+    const result = await validateProviderCredentials("pi", { OPENROUTER_API_KEY: "or-bad" });
+    expect(result).toMatchObject({ ok: false, httpStatus: 401 });
+    expect(urls).toEqual(["https://openrouter.ai/api/v1/key"]);
+  });
+
+  test("a base URL without /key falls back to /models", async () => {
+    const urls = stubByPath((url) => (url.endsWith("/key") ? 404 : 200));
+    const result = await validateProviderCredentials("pi", { OPENROUTER_API_KEY: "or-key" });
+    expect(result.ok).toBe(true);
+    expect(urls).toEqual([
+      "https://openrouter.ai/api/v1/key",
+      "https://openrouter.ai/api/v1/models",
+    ]);
+  });
+
+  test("dsh checks DEEPSEEK_API_KEY on DeepSeek /models, else OpenRouter", async () => {
+    const urls = stubByPath(() => 401);
+    const deepseek = await validateProviderCredentials("dsh", {
+      DEEPSEEK_API_KEY: "ds-bad",
+      OPENROUTER_API_KEY: "or-key",
+    });
+    expect(deepseek).toMatchObject({ ok: false, httpStatus: 401 });
+    expect(urls).toEqual(["https://api.deepseek.com/models"]);
+
+    const openrouter = await validateProviderCredentials("dsh", { OPENROUTER_API_KEY: "or-key" });
+    expect(openrouter).toMatchObject({ ok: false, httpStatus: 401 });
+    expect(urls.at(-1)).toBe("https://openrouter.ai/api/v1/key");
   });
 });

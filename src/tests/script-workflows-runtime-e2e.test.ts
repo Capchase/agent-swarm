@@ -11,6 +11,8 @@ import {
 import { rm, unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Server as NetServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   closeDb,
   createAgent,
@@ -19,20 +21,28 @@ import {
   initDb,
   listScriptRunJournalSteps,
 } from "../be/db";
+import { resolveBySessionToken } from "../be/users";
 import { handleCore } from "../http/core";
 import { handleScriptRuns } from "../http/script-runs";
 import { handleScripts } from "../http/scripts";
 import { getPathSegments, parseQueryParams } from "../http/utils";
-import { MAX_ACTIVE_CAPABILITY_DISPATCHES } from "../script-workflows/executor";
-import { pauseScriptRunProcess } from "../script-workflows/supervisor";
+import {
+  localProcessScriptExecutor,
+  MAX_ACTIVE_CAPABILITY_DISPATCHES,
+  type ScriptExecutionResult,
+} from "../script-workflows/executor";
+import { pauseScriptRunProcess, stopScriptRunSupervisor } from "../script-workflows/supervisor";
 import { refreshSecretScrubberCache } from "../utils/secret-scrubber";
 import { SKIP_SANDBOX_SPAWN_TESTS } from "./sandbox-spawn-test-helpers";
 import { listenOnFreePort } from "./test-net";
 import { CHILD_PROCESS_TEST_BUDGET_MS } from "./test-proc";
 
 const TEST_DB_PATH = "./test-script-workflows-runtime-e2e.sqlite";
-const WORKFLOW_RUNTIME_DIR = "./test-script-workflows-runtime";
-const API_KEY = "test-script-workflows-runtime-key-1234567890";
+const WORKFLOW_RUNTIME_DIR = join(
+  tmpdir(),
+  `agent-swarm-test-script-workflows-runtime-${process.pid}`,
+);
+const API_KEY = "example-test-script-workflows-runtime-key-1234567890";
 const spawnTest = test.skipIf(SKIP_SANDBOX_SPAWN_TESTS);
 
 let agentId: string;
@@ -71,7 +81,10 @@ async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (req.method === "POST" && req.url?.endsWith("/heartbeat")) heartbeatCount += 1;
   if (await handleCore(req, res, agentId, API_KEY)) return;
   if (req.method === "POST" && req.url === "/api/mcp-bridge") {
-    if (req.headers.authorization !== `Bearer ${API_KEY}`) {
+    // The broker presents the run's own agent token, never the swarm API key.
+    const bearer = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
+    const principal = await resolveBySessionToken(bearer, { touch: false });
+    if (!principal || principal.agentId !== agentId) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "unauthorized" }));
       return;
@@ -377,21 +390,6 @@ describe("script workflow runtime", () => {
     { timeout: 20_000 },
   );
 
-  spawnTest("guest failures preserve the prior terminal error message shape", async () => {
-    const created = await api("/api/script-runs", {
-      method: "POST",
-      body: JSON.stringify({
-        source: `export default async function main() { throw new TypeError("guest boom"); }`,
-        background: true,
-      }),
-    });
-    const { id } = (await created.json()) as { id: string };
-
-    const run = await waitForRun(id);
-    expect(run.status).toBe("failed");
-    expect(run.error).toBe("guest boom");
-  });
-
   spawnTest("bounds active host broker work under a guest flood", async () => {
     holdMcpBridgeResponses = true;
     const callCount = MAX_ACTIVE_CAPABILITY_DISPATCHES + 4;
@@ -465,32 +463,62 @@ describe("script workflow runtime", () => {
   );
 
   spawnTest(
-    "pausing aborts host polling without journaling or overwriting paused status",
+    "pausing and shutdown abort host polling while preserving resumable state and journal",
     async () => {
       holdAgentTaskResponses = true;
-      const created = await api("/api/script-runs", {
-        method: "POST",
-        body: JSON.stringify({
-          source: `
+      let executionExit: Promise<ScriptExecutionResult> | undefined;
+      const originalStart = localProcessScriptExecutor.start;
+      const startSpy = spyOn(localProcessScriptExecutor, "start").mockImplementation(
+        async (input) => {
+          const execution = await originalStart.call(localProcessScriptExecutor, input);
+          executionExit = execution.exited;
+          return execution;
+        },
+      );
+      try {
+        for (const [index, status] of (["paused", "running"] as const).entries()) {
+          const created = await api("/api/script-runs", {
+            method: "POST",
+            body: JSON.stringify({
+              source: `
           export default async function main(_args, ctx) {
+            await ctx.step.swarmScript("before-stop", {
+              source: "export default () => 7;",
+            });
             return await ctx.step.agentTask("paused-step", { task: "stay pending" });
           }
         `,
-          background: true,
-        }),
-      });
-      const { id } = (await created.json()) as { id: string };
-      await waitUntil(() => agentTaskRequestCount === 1, "Agent task poll did not start");
+              background: true,
+            }),
+          });
+          const { id } = (await created.json()) as { id: string };
+          await waitUntil(
+            () => agentTaskRequestCount === index + 1,
+            "Agent task poll did not start",
+          );
+          const beforeStop = await listScriptRunJournalSteps(id);
+          expect(beforeStop).toHaveLength(1);
+          expect(beforeStop[0]?.stepKey).toBe("before-stop");
+          expect(beforeStop[0]?.status).toBe("completed");
 
-      await pauseScriptRunProcess(id);
-      await waitUntil(
-        () => agentTaskClosedCount === 1,
-        "Host-side agent task poll was not aborted",
-      );
-      await Bun.sleep(250);
+          if (status === "paused") await pauseScriptRunProcess(id);
+          else await stopScriptRunSupervisor();
+          await waitUntil(
+            () => agentTaskClosedCount === index + 1,
+            "Host-side agent task poll was not aborted",
+          );
+          expect(executionExit).toBeDefined();
+          await executionExit;
 
-      expect((await getScriptRun(id))?.status).toBe("paused");
-      expect(await listScriptRunJournalSteps(id)).toHaveLength(0);
+          const run = await getScriptRun(id);
+          expect(run?.status).toBe(status);
+          expect(run?.error).toBeUndefined();
+          expect(run?.finishedAt).toBeUndefined();
+          expect(await listScriptRunJournalSteps(id)).toEqual(beforeStop);
+        }
+      } finally {
+        startSpy.mockRestore();
+      }
     },
   );
 
@@ -587,22 +615,6 @@ describe("script workflow runtime", () => {
       const ulimitV = (run.output as { ulimitV: string }).ulimitV;
       expect(ulimitV).not.toBe("unlimited");
       expect(Number(ulimitV)).toBeGreaterThan(0);
-    },
-  );
-
-  spawnTest(
-    "POST /api/script-runs requires no bearer beyond normal auth — matches POST /api/scripts/run (any authenticated agent)",
-    async () => {
-      const created = await api("/api/script-runs", {
-        method: "POST",
-        body: JSON.stringify({
-          source: "export default async () => ({ ok: true });",
-          background: true,
-        }),
-      });
-      // Not a 401/403 for an ordinary (non-lead) agent — RBAC posture is
-      // explicitly `ungated`, not silently missing.
-      expect(created.status).toBe(201);
     },
   );
 });

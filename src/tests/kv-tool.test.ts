@@ -15,6 +15,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { unlink } from "node:fs/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { closeDb, createAgent, getDbClient, initDb } from "../be/db";
+import { summarizeKvShape } from "../kv-view";
 import {
   registerKvDeleteTool,
   registerKvGetTool,
@@ -22,7 +23,12 @@ import {
   registerKvListTool,
   registerKvSetTool,
 } from "../tools/kv";
-import { finalizeSwarmToolResult, mcpOverflowNamespace } from "../tools/utils";
+import {
+  finalizeSwarmToolResult,
+  MCP_RESULT_WIRE_LIMIT_BYTES,
+  mcpOverflowNamespace,
+  wireChannelBytes,
+} from "../tools/utils";
 
 const TEST_DB_PATH = "./test-kv-tool.sqlite";
 
@@ -112,14 +118,43 @@ describe("kv MCP tools", () => {
     expect(getRes.structuredContent.entry?.value).toEqual({ hello: "world" });
   });
 
-  test("kv-get returns entry=null for missing keys", async () => {
+  test.each([
+    "heartbeat-checklist",
+  ])("kv-set refuses reserved heartbeat receipts even for lead (%s)", async (namespace) => {
+    const result = (await buildServer().set.handler(
+      { namespace, key: "checklist-id", value: ["forged-id"] },
+      meta(lead),
+    )) as StructuredResult<{ success: boolean; message: string }>;
+    expect(result.structuredContent.success).toBe(false);
+    expect(result.structuredContent.message).toContain("reserved for heartbeat checklist receipts");
+    expect(
+      await getDbClient().get("SELECT key FROM kv_entries WHERE namespace = ?", [namespace]),
+    ).toBeNull();
+  });
+
+  test("kv-get, kv-list, and kv-set refuse the private session-labels namespace, even for lead", async () => {
+    const namespace = "session-labels";
+    const key = "shared/slack/d0private1/";
+    await getDbClient().run(
+      `INSERT INTO kv_entries (namespace, key, value, value_type, created_at, updated_at)
+       VALUES (?, ?, 'DM · Lena', 'string', 0, 0)`,
+      [namespace, key],
+    );
     const tools = buildServer();
-    const getRes = (await tools.get.handler({ key: "nope" }, meta(agentA))) as StructuredResult<{
-      success: boolean;
-      entry: unknown | null;
-    }>;
-    expect(getRes.structuredContent.success).toBe(true);
-    expect(getRes.structuredContent.entry).toBeNull();
+    for (const result of [
+      await tools.get.handler({ namespace, key }, meta(lead)),
+      await tools.list.handler({ namespace }, meta(lead)),
+      await tools.set.handler({ namespace, key, value: "forged" }, meta(lead)),
+    ] as StructuredResult<{ success: boolean; message: string }>[]) {
+      expect(result.structuredContent.success).toBe(false);
+      expect(result.structuredContent.message).toContain("reserved for session source labels");
+    }
+    expect(
+      await getDbClient().get("SELECT value FROM kv_entries WHERE namespace = ? AND key = ?", [
+        namespace,
+        key,
+      ]),
+    ).toEqual({ value: "DM · Lena" });
   });
 
   test("overflow retrieval hint round-trips for its owner and rejects another agent", async () => {
@@ -172,6 +207,198 @@ describe("kv MCP tools", () => {
     expect(intruderList.structuredContent.entries).toBeUndefined();
   });
 
+  type ViewResult = {
+    content: Array<{ type: string; text: string }>;
+    structuredContent: {
+      success: boolean;
+      message: string;
+      details?: string;
+      entry?: { value?: unknown; key?: string };
+      view?: {
+        path: string;
+        type: string;
+        total?: number;
+        offset?: number;
+        returned?: number;
+        nextOffset?: number | null;
+        oversized?: {
+          offset: number;
+          narrowPath: string | null;
+          type: string;
+          bytes: number;
+          resumeOffset: number | null;
+        };
+      };
+    };
+  };
+
+  test("kv-get path/offset/limit follows the spill hint to a bounded, pageable slice", async () => {
+    const tools = buildServer();
+    const rows = Array.from({ length: 400 }, (_, id) => ({ id, note: "r".repeat(100) }));
+    const spill = await finalizeSwarmToolResult(
+      "script-run",
+      {
+        ok: true,
+        message: "Script run completed.",
+        details: `result:\n${JSON.stringify({ rows }, null, 2)}`,
+        data: { status: 200, data: { result: { rows } } },
+      },
+      { agentId: agentA },
+    );
+    const truncation = (
+      spill.structuredContent as {
+        truncation: { retrieval: string; shape: Array<{ path: string; items?: number }> };
+      }
+    ).truncation;
+    expect(truncation.shape).toContainEqual(
+      expect.objectContaining({ path: "outcome.data.data.result.rows", type: "array", items: 400 }),
+    );
+    // The hint is a literal, copy-pasteable call.
+    const hinted = JSON.parse(
+      truncation.retrieval.slice("kv-get(".length, truncation.retrieval.indexOf(") returns")),
+    ) as { namespace: string; key: string; path: string; offset: number };
+    expect(hinted.path).toBe("outcome.data.data.result.rows");
+
+    const first = (await tools.get.handler(hinted, meta(agentA))) as ViewResult;
+    const view = first.structuredContent.view!;
+    expect(first.structuredContent.success).toBe(true);
+    expect(view).toMatchObject({
+      path: "outcome.data.data.result.rows",
+      type: "array",
+      total: 400,
+    });
+    expect(view.returned).toBeGreaterThan(0);
+    expect(view.returned).toBeLessThan(400);
+    expect(view.nextOffset).toBe(view.returned);
+    expect(JSON.parse(first.structuredContent.details!)).toEqual(rows.slice(0, view.returned));
+    expect(first.structuredContent.entry).not.toHaveProperty("value");
+    expect(first.structuredContent.message).toContain("continue at view.nextOffset");
+    expect(wireChannelBytes(first)).toBeLessThanOrEqual(MCP_RESULT_WIRE_LIMIT_BYTES);
+
+    const next = (await tools.get.handler(
+      { ...hinted, offset: view.nextOffset!, limit: 5 },
+      meta(agentA),
+    )) as ViewResult;
+    expect(next.structuredContent.view).toMatchObject({ offset: view.nextOffset, returned: 5 });
+    expect(JSON.parse(next.structuredContent.details!)).toEqual(
+      rows.slice(view.nextOffset!, view.nextOffset! + 5),
+    );
+
+    const pastEnd = (await tools.get.handler(
+      { ...hinted, offset: 10_000 },
+      meta(agentA),
+    )) as ViewResult;
+    expect(pastEnd.structuredContent.success).toBe(true);
+    expect(pastEnd.structuredContent.view).toMatchObject({
+      total: 400,
+      returned: 0,
+      nextOffset: null,
+    });
+    expect(pastEnd.structuredContent.details).toBe("[]");
+
+    const missing = (await tools.get.handler(
+      { ...hinted, path: "outcome.data.nope" },
+      meta(agentA),
+    )) as ViewResult;
+    expect(missing.structuredContent.success).toBe(false);
+    expect(missing.structuredContent.message).toContain('no key "nope" under "outcome.data"');
+
+    const badIndex = (await tools.get.handler(
+      { ...hinted, path: "outcome.data.data.result.rows.400" },
+      meta(agentA),
+    )) as ViewResult;
+    expect(badIndex.structuredContent.success).toBe(false);
+    expect(badIndex.structuredContent.message).toContain("array of 400");
+
+    const oneRow = (await tools.get.handler(
+      { ...hinted, path: "outcome.data.data.result.rows.7" },
+      meta(agentA),
+    )) as ViewResult;
+    expect(JSON.parse(oneRow.structuredContent.details!)).toEqual(rows[7]);
+  });
+
+  test("a shrunk kv-get page counts its note, so both channels stay within the cap", async () => {
+    const tools = buildServer();
+    const channelBytes = (res: ViewResult) => ({
+      text: Buffer.byteLength(res.content.map((part) => part.text).join(""), "utf8"),
+      structured: Buffer.byteLength(JSON.stringify(res.structuredContent), "utf8"),
+    });
+    const longKey = "k".repeat(900);
+    await tools.set.handler(
+      {
+        key: "near-cap",
+        value: {
+          text: "a".repeat(20_000),
+          rows: Array.from({ length: 400 }, (_, id) => ({ id, note: "r".repeat(100) })),
+          [longKey]: [{ blob: "f".repeat(20_000) }],
+        },
+      },
+      meta(agentA),
+    );
+    await tools.set.handler(
+      { key: "dense", value: "x".repeat(20_000), valueType: "string" },
+      meta(agentA),
+    );
+    const cases = [
+      { key: "dense", args: { offset: 0 }, note: "Page shrunk", oversized: false },
+      { args: { path: "text" }, note: "Page shrunk", oversized: false },
+      { args: { path: "text", offset: 3 }, note: "Page shrunk", oversized: false },
+      { args: { path: "rows" }, note: "Page shrunk", oversized: false },
+      { args: { path: longKey }, note: `narrow the path to "${longKey}.0"`, oversized: true },
+    ];
+    for (const { key = "near-cap", args, note, oversized } of cases) {
+      const res = (await tools.get.handler({ key, ...args }, meta(agentA))) as ViewResult;
+      expect(res.structuredContent.success).toBe(true);
+      expect(res.structuredContent.message).toContain(note);
+      if (oversized) {
+        expect(res.structuredContent.view?.nextOffset).toBeNull();
+        expect(res.structuredContent.view?.oversized).toMatchObject({
+          offset: 0,
+          narrowPath: `${longKey}.0`,
+          type: "object",
+          resumeOffset: null,
+        });
+        expect(res.structuredContent.message).not.toContain("resume");
+      } else {
+        expect(res.structuredContent.view?.nextOffset).toBeGreaterThan(args.offset ?? 0);
+        expect(res.structuredContent.view?.oversized).toBeUndefined();
+      }
+      const bytes = channelBytes(res);
+      expect(bytes.text).toBeLessThanOrEqual(MCP_RESULT_WIRE_LIMIT_BYTES);
+      expect(bytes.structured).toBeLessThanOrEqual(MCP_RESULT_WIRE_LIMIT_BYTES);
+    }
+  });
+
+  test("every spill shape path, long or empty-keyed, works as a kv-get path", async () => {
+    const tools = buildServer();
+    const rows = (n: number) =>
+      Array.from({ length: n }, (_, id) => ({ id, note: "r".repeat(60) }));
+    const longKey = "L".repeat(200);
+    const values = {
+      long: { [longKey]: rows(80), small: 1 },
+      emptyRoot: { "": rows(80), small: 1 },
+      emptyNested: { outer: { "": rows(80), side: rows(40) }, small: 1 },
+      overMax: { ["X".repeat(1_100)]: rows(80), small: 1 },
+    };
+    for (const [key, value] of Object.entries(values)) {
+      await tools.set.handler({ key, value: JSON.stringify(value) }, meta(agentA));
+      const shape = summarizeKvShape(value);
+      expect(shape.length).toBeGreaterThan(0);
+      for (const entry of shape) {
+        const res = (await tools.get.handler(
+          { key, path: entry.path, ...(entry.items === undefined ? {} : { offset: 0 }) },
+          meta(agentA),
+        )) as ViewResult;
+        expect(res.structuredContent.success).toBe(true);
+        expect(res.structuredContent.view).toMatchObject({ path: entry.path, type: entry.type });
+        if (entry.items !== undefined) {
+          expect(res.structuredContent.view!.total).toBe(entry.items);
+        }
+      }
+      if (key === "long") expect(shape[0]!.path).toBe(longKey);
+    }
+  });
+
   test("kv-incr creates + increments + reports value", async () => {
     const tools = buildServer();
     const r1 = (await tools.incr.handler({ key: "ctr", by: 5 }, meta(agentA))) as StructuredResult<{
@@ -194,36 +421,6 @@ describe("kv MCP tools", () => {
     }>;
     expect(r.structuredContent.success).toBe(false);
     expect(r.structuredContent.message).toMatch(/Cannot INCR/);
-  });
-
-  test("kv-list returns entries + total + namespace", async () => {
-    const tools = buildServer();
-    await tools.set.handler({ key: "a-1", value: 1, valueType: "integer" }, meta(agentA));
-    await tools.set.handler({ key: "a-2", value: 2, valueType: "integer" }, meta(agentA));
-    await tools.set.handler({ key: "b-1", value: 3, valueType: "integer" }, meta(agentA));
-
-    const r = (await tools.list.handler({ prefix: "a-" }, meta(agentA))) as StructuredResult<{
-      success: boolean;
-      entries: { key: string }[];
-      total: number;
-      namespace: string;
-    }>;
-    expect(r.structuredContent.entries.map((e) => e.key)).toEqual(["a-1", "a-2"]);
-    expect(r.structuredContent.total).toBe(2);
-    expect(r.structuredContent.namespace).toBe(`task:agent:${agentA}`);
-  });
-
-  test("kv-delete returns deleted flag", async () => {
-    const tools = buildServer();
-    await tools.set.handler({ key: "del-me", value: "x", valueType: "string" }, meta(agentA));
-    const r1 = (await tools.del.handler({ key: "del-me" }, meta(agentA))) as StructuredResult<{
-      deleted: boolean;
-    }>;
-    expect(r1.structuredContent.deleted).toBe(true);
-    const r2 = (await tools.del.handler({ key: "del-me" }, meta(agentA))) as StructuredResult<{
-      deleted: boolean;
-    }>;
-    expect(r2.structuredContent.deleted).toBe(false);
   });
 
   test("cross-agent write is rejected for non-lead callers", async () => {

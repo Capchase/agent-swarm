@@ -10,10 +10,15 @@ export interface McpTool {
   name: string;
   description?: string;
   inputSchema: Record<string, unknown>;
+  /** JSON Schema of `structuredContent`, when the server declares one. */
+  outputSchema?: Record<string, unknown>;
+  /** Server metadata, e.g. `anthropic/alwaysLoad` from task tool manifests. */
+  _meta?: Record<string, unknown>;
 }
 
 export interface McpToolCallResult {
   content: Array<{ type: string; text?: string }>;
+  structuredContent?: Record<string, unknown>;
   isError?: boolean;
 }
 
@@ -39,6 +44,8 @@ type McpHttpClientOptions = {
   omitEmptyAuthHeaders?: boolean;
   /** Revalidate the resolved request URL immediately before every fetch. */
   validateUrl?: (url: string) => void;
+  /** Fetch used for every request. Defaults to the global fetch. */
+  fetch?: typeof fetch;
 };
 
 export class McpHttpClient {
@@ -86,7 +93,7 @@ export class McpHttpClient {
     const url = this.useRawUrl ? this.baseUrl : `${this.baseUrl}/mcp`;
     try {
       this.options.validateUrl?.(url);
-      const res = await fetch(url, {
+      const res = await (this.options.fetch ?? fetch)(url, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -94,7 +101,10 @@ export class McpHttpClient {
       });
 
       if (!res.ok) {
-        throw new Error(`MCP request failed: ${res.status} ${res.statusText}`);
+        // `status` lets callers tell an auth failure from a retryable server error.
+        throw Object.assign(new Error(`MCP request failed: ${res.status} ${res.statusText}`), {
+          status: res.status,
+        });
       }
 
       // Capture session ID from response.

@@ -5,7 +5,11 @@ description: Run multi-step AI agent pipelines automatically — trigger workflo
 
 Agent Swarm includes a **workflow automation engine** that lets you define multi-step processes as directed acyclic graphs (DAGs). Workflows connect triggers, conditions, and actions into pipelines that execute automatically.
 
+Workers can create, edit, and delete workflow definitions by default. With `RESTRICT_WORKER_WRITES=true`, only lead agents, operators, and authorized users can make these changes.
+
 Bundled workflows declare the parameters and integrations they require. If one is enabled before setup is complete, it reports `needs_setup` with exactly what is missing in the dashboard and refuses to trigger until setup is complete. Operator-created workflows remain unaffected unless they opt into the same `params`, `requiredParams`, and `requires` metadata.
+
+If you are deciding which workflows a small team should run and where the human gate belongs, [Small tech team operating model](/docs/playbooks/use-cases/small-tech-team-operating-model) covers the ownership boundary and the staged rollout.
 
 ## Core Concepts
 
@@ -15,19 +19,21 @@ A workflow consists of:
 - **Executors** — Class-based step implementations with Zod-typed config and output schemas
 - **Triggers** — Entry points: webhook (HMAC-SHA256, timestamped HMAC, shared token), schedule (ref), or manual
 - **Checkpoint durability** — Atomic DB write after every step; resume from last checkpoint on crash
-- **Fan-out / convergence** — Parallel execution via array `next`, or item-driven agent-task fan-out via `foreach`, with automatic convergence gating
+- **Fan-out / convergence** — Parallel execution via array `next`, or item-driven fan-out via `foreach` (any executor as the body, with an optional concurrency cap), with automatic convergence gating
 
 ### Executor Types
 
-The engine includes 12 built-in executor types:
+The engine includes 15 built-in executor types:
 
 | Executor | Description |
 |----------|-------------|
 | `script` | Run a shell script or JavaScript expression |
 | `swarm-script` | Run a reusable TypeScript script from the swarm catalog with optional `args`, `scope`, `pinHash`, and a configurable `timeoutMs` wall-clock budget |
 | `agent-task` | Create and delegate a task to a swarm agent |
-| `foreach` | Fan out one agent task per array item, wait for every child, and emit one aggregate result |
+| `foreach` | Fan out one body node (any executor except `foreach`) per array item, with an optional concurrency cap, wait for every child, and emit one aggregate result |
 | `raw-llm` | Call an LLM directly with a prompt template |
+| `system-one-decision` | Make typed decisions (probability, choice, score) over supplied state with a SystemOne model such as Jev or Clef. Can send uncertain answers to a person |
+| `system-one-extraction` | Read typed values (text, numbers, dates, durations, lists, estimates, forecasts) out of a text and up to 4 images, with Cloudflare Clairic |
 | `vcs` | Version control operations (create PR, merge, etc.) |
 | `property-match` | Route based on matching properties in step input |
 | `code-match` | Route based on a custom JavaScript expression in a sandbox |
@@ -35,16 +41,235 @@ The engine includes 12 built-in executor types:
 | `validate` | Validate step output; can halt or trigger retry |
 | `human-in-the-loop` | Pause workflow for human approval or input via the dashboard |
 | `wait` | Pause for a fixed duration (`mode: "time"`) or until a workflow event matching an optional filter (`mode: "event"`); event mode supports `run` / `global` scope and an optional `timeoutMs` that routes to the `timeout` port |
+| `sub-workflow` | Run another workflow as a child run with explicit `inputs`, wait until it is terminal, and output its node outputs; a failed or cancelled child fails the node |
 
 Each executor has typed config and output schemas available via `GET /api/executor-types` (returns JSON Schemas via Zod v4 `z.toJSONSchema()`).
+
+### Inline script environment
+
+An inline `script` node can pass an optional `config.env` map to its Bash, Python, or TypeScript process. Values are strings and support workflow interpolation, just like `args`:
+
+```json
+{
+  "id": "gitlab-check",
+  "type": "script",
+  "config": {
+    "runtime": "python",
+    "env": {
+      "GITLAB_TOKEN": "{{input.gitlabToken}}",
+      "PROJECT_ID": "{{input.projectId}}"
+    },
+    "script": "import os; token = os.environ['GITLAB_TOKEN']; project = os.environ['PROJECT_ID']"
+  }
+}
+```
+
+Read variables with `$NAME` in Bash, `os.environ["NAME"]` in Python, or `process.env.NAME` in TypeScript. Names must match `[A-Za-z_][A-Za-z0-9_]*`, and values cannot contain NUL bytes. The names `PATH`, `HOME`, `LANG`, `LC_ALL`, `TMPDIR`, `PWD`, `SHLVL`, and `OLDPWD` are reserved and cannot be set through `env` (case-insensitive). Native loader controls (`LD_*`, `DYLD_*`, `GCONV_PATH`, `GLIBC_TUNABLES`, `LOCPATH`, `NLSPATH`, `GETCONF_DIR`) and shell controls / special variables (including `BASH_*`, `BASH`, `BASHOPTS`, `BASHPID`, `ENV`, `SHELLOPTS`, `IFS`, `OPTIND`, `OPTERR`, `PS0`–`PS4`, `EPOCHSECONDS`, and `EPOCHREALTIME`) are also rejected before spawning: they can execute code before resource limits or be rewritten by the shell. See the [complete reserved-name list](https://github.com/desplega-ai/agent-swarm/blob/main/runbooks/workflows.md#script-config). Use application names such as `GITLAB_TOKEN`, `PROJECT_ID`, and `MY_SETTING`. The process receives only the built-in environment plus the explicitly supplied variables, never all of the server's environment. Omitting `env` keeps existing behavior; `args` remains supported.
+
+Use secret input references rather than literal tokens. Secret workflow inputs stay masked as `***REDACTED***` in saved step inputs while the script receives the real values. Values passed through `env` are not inserted into the script or intermediate shell's command-line arguments. This does not isolate secrets from other processes with permission to read their environment, and environment size limits still apply. Avoid printing credentials or embedding them in executable source. The separate `swarm-script` node does not use this field.
+
+### Catalog scripts
 
 `swarm-script` is the durable, reusable counterpart to inline `script` nodes. In workflow definitions it accepts `scriptName`, optional `scope` (`agent` or `global`), optional `pinHash`, JSON `args`, and `timeoutMs`. The timeout defaults to `30000` ms, accepts integers from `1000` through `300000` (5 minutes), and raises the script runtime's wall-clock budget for I/O-bound work while still respecting the separate 60-second CPU-time ceiling.
 
 For `config.args`, values written as an **exact single token** such as `{{input.payload}}` preserve the resolved JSON type, so objects, arrays, numbers, and booleans reach the script as native values. If you wrap a token with surrounding text, such as `"prefix-{{input.id}}"`, interpolation falls back to string output. Raw-token resolution is scoped to the node's local interpolation context, including any explicit `inputs` mapping on that node.
 
+### Choosing a decider
+
+When a node has to decide, use the cheapest node that can decide. Agents authoring workflows apply this rule by default, so you do not need to ask for `system-one-decision`.
+
+| The decision is | Use |
+|---|---|
+| A fact: a count, PR state, flag, date, lookup, regex, or schema check | `script`, `property-match`, or `code-match` |
+| A bounded judgment: pass/fail, pick one of N, a score on a rubric, or the probability that a claim is true | `system-one-decision` |
+| Free-form generation, or findings a later node reads | `raw-llm` or `agent-task` |
+
+Jev is weak at counting. For a hybrid, count in a `script` and pass the number to `system-one-decision` as part of `state`.
+
+### SystemOne Decision
+
+A `system-one-decision` node (display name "SystemOne Decision") sends one `state` and a map of questions to a typed-decisions model and returns one validated answer per question. Jev (TypeSafe) and Clef (Cloudflare Workers AI) are peer models for it; the node name is not model-specific. It reaches the model through a `provider`: `typesafe` or `openrouter` (Jev), `cloudflare` (Clef or Clef-flash on Workers AI), `laya`, or `openai` (the OpenAI Decisions API, `gpt-6-luna`). A node that names no provider uses the swarm's `SYSTEM_ONE_DEFAULT_PROVIDER` setting (Settings → Configuration, Workflows group), which is `typesafe` when unset; set it to `cloudflare` to run every such node on Clef with no workflow edit. Each provider needs its own global secret, `TYPESAFE_API_KEY`, `OPENROUTER_API_KEY`, `LAYA_API_KEY`, `OPENAI_DECISIONS_API_KEY`, or `CLOUDFLARE_API_TOKEN` (`CLOUDFLARE_API_KEY` is read when it is unset); `laya` also needs `LAYA_URL`, its server's base URL, and `cloudflare` needs `CLOUDFLARE_ACCOUNT_ID`, as global config values. The key is read on the server and never appears in a definition, a step output, or an error.
+
+```json
+{
+  "id": "qualify",
+  "type": "system-one-decision",
+  "inputs": { "lead": "trigger.lead" },
+  "config": {
+    "provider": "typesafe",
+    "model": "jev-1.13.0",
+    "state": "{{lead}}",
+    "questions": {
+      "fit": {
+        "type": "noul",
+        "instructions": "Is this a real engineering team seeking agent workflow automation?",
+        "criteria": { "true": "A matching team with a concrete use case", "false": "Spam or no matching team" }
+      },
+      "authority": {
+        "type": "choice",
+        "instructions": "What purchasing authority does the message support?",
+        "criteria": { "buyer": "Can approve the purchase", "champion": "Influences the decision", "unknown": "Not established" }
+      }
+    },
+    "returns": { "fit": { "type": "noul" }, "authority": { "type": "choice" } }
+  },
+  "next": "gate"
+}
+```
+
+- `provider` is `typesafe`, `openrouter`, `laya`, `openai`, or `cloudflare`, and must be a literal. Unset means `SYSTEM_ONE_DEFAULT_PROVIDER`, read at run time. `model` is that provider's own id (`jev-1.13.0` on `typesafe`, `typesafe/jev-1.13` on `openrouter`, `gpt-6-luna` on `openai`, `clef` or `clef-flash` on `cloudflare`); unset means the provider's default. `openrouter` also runs the other decision models on its route, such as Perplexity Decider (`~perplexity/pplx-decider-latest`, `~perplexity/pplx-decider-flash-latest`), `google/gemini-decision-1`, `liquid/d1.1`, and `baseten/joey-1`; Connect › AI providers › System One lists all of them. `laya` has no default and sends no `model`, because it silently ignores one it does not know. Every provider returns the same output, so everything below holds on each, except that `laya`'s confidence is its `answer_confidence`, the top probability. `openai` speaks its own request format, which the node translates; an OpenAI refusal of any question fails the step. `cloudflare` takes at most 64 questions per node. There is no fallback: a node does not switch to another provider when its own key is missing.
+- Question types are `noul` (probability that a claim is true), `choice` (2 to 255 named options), and `score` (2 to 10 ordered levels). `returns` repeats each question id and type, and a mismatch is rejected when the workflow is saved.
+- The output is `{ model, answers, usage }`, plus `routing: { model }` on `laya` (the checkpoint that answered). A downstream node reads `<alias>.answers.<question>.<field>` through an `inputs` mapping. A `noul` answer is `{ type, noul }` with no confidence. `choice` and `score` answers carry `probabilities` and `confidence`.
+- A low-confidence answer is still a success. To have a person review the uncertain ones, set `humanReview` (below). To route on a threshold yourself, put it in the next node, such as `property-match` or `code-match`, and route the uncertain band to `human-in-the-loop`.
+- The node retries connection errors, 408, 429, and 5xx itself, up to `maxRetries` (0 to 3, default 2) within `timeoutMs` (default 30000). It never retries a 401, a 422, or an answer that fails validation. Do not set `retry` or `validation.retry` on a `system-one-decision` node.
+- An unresolved `{{token}}` fails the step before the request is sent.
+
+#### Human review
+
+Set `humanReview` to define a confidence band in the same node. An answer whose confidence is inside the band goes to a person instead of passing straight through.
+
+```json
+"humanReview": {
+  "band": { "min": 0.5, "max": 0.8 },
+  "approvers": { "users": ["head-of-sales"], "policy": "any" },
+  "timeout": { "seconds": 86400, "action": "reject" }
+},
+"next": { "approved": "route", "rejected": "discard", "timeout": "escalate" }
+```
+
+- `band` is `min` and `max`, each 0 to 1, and both ends count as inside. `choice` and `score` answers are tested on the `confidence` they report. A `noul` answer reports none, so it is tested on `max(noul, 1 - noul)`. The number is the provider's own, so a band tuned on one model does not carry to another. On `laya` it is `answer_confidence`, the top probability.
+- `approvers`, `timeout`, and `notifications` are the `human-in-the-loop` settings. The node raises the request through that executor: same approvers, `waiting` run state, Slack notification, and approval card. Nothing is built twice.
+- If any answer is in the band, the run waits. The card asks the person to accept or reject the decision, and asks one question for each answer in the band. Leave it empty to confirm what the model said, or pick another option to replace it. Answers outside the band stay the model's.
+- The output is the same `{ model, answers, usage }`, plus `review`. `review.status` is `not_required`, `approved`, `rejected`, or `timeout`. `review.questions.<id>` records the confidence tested, whether it was in the band, and `decidedBy` (`model` or `human`). When a person decided, `modelAnswer` keeps what the model said. Rejected and timed-out decisions leave `answers` as the model's.
+- `next` must be a port map with `approved` (every accepted answer, whether the model's or a person's) and optionally `rejected` and `timeout`. A string or list `next` is refused, because it would run the same nodes after a rejection.
+
+#### Keys and preflight
+
+The swarm checks a `system-one-decision` node's key before first use. Set `TYPESAFE_API_KEY`, `OPENROUTER_API_KEY`, `LAYA_API_KEY`, `OPENAI_DECISIONS_API_KEY`, or `CLOUDFLARE_API_TOKEN` as a global secret on the Secrets page (Settings > Secrets). For `laya`, also set `LAYA_URL`, and for `cloudflare`, `CLOUDFLARE_ACCOUNT_ID` (the 32-character account id), as a global config value (`set-config`, scope `global`). `openai` never uses `OPENAI_API_KEY`. Every message names the key or config value for the node's provider.
+
+- **Saving a workflow** with a `system-one-decision` node whose key is missing succeeds and returns a warning: in the tool result message and `data.warnings` over MCP, and as `warnings` on the workflow body over HTTP. A save is not rejected, because definitions are also saved before a human has supplied the key and the key can change later.
+- **Starting a run** fails before any node executes when the key is missing. The run is recorded as `failed` with no steps and no request sent. Retrying a failed run is refused, and the run stays failed, while a node still to run needs a missing key.
+- **A key the provider refuses** (HTTP 401 or 403) fails the step with `<KEY> was rejected by <provider>` and is not retried.
+
+#### Example: a laya decision end to end
+
+This workflow classifies a text with `provider: laya`, sends borderline answers to a person, and branches on the result. It is the definition of the `system-one-decision-demo` workflow that was run live against laya.
+
+1. **Run your own laya server.** Calls do not go through any desplega API: your swarm's API server calls your laya server directly, so it must be able to reach it. laya is `@desplega.ai/laya-server` from [laya-js](https://github.com/desplega-ai/laya-js), on npm or built from its Dockerfile (no image is published). The [deploy guide](https://github.com/desplega-ai/laya-js/tree/main/docs/deploy) covers Docker, Kubernetes, and hosted platforms. It runs on CPU; plan for about 8 GB of RAM for now, since the Docker image has been measured peaking at 7 GB under load. Give the server a `LAYA_API_KEY` and wait for `GET /health` to return `status: "ok"`. Without a laya server, use the default `typesafe` provider instead.
+2. **Point the swarm at it.** Set `LAYA_URL` to the server's base URL as a global config value (`set-config`, scope `global`, not secret). Set `LAYA_API_KEY` to the same token you gave the server as a global secret on the Secrets page (Settings > Secrets). The URL must be `https`; plain `http` is accepted for `localhost` only.
+3. **Create the workflow** with a manual trigger:
+
+```json
+{
+  "name": "system-one-decision-demo",
+  "triggerSchema": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string" } } },
+  "definition": {
+    "onNodeFailure": "fail",
+    "nodes": [
+      {
+        "id": "decide",
+        "type": "system-one-decision",
+        "inputs": { "text": "trigger.text" },
+        "config": {
+          "provider": "laya",
+          "state": "{{text}}",
+          "questions": {
+            "sentiment": {
+              "type": "choice",
+              "instructions": "What is the sentiment of this customer review?",
+              "criteria": { "positive": "satisfied", "negative": "unhappy", "mixed": "both good and bad" }
+            }
+          },
+          "returns": { "sentiment": { "type": "choice" } },
+          "timeoutMs": 30000,
+          "maxRetries": 1,
+          "humanReview": {
+            "band": { "min": 0.5, "max": 0.8 },
+            "approvers": { "roles": ["admin"], "policy": "any" },
+            "title": "Borderline laya answer",
+            "timeout": { "seconds": 900, "action": "reject" }
+          }
+        },
+        "next": { "approved": "gate", "rejected": "rejected-end", "timeout": "timeout-end" }
+      },
+      {
+        "id": "gate",
+        "type": "property-match",
+        "inputs": { "s": "decide.answers.sentiment.choice" },
+        "config": { "conditions": [{ "field": "s", "op": "eq", "value": "positive" }], "mode": "all" },
+        "next": { "true": "pass-end", "false": "fail-end" }
+      },
+      { "id": "pass-end", "type": "script", "config": { "runtime": "bash", "script": "echo pass" } },
+      { "id": "fail-end", "type": "script", "config": { "runtime": "bash", "script": "echo fail" } },
+      { "id": "rejected-end", "type": "script", "config": { "runtime": "bash", "script": "echo rejected" } },
+      { "id": "timeout-end", "type": "script", "config": { "runtime": "bash", "script": "echo timeout" } }
+    ]
+  }
+}
+```
+
+Set `approvers` to whoever reviews the borderline answers. Replace the `script` end nodes with the real work for each branch.
+
+4. **Trigger it** with `trigger-workflow` (`triggerData: { "text": "..." }`), the dashboard, or `POST /api/workflows/<id>/trigger` with the body `{ "text": "..." }`.
+5. **Read the result** on the `decide` step. `answers.sentiment.choice` is the label, `answers.sentiment.confidence` is laya's top probability, and `routing.model` is the checkpoint that answered (`english` for English text; laya picks it from the text because the node sends no `model`). When the confidence falls in the band, the run waits on an approval; after it resolves, `review.status` says how and `review.questions.sentiment.decidedBy` says whether the model or a person produced the answer.
+
+The live runs of this definition:
+
+| Input | Answer | Confidence | Path |
+|---|---|---|---|
+| Clearly positive review | `positive` | 0.94 | `approved` → `gate` → `pass-end` |
+| Clearly negative review | `negative` | 0.98 | `approved` → `gate` → `fail-end` |
+| Mixed review | `mixed` | 0.71 | in the band: waited, a person approved, then `gate` → `fail-end` |
+
+Each laya call took under 0.7 s.
+
+Prefer `choice` questions on laya for now. On laya-server 0.1.0, a `noul` question asking whether the review was positive returned close to 0 for every input, including clearly positive ones, while the same judgment as a `choice` answered correctly. Check a `noul` question against a few known inputs before you rely on it.
+
+### SystemOne Extraction
+
+A `system-one-extraction` node (display name "SystemOne Extraction") sends one `state` text, and optionally up to 4 images, to a typed-extraction model and returns one typed answer per declared field. The model is Cloudflare's Clairic on Workers AI (`provider: cloudflare`, the only provider today). A node that names no provider uses `SYSTEM_ONE_EXTRACT_DEFAULT_PROVIDER`, read at run time with `cloudflare` as the fallback. It shares the decision node's provider registry, credential, preflight, transport, and error messages: it needs the global secret `CLOUDFLARE_API_TOKEN` (or `CLOUDFLARE_API_KEY`) and the global config value `CLOUDFLARE_ACCOUNT_ID`.
+
+```json
+{
+  "id": "claim",
+  "type": "system-one-extraction",
+  "inputs": { "email": "trigger.email" },
+  "config": {
+    "state": "{{email}}",
+    "fields": {
+      "order_id": { "type": "text", "instructions": "Order number" },
+      "delivered_on": { "type": "date", "instructions": "Delivery date" },
+      "amount_paid": { "type": "number", "decimals": 2, "unit": "USD", "instructions": "Total paid including tax" },
+      "days_since_delivery": { "type": "duration", "unit": "days", "integer": true },
+      "damage": { "type": "list", "items": "text" },
+      "repair_cost": { "type": "estimate", "unit": "USD", "min": 10, "max": 5000, "scale": "log", "step": 1 }
+    }
+  },
+  "next": "decide"
+}
+```
+
+Field types and their options, checked when the workflow is saved:
+
+| Type | Options |
+|---|---|
+| `text`, `date`, `time`, `datetime` | `instructions`, `null_threshold` |
+| `number` | `instructions`, `unit`, `integer`, `decimals` (0-6), `null_threshold` |
+| `duration` | `instructions`, `unit` (`seconds` to `years`), `integer`, `decimals`, `null_threshold` |
+| `list` | `instructions`, `items` (`text`, `number`, or `date`; required), `decimals` (number lists) |
+| `estimate` | `instructions`, `min` and `max` (required; numbers, or ISO dates for a date estimate), `step`, `scale` (`linear` or `log`), `unit` |
+| `forecast` | `instructions`, `min` and `max` (required), `horizon` (1-64), `interval`, `scale`, `unit` |
+
+Each answer is at `<node>.answers.<field>`. `value` is the extracted value, or `null` when the input does not say. `guess` is what the model would have said anyway, `p_null` how likely "not in the input" is, `confidence` how sure it is of the value, and `span` (or `spans` for a list) the character offsets in `state`. An `estimate` adds `median`, `p10`, and `p90`; a `forecast` carries one entry per step in `value`, `median`, `p10`, and `p90`. Branch on `claim.answers.amount_paid.value`, or on `confidence`, with a `property-match` or a `system-one-decision` node.
+
+- `state` is a string; a structured value is sent as JSON text. It may be empty only when `images` are sent. `images` are base64 `data:` URLs or `{ content_type, base64 }` (PNG, JPEG, WebP; 4 MiB each, 8 MiB total). `referenceDate` (`YYYY-MM-DD`) anchors dates written without a year.
+- Field ids double as output paths, so they use letters, digits, `_`, and `-` (no dots), up to 64 characters.
+- The node has no `humanReview`. A wrong value is a typed value a person would have to type back in, so route a low `confidence` to a `human-in-the-loop` node instead.
+- Retries, time budget, and the ban on `retry` and `validation.retry` are the same as for `system-one-decision`.
+
 ### Foreach fan-out
 
-A `foreach` node resolves `config.over` to an array, creates one `agent-task` child for each item, waits for all children to finish, and exposes an aggregate result to its successor. Use an exact interpolation token for `over` so the value remains an array; `itemKey` must identify a unique, non-empty string property on every item.
+A `foreach` node resolves `config.over` to an array, runs its `body` (any executor except `foreach`; `sub-workflow` runs one child workflow per item) once for each item, waits for all children to finish, and exposes an aggregate result to its successor. Use an exact interpolation token for `over` so the value remains an array; `itemKey` must identify a unique, non-empty string property on every item.
 
 ```yaml
 - id: review-by-agent
@@ -61,7 +286,9 @@ A `foreach` node resolves `config.over` to an array, creates one `agent-task` ch
   next: summarize
 ```
 
-In v1, `body.type` is limited to `agent-task`, all children fan out together, and `concurrency` is rejected. Child steps use synthetic IDs such as `review-by-agent#agent-id`. The default `onNodeFailure: "fail"` stops the run on a failed child; `"continue"` lets the remaining children finish and records failed entries in the aggregate alongside `okCount` and `failedCount`.
+Set `concurrency` (an integer, 1 or more) to cap how many items are in flight; without it every item starts at once. The cap holds across restarts. Child steps use synthetic IDs such as `review-by-agent#agent-id`.
+
+`failurePolicy` is `"fail-fast"` or `"collect-outcomes"`, and defaults from `onNodeFailure` (`"continue"` collects outcomes, the default `"fail"` is fail-fast). Fail-fast cancels the queued items, lets in-flight items finish, and fails the run. Collect-outcomes lets every item finish and records failed entries in the aggregate alongside `okCount` and `failedCount`. Retrying a failed fan-out with `retry-workflow-run` reruns only the failed and cancelled items, each as a new attempt; completed items keep their output.
 
 ## Defining a Workflow
 
@@ -88,15 +315,20 @@ The `next` field supports three formats:
         "id": "check-type",
         "type": "property-match",
         "label": "Check Event Type",
-        "config": { "property": "event", "match": "pull_request.opened" },
-        "next": { "match": "create-review", "no_match": null }
+        "inputs": { "event": "trigger.event" },
+        "config": {
+          "conditions": [{ "field": "event", "op": "eq", "value": "pull_request.opened" }],
+          "mode": "all"
+        },
+        "next": { "true": "create-review" }
       },
       {
         "id": "create-review",
         "type": "agent-task",
         "label": "Create Review Task",
+        "inputs": { "pr": "trigger.pull_request" },
         "config": {
-          "taskTemplate": "Review PR #{{input.number}}: {{input.title}}",
+          "template": "Review PR #{{pr.number}}: {{pr.title}}",
           "tags": ["review", "automated"],
           "priority": 60
         }
@@ -106,6 +338,8 @@ The `next` field supports three formats:
 }
 ```
 
+The webhook payload supplies `event` and `pull_request`. A nonmatching event ends the branch because no `false` target is declared.
+
 ### Triggers
 
 | Type | Description |
@@ -113,15 +347,72 @@ The `next` field supports three formats:
 | `webhook` | HTTP POST to `/api/workflows/:id/trigger` with optional verification |
 | `schedule` | References a schedule by ID — the schedule creates workflow runs at configured times |
 | `manual` | Triggered via the `trigger-workflow` MCP tool or dashboard UI |
-| `event` | Starts from a named internal event; `slack.message` is currently supported |
+| `event` | Starts from a named internal event: Slack, Azure DevOps, GitHub or Jira (table below) |
 
-An event trigger uses `{ "type": "event", "eventName": "slack.message" }`. The Slack message payload becomes the workflow's `triggerData` and contains `channel`, `text`, `user`, `ts`, and `threadTs`; any configured `triggerSchema` is applied before a run starts.
+An event trigger uses `{ "type": "event", "eventName": "slack.message" }`. The Slack message payload becomes the workflow's `triggerData` and contains `channel`, `text`, `user`, `ts`, and `threadTs`; any configured `triggerSchema` is applied before a run starts. Bot messages are dropped unless the bot is listed for that channel in [`SLACK_WORKFLOW_BOT_IDS`](/docs/integrations/slack#bot-messages-and-workflows); a listed bot's post carries `botId` (and `user` only when Slack sends one) and starts workflows without creating an agent task.
+
+### Event triggers
+
+| `eventName` | Fed by | `match` fields |
+|---|---|---|
+| `slack.message` | Slack | none |
+| `azure-devops.work_item.assigned`, `azure-devops.work_item.commented` | Azure DevOps service hooks | none |
+| `github.pull_request.opened`, `.ready_for_review`, `.synchronize`, `.closed` | GitHub webhook | `repo`, `label`, `assignee` |
+| `github.issue.opened`, `.assigned`, `.labeled` | GitHub webhook | `repo`, `label`, `assignee` |
+| `github.issue_comment.created` | GitHub webhook | `repo`, `label`, `assignee` |
+| `github.check_suite.completed` | GitHub webhook | `repo` |
+| `jira.issue.assigned`, `jira.issue.commented`, `jira.issue.transitioned` | Jira dynamic webhook | `project`, `label`, `assignee`, `status` |
+| `app.row.created`, `app.row.updated`, `app.row.deleted` | App row writes | `appId` (required), `model`, `changed`, `where` |
+| `swarm:task.updated` | Task status changes | `changed`, `where` |
+
+The GitHub and Jira triggers read the integration webhooks the swarm already authenticates (the GitHub signature, the Jira URL token), so a workflow needs no secret of its own. Set `match` so a workflow does not start on every event. A run starts only when every given field matches the payload, compared case-insensitively:
+
+```json
+{
+  "type": "event",
+  "eventName": "github.issue.labeled",
+  "match": { "repo": "acme/api", "label": "needs-triage" }
+}
+```
+
+- `repo` is the GitHub `owner/name`. `project` is the Jira project key. `status` is the Jira status the issue moved to.
+- `label` is the label the delivery added on `github.issue.labeled`, and any current label elsewhere.
+- `assignee` is the new assignee on an `assigned` event (GitHub login, Jira display name or accountId), and any current assignee elsewhere.
+- A field the payload lacks never matches. A field outside the event's column is rejected when the workflow is saved.
+
+The payload uses the same flat shape as the Azure DevOps triggers: `action`, `title`, `user_login`, plus `repo`, `number`, `html_url`, `labels`, `assignees`, `head_sha` (GitHub) or `issue_key`, `project`, `status`, `assigned_to`, `previous_assignee`, `previous_status`, `comment` (Jira). `github.issue_comment.created` starts only on a new comment, not an edit or delete.
+
+Each GitHub and Jira payload carries `delivery_id`: the `X-GitHub-Delivery` header, or Jira's `X-Atlassian-Webhook-Identifier`. A redelivery or retry with the same id starts no second run of a workflow. `wait` nodes keep receiving these events as before.
+
+#### Row and task events
+
+An app row write (create, patch, delete, and sync passes that change a column) emits `app.row.*` once it commits. Every task status change emits `swarm:task.updated`. Imports, migrations, index rebuilds and app deletion emit nothing, and a write that changes no model column emits nothing.
+
+```json
+{
+  "type": "event",
+  "eventName": "app.row.updated",
+  "match": {
+    "appId": "<app id>",
+    "model": "issue",
+    "changed": ["status"],
+    "where": { "after.status": "needs-repro" }
+  }
+}
+```
+
+- `appId` and `model` compare exactly. `changed` starts the run when any listed column changed.
+- `where` uses the `wait` node filter: an object of dot paths compared for equality, or a `(payload) => boolean` source of at most 2 KB.
+- The payload is `{ appId, model, rowId, op, before, after, changed, origin, delivery_id }`. On `swarm:task.updated`, `model` is `swarm:task`, `before` is `{ status }` and `after` holds the task's id, title, status, statusKind, failureReason, agentId, creatorAgentId, requestedByUserId, taskType, tags, parentTaskId, workflowRunId and lastUpdatedAt.
+- The run acts as the workflow's creator, who must be able to read the row. Saving an `app.row.*` trigger needs `app.use` on `appId`. Saving `swarm:task.updated` needs `task.read.own`; a person's workflow must also set `where["after.requestedByUserId"]` to their own user id. Both checks run again on every delivery.
+- These events start workflows only. They never reach the event bus, and a `wait` node on one of these names is refused when the workflow is saved.
+- Loop guard: a run started by one of these events carries an origin chain of the workflows and actions it came from. A script node passes the chain to `ctx.swarm.app_actionRun` and `ctx.swarm.task_actionRun`, so rows an action writes, and a task `swarm:task.reopen` returns to the queue, carry it too. A workflow already in the chain, or a chain three hops long, does not start. Each workflow starts at most 30 such runs per minute (swarm config `ONTOLOGY_EVENT_RUNS_PER_MINUTE`); a run past the cap is recorded as skipped with error `rate-cap`.
 
 Workflow runs preserve the human who actually triggered them in `createdBy`. Authenticated HTTP and MCP triggers use the trusted caller context, schedules use their creator when present, and Kapso routing uses its resolved sender. Generic ownerless webhooks and creatorless schedules remain unattributed rather than inheriting the workflow author's identity. Retry, resume, and recovery paths rehydrate this requester from the run so agent tasks created later keep the same attribution.
 
 ### Webhook verification formats
 
-Webhook triggers verify signatures only when `hmacSecret` is set. The secret can be a literal, an environment reference such as `${WEBHOOK_SECRET}`, or a swarm secret reference such as `secret.SUPERAGENT_WEBHOOK_SECRET`.
+Webhook triggers verify signatures only when `hmacSecret` is set. The secret can be a literal, an environment reference such as `${WEBHOOK_SECRET}`, or a swarm secret reference such as `secret.SUPERAGENT_WEBHOOK_SECRET`. An operator can limit which environment variables a `${NAME}` reference may read with [`WORKFLOW_INPUT_ENV_ALLOWLIST`](/docs/ui/configuration#workflow-env-allowlist).
 
 Omitting `verification` keeps the legacy behavior: HMAC-SHA256 over the raw request body, accepting either `sha256=<hex>` or bare hex. The verifier checks `hmacHeader` first and then the legacy fallback headers.
 
@@ -142,6 +433,19 @@ Set `verification.format` to make the expected format explicit. Explicit formats
   "verification": {
     "format": "hmac-sha256",
     "header": "X-Hub-Signature-256"
+  }
+}
+```
+
+Use `hmac-sha1` for senders that sign the raw body with HMAC-SHA1, such as Vercel (`x-vercel-signature`, bare hex) or GitHub's legacy `X-Hub-Signature` (`sha1=<hex>`). Both shapes are accepted. The header defaults to `X-Hub-Signature`.
+
+```json
+{
+  "type": "webhook",
+  "hmacSecret": "secret.VERCEL_WEBHOOK_SECRET",
+  "verification": {
+    "format": "hmac-sha1",
+    "header": "x-vercel-signature"
   }
 }
 ```
@@ -175,6 +479,94 @@ Use `token-equality` for shared-token providers such as GitLab. The configured `
 }
 ```
 
+Use `standard-webhooks` for any sender that follows the [Standard Webhooks](https://www.standardwebhooks.com/) specification (for example Granola, or services built on Svix-compatible signing). The headers are fixed by the spec, so there is no `header` field:
+
+- `webhook-id`, `webhook-timestamp` (unix seconds), and `webhook-signature` must all be present.
+- The signed content is `<webhook-id>.<webhook-timestamp>.<raw body>`, HMAC-SHA256 keyed with the base64-decoded secret. Store the sender's signing secret as-is in `hmacSecret`; a `whsec_` prefix is stripped automatically.
+- `webhook-signature` is a space-delimited list of `v1,<base64>` entries. Any matching `v1` entry is accepted, so senders can rotate secrets without downtime. Other versions (such as asymmetric `v1a`) are ignored.
+- Timestamps more than `toleranceSeconds` (default `300`) in the past or future are rejected.
+
+```json
+{
+  "type": "webhook",
+  "hmacSecret": "secret.GRANOLA_WEBHOOK_SECRET",
+  "verification": {
+    "format": "standard-webhooks",
+    "toleranceSeconds": 300
+  }
+}
+```
+
+### Webhook delivery filter
+
+A sender that delivers every event (a GitHub org hook set to "Send me everything", a GitLab project hook, a Standard Webhooks endpoint) would otherwise create one workflow run per delivery. Set `filter` on the webhook trigger to start runs only when the request headers and the JSON body match.
+
+`filter` is an AND of allowlists. A string is a one-value list. Header names are case-insensitive. Header values, body paths, and body scalars are exact: `1` does not match `"1"`. A missing field does not match. Body paths are dot-separated, and a numeric segment indexes an array (`commits.0.id`).
+
+```json
+{
+  "type": "webhook",
+  "hmacSecret": "secret.GITHUB_WEBHOOK_SECRET",
+  "filter": {
+    "headers": { "x-github-event": ["pull_request"] },
+    "body": {
+      "action": ["opened", "reopened", "ready_for_review", "synchronize"]
+    }
+  }
+}
+```
+
+GitLab actions live on `object_attributes.action`. Standard Webhooks puts the event name in the JSON field `type`:
+
+```json
+{
+  "type": "webhook",
+  "hmacSecret": "secret.GITLAB_WEBHOOK_TOKEN",
+  "verification": { "format": "token-equality", "header": "X-Gitlab-Token" },
+  "filter": {
+    "headers": { "X-Gitlab-Event": ["Merge Request Hook"] },
+    "body": { "object_attributes.action": ["open", "reopen", "update"] }
+  }
+}
+```
+
+```json
+{
+  "type": "webhook",
+  "hmacSecret": "secret.STANDARD_WEBHOOK_SECRET",
+  "verification": { "format": "standard-webhooks" },
+  "filter": { "body": { "type": ["contact.created"] } }
+}
+```
+
+- The filter runs after signature verification and before a run or step is saved. A bad signature is still `401`.
+- A header or body miss returns `200` with `{ "skipped": true, "reason": "filter-not-matched", "match": { "source": "header" | "body", "path": "<field>" } }`. The received value is not included. GitHub counts a non-2xx reply as a failed delivery, so the skip stays 2xx.
+- The response names the first miss. Header clauses are checked in the order written, then body clauses.
+- Only the first value of a repeated header is read.
+- Omit `filter` to add no header or body clauses.
+
+`preset` is sugar for the older `events` allowlist. It does not filter by itself.
+
+| `preset` | Where `events` is read |
+|---|---|
+| `github` (also the default) | header `X-GitHub-Event` |
+| `gitlab` | header `X-Gitlab-Event` |
+| `standard-webhooks` | JSON body field `type` |
+
+`events` and `eventHeader` still work. They are a deprecated alias of one clause, AND-ed with `filter`. `eventHeader` overrides the preset and always reads a header. An events miss returns `200` with `{ "skipped": true, "reason": "event-not-allowed", "event": "<name or null>" }`. Omitting `events`, or setting it to `[]`, adds no event clause.
+
+```json
+{
+  "type": "webhook",
+  "hmacSecret": "secret.GITHUB_WEBHOOK_SECRET",
+  "preset": "github",
+  "events": ["pull_request"],
+  "filter": {
+    "body": { "action": ["opened", "reopened", "ready_for_review", "synchronize"] }
+  }
+}
+```
+
 ### Cooldown
 
 Workflows support a cooldown period to prevent rapid re-triggering:
@@ -185,7 +577,29 @@ Workflows support a cooldown period to prevent rapid re-triggering:
 }
 ```
 
-A second trigger within the cooldown window results in a run with `skipped` status.
+A second trigger within the cooldown window results in a run with `skipped` status. The window runs from the last run start (any status but `skipped`) and, by default, also from the last successful run's finish. Set `"from": "start"` to count from starts only, so a long run never pushes out the next trigger of a fixed-time schedule. Simultaneous triggers start at most one run.
+
+### Safe retries (`Idempotency-Key`)
+
+`POST /api/workflows` and `POST /api/workflows/{id}/trigger` accept an optional `Idempotency-Key` header. Generate one key per logical operation (a UUID works) and send the same key with the same body on every retry of it, including after a network timeout. The server accepts the operation once: a retry gets the original status and body, with `Idempotent-Replayed: true`, and creates no second workflow or run. A concurrent duplicate, a lost response and a server restart are all covered.
+
+```bash
+# One key per logical trigger; resend the same $KEY on every retry of it.
+KEY=$(uuidgen)
+curl -X POST "$MCP_BASE_URL/api/workflows/$WORKFLOW_ID/trigger" \
+  -H "Authorization: Bearer $AGENT_SWARM_API_KEY" \
+  -H "Idempotency-Key: $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"pr": {"number": 42}}'
+```
+
+- The key is scoped to the authenticated caller, the operation and (for trigger) the workflow. Another caller's identical key is a separate operation. It is not a credential.
+- The same key with a different body returns `409`. A request rejected before it is accepted (validation, trigger schema, disabled workflow) does not use up the key.
+- A retry of a trigger returns the original `runId` and `skipped`, even if the workflow was disabled or edited since. It never starts, resumes or waits for the run.
+- If the workflow is deleted, a retry returns `410`. The key is never reused, and nothing is created again.
+- Accepted keys do not expire.
+
+This guarantees the server accepts a request once. It does not make the nodes of a run exactly-once: a run's external side effects follow the usual retry and recovery rules. It is separate from cooldown, which skips runs by time for every caller. See [runbooks/workflows.md § Idempotent create and trigger](https://github.com/desplega-ai/agent-swarm/blob/main/runbooks/workflows.md#idempotent-create-and-trigger).
 
 ### Trigger payload validation (`triggerSchema`)
 
@@ -258,19 +672,24 @@ This is useful for fan-out patterns where some branches may fail but you still w
 
 ### Per-Step Retry
 
-Each node can define a `retryPolicy`:
+Each node can define a `retry` policy on the node itself (not inside `config`):
 
 ```json
 {
-  "retryPolicy": {
+  "retry": {
     "maxRetries": 3,
-    "backoff": "exponential",
-    "initialDelayMs": 1000
+    "strategy": "exponential",
+    "baseDelayMs": 1000,
+    "maxDelayMs": 60000
   }
 }
 ```
 
-Backoff strategies: `exponential`, `linear`, `static`. The poller detects failed steps and re-executes them according to the policy. Before a retry, the engine restores completed upstream outputs from step checkpoints, so declared inputs resolve to the same values as the original execution. Retrying a failed run also reconstructs the branch selected by each completed step and never revives a branch that was not taken.
+Backoff strategies: `exponential`, `linear`, `static`. The poller detects failed steps and re-executes them according to the policy.
+
+For an `agent-task` node, `retry` also covers a task that fails after dispatch, for example one the heartbeat fails with `superseded_workflow_task` after a worker restart. The engine detaches the failed task and the poller dispatches a fresh task for the same step. `onNodeFailure` applies only once `maxRetries` is spent. A cancelled task is never retried. Before a retry, the engine restores completed upstream outputs from step checkpoints, so declared inputs resolve to the same values as the original execution. Retrying a failed run also reconstructs the branch selected by each completed step and never revives a branch that was not taken.
+
+A deploy or heartbeat remediation that cuts an in-flight `agent-task` step fails its task with `superseded_workflow_task`. When the node has no `retry`, the engine applies an implicit policy for that reason only: one retry, `static`, after 30 seconds. A second cut, or any other failure, follows `onNodeFailure`. An explicit `retry` always wins, so set `"retry": { "maxRetries": 0 }` on a node with external side effects (posting, paying, merging) that must not run twice. Steps inside a `foreach` body do not get the implicit retry yet; a cut item follows its fan-out's failure policy, and `retry-workflow-run` reruns only the failed items.
 
 ### Per-Node Timeout
 
@@ -295,7 +714,11 @@ For orchestration that needs more than 5 minutes, launch a durable one-off scrip
 
 ### Cancelling a Workflow Run
 
-Running or waiting workflow runs can be cancelled using the `cancel-workflow-run` MCP tool. Cancellation terminates all non-terminal steps and their associated tasks. An optional reason can be provided for audit purposes.
+Running or waiting workflow runs can be cancelled using the `cancel-workflow-run` MCP tool, the API (`POST /api/workflow-runs/{id}/cancel`) or the dashboard. An optional reason can be provided for audit purposes.
+
+The cancel covers the run and every child run below it, including children of earlier retry attempts. In one transaction it cancels their non-terminal steps, tasks, pending approvals and queued retries, and marks every unfinished run `cancelled`. A child run that already completed or failed keeps its status and result. After the cancel, no step, task, child run or retry starts anywhere in that tree, and a late task result or approval does not resume it. Cancelling an already cancelled run again finishes any child runs still open.
+
+Cancellation does not stop work that is already executing outside the database, such as a running script or an agent session before its worker sees the task cancelled, and it does not undo external side effects.
 
 ### Per-Step Validation
 
@@ -324,7 +747,7 @@ By default, upstream step outputs are **not** available for interpolation. Built
 - For trigger data: `{ "pr": "trigger.pullRequest" }` → `{{pr.number}}`
 - Without `inputs`, ordinary templates referencing upstream nodes resolve to empty strings and report the token in run diagnostics
 
-Executable source has a stricter boundary. Inline `script` source may interpolate only `input`, `workflow`, `swarm`, and `run`; pass trigger or upstream values through `config.args` so they arrive as argv instead of executable text. Named `swarm-script` source is never workflow-interpolated, so pass all dynamic values through its `args` object. Disallowed or unresolved source tokens fail the node before execution, while unrelated mustache strings remain literal data.
+Executable source has a stricter boundary. Inline `script` source may interpolate only `input`, `workflow`, `swarm`, and `run`; pass trigger or upstream values through `config.args` or `config.env` so they arrive as data instead of executable text. Named `swarm-script` source is never workflow-interpolated, so pass all dynamic values through its `args` object. The same allowlist covers `code-match` `config.code` and a string `wait` `config.filter`: in `code-match` code, read trigger, alias and `item` values from the function's `input` argument. A string wait filter receives only the event payload, so match run values with the object form of `filter`. Disallowed or unresolved source tokens fail the node before execution, while unrelated mustache strings remain literal data.
 
 ### Structured Output (`outputSchema`)
 
@@ -394,6 +817,8 @@ Interpolation sources available in node config:
 
 Every workflow update creates a snapshot in the version history table, recording the previous definition. This provides an audit trail and enables rollback.
 
+An update affects only runs that start after it. Each run keeps the definition it started with until it finishes, including after a resume, a retry, or a server restart. To run an edited workflow, trigger a new run; retrying a failed run re-runs it on its original definition.
+
 ## MCP Tools
 
 | Tool | Description |
@@ -406,7 +831,7 @@ Every workflow update creates a snapshot in the version history table, recording
 | `patch-workflow-node` | Partially update a single node in a workflow with automatic version snapshots |
 | `delete-workflow` | Delete a workflow and its run history |
 | `trigger-workflow` | Manually trigger a workflow execution |
-| `get-workflow-run` | Get details of a specific workflow run |
+| `get-workflow-run` | Get details of a specific workflow run; pass `fields: "slim"` to omit the run context and step inputs |
 | `list-workflow-runs` | List paginated slim run rows (20 by default, 100 max); use `includeContext: true` only when a page needs full contexts |
 | `retry-workflow-run` | Retry a failed workflow run |
 | `cancel-workflow-run` | Cancel a running or waiting workflow run |
@@ -417,6 +842,14 @@ omits full `context` and trigger data to keep routine history queries small.
 Follow `page.hasMore` / `page.nextOffset` for pagination, call
 `get-workflow-run` to retrieve one run with its steps and context, or pass
 `includeContext: true` for an explicitly full page.
+
+`get-workflow-run` (and `GET /api/workflow-runs/{id}`) returns the full run by
+default: the run `context` plus each step's `input`, a snapshot of the context
+when the step started. In runs with loops (polling, `wait`, iterations) that
+grows with steps × context size. Pass `fields: "slim"` (`?fields=slim` over
+HTTP) to drop both and keep statuses, outputs, errors, diagnostics, retry
+fields and the parent link, which is enough for monitoring and deciding what
+to do next.
 
 ## Dashboard UI
 
@@ -446,11 +879,57 @@ The `human-in-the-loop` executor pauses a workflow until a human responds via th
 }
 ```
 
-Question types supported: `approval` (yes/no), `text`, `single-select`, `multi-select`, and `boolean`.
+Question types supported: `approval` (yes/no), `text`, `single-select`, `multi-select`, `boolean`, and `config` (set a swarm config key or secret; see below).
+
+Set `allowOther: true` on a `single-select` or `multi-select` question to add an **Other** choice with a free-text field, so the reviewer can answer outside the listed options. The typed text is stored as the answer: `responses.<id>` is that string for a single-select, and one extra entry in the array for a multi-select. The dashboard lists **Other** as the last choice, with the next number key after the options; picking it (click, number key, or Space on the highlight) shows the text field and focuses it, and the field stays hidden until then; a Slack card with a single single-select question adds an **Other…** button that opens a text modal, and a single multi-select question gets an **Answer…** button that opens a form with its options as checkboxes and an Other field (up to five options; more go to the dashboard).
+
+```json
+{ "id": "env", "type": "single-select", "label": "Where?", "allowOther": true,
+  "options": [{ "value": "staging", "label": "Staging" }, { "value": "prod", "label": "Production" }] }
+```
 
 When the node executes, it creates an approval request accessible at `/approval-requests/{id}` in the dashboard. The workflow run pauses until a human responds. Upon resolution, a follow-up task is created for the requesting agent and the workflow resumes via the appropriate `next` port. Cancelling the run or its human-in-the-loop step marks the pending request as cancelled, rejects later responses, and updates any linked Slack approval thread so reviewers do not act on a stale gate.
 
 The dashboard validates every required response before submission. Missing or invalid approval, text, select, and boolean answers are marked inline and keep **Submit Response** disabled; if the server rejects a response, its error is shown directly so the user can correct it.
+
+### Config questions
+
+A `config` question asks a person to set one swarm config key from the dashboard, for example a token a new integration needs. Its settings sit in a nested `config` object:
+
+```json
+{
+  "id": "bitbucket_token",
+  "type": "config",
+  "config": { "key": "BITBUCKET_TOKEN", "scope": "global" }
+}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `config.key` | Yes | The swarm config key. Any key `PUT /api/config` accepts; reserved and internal keys are refused when the request is created. |
+| `config.scope` | Yes | `global`, `agent` or `repo`. |
+| `config.scopeId` | For `agent` / `repo` | Agent or repo id. From `request-human-input`, agent scope defaults to the calling agent. |
+| `config.isSecret` | No | Default `true`. An existing secret row always stays secret. |
+| `config.helpUrl` | No | Link shown next to the field. Integration keys get their docs link by default. |
+| `config.options` | No | Allowed values. Non-secret keys only. |
+| `config.defaultValue` | No | Prefilled value. Non-secret keys only; must be one of `options` when both are set. |
+
+`label` is optional and defaults to the key; the dashboard shows the integration's field label when it knows the key. The card shows whether the key is already set and when it was last updated, never a secret value. The person can keep the current value, replace it, or skip an optional question.
+
+Rules:
+
+- A request with a `config` question needs `approvers.policy: "any"`.
+- The value is written to `swarm_config` (encrypted for secrets) only when the request resolves approved. A rejection skips every config question.
+- Answering needs the same permission as `PUT /api/config`.
+- The request, the workflow step output and the follow-up task store only the result, never a secret:
+
+```json
+{ "key": "BITBUCKET_TOKEN", "scope": "global", "scopeId": null, "isSecret": true, "status": "set", "updatedAt": "2026-10-23T16:40:12.000Z" }
+```
+
+`status` is `set`, `kept` or `skipped`. Non-secret results also carry `value`.
+
+`questions` can also be built at run time: set it to one exact token such as `"{{plan.questions}}"` (with a matching `inputs` mapping) and the upstream array becomes the card's questions, for example one `single-select` per item. The array is validated when the node runs; a missing, empty, or malformed value (or more than 100 questions) fails the node without creating a card.
 
 ## Loop Support
 
@@ -463,6 +942,12 @@ The engine uses **iteration-aware idempotency keys** to distinguish between loop
   "definition": {
     "nodes": [
       {
+        "id": "start",
+        "type": "agent-task",
+        "config": { "template": "Prepare the draft requirements" },
+        "next": "generate"
+      },
+      {
         "id": "generate",
         "type": "agent-task",
         "config": { "template": "Generate a draft" },
@@ -471,7 +956,12 @@ The engine uses **iteration-aware idempotency keys** to distinguish between loop
       {
         "id": "validate",
         "type": "validate",
-        "next": { "pass": "publish", "retry": "generate" }
+        "inputs": { "draft": "generate" },
+        "config": {
+          "targetNodeId": "draft",
+          "prompt": "Does the draft in taskOutput meet the requirements and read clearly?"
+        },
+        "next": { "pass": "publish", "fail": "generate" }
       },
       {
         "id": "publish",
@@ -483,7 +973,7 @@ The engine uses **iteration-aware idempotency keys** to distinguish between loop
 }
 ```
 
-In this example, the `validate` node routes back to `generate` on failure, creating a loop that continues until validation passes.
+The `start` node provides an entry outside the cycle. The `draft` input maps the generator output into the validator context. In this example, the `validate` node routes back to `generate` on failure, creating a loop that continues until validation passes.
 
 ## Related
 

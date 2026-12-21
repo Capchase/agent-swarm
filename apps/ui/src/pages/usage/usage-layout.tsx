@@ -4,18 +4,13 @@ import {
   type LucideIcon,
   PanelLeftClose,
   PanelLeftOpen,
+  PiggyBank,
   Wallet,
 } from "lucide-react";
 import { useCallback, useEffect } from "react";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { NavLink, Outlet, useLocation } from "react-router-dom";
+import { SectionTabs } from "@/components/shared/section-tabs";
 import { Button } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { readStringParam, useUrlSearchState } from "@/hooks/use-url-search-state";
 import { cn } from "@/lib/utils";
@@ -32,6 +27,7 @@ const USAGE_NAV: UsageNavItem[] = [
   { title: "Usage", path: "/usage", icon: BarChart3, end: true },
   { title: "Budgets", path: "/usage/budgets", icon: Wallet },
   { title: "Metrics", path: "/usage/metrics", icon: LayoutDashboard },
+  { title: "Savings", path: "/usage/savings", icon: PiggyBank },
 ];
 
 const RAIL_COLLAPSED_KEY = "agent-swarm:usage-rail-collapsed";
@@ -46,7 +42,7 @@ function readCollapsed(): boolean {
 }
 
 /**
- * Two-column shell for the usage section — same left-rail / mobile-Select
+ * Two-column shell for the usage section — same left-rail / mobile tab-strip
  * pattern as SettingsLayout. The rail drives nested routes (`/usage` index =
  * Usage, `/usage/budgets` = Budgets) rendered into the `<Outlet/>`. The
  * desktop rail is collapsible with state persisted in localStorage. Each
@@ -54,7 +50,6 @@ function readCollapsed(): boolean {
  */
 export function UsageLayout() {
   const location = useLocation();
-  const navigate = useNavigate();
   const { searchParams, setParam } = useUrlSearchState();
   const railParam = readStringParam(searchParams, "rail");
   const collapsed =
@@ -78,26 +73,19 @@ export function UsageLayout() {
     ) ?? USAGE_NAV[0];
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 md:flex-row md:gap-6">
-      {/* Mobile: Select picker above the content. */}
-      <div className="md:hidden shrink-0 mb-4">
-        <Select value={activeItem.path} onValueChange={(next) => navigate(next)}>
-          <SelectTrigger className="w-full">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {USAGE_NAV.map((item) => (
-              <SelectItem key={item.path} value={item.path}>
-                {item.title}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
+    // Usage double scroller - the shell fills the height only at lg+; below lg it flows inside `main`.
+    <div className="flex flex-col lg:flex-1 lg:min-h-0 lg:flex-row lg:gap-6">
+      {/* Mobile: a tab strip above the content (no select repeating the page name). */}
+      <SectionTabs
+        label="Usage"
+        tabs={USAGE_NAV}
+        activePath={activeItem.path}
+        className="lg:hidden shrink-0 mb-4"
+      />
 
       {/* Desktop: left rail. */}
       {!collapsed ? (
-        <nav aria-label="Usage" className="hidden md:flex md:flex-col md:gap-0.5 md:w-48 shrink-0">
+        <nav aria-label="Usage" className="hidden lg:flex lg:flex-col lg:gap-0.5 lg:w-48 shrink-0">
           <div className="flex items-center justify-between px-3 pb-1">
             <span className="text-[11px] font-mono uppercase tracking-[0.12em] text-muted-foreground">
               Usage
@@ -139,9 +127,9 @@ export function UsageLayout() {
       ) : null}
 
       {/* Content area — embedded pages own their own scroll container. */}
-      <div className={cn("flex flex-col flex-1 min-h-0 relative", collapsed && "md:pl-10")}>
+      <div className={cn("relative flex flex-col lg:flex-1 lg:min-h-0", collapsed && "lg:pl-10")}>
         {collapsed ? (
-          <div className="hidden md:flex absolute top-0 left-0 z-10">
+          <div className="hidden lg:flex absolute top-0 left-0 z-10">
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button

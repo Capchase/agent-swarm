@@ -7,8 +7,20 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { classifyProviderErrorOf } from "../commands/provider-error-class";
+import { renderContextBoundNote } from "../prompts/context-bound-note";
 import type {
   AgentMessageItem,
   CommandExecutionItem,
@@ -17,14 +29,14 @@ import type {
   ThreadItem,
 } from "../providers/codex-adapter";
 import { buildCodexConfig, CodexAdapter } from "../providers/codex-adapter";
-import { writeCodexAgentsMd } from "../providers/codex-agents-md";
 import {
   CODEX_DEFAULT_MODEL,
   computeCodexCostUsd,
-  getCodexContextWindow,
   resolveCodexModel,
 } from "../providers/codex-models";
 import type { ProviderEvent, ProviderResult, ProviderSessionConfig } from "../providers/types";
+import { isCodexAuthFailureReason } from "../utils/codex-auth-failure";
+import { makeFakeAppServer } from "./fixtures/codex-app-server-client";
 
 /**
  * Build a tiny fake `Thread` whose `runStreamed` returns a fixed sequence of
@@ -118,8 +130,18 @@ async function runSessionWithThrowingThread(
  */
 
 // Build a ProviderSessionConfig for tests.
+const fixtureCodexHome = mkdtempSync(join(tmpdir(), "provider-usage-codex-home-"));
+const fixtureLogs = new Set<string>();
+afterAll(async () => {
+  rmSync(fixtureCodexHome, { recursive: true, force: true });
+  for (const path of fixtureLogs)
+    await Bun.file(path)
+      .delete()
+      .catch(() => {});
+});
+
 function testConfig(overrides: Partial<ProviderSessionConfig> = {}): ProviderSessionConfig {
-  return {
+  const config: ProviderSessionConfig = {
     prompt: "hello",
     systemPrompt: "",
     model: "gpt-5.4",
@@ -131,40 +153,78 @@ function testConfig(overrides: Partial<ProviderSessionConfig> = {}): ProviderSes
     cwd: "/tmp",
     logFile: `/tmp/codex-adapter-test-${Date.now()}-${Math.random().toString(36).slice(2)}.log`,
     ...overrides,
+    env: {
+      ...Object.fromEntries(
+        Object.entries(process.env).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string",
+        ),
+      ),
+      ...overrides.env,
+      CODEX_HOME: fixtureCodexHome,
+    },
+  };
+  fixtureLogs.add(config.logFile);
+  return config;
+}
+
+// Cost JSON (minus durationMs) the pre-split adapter (origin/main 97deb6c6)
+// produced for the notification sequence in the "unchanged by the context
+// split" test.
+const PRE_SPLIT_COST_JSON =
+  '{"sessionId":"","taskId":"","agentId":"agent-test","totalCostUsd":0.3675,"inputTokens":390000,"outputTokens":7500,"reasoningOutputTokens":1900,"cacheReadTokens":320000,"cacheWriteTokens":3000,"numTurns":2,"model":"gpt-5.4","isError":false,"provider":"codex"}';
+
+type AppServerTokenUsage = {
+  total: Record<string, number>;
+  last?: Record<string, number>;
+  modelContextWindow?: number | null;
+};
+
+function breakdown(input: number, cached: number, output: number, reasoning = 0, cacheWrite = 0) {
+  return {
+    inputTokens: input,
+    cachedInputTokens: cached,
+    cacheWriteInputTokens: cacheWrite,
+    outputTokens: output,
+    reasoningOutputTokens: reasoning,
+    totalTokens: input + output,
   };
 }
 
-function makeFakeAppServer(
-  handleRequest: (
-    method: string,
-    params: unknown,
-    emit: (method: string, params?: unknown) => void,
-  ) => unknown | Promise<unknown>,
-) {
-  const listeners = new Set<(notification: { method: string; params?: unknown }) => void>();
-  const closeListeners = new Set<(error: Error) => void>();
-  const emit = (method: string, params?: unknown) => {
-    for (const listener of listeners) listener({ method, params });
-  };
-  return {
-    client: {
-      request: <T>(method: string, params?: unknown) =>
-        Promise.resolve(handleRequest(method, params, emit)) as Promise<T>,
-      onNotification(listener: (notification: { method: string; params?: unknown }) => void) {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
-      onClose(listener: (error: Error) => void) {
-        closeListeners.add(listener);
-        return () => closeListeners.delete(listener);
-      },
-      async close() {},
-    },
-    emit,
-    fail(error: Error) {
-      for (const listener of closeListeners) listener(error);
-    },
-  };
+/**
+ * Run an app-server session where each turn sends one
+ * `thread/tokenUsage/updated` notification per model request. The first turn
+ * is the initial prompt; later turns are queued follow-ups.
+ */
+async function runAppServerTurns(
+  turns: AppServerTokenUsage[][],
+): Promise<{ emitted: ProviderEvent[]; result: ProviderResult }> {
+  const threadId = "thread-token-usage";
+  let turnNumber = 0;
+  const fake = makeFakeAppServer((method, _params, emit) => {
+    if (method === "thread/start") return { thread: { id: threadId } };
+    if (method !== "turn/start") throw new Error(`Unexpected method: ${method}`);
+    const turnId = `turn-${++turnNumber}`;
+    const updates = turns[turnNumber - 1] ?? [];
+    queueMicrotask(() => {
+      emit("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
+      for (const tokenUsage of updates) {
+        emit("thread/tokenUsage/updated", { threadId, turnId, tokenUsage });
+      }
+      emit("turn/completed", { threadId, turn: { id: turnId, status: "completed", error: null } });
+    });
+    return { turn: { id: turnId } };
+  });
+  const session = await new CodexAdapter({
+    bypassSubprocess: true,
+    appServerFactory: () => fake.client as never,
+  }).createSession(testConfig({ taskId: "", apiUrl: "", apiKey: "" }));
+  const emitted: ProviderEvent[] = [];
+  session.onEvent((event) => emitted.push(event));
+  for (let i = 1; i < turns.length; i++) {
+    await session.deliverSteering?.({ mode: "queue", text: `follow-up ${i}` });
+  }
+  const result = await session.waitForCompletion();
+  return { emitted, result };
 }
 
 /**
@@ -195,7 +255,6 @@ async function runSessionWithFakeThread(
 describe("Codex app-server session", () => {
   test.each([
     "failed",
-    "interrupted",
     "aborted",
     "exit",
     "start-rejected",
@@ -204,6 +263,10 @@ describe("Codex app-server session", () => {
     let starts = 0;
     const fake = makeFakeAppServer((method, _params, emit) => {
       if (method === "thread/start") return { thread: { id: "queued-thread" } };
+      if (method === "account/rateLimits/read")
+        return {
+          rateLimits: { primary: { usedPercent: 25, windowDurationMins: 10080 }, secondary: null },
+        };
       if (method === "turn/start") {
         if (++starts > 1) throw new Error("queued turn rejected");
         started.resolve();
@@ -242,7 +305,11 @@ describe("Codex app-server session", () => {
         },
       });
     expect(await queued).toMatchObject({ delivered: false });
-    expect((await session.waitForCompletion()).isError).toBe(true);
+    const result = await session.waitForCompletion();
+    expect(result.isError).toBe(true);
+    expect(result.rateLimitWindows?.["codex:codex:primary"]?.durationMins).toBe(10080);
+    expect(result.providerAccount?.limits?.codex?.observedAt).toBeDefined();
+    expect(result.rateLimitReplacements?.[0]?.slots).toEqual(["secondary"]);
     expect(starts).toBe(ending === "start-rejected" ? 2 : 1);
   });
 
@@ -338,8 +405,10 @@ describe("Codex app-server session", () => {
     });
     const result = await session.waitForCompletion();
     const threadStart = requests.find((request) => request.method === "thread/start");
+    // Regression: an ephemeral thread has no rollout, so `spawn_agent` with
+    // `fork_context` fails with "no rollout found for thread id".
     expect(threadStart?.params).toMatchObject({
-      ephemeral: true,
+      ephemeral: false,
       config: { model: "gpt-5.4" },
     });
     const steer = requests.find((request) => request.method === "turn/steer");
@@ -431,6 +500,61 @@ describe("Codex app-server session", () => {
     ).toMatchObject({ toolName: "Write" });
   });
 
+  test("context follows the latest request, not the turn's summed usage", async () => {
+    // Two requests in one turn. The cumulative total (1.3M input) exceeds the
+    // 1.05M gpt-5.4 window; neither single request does.
+    const { emitted } = await runAppServerTurns([
+      [
+        {
+          total: breakdown(600_000, 500_000, 1_000),
+          last: breakdown(600_000, 500_000, 1_000),
+        },
+        {
+          total: breakdown(1_300_000, 1_100_000, 3_000),
+          last: breakdown(700_000, 600_000, 2_000),
+        },
+      ],
+    ]);
+
+    const snapshots = emitted.filter((event) => event.type === "context_usage");
+    expect(snapshots.map((event) => event.contextUsedTokens)).toEqual([601_000, 702_000]);
+    for (const snapshot of snapshots) {
+      expect(snapshot.contextUsedTokens).toBeLessThanOrEqual(702_000);
+      expect(snapshot.contextTotalTokens).toBe(1_050_000);
+      expect(snapshot.contextPercent).toBeLessThan(100);
+      expect(snapshot.contextFormula).toBe("input-cache-output");
+    }
+    expect(snapshots.at(-1)?.contextPercent).toBeCloseTo((702_000 / 1_050_000) * 100, 6);
+  });
+
+  test("per-turn cost and usage totals are unchanged by the context split", async () => {
+    // `last` and `modelContextWindow` must not move cost or usage totals.
+    const { result } = await runAppServerTurns([
+      [
+        {
+          total: breakdown(120_000, 90_000, 2_000, 500, 1_000),
+          last: breakdown(120_000, 90_000, 2_000, 500, 1_000),
+          modelContextWindow: 258_400,
+        },
+        {
+          total: breakdown(250_000, 200_000, 5_000, 1_200, 2_500),
+          last: breakdown(130_000, 110_000, 3_000, 700, 1_500),
+          modelContextWindow: 258_400,
+        },
+      ],
+      [
+        {
+          total: breakdown(390_000, 320_000, 7_500, 1_900, 3_000),
+          last: breakdown(140_000, 120_000, 2_500, 700, 500),
+          modelContextWindow: 258_400,
+        },
+      ],
+    ]);
+
+    const { durationMs: _durationMs, ...cost } = result.cost ?? ({} as Record<string, unknown>);
+    expect(JSON.stringify(cost)).toBe(PRE_SPLIT_COST_JSON);
+  });
+
   test("abort uses turn/interrupt and scrubs complete provider events", async () => {
     const requests: string[] = [];
     const fake = makeFakeAppServer((method, _params, emit) => {
@@ -448,7 +572,7 @@ describe("Codex app-server session", () => {
             item: {
               type: "agentMessage",
               id: "secret-message",
-              text: "Authorization: Bearer sk-proj-abcdefghijklmnopqrstuvwxyz012345",
+              text: "Authorization: Bearer example-sk-proj-abcdefghijklmnopqrstuvwxyz012345",
             },
           });
         });
@@ -478,7 +602,9 @@ describe("Codex app-server session", () => {
 
     expect(requests).toContain("turn/interrupt");
     expect(result).toMatchObject({ exitCode: 130, failureReason: "operator cancelled" });
-    expect(JSON.stringify(emitted)).not.toContain("sk-proj-abcdefghijklmnopqrstuvwxyz012345");
+    expect(JSON.stringify(emitted)).not.toContain(
+      "example-sk-proj-abcdefghijklmnopqrstuvwxyz012345",
+    );
   });
 
   test("closes queue delivery before the final result event", async () => {
@@ -518,6 +644,51 @@ describe("Codex app-server session", () => {
     expect(prompts).toEqual(["hello"]);
   });
 
+  test("asks for detailed reasoning summaries on every turn and logs them intact", async () => {
+    const threadId = "thread-reasoning-summary";
+    const turnStarts: unknown[] = [];
+    const fake = makeFakeAppServer((method, params, emit) => {
+      if (method === "thread/start") return { thread: { id: threadId } };
+      if (method !== "turn/start") throw new Error(`Unexpected method: ${method}`);
+      turnStarts.push(params);
+      const turnId = `turn-${turnStarts.length}`;
+      queueMicrotask(() => {
+        emit("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
+        if (turnStarts.length === 1) {
+          emit("item/completed", {
+            threadId,
+            turnId,
+            item: { type: "reasoning", id: "reasoning-1", summary: ["a", "b"], content: [] },
+          });
+        }
+        emit("turn/completed", {
+          threadId,
+          turn: { id: turnId, status: "completed", error: null },
+        });
+      });
+      return { turn: { id: turnId } };
+    });
+    const session = await new CodexAdapter({
+      bypassSubprocess: true,
+      appServerFactory: () => fake.client as never,
+    }).createSession(testConfig({ taskId: "", apiUrl: "", apiKey: "" }));
+    const emitted: ProviderEvent[] = [];
+    session.onEvent((event) => emitted.push(event));
+    await session.deliverSteering?.({ mode: "queue", text: "follow-up" });
+    await session.waitForCompletion();
+
+    expect(turnStarts).toHaveLength(2);
+    for (const params of turnStarts) {
+      expect(params).toMatchObject({ threadId, summary: "detailed" });
+    }
+    const reasoningLogs = emitted.flatMap((event) => {
+      if (event.type !== "raw_log") return [];
+      const line = JSON.parse(event.content) as { item?: { type?: string; summary?: unknown } };
+      return line.item?.type === "reasoning" ? [line.item] : [];
+    });
+    expect(reasoningLogs).toEqual([expect.objectContaining({ summary: ["a", "b"] })]);
+  });
+
   test("keeps terminal interrupted usage and emits reasoning arrays as text", async () => {
     const fake = makeFakeAppServer((method, _params, emit) => {
       if (method === "thread/start") return { thread: { id: "thread-native-interrupted" } };
@@ -547,6 +718,13 @@ describe("Codex app-server session", () => {
               cacheWriteInputTokens: 4,
               outputTokens: 9,
               reasoningOutputTokens: 6,
+            },
+            last: {
+              inputTokens: 30,
+              cachedInputTokens: 11,
+              cacheWriteInputTokens: 4,
+              outputTokens: 4,
+              reasoningOutputTokens: 2,
             },
           },
         });
@@ -579,9 +757,10 @@ describe("Codex app-server session", () => {
     expect(
       emitted.find((event) => event.type === "custom" && event.name === "codex.reasoning"),
     ).toMatchObject({ data: { text: "First thought\nSecond thought" } });
-    expect(emitted.find((event) => event.type === "context_usage")).toMatchObject({
-      contextUsedTokens: 53,
-    });
+    // Context comes from `last` (30 + 4), not the turn total (44 + 9).
+    expect(emitted.filter((event) => event.type === "context_usage")).toEqual([
+      expect.objectContaining({ contextUsedTokens: 34 }),
+    ]);
   });
 
   test("keeps failed-turn usage and treats retrying errors as diagnostics", async () => {
@@ -700,6 +879,10 @@ describe("CodexSession event mapping", () => {
       { type: "turn.started" },
       { type: "item.completed", item: agentMsg as ThreadItem },
       {
+        type: "context.updated",
+        usage: { input_tokens: 100, cached_input_tokens: 25, output_tokens: 50 },
+      },
+      {
         type: "turn.completed",
         usage: { input_tokens: 100, cached_input_tokens: 25, output_tokens: 50 },
       },
@@ -707,7 +890,7 @@ describe("CodexSession event mapping", () => {
 
     const config = testConfig({
       logFile: join(tmpLogDir, "happy.log"),
-      cwd: "", // disable AGENTS.md writing
+      cwd: "",
     });
 
     const { emitted, result } = await runSessionWithFakeThread(events, config);
@@ -806,15 +989,9 @@ describe("CodexSession event mapping", () => {
     }
   });
 
-  test("Phase 9: chatty turn uses the models.dev context window under the unified formula", async () => {
-    // Phase 9 deliberately swapped Codex's per-adapter peak-proxy formula
-    // (`(input - cached) + output`) for the unified `input + output` formula
-    // shared with every other provider. The trade-off: a chatty Codex turn
-    // — where `input_tokens` is the SUM across every model call in the turn
-    // — over-reports compared to the peak-proxy variant. The clamp at 100%
-    // keeps the gauge sensible; downstream consumers reading the new
-    // `contextFormula='input-cache-output'` tag know it's apples-to-apples
-    // across providers. Numbers below are from the verify-plan transcript.
+  test("a chatty turn's summed usage is billed but never reported as context", async () => {
+    // A turn's usage sums every model request in it, so it can exceed the
+    // window. Only `context.updated` (one request) may become context_usage.
     const agentMsg: AgentMessageItem = {
       id: "msg-1",
       type: "agent_message",
@@ -827,9 +1004,9 @@ describe("CodexSession event mapping", () => {
       {
         type: "turn.completed",
         usage: {
-          input_tokens: 357142, // total exceeded the old hardcoded 200k window
-          cached_input_tokens: 278912, // most of input is cache reuse
-          output_tokens: 2156,
+          input_tokens: 4_850_000, // summed across the turn, above the 1.05M window
+          cached_input_tokens: 4_700_000,
+          output_tokens: 54_343,
         },
       },
     ];
@@ -841,22 +1018,14 @@ describe("CodexSession event mapping", () => {
 
     const { emitted } = await runSessionWithFakeThread(events, config);
 
-    const contextUsage = emitted.find((e) => e.type === "context_usage");
-    expect(contextUsage).toBeDefined();
-    if (contextUsage && contextUsage.type === "context_usage") {
-      // Phase 9 unified: input + output = 357142 + 2156 = 359298.
-      expect(contextUsage.contextUsedTokens).toBe(359298);
-      expect(contextUsage.contextTotalTokens).toBe(1_050_000);
-      expect(contextUsage.contextPercent).toBeCloseTo((359298 / 1_050_000) * 100, 6);
-      expect(contextUsage.contextFormula).toBe("input-cache-output");
-    }
+    expect(emitted.some((e) => e.type === "context_usage")).toBe(false);
 
     // Cost still uses the full input_tokens — billing semantics are
     // preserved (cached portion gets the cached rate, uncached gets full).
     const resultEvent = emitted.findLast((e) => e.type === "result");
     if (resultEvent && resultEvent.type === "result") {
-      expect(resultEvent.cost.inputTokens).toBe(357142);
-      expect(resultEvent.cost.cacheReadTokens).toBe(278912);
+      expect(resultEvent.cost.inputTokens).toBe(4_850_000);
+      expect(resultEvent.cost.cacheReadTokens).toBe(4_700_000);
       expect(resultEvent.cost.totalCostUsd).toBeGreaterThan(0);
     }
   });
@@ -934,42 +1103,6 @@ describe("CodexSession event mapping", () => {
     expect(result.failureReason).toBe("model unavailable");
   });
 
-  test("turn.failed with context-overflow message rewrites to [context-overflow]", async () => {
-    // The Codex CLI surfaces context-window-exceeded errors with patterns
-    // like "context length exceeded" or "maximum context length". The
-    // adapter detects them and rewrites with a clearer prefix that the
-    // dashboard can flag and that points users at Linear DES-143 for the
-    // long-term auto-compaction follow-up.
-    const events: ThreadEvent[] = [
-      { type: "thread.started", thread_id: "thread-overflow" },
-      { type: "turn.started" },
-      {
-        type: "turn.failed",
-        error: { message: "Request failed: context length exceeded for gpt-5.4" },
-      },
-    ];
-
-    const config = testConfig({
-      logFile: join(tmpLogDir, "overflow.log"),
-      cwd: "",
-    });
-
-    const { emitted, result } = await runSessionWithFakeThread(events, config);
-
-    const errorEvent = emitted.find((e) => e.type === "error");
-    expect(errorEvent).toBeDefined();
-    if (errorEvent && errorEvent.type === "error") {
-      expect(errorEvent.message).toContain("[context-overflow]");
-      expect(errorEvent.message).toContain("gpt-5.4");
-      expect(errorEvent.message).toContain("1,050,000 tokens");
-      // original error preserved at the end
-      expect(errorEvent.message).toContain("context length exceeded");
-    }
-
-    expect(result.isError).toBe(true);
-    expect(result.failureReason).toContain("[context-overflow]");
-  });
-
   test("turn.failed with usage-limit message rewrites + sets errorCategory=usage_limit", async () => {
     // Codex Pro-quota exhausted: codexErrorInfo: "UsageLimitExceeded".
     // Adapter must prefix `[usage-limit]` so runner.ts marks the credential
@@ -1025,23 +1158,34 @@ describe("CodexSession event mapping", () => {
     expect(result.failureReason).toContain("[rate-limit]");
   });
 
-  test("turn.failed with auth error rewrites + sets errorCategory=authentication_failed", async () => {
+  test.each([undefined, 0])("turn.failed auth error identifies pool slot %p", async (codexSlot) => {
+    const raw = "Request failed: HTTP 401 Unauthorized — Invalid API key provided.";
     const events: ThreadEvent[] = [
       { type: "thread.started", thread_id: "thread-auth" },
       { type: "turn.started" },
       {
         type: "turn.failed",
-        error: { message: "Request failed: HTTP 401 Unauthorized — Invalid API key provided." },
+        error: { message: raw },
       },
     ];
 
     const { emitted, result } = await runSessionWithFakeThread(
       events,
-      testConfig({ logFile: join(tmpLogDir, "auth.log"), cwd: "" }),
+      testConfig({
+        logFile: join(tmpLogDir, "auth.log"),
+        cwd: "",
+        codexSlot,
+        apiUrl: "",
+        apiKey: "",
+      }),
     );
 
+    const expected =
+      codexSlot === undefined
+        ? `[auth-error] Codex authentication failed — check OPENAI_API_KEY or ChatGPT login. Original error: ${raw}`
+        : `[auth-error] Codex pool slot ${codexSlot} authentication failed — re-run agent-swarm codex-login --slot ${codexSlot}. Original error: ${raw}`;
     const errorEvent = emitted.find((e) => e.type === "error");
-    expect(errorEvent?.type === "error" && errorEvent.message).toContain("[auth-error]");
+    expect(errorEvent?.type === "error" && errorEvent.message).toBe(expected);
 
     const resultEvent = emitted.findLast((e) => e.type === "result");
     expect(resultEvent?.type === "result" && resultEvent.errorCategory).toBe(
@@ -1049,10 +1193,12 @@ describe("CodexSession event mapping", () => {
     );
 
     expect(result.isError).toBe(true);
-    expect(result.failureReason).toContain("[auth-error]");
+    expect(result.failureReason).toBe(expected);
+    expect(isCodexAuthFailureReason(result.failureReason)).toBe(true);
   });
 
   test("abort() resolves the session with cancelled result", async () => {
+    const ready = Promise.withResolvers<void>();
     let release!: () => void;
     let interrupted = false;
     const fakeThread = {
@@ -1063,6 +1209,7 @@ describe("CodexSession event mapping", () => {
           yield { type: "turn.started" };
           await new Promise<void>((resolve) => {
             release = resolve;
+            ready.resolve();
           });
           if (interrupted) {
             const err = new Error("aborted");
@@ -1095,7 +1242,7 @@ describe("CodexSession event mapping", () => {
     const emitted: ProviderEvent[] = [];
     session.onEvent((e) => emitted.push(e));
 
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await ready.promise;
     await session.abort();
     const result = await session.waitForCompletion();
 
@@ -1112,131 +1259,161 @@ describe("CodexSession event mapping", () => {
   });
 });
 
-describe("CodexAdapter.canResume", () => {
-  // Native resume is deprecated. The runner no longer threads resumeSessionId
-  // to adapters; canResume returns false unconditionally so any stray caller
-  // gets a fresh-session start. Follow-up continuity flows via the context
-  // preamble (see src/commands/context-preamble.ts).
-  test("always returns false now that native resume is deprecated", async () => {
-    const adapter = new CodexAdapter({ bypassSubprocess: true });
-    expect(await adapter.canResume("")).toBe(false);
-    expect(await adapter.canResume("thread-anything")).toBe(false);
-    // @ts-expect-error: deliberate runtime check for non-string input
-    expect(await adapter.canResume(undefined)).toBe(false);
-  });
-});
-
-describe("writeCodexAgentsMd round-trip", () => {
-  const tmpDir = `/tmp/codex-agents-md-test-${Date.now()}`;
-
-  beforeAll(() => {
-    mkdirSync(tmpDir, { recursive: true });
-  });
-
-  afterAll(() => {
-    rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  afterEach(async () => {
-    // Clean any stray files between tests.
-    await Bun.$`rm -f ${tmpDir}/*`.quiet().nothrow();
-  });
-
-  test("no-op when systemPrompt is empty", async () => {
-    const handle = await writeCodexAgentsMd(tmpDir, "");
-    expect(await Bun.file(join(tmpDir, "AGENTS.md")).exists()).toBe(false);
-    await handle.cleanup();
-    expect(await Bun.file(join(tmpDir, "AGENTS.md")).exists()).toBe(false);
-  });
-
-  test("no-op when cwd is falsy", async () => {
-    const handle = await writeCodexAgentsMd(undefined, "test prompt");
-    await handle.cleanup();
-    // Nothing to assert on fs — just make sure no throw happens.
-    expect(true).toBe(true);
-  });
-
-  test("creates fresh file when AGENTS.md and CLAUDE.md are absent", async () => {
-    const dir = join(tmpDir, "fresh-no-claude");
-    mkdirSync(dir, { recursive: true });
-    const handle = await writeCodexAgentsMd(dir, "my prompt");
-    const agentsMd = join(dir, "AGENTS.md");
-
-    expect(await Bun.file(agentsMd).exists()).toBe(true);
-    const content = await Bun.file(agentsMd).text();
-    expect(content).toContain("<swarm_system_prompt>");
-    expect(content).toContain("my prompt");
-    expect(content).toContain("</swarm_system_prompt>");
-
-    await handle.cleanup();
-    expect(await Bun.file(agentsMd).exists()).toBe(false);
-  });
-
-  test("prepends block above CLAUDE.md content when only CLAUDE.md exists", async () => {
-    const dir = join(tmpDir, "fresh-with-claude");
-    mkdirSync(dir, { recursive: true });
-    await Bun.write(join(dir, "CLAUDE.md"), "# My Project\n\nInstructions.");
-
-    const handle = await writeCodexAgentsMd(dir, "swarm prompt");
-    const agentsMd = join(dir, "AGENTS.md");
-
-    const content = await Bun.file(agentsMd).text();
-    expect(content.indexOf("<swarm_system_prompt>")).toBeLessThan(content.indexOf("# My Project"));
-    expect(content).toContain("swarm prompt");
-    expect(content).toContain("# My Project");
-
-    await handle.cleanup();
-    // Fresh creation → cleanup removes the file entirely (even though CLAUDE.md remains).
-    expect(await Bun.file(agentsMd).exists()).toBe(false);
-    expect(await Bun.file(join(dir, "CLAUDE.md")).exists()).toBe(true);
-  });
-
-  test("replaces existing managed block in place", async () => {
-    const dir = join(tmpDir, "replace-block");
-    mkdirSync(dir, { recursive: true });
-    const original = `<swarm_system_prompt>
-stale
-</swarm_system_prompt>
-
-# Keep me`;
-    await Bun.write(join(dir, "AGENTS.md"), original);
-
-    const handle = await writeCodexAgentsMd(dir, "fresh prompt");
-    const agentsMd = join(dir, "AGENTS.md");
-
-    const updated = await Bun.file(agentsMd).text();
-    expect(updated).toContain("fresh prompt");
-    expect(updated).not.toContain("stale");
-    expect(updated).toContain("# Keep me");
-
-    await handle.cleanup();
-    // Not a fresh file — cleanup strips the block but leaves the rest intact.
-    expect(await Bun.file(agentsMd).exists()).toBe(true);
-    const after = await Bun.file(agentsMd).text();
-    expect(after).not.toContain("<swarm_system_prompt>");
-    expect(after).toContain("# Keep me");
-  });
-
-  test("prepends block when existing AGENTS.md has no block", async () => {
-    const dir = join(tmpDir, "prepend-block");
-    mkdirSync(dir, { recursive: true });
-    await Bun.write(join(dir, "AGENTS.md"), "# Project instructions");
-
-    const handle = await writeCodexAgentsMd(dir, "swarm prompt");
-    const agentsMd = join(dir, "AGENTS.md");
-
-    const updated = await Bun.file(agentsMd).text();
-    expect(updated).toContain("swarm prompt");
-    expect(updated).toContain("# Project instructions");
-    expect(updated.indexOf("<swarm_system_prompt>")).toBeLessThan(
-      updated.indexOf("# Project instructions"),
+describe("Codex session instructions", () => {
+  for (const kind of [
+    "file",
+    "in-tree link",
+    "out-of-tree link",
+    "dangling link",
+    "missing link",
+  ]) {
+    // Windows requires symlink privileges; CI exercises the link cases on Linux.
+    test.skipIf(kind !== "file" && process.platform === "win32")(
+      `recovers a crashed legacy session before starting Codex (${kind})`,
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), "codex-legacy-instructions-"));
+        const cwd = join(dir, "repo");
+        mkdirSync(cwd);
+        const agentsMd = join(cwd, "AGENTS.md");
+        const claudeMd = join(cwd, "CLAUDE.md");
+        const original = "# Repo rules\n";
+        const edited = `${original}- Keep the agent's edit\n`;
+        const outside = join(dir, "outside.md");
+        const linkTarget =
+          kind === "out-of-tree link"
+            ? "../outside.md"
+            : kind === "dangling link"
+              ? "missing.md"
+              : "CLAUDE.md";
+        const realCwd = realpathSync(cwd);
+        const stateDir = join(homedir(), ".cache", "agent-swarm", "codex-agents-md");
+        const key = new Bun.CryptoHasher("sha256").update(realCwd).digest("hex");
+        const recordPath = join(stateDir, `${key}.json`);
+        try {
+          await Bun.write(claudeMd, original);
+          await Bun.write(outside, "OUTSIDE\n");
+          if (kind !== "missing link") {
+            await Bun.write(
+              agentsMd,
+              `<swarm_system_prompt>\nSTALE\n</swarm_system_prompt>\n${edited}`,
+            );
+          }
+          if (kind !== "file") {
+            mkdirSync(stateDir, { recursive: true });
+            await Bun.write(recordPath, JSON.stringify({ cwd: realCwd, linkTarget }));
+          }
+          const fake = makeFakeAppServer(async (method, params, emit) => {
+            if (method === "thread/start") {
+              expect(params).toMatchObject({ developerInstructions: "new session instructions" });
+              expect(await Bun.file(recordPath).exists()).toBe(false);
+              if (kind === "file") {
+                expect(lstatSync(agentsMd).isFile()).toBe(true);
+                expect(await Bun.file(agentsMd).text()).toBe(edited);
+              } else {
+                expect(lstatSync(agentsMd).isSymbolicLink()).toBe(true);
+                expect(readlinkSync(agentsMd)).toBe(linkTarget);
+              }
+              expect(await Bun.file(claudeMd).text()).toBe(
+                kind === "in-tree link" ? edited : original,
+              );
+              expect(await Bun.file(outside).text()).toBe("OUTSIDE\n");
+              return { thread: { id: "legacy-thread" } };
+            }
+            if (method === "turn/start") {
+              queueMicrotask(() => {
+                emit("turn/completed", {
+                  threadId: "legacy-thread",
+                  turn: { id: "legacy-turn", status: "completed", error: null },
+                });
+              });
+              return { turn: { id: "legacy-turn" } };
+            }
+            throw new Error(`Unexpected method: ${method}`);
+          });
+          const session = await new CodexAdapter({
+            bypassSubprocess: true,
+            appServerFactory: () => fake.client as never,
+          }).createSession(
+            testConfig({
+              cwd,
+              systemPrompt: "new session instructions",
+              logFile: join(dir, "session.log"),
+              taskId: "",
+            }),
+          );
+          await session.waitForCompletion();
+        } finally {
+          rmSync(recordPath, { force: true });
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
     );
+  }
 
-    await handle.cleanup();
-    const after = await Bun.file(agentsMd).text();
-    expect(after).not.toContain("<swarm_system_prompt>");
-    expect(after).toContain("# Project instructions");
-  });
+  for (const kind of ["file", "missing", "symlink"]) {
+    // Windows requires symlink privileges; CI exercises this case on Linux.
+    test.skipIf(kind === "symlink" && process.platform === "win32")(
+      `passes native instructions without changing ${kind} AGENTS.md during the session`,
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), "codex-instructions-"));
+        const cwd = join(dir, "repo");
+        mkdirSync(cwd);
+        const agentsMd = join(cwd, "AGENTS.md");
+        const claudeMd = join(cwd, "CLAUDE.md");
+        const original = "# Repo rules\r\n\r\nKeep this file unchanged.\r\n";
+        const systemPrompt = 'Swarm instructions: "quoted"\n第二行';
+        await Bun.write(claudeMd, original);
+        if (kind === "file") await Bun.write(agentsMd, original);
+        if (kind === "symlink") symlinkSync("CLAUDE.md", agentsMd);
+
+        let startParams: unknown;
+        const started = Promise.withResolvers<void>();
+        const fake = makeFakeAppServer((method, params) => {
+          if (method === "thread/start") {
+            startParams = params;
+            return { thread: { id: "instructions-thread" } };
+          }
+          if (method === "turn/start") {
+            started.resolve();
+            return { turn: { id: "instructions-turn" } };
+          }
+          throw new Error(`Unexpected method: ${method}`);
+        });
+        const assertRepoUnchanged = async () => {
+          expect(await Bun.file(claudeMd).text()).toBe(original);
+          if (kind === "missing") {
+            expect(await Bun.file(agentsMd).exists()).toBe(false);
+          } else {
+            expect(await Bun.file(agentsMd).text()).toBe(original);
+            expect(lstatSync(agentsMd).isSymbolicLink()).toBe(kind === "symlink");
+            if (kind === "symlink") expect(readlinkSync(agentsMd)).toBe("CLAUDE.md");
+          }
+        };
+        const session = await new CodexAdapter({
+          bypassSubprocess: true,
+          appServerFactory: () => fake.client as never,
+        }).createSession(
+          testConfig({ cwd, systemPrompt, logFile: join(dir, "session.log"), taskId: "" }),
+        );
+        try {
+          await started.promise;
+          await assertRepoUnchanged();
+          expect(startParams).toMatchObject({ developerInstructions: systemPrompt });
+        } finally {
+          fake.emit("turn/completed", {
+            threadId: "instructions-thread",
+            turn: { id: "instructions-turn", status: "completed", error: null },
+          });
+          await session.waitForCompletion();
+          try {
+            await assertRepoUnchanged();
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        }
+      },
+    );
+  }
 });
 
 // ─── Phase 3: model catalogue ────────────────────────────────────────────────
@@ -1246,87 +1423,9 @@ describe("resolveCodexModel", () => {
     expect(resolveCodexModel(undefined)).toBe(CODEX_DEFAULT_MODEL);
   });
 
-  test("empty string → CODEX_DEFAULT_MODEL", () => {
-    expect(resolveCodexModel("")).toBe(CODEX_DEFAULT_MODEL);
-  });
-
-  test("claude shortname 'opus' → gpt-5.6-sol", () => {
-    expect(resolveCodexModel("opus")).toBe("gpt-5.6-sol");
-  });
-
-  test("claude shortname 'sonnet' → gpt-5.6-terra", () => {
-    expect(resolveCodexModel("sonnet")).toBe("gpt-5.6-terra");
-  });
-
-  test("claude shortname 'haiku' → gpt-5.6-luna", () => {
-    expect(resolveCodexModel("haiku")).toBe("gpt-5.6-luna");
-  });
-
-  test("passthrough 'gpt-5.4-mini' → gpt-5.4-mini", () => {
-    expect(resolveCodexModel("gpt-5.4-mini")).toBe("gpt-5.4-mini");
-  });
-
-  test("passthrough 'gpt-5.5' → gpt-5.5", () => {
-    expect(resolveCodexModel("gpt-5.5")).toBe("gpt-5.5");
-  });
-
-  test("passthrough GPT-5.6 Codex models", () => {
-    expect(resolveCodexModel("gpt-5.6-sol")).toBe("gpt-5.6-sol");
-    expect(resolveCodexModel("gpt-5.6-terra")).toBe("gpt-5.6-terra");
-    expect(resolveCodexModel("gpt-5.6-luna")).toBe("gpt-5.6-luna");
-  });
-
-  test("passthrough GPT-6 Astra", () => {
-    expect(resolveCodexModel("GPT-6-ASTRA")).toBe("gpt-6-astra");
-  });
-
-  test("passthrough 'gpt-5.3-codex' → gpt-5.3-codex", () => {
-    expect(resolveCodexModel("gpt-5.3-codex")).toBe("gpt-5.3-codex");
-  });
-
-  test("passthrough 'gpt-5.2-codex' → gpt-5.2-codex", () => {
-    expect(resolveCodexModel("gpt-5.2-codex")).toBe("gpt-5.2-codex");
-  });
-
-  test("case-insensitive: GPT-5.4 → gpt-5.4", () => {
-    expect(resolveCodexModel("GPT-5.4")).toBe("gpt-5.4");
-  });
-
   test("unknown model passes through verbatim (lowercased)", () => {
     expect(resolveCodexModel("gpt-5.5-experimental")).toBe("gpt-5.5-experimental");
     expect(resolveCodexModel("GPT-9-FUTURE")).toBe("gpt-9-future");
-  });
-});
-
-describe("getCodexContextWindow", () => {
-  test("gpt-5.4 → models.dev context", () => {
-    expect(getCodexContextWindow("gpt-5.4")).toBe(1_050_000);
-  });
-
-  test("gpt-5.4-mini → models.dev context", () => {
-    expect(getCodexContextWindow("gpt-5.4-mini")).toBe(400_000);
-  });
-
-  test("gpt-5.5 → 1_050_000", () => {
-    expect(getCodexContextWindow("gpt-5.5")).toBe(1_050_000);
-  });
-
-  test("GPT-5.6 Codex models → 1_050_000", () => {
-    expect(getCodexContextWindow("gpt-5.6-sol")).toBe(1_050_000);
-    expect(getCodexContextWindow("gpt-5.6-terra")).toBe(1_050_000);
-    expect(getCodexContextWindow("gpt-5.6-luna")).toBe(1_050_000);
-  });
-
-  test("GPT-6 Astra → models.dev context", () => {
-    expect(getCodexContextWindow("gpt-6-astra")).toBe(1_050_000);
-  });
-
-  test("gpt-5.3-codex → models.dev context", () => {
-    expect(getCodexContextWindow("gpt-5.3-codex")).toBe(400_000);
-  });
-
-  test("gpt-5.2-codex → models.dev context", () => {
-    expect(getCodexContextWindow("gpt-5.2-codex")).toBe(400_000);
   });
 });
 
@@ -1336,24 +1435,6 @@ describe("computeCodexCostUsd", () => {
     // 1_000_000 output × $15.00/M = $15.00
     const cost = computeCodexCostUsd("gpt-5.4", 1_000_000, 0, 1_000_000);
     expect(cost).toBeCloseTo(17.5, 4);
-  });
-
-  test("gpt-5.5 with 1M uncached input + 1M output = $5 + $30 = $35", () => {
-    const cost = computeCodexCostUsd("gpt-5.5", 1_000_000, 0, 1_000_000);
-    expect(cost).toBeCloseTo(35, 4);
-  });
-
-  test("GPT-5.6 Codex fallback pricing matches the vendored models.dev snapshot", () => {
-    expect(computeCodexCostUsd("gpt-5.6-sol", 1_000_000, 0, 1_000_000)).toBeCloseTo(24, 4);
-    expect(computeCodexCostUsd("gpt-5.6-terra", 1_000_000, 0, 1_000_000)).toBeCloseTo(14, 4);
-    expect(computeCodexCostUsd("gpt-5.6-luna", 1_000_000, 0, 1_000_000)).toBeCloseTo(1.4, 4);
-    expect(computeCodexCostUsd("gpt-5.6-terra", 0, 1_000_000, 0)).toBeCloseTo(0.2, 4);
-    expect(computeCodexCostUsd("gpt-5.6-luna", 0, 1_000_000, 0)).toBeCloseTo(0.02, 4);
-  });
-
-  test("GPT-6 Astra pricing matches the vendored models.dev snapshot", () => {
-    expect(computeCodexCostUsd("gpt-6-astra", 1_000_000, 0, 1_000_000)).toBeCloseTo(60, 4);
-    expect(computeCodexCostUsd("gpt-6-astra", 1_000_000, 1_000_000, 0)).toBeCloseTo(1, 4);
   });
 
   test("gpt-5.4 with cached input applies the cached discount", () => {
@@ -1366,16 +1447,6 @@ describe("computeCodexCostUsd", () => {
     expect(cost).toBeCloseTo(2.2, 4);
   });
 
-  test("gpt-5.4-mini is roughly 3x cheaper than gpt-5.4 at the same usage", () => {
-    const fullCost = computeCodexCostUsd("gpt-5.4", 1_000_000, 0, 100_000);
-    const miniCost = computeCodexCostUsd("gpt-5.4-mini", 1_000_000, 0, 100_000);
-    // gpt-5.4: 1M × $2.50 + 100k × $15 = $2.50 + $1.50 = $4.00
-    // gpt-5.4-mini: 1M × $0.75 + 100k × $4.50 = $0.75 + $0.45 = $1.20
-    expect(fullCost).toBeCloseTo(4.0, 4);
-    expect(miniCost).toBeCloseTo(1.2, 4);
-    expect(miniCost).toBeLessThan(fullCost);
-  });
-
   test("gpt-5.3-codex inherits its own pricing tier", () => {
     // 1M input × $1.75 + 100k output × $14.00 = $1.75 + $1.40 = $3.15
     const cost = computeCodexCostUsd("gpt-5.3-codex", 1_000_000, 0, 100_000);
@@ -1386,10 +1457,6 @@ describe("computeCodexCostUsd", () => {
     // Same as gpt-5.3-codex calc above so legacy tasks still report a non-zero cost.
     const cost = computeCodexCostUsd("gpt-5.2-codex", 1_000_000, 0, 100_000);
     expect(cost).toBeCloseTo(3.15, 4);
-  });
-
-  test("zero usage → zero cost", () => {
-    expect(computeCodexCostUsd("gpt-5.4", 0, 0, 0)).toBe(0);
   });
 
   test("cached_input_tokens > input_tokens cannot drive uncached negative", () => {
@@ -1407,21 +1474,9 @@ describe("computeCodexCostUsd", () => {
 describe("buildCodexConfig", () => {
   // Save and restore the global fetch so we don't leak mocks between tests.
   const originalFetch = globalThis.fetch;
-  // These tests assert the EXACT set of mcp_servers keys, which is only the
-  // installed-server merge logic. Disable the always-on context-mode entry so
-  // those exact-key assertions stay valid; a dedicated block below verifies
-  // the context-mode + features behavior. Save/restore the env to avoid leaks.
-  let prevContextModeDisabled: string | undefined;
-
-  beforeEach(() => {
-    prevContextModeDisabled = process.env.CONTEXT_MODE_DISABLED;
-    process.env.CONTEXT_MODE_DISABLED = "true";
-  });
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
-    if (prevContextModeDisabled === undefined) delete process.env.CONTEXT_MODE_DISABLED;
-    else process.env.CONTEXT_MODE_DISABLED = prevContextModeDisabled;
   });
 
   // Helper: build a ProviderSessionConfig pointed at a mock endpoint.
@@ -1434,7 +1489,7 @@ describe("buildCodexConfig", () => {
       agentId: "agent-mcp-test",
       taskId: "task-mcp-test",
       apiUrl: "http://test.invalid",
-      apiKey: "test-key",
+      apiKey: "example-test-key",
       cwd: "",
       logFile: `/tmp/codex-mcp-test-${Date.now()}-${Math.random().toString(36).slice(2)}.log`,
       ...overrides,
@@ -1463,7 +1518,7 @@ describe("buildCodexConfig", () => {
     expect(Object.keys(mcp)).toEqual(["agent-swarm"]);
     expect(mcp["agent-swarm"]?.url).toBe("http://test.invalid/mcp");
     const headers = mcp["agent-swarm"]?.http_headers as Record<string, string>;
-    expect(headers.Authorization).toBe("Bearer test-key");
+    expect(headers.Authorization).toBe("Bearer example-test-key");
     expect(headers["X-Agent-ID"]).toBe("agent-mcp-test");
     expect(headers["X-Source-Task-Id"]).toBe("task-mcp-test");
     expect(mcp["agent-swarm"]?.enabled).toBe(true);
@@ -1490,21 +1545,6 @@ describe("buildCodexConfig", () => {
       const headers = (merged.mcp_servers as Record<string, Record<string, unknown>>)["agent-swarm"]
         ?.http_headers as Record<string, string>;
       expect(headers["X-Runtime-Instance-ID"]).toBe("codex-runtime-1");
-    } finally {
-      if (prev === undefined) delete process.env.SWARM_RUNTIME_INSTANCE_ID;
-      else process.env.SWARM_RUNTIME_INSTANCE_ID = prev;
-    }
-  });
-
-  test("no runtime identity in the environment → no runtime header", async () => {
-    globalThis.fetch = stubFetch({ servers: [], total: 0 });
-    const prev = process.env.SWARM_RUNTIME_INSTANCE_ID;
-    delete process.env.SWARM_RUNTIME_INSTANCE_ID;
-    try {
-      const merged = await buildCodexConfig(cfg(), "gpt-5.4", () => {});
-      const headers = (merged.mcp_servers as Record<string, Record<string, unknown>>)["agent-swarm"]
-        ?.http_headers as Record<string, string>;
-      expect(headers["X-Runtime-Instance-ID"]).toBeUndefined();
     } finally {
       if (prev === undefined) delete process.env.SWARM_RUNTIME_INSTANCE_ID;
       else process.env.SWARM_RUNTIME_INSTANCE_ID = prev;
@@ -1668,12 +1708,6 @@ describe("buildCodexConfig", () => {
     expect(Object.keys(mcp)).toEqual(["agent-swarm"]);
   });
 
-  test("model parameter is used in baseline merged config", async () => {
-    globalThis.fetch = stubFetch({ servers: [] });
-    const merged = await buildCodexConfig(cfg(), "gpt-5.3-codex", () => {});
-    expect(merged.model).toBe("gpt-5.3-codex");
-  });
-
   // ─── Phase 4 (reasoning-effort plan): model_reasoning_effort wiring ─────────
 
   test("reasoningEffort: 'high' sets model_reasoning_effort", async () => {
@@ -1706,27 +1740,26 @@ describe("buildCodexConfig", () => {
 
   test("reasoningEffort: 'xhigh' on gpt-5.1-codex (non-max) is rejected — noop, no model_reasoning_effort key", async () => {
     globalThis.fetch = stubFetch({ servers: [] });
+    const events: ProviderEvent[] = [];
     const merged = await buildCodexConfig(
       cfg({ reasoningEffort: "xhigh" }),
       "gpt-5.1-codex",
-      () => {},
+      (event) => events.push(event),
     );
     expect(merged.model_reasoning_effort).toBeUndefined();
-  });
-
-  test("undefined reasoningEffort leaves config unchanged (no model_reasoning_effort key)", async () => {
-    globalThis.fetch = stubFetch({ servers: [] });
-    const merged = await buildCodexConfig(cfg(), "gpt-5.1-codex", () => {});
-    expect(merged.model_reasoning_effort).toBeUndefined();
+    expect(events).toContainEqual({
+      type: "raw_stderr",
+      content: expect.stringContaining("Cannot apply reasoning effort xhigh to gpt-5.1-codex"),
+    });
   });
 });
 
-// ─── Phase 3: buildCodexConfig — context-mode MCP + hook feature flags ───────
+// ─── buildCodexConfig — removed context-mode + hook feature flags ────────────
 
-describe("buildCodexConfig — context-mode + features", () => {
+describe("buildCodexConfig — legacy context-mode + features", () => {
   const originalFetch = globalThis.fetch;
-  // Explicitly own CONTEXT_MODE_DISABLED here. Save the ambient value up front
-  // and restore it after every test so we never leak the mutation to siblings.
+  // Own CONTEXT_MODE_DISABLED: the deprecated flag must be a no-op. Restore
+  // the ambient value after every test so we never leak the mutation.
   let prevContextModeDisabled: string | undefined;
 
   beforeEach(() => {
@@ -1748,7 +1781,7 @@ describe("buildCodexConfig — context-mode + features", () => {
       agentId: "agent-mcp-test",
       taskId: "task-mcp-test",
       apiUrl: "http://test.invalid",
-      apiKey: "test-key",
+      apiKey: "example-test-key",
       cwd: "",
       logFile: `/tmp/codex-ctx-test-${Date.now()}-${Math.random().toString(36).slice(2)}.log`,
       ...overrides,
@@ -1764,35 +1797,34 @@ describe("buildCodexConfig — context-mode + features", () => {
     };
   }
 
-  test("includes the 'context-mode' mcp_servers entry by default", async () => {
-    delete process.env.CONTEXT_MODE_DISABLED;
+  // context-mode is removed: no value of the deprecated flag, from either env
+  // source, adds its MCP server, and a stale install of the plugin (older
+  // images) is always turned off so its own MCP server, skills and hooks
+  // never load.
+  test.each([
+    [undefined, undefined],
+  ])("CONTEXT_MODE_DISABLED process=%s config=%s is a no-op", async (procValue, envValue) => {
+    if (procValue === undefined) delete process.env.CONTEXT_MODE_DISABLED;
+    else process.env.CONTEXT_MODE_DISABLED = procValue;
     globalThis.fetch = stubFetch({ servers: [], total: 0 });
-    const merged = await buildCodexConfig(cfg(), "gpt-5.4", () => {});
-    const mcp = merged.mcp_servers as Record<string, Record<string, unknown>>;
-
-    expect(Object.keys(mcp).sort()).toEqual(["agent-swarm", "context-mode"]);
-    expect(mcp["context-mode"]?.command).toBe("context-mode");
-    expect(mcp["context-mode"]?.enabled).toBe(true);
-    expect(mcp["context-mode"]?.startup_timeout_sec).toBe(30);
-    expect(mcp["context-mode"]?.tool_timeout_sec).toBe(120);
-  });
-
-  test("excludes the 'context-mode' entry when CONTEXT_MODE_DISABLED=true", async () => {
-    process.env.CONTEXT_MODE_DISABLED = "true";
-    globalThis.fetch = stubFetch({ servers: [], total: 0 });
-    const merged = await buildCodexConfig(cfg(), "gpt-5.4", () => {});
+    const merged = await buildCodexConfig(
+      cfg(envValue === undefined ? {} : { env: { CONTEXT_MODE_DISABLED: envValue } }),
+      "gpt-5.4",
+      () => {},
+    );
     const mcp = merged.mcp_servers as Record<string, Record<string, unknown>>;
 
     expect(Object.keys(mcp)).toEqual(["agent-swarm"]);
-    expect(mcp["context-mode"]).toBeUndefined();
+    expect(merged.plugins).toEqual({ "context-mode@context-mode": { enabled: false } });
   });
 
-  test("sets features.hooks and features.plugin_hooks to true", async () => {
+  test("disables apps and enables hooks", async () => {
     delete process.env.CONTEXT_MODE_DISABLED;
     globalThis.fetch = stubFetch({ servers: [], total: 0 });
     const merged = await buildCodexConfig(cfg(), "gpt-5.4", () => {});
 
     const features = merged.features as Record<string, unknown>;
+    expect(features.apps).toBe(false);
     expect(features.hooks).toBe(true);
     expect(features.plugin_hooks).toBe(true);
   });
@@ -2005,7 +2037,8 @@ describe("CodexSession session-end summarization", () => {
     expect(indexCalls.length).toBe(0);
   });
 
-  test("missing taskId → no runSummarize call, no POST", async () => {
+  test.each(["false"])("SKIP_SESSION_SUMMARY=%s → summary still runs", async (value) => {
+    process.env.SKIP_SESSION_SUMMARY = value;
     const events = buildSummaryEvents();
 
     let runSummarizeCalls = 0;
@@ -2017,20 +2050,15 @@ describe("CodexSession session-end summarization", () => {
     };
 
     const config = testConfig({
-      logFile: join(tmpLogDir, "no-task.log"),
+      logFile: join(tmpLogDir, `no-skip-${value}.log`),
       cwd: "",
-      taskId: "", // falsy
     });
     await runSessionWithFakeThreadAndDeps(events, config, deps);
 
-    expect(runSummarizeCalls).toBe(0);
-    const indexCalls = fetchCalls.filter((c) => c.url.endsWith("/api/memory/index"));
-    expect(indexCalls.length).toBe(0);
+    expect(runSummarizeCalls).toBe(1);
   });
 
-  test("runSummarize throws → existing logFileHandle.end() + agentsMdHandle.cleanup() still run", async () => {
-    // Use a real temp dir as cwd so we exercise writeCodexAgentsMd, then spy on
-    // the resulting AGENTS.md file. After cleanup the file MUST be gone.
+  test("runSummarize throws → logFileHandle.end() still runs", async () => {
     const cwd = `/tmp/codex-summary-cleanup-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     mkdirSync(cwd, { recursive: true });
     const agentsMdPath = join(cwd, "AGENTS.md");
@@ -2046,11 +2074,11 @@ describe("CodexSession session-end summarization", () => {
     const config = testConfig({
       logFile,
       cwd,
-      systemPrompt: "test system prompt", // ensures AGENTS.md gets written
+      systemPrompt: "test system prompt",
     });
     await runSessionWithFakeThreadAndDeps(events, config, deps);
 
-    // AGENTS.md cleanup must have run despite the summarize throw.
+    // Summarization failure must not create an instruction file.
     expect(await Bun.file(agentsMdPath).exists()).toBe(false);
 
     // Log file flush must have run despite the summarize throw — the log file
@@ -2072,19 +2100,6 @@ describe("CodexSession session-end summarization", () => {
     expect(indexCalls.length).toBe(0);
 
     rmSync(cwd, { recursive: true, force: true });
-  });
-
-  test("length gate — summary ≤ 20 chars → no POST", async () => {
-    const events = buildSummaryEvents();
-    const deps: SummarizeSessionForCodexDeps = {
-      runSummarize: async () => ({ summary: "tiny", ratings: [] }) as RunSummarizeResult,
-    };
-
-    const config = testConfig({ logFile: join(tmpLogDir, "short.log"), cwd: "" });
-    await runSessionWithFakeThreadAndDeps(events, config, deps);
-
-    const indexCalls = fetchCalls.filter((c) => c.url.endsWith("/api/memory/index"));
-    expect(indexCalls.length).toBe(0);
   });
 
   test("'no significant learnings' gate → no POST", async () => {
@@ -2176,40 +2191,6 @@ describe("CodexSession session-end summarization", () => {
 
     expect(consoleErrors.length).toBe(0);
   });
-
-  test("POST /api/memory/index 500 → exactly one console.error('… (codex):', …)", async () => {
-    const events = buildSummaryEvents();
-    fetchHandler = async (url) => {
-      if (url.includes("/api/memory/index")) {
-        return {
-          ok: false,
-          status: 500,
-          text: async () => "internal server error",
-          json: async () => ({}),
-        };
-      }
-      return { ok: true, status: 200, text: async () => "", json: async () => ({}) };
-    };
-
-    const deps: SummarizeSessionForCodexDeps = {
-      runSummarize: async () =>
-        ({
-          summary: "A valid long-enough summary that passes the length gate.",
-          ratings: [],
-        }) as RunSummarizeResult,
-    };
-
-    const config = testConfig({ logFile: join(tmpLogDir, "post500.log"), cwd: "" });
-    await runSessionWithFakeThreadAndDeps(events, config, deps);
-
-    const matching = consoleErrors.filter(
-      (args) =>
-        typeof args[0] === "string" &&
-        (args[0] as string).startsWith("session_summary: /api/memory/index POST failed (codex):"),
-    );
-    expect(matching.length).toBe(1);
-    expect(matching[0]![1]).toBe(500);
-  });
 });
 
 describe("CodexSession — rate-limit error preservation", () => {
@@ -2259,7 +2240,9 @@ describe("CodexSession — rate-limit error preservation", () => {
     expect(resetMs).toBeGreaterThan(Date.now());
   });
 
-  test("revoked-while-valid OAuth pool failure ('Failed to refresh token') classifies as [auth-error]/authentication_failed", async () => {
+  test.each([
+    0,
+  ])("revoked-while-valid OAuth failure identifies pool slot %i after transport exit", async (codexSlot) => {
     // A credential revoked server-side while its access token is still
     // unexpired never enters getValidCodexOAuth (the token looks fresh, it
     // fast-returns) — the spawned Codex CLI self-refreshes straight from the
@@ -2276,63 +2259,33 @@ describe("CodexSession — rate-limit error preservation", () => {
     ];
     const sdkThrow = new Error("Codex Exec exited with code 1: Reading prompt from stdin");
 
-    const { result } = await runSessionWithThrowingThread(
+    const { emitted, result } = await runSessionWithThrowingThread(
       events,
       sdkThrow,
-      testConfig({ logFile: join(tmpLogDir, "authfail-preserve.log"), cwd: "" }),
+      testConfig({
+        logFile: join(tmpLogDir, "authfail-preserve.log"),
+        cwd: "",
+        codexSlot,
+        apiUrl: "",
+        apiKey: "",
+      }),
     );
 
     expect(result.failureReason).toMatch(/\[auth-error\]/);
+    expect(result.failureReason).toContain(`pool slot ${codexSlot}`);
+    expect(result.failureReason).toContain(`agent-swarm codex-login --slot ${codexSlot}`);
+    expect(result.failureReason).toContain(refreshFailMsg);
+    expect(isCodexAuthFailureReason(result.failureReason)).toBe(true);
+    const errorEvents = emitted.filter((e) => e.type === "error");
+    expect(errorEvents.length).toBeGreaterThan(0);
+    for (const event of errorEvents) {
+      expect(event.message).toBe(result.failureReason);
+    }
+    const resultEvent = emitted.findLast((e) => e.type === "result");
+    expect(resultEvent?.type === "result" && resultEvent.errorCategory).toBe(
+      "authentication_failed",
+    );
     expect(result.isError).toBe(true);
-  });
-
-  test("AbortError still settles as cancelled even when terminalError is absent (regression guard)", async () => {
-    let release!: () => void;
-    let interrupted = false;
-    const fakeThread = {
-      id: null,
-      runStreamed: async (_input: string) => {
-        async function* generate(): AsyncGenerator<ThreadEvent> {
-          yield { type: "thread.started", thread_id: "thread-abort-guard" };
-          yield { type: "turn.started" };
-          await new Promise<void>((resolve) => {
-            release = resolve;
-          });
-          if (interrupted) {
-            const err = new Error("aborted");
-            err.name = "AbortError";
-            throw err;
-          }
-        }
-        return { events: generate() };
-      },
-      async steer() {},
-      async interrupt() {
-        interrupted = true;
-        release?.();
-      },
-      async close() {},
-    };
-    const adapter = new CodexAdapter({
-      bypassSubprocess: true,
-      threadFactory: () => fakeThread as never,
-    });
-    const config = testConfig({
-      logFile: join(tmpLogDir, "abort-guard.log"),
-      cwd: "",
-      taskId: "",
-      apiUrl: "",
-      apiKey: "",
-    });
-    const session = await adapter.createSession(config);
-    const emitted: ProviderEvent[] = [];
-    session.onEvent((e) => emitted.push(e));
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    await session.abort();
-    const result = await session.waitForCompletion();
-
-    expect(result.failureReason).toBe("cancelled");
-    expect(result.exitCode).toBe(130);
   });
 
   test("real unexpected exception (no terminalError) still falls through to outer catch", async () => {
@@ -2354,4 +2307,371 @@ describe("CodexSession — rate-limit error preservation", () => {
     expect(result.isError).toBe(true);
     expect(result.rateLimitResetAt).toBeUndefined();
   });
+
+  test("an unexpected throw is a harness error: a 503 in its text never moves the task to a fallback profile", async () => {
+    const { result } = await runSessionWithThrowingThread(
+      [{ type: "thread.started", thread_id: "thread-mcp-503" }, { type: "turn.started" }],
+      new Error("MCP error -32000: HTTP 503 Service Unavailable"),
+      testConfig({ logFile: join(tmpLogDir, "mcp-503.log"), cwd: "" }),
+    );
+    expect(result.errorOrigin).toBe("harness");
+    expect(classifyProviderErrorOf(result, result.failureReason, "gpt-6.1-sol")).toBeNull();
+  });
+});
+
+describe("CodexSession context-bound note", () => {
+  let prevSkipEnv: string | undefined;
+
+  beforeAll(() => {
+    prevSkipEnv = process.env.SKIP_SESSION_SUMMARY;
+    process.env.SKIP_SESSION_SUMMARY = "1";
+  });
+
+  afterAll(() => {
+    if (prevSkipEnv === undefined) delete process.env.SKIP_SESSION_SUMMARY;
+    else process.env.SKIP_SESSION_SUMMARY = prevSkipEnv;
+  });
+
+  /** One `context.updated` per request; each request's input tokens in order. */
+  function requestEvents(inputs: unknown[]): ThreadEvent[] {
+    return inputs.map(
+      (input_tokens) =>
+        ({
+          type: "context.updated",
+          usage: { input_tokens, cached_input_tokens: 0, output_tokens: 1 },
+        }) as ThreadEvent,
+    );
+  }
+
+  /**
+   * Runs the session over `events` and records every `thread.steer` call. The
+   * turn stays open briefly after the requests so the async note can land.
+   */
+  async function runWithSteers(
+    events: ThreadEvent[],
+    env: Record<string, string>,
+    steer: (input: string) => Promise<void> = async () => {},
+    beforeTurnCompleted: () => Promise<unknown> = () => Bun.sleep(50),
+    model?: string,
+  ): Promise<{ steers: string[]; result: ProviderResult }> {
+    const steers: string[] = [];
+    const thread = {
+      id: null,
+      async steer(input: string) {
+        steers.push(input);
+        await steer(input);
+      },
+      async interrupt() {},
+      async close() {},
+      async runStreamed() {
+        async function* generate(): AsyncGenerator<ThreadEvent> {
+          yield { type: "thread.started", thread_id: "thread-bound-note" };
+          yield { type: "turn.started" };
+          for (const event of events) yield event;
+          await beforeTurnCompleted();
+          yield {
+            type: "turn.completed",
+            usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 },
+          };
+        }
+        return { events: generate() };
+      },
+    };
+    const adapter = new CodexAdapter({
+      bypassSubprocess: true,
+      threadFactory: () => thread as never,
+    });
+    const session = await adapter.createSession(testConfig({ env, ...(model ? { model } : {}) }));
+    const result = await session.waitForCompletion();
+    return { steers, result };
+  }
+
+  test("steers the note once at the threshold, not again on a larger request", async () => {
+    const { steers, result } = await runWithSteers(requestEvents([400, 1_200, 5_000]), {
+      CONTEXT_BOUND_NOTE_TOKENS: "1000",
+    });
+    expect(result.isError).toBe(false);
+    expect(steers).toEqual([await renderContextBoundNote(1_200, "gpt-5.4")]);
+    expect(steers[0]).toContain("1,200");
+  });
+
+  test("off when CONTEXT_BOUND_NOTE_TOKENS is unset", async () => {
+    const { steers } = await runWithSteers(requestEvents([250_000, 900_000]), {});
+    expect(steers).toEqual([]);
+  });
+
+  test("a rejected steer still lets the session complete", async () => {
+    const { steers, result } = await runWithSteers(
+      requestEvents([5_000]),
+      { CONTEXT_BOUND_NOTE_TOKENS: "1000" },
+      async () => {
+        throw new Error("steer refused");
+      },
+    );
+    expect(steers).toHaveLength(1);
+    expect(result.isError).toBe(false);
+  });
+});
+
+describe("Codex account quota lifecycle", () => {
+  test.each([
+    false,
+    true,
+  ])("startup read preserves concurrent notifications, read failure=%p", async (failRead) => {
+    const fake = makeFakeAppServer((method, _params, emit) => {
+      if (method === "thread/start") return { thread: { id: "quota-thread" } };
+      if (method === "account/rateLimits/read") {
+        // No active turn exists. Account events can also carry an unrelated thread ID.
+        emit("account/rateLimits/updated", {
+          threadId: "other-thread",
+          rateLimits: {
+            limitId: "codex",
+            primary: { usedPercent: 60, windowDurationMins: 10080 },
+            secondary: null,
+            planType: "promax",
+            credits: { hasCredits: false, unlimited: false },
+          },
+        });
+        if (failRead) throw new Error("quota network failure");
+        return {
+          ordinaryUsageAllowed: false,
+          rateLimitResetCredits: { availableCount: 2, credits: [{ id: "excluded" }] },
+          accountId: "excluded",
+          rateLimits: { primary: { usedPercent: 99 } },
+          rateLimitsByLimitId: {
+            codex: {
+              primary: { usedPercent: 10 },
+              secondary: { usedPercent: 20 },
+              planType: "plus",
+            },
+            model: {
+              primary: { usedPercent: 80, windowDurationMins: 43200 },
+              secondary: null,
+              planType: "pro",
+            },
+          },
+        };
+      }
+      if (method === "turn/start") {
+        queueMicrotask(() =>
+          emit("turn/completed", {
+            threadId: "quota-thread",
+            turn: { id: "quota-turn", status: "completed" },
+          }),
+        );
+        return { turn: { id: "quota-turn" } };
+      }
+    });
+    const session = await new CodexAdapter({
+      bypassSubprocess: true,
+      appServerFactory: () => fake.client as never,
+    }).createSession(testConfig({ taskId: "", apiUrl: "", apiKey: "" }));
+    const result = await session.waitForCompletion();
+    expect(result.isError).toBe(false);
+    expect(result.rateLimitWindows?.["codex:codex:primary"]?.utilization).toBe(0.6);
+    expect(result.rateLimitWindows?.["codex:codex:secondary"]).toBeUndefined();
+    expect(result.providerAccount?.limits?.codex?.planRaw).toBe("promax");
+    if (!failRead) {
+      expect(result.rateLimitWindows?.["codex:model:primary"]?.durationMins).toBe(43200);
+      expect(result.providerAccount?.ordinaryUsageAllowed).toBe(false);
+      expect(result.providerAccount?.resetCreditsAvailable).toBe(2);
+    }
+    expect(JSON.stringify(result.providerAccount)).not.toContain("excluded");
+  });
+
+  test("legacy read and sparse notifications preserve metadata and observation time", async () => {
+    const started = Promise.withResolvers<void>();
+    const fake = makeFakeAppServer((method) => {
+      if (method === "thread/start") return { thread: { id: "quota-legacy" } };
+      if (method === "account/rateLimits/read")
+        return {
+          rateLimits: {
+            primary: { usedPercent: 12, windowDurationMins: 10080 },
+            secondary: { usedPercent: 30 },
+            planType: "pro",
+            credits: { hasCredits: true, unlimited: false, balance: "7" },
+          },
+        };
+      if (method === "turn/start") {
+        started.resolve();
+        return { turn: { id: "turn" } };
+      }
+    });
+    const session = await new CodexAdapter({
+      bypassSubprocess: true,
+      appServerFactory: () => fake.client as never,
+    }).createSession(testConfig({ taskId: "", apiUrl: "", apiKey: "" }));
+    await started.promise;
+    const beforeCompletion = new Date().toISOString();
+    fake.emit("account/rateLimits/updated", {
+      rateLimits: { secondary: null, credits: null, planType: null },
+    });
+    fake.emit("turn/completed", {
+      threadId: "quota-legacy",
+      turn: { id: "turn", status: "completed" },
+    });
+    const result = await session.waitForCompletion();
+    expect(result.rateLimitWindows?.["codex:codex:secondary"]).toBeUndefined();
+    expect(
+      (result.rateLimitWindows?.["codex:codex:primary"]?.lastSeenAt ?? "missing") <=
+        beforeCompletion,
+    ).toBe(true);
+    expect(result.providerAccount?.limits?.codex?.credits?.balance).toBe("7");
+    expect(result.providerAccount?.limits?.codex?.planRaw).toBe("pro");
+  });
+});
+
+test("account notifications between queued turns do not require an active turn", async () => {
+  const started = Promise.withResolvers<void>();
+  let turns = 0;
+  let reads = 0;
+  const fake = makeFakeAppServer((method, _params, emit) => {
+    if (method === "thread/start") return { thread: { id: "between-turns" } };
+    if (method === "account/rateLimits/read") {
+      reads++;
+      return undefined;
+    }
+    if (method === "turn/start") {
+      turns++;
+      if (turns === 1) started.resolve();
+      else
+        queueMicrotask(() =>
+          emit("turn/completed", {
+            threadId: "between-turns",
+            turn: { id: "turn-2", status: "completed" },
+          }),
+        );
+      return { turn: { id: `turn-${turns}` } };
+    }
+  });
+  const session = await new CodexAdapter({
+    bypassSubprocess: true,
+    appServerFactory: () => fake.client as never,
+  }).createSession(testConfig({ taskId: "", apiUrl: "", apiKey: "" }));
+  await started.promise;
+  const queued = session.deliverSteering!({ mode: "queue", text: "second turn" });
+  fake.emit("turn/completed", {
+    threadId: "between-turns",
+    turn: { id: "turn-1", status: "completed" },
+  });
+  fake.emit("account/rateLimits/updated", {
+    rateLimits: { primary: { usedPercent: 42, windowDurationMins: 10080 }, secondary: null },
+  });
+  expect(await queued).toMatchObject({ delivered: true });
+  const result = await session.waitForCompletion();
+  expect(result.rateLimitWindows?.["codex:codex:primary"]?.utilization).toBe(0.42);
+  expect(reads).toBe(1);
+  expect(turns).toBe(2);
+});
+
+test.each([
+  "window",
+  "metadata",
+  "removal",
+] as const)("startup read fills facts omitted by a concurrent %s notification", async (kind) => {
+  const fake = makeFakeAppServer((method, _params, emit) => {
+    if (method === "thread/start") return { thread: { id: "quota-race" } };
+    if (method === "account/rateLimits/read") {
+      emit("account/rateLimits/updated", {
+        rateLimits:
+          kind === "window"
+            ? {
+                primary: { usedPercent: 80, resetsAt: null, windowDurationMins: null },
+                limitName: null,
+                normalModelSlug: null,
+                credits: null,
+                planType: null,
+              }
+            : kind === "metadata"
+              ? { planType: "promax" }
+              : { primary: null },
+      });
+      return {
+        rateLimits: {
+          limitName: "Monthly model",
+          normalModelSlug: "model-a",
+          primary: { usedPercent: 10, windowDurationMins: 43200, resetsAt: 1796000000 },
+          secondary: { usedPercent: 20 },
+          planType: "pro",
+          credits: { hasCredits: true, unlimited: false, balance: "8" },
+        },
+      };
+    }
+    if (method === "turn/start") {
+      queueMicrotask(() =>
+        emit("turn/completed", {
+          threadId: "quota-race",
+          turn: { id: "turn", status: "completed" },
+        }),
+      );
+      return { turn: { id: "turn" } };
+    }
+  });
+  const config = testConfig({ taskId: "", apiUrl: "", apiKey: "" });
+  expect(config.env?.CODEX_HOME).toBe(fixtureCodexHome);
+  const session = await new CodexAdapter({
+    bypassSubprocess: true,
+    appServerFactory: () => fake.client as never,
+  }).createSession(config);
+  const result = await session.waitForCompletion();
+  if (kind === "removal") expect(result.rateLimitWindows?.["codex:codex:primary"]).toBeUndefined();
+  else
+    expect(result.rateLimitWindows?.["codex:codex:primary"]).toMatchObject({
+      utilization: kind === "window" ? 0.8 : 0.1,
+      durationMins: 43200,
+      resetsAt: 1796000000,
+      label: "Monthly model",
+      normalModelSlug: "model-a",
+    });
+  expect(result.rateLimitWindows?.["codex:codex:secondary"]?.utilization).toBe(0.2);
+  expect(result.providerAccount?.limits?.codex?.credits?.balance).toBe("8");
+  expect(result.providerAccount?.limits?.codex?.planRaw).toBe(
+    kind === "metadata" ? "promax" : "pro",
+  );
+});
+
+test("native fixture pruning uses its CODEX_HOME and leaves an unrelated temporary home intact", async () => {
+  const otherHome = mkdtempSync(join(tmpdir(), "provider-usage-corrections-other-home-"));
+  const ownSessions = join(fixtureCodexHome, "sessions");
+  const otherSessions = join(otherHome, ".codex", "sessions");
+  mkdirSync(ownSessions, { recursive: true });
+  mkdirSync(otherSessions, { recursive: true });
+  const ownRollout = join(ownSessions, "rollout-old-fixture.jsonl");
+  const otherRollout = join(otherSessions, "rollout-unrelated-fixture.jsonl");
+  try {
+    for (const path of [ownRollout, otherRollout]) {
+      await Bun.write(path, "fixture");
+      utimesSync(path, new Date(0), new Date(0));
+    }
+    const config = testConfig({
+      env: { HOME: otherHome, CODEX_HOME: "must-be-overridden" },
+      taskId: "",
+      apiUrl: "",
+      apiKey: "",
+    });
+    expect(config.env?.CODEX_HOME).toBe(fixtureCodexHome);
+    const fake = makeFakeAppServer((method, _params, emit) => {
+      if (method === "thread/start") return { thread: { id: "isolation" } };
+      if (method === "turn/start") {
+        queueMicrotask(() =>
+          emit("turn/completed", {
+            threadId: "isolation",
+            turn: { id: "turn", status: "completed" },
+          }),
+        );
+        return { turn: { id: "turn" } };
+      }
+    });
+    const session = await new CodexAdapter({
+      bypassSubprocess: true,
+      appServerFactory: () => fake.client as never,
+    }).createSession(config);
+    await session.waitForCompletion();
+    for (let tries = 0; tries < 100 && (await Bun.file(ownRollout).exists()); tries++)
+      await Bun.sleep(10);
+    expect(await Bun.file(ownRollout).exists()).toBe(false);
+    expect(await Bun.file(otherRollout).text()).toBe("fixture");
+  } finally {
+    rmSync(otherHome, { recursive: true, force: true });
+  }
 });

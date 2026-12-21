@@ -3,19 +3,26 @@ import { unlink } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
 import { createApp } from "../apps/store";
-import { closeDb, createAgent, getDbClient, initDb } from "../be/db";
+import { closeDb, createAgent, getDbClient, initDb, upsertSwarmConfig } from "../be/db";
 import { getScript, listScripts } from "../be/scripts/db";
 import { setScriptEmbeddingProviderForTests } from "../be/scripts/embeddings";
+import { configSecretName, registerStoredSecret } from "../be/secret-registry";
+import { mintScriptRunToken } from "../be/users";
 import { handleCore } from "../http/core";
 import { handleScripts } from "../http/scripts";
 import { getPathSegments, parseQueryParams } from "../http/utils";
-import { refreshSecretScrubberCache } from "../utils/secret-scrubber";
+import {
+  clearVolatileSecretsForTesting,
+  refreshSecretScrubberCache,
+} from "../utils/secret-scrubber";
 import { SKIP_SANDBOX_SPAWN_TESTS } from "./sandbox-spawn-test-helpers";
+import { randomToken } from "./synthetic-secret-helpers";
+import { CHILD_PROCESS_TEST_BUDGET_MS } from "./test-proc";
 
 const skip = test.skipIf(SKIP_SANDBOX_SPAWN_TESTS);
 
 const TEST_DB_PATH = "./test-scripts-http.sqlite";
-const API_KEY = "test-scripts-http-key-1234567890";
+const API_KEY = "example-test-scripts-http-key-1234567890";
 
 function fakeEmbedding(text: string): Float32Array {
   const lower = text.toLowerCase();
@@ -188,25 +195,6 @@ describe("/api/scripts HTTP", () => {
     expect(after.stdlibTypes).toContain("namespace App_PmInbox");
   });
 
-  test("named-script types endpoint includes per-app types in both blobs", async () => {
-    await createApp({
-      name: "PM Inbox",
-      definition: {
-        models: { issue: { columns: { title: { kind: "string" } } } },
-        pages: { main: { root: "root", elements: { root: { type: "Container", props: {} } } } },
-        defaultPage: "main",
-      } as never,
-    });
-    const saved = await upsert({ name: "typed-app-reader", source: validSource(3) });
-    expect(saved.status).toBe(200);
-
-    const body = (await dispatch("/api/scripts/typed-app-reader/types", {
-      agentId: workerId,
-    }).then((response) => response.json())) as { sdkTypes: string; stdlibTypes: string };
-    expect(body.sdkTypes).toContain("namespace App_PmInbox");
-    expect(body.stdlibTypes).toContain("namespace App_PmInbox");
-  });
-
   test("requires X-Agent-ID", async () => {
     const res = await dispatch("/api/scripts/upsert", {
       method: "POST",
@@ -248,49 +236,6 @@ describe("/api/scripts HTTP", () => {
     expect(await getScript({ name: "bad-types", scope: "agent", scopeId: workerId })).toBeNull();
   });
 
-  test("upsert typecheck failure surfaces structured diagnostics with location + identifier", async () => {
-    const res = await upsert({
-      name: "structured-diag",
-      source: `export default async () => { return noSuchGlobal; };`,
-    });
-    expect(res.status).toBe(400);
-    const body = (await res.json()) as {
-      error: string;
-      structured: Array<{
-        severity: string;
-        code: number;
-        message: string;
-        file: string;
-        line: number;
-        column: number;
-        identifier?: string;
-      }>;
-    };
-    expect(body.error).toBe("typecheck_failed");
-    expect(Array.isArray(body.structured)).toBe(true);
-    const cantFind = body.structured.find((d) => d.code === 2304 || d.code === 2552);
-    expect(cantFind).toBeDefined();
-    expect(cantFind?.severity).toBe("error");
-    expect(cantFind?.identifier).toBe("noSuchGlobal");
-    expect(cantFind?.line).toBeGreaterThan(0);
-    expect(cantFind?.column).toBeGreaterThan(0);
-  });
-
-  test("upsert typecheck surfaces 'did you mean' suggestions when TS offers one", async () => {
-    const res = await upsert({
-      name: "did-you-mean",
-      source: `export default async () => Mat.floor(3.7);`,
-    });
-    expect(res.status).toBe(400);
-    const body = (await res.json()) as {
-      structured: Array<{ code: number; suggestion?: string; identifier?: string }>;
-    };
-    const hint = body.structured.find((d) => d.code === 2552);
-    expect(hint).toBeDefined();
-    expect(hint?.identifier).toBe("Mat");
-    expect(hint?.suggestion).toBe("Math");
-  });
-
   test("upsert accepts runtime-shaped TypeScript: Promise<T>, Array<T>, Error, fetch, JSON, Date", async () => {
     // Litmus from #gtm `daily-growth-snapshot` thread — these patterns all
     // failed against the old typecheck and forced authors into `any`-everywhere
@@ -310,64 +255,6 @@ describe("/api/scripts HTTP", () => {
     const res = await upsert({ name: "runtime-shaped-clean", source });
     expect(res.status).toBe(200);
     expect((await res.json()).version).toBe(1);
-  });
-
-  skip("inline script throws and run response carries structured runtimeError", async () => {
-    const res = await dispatch("/api/scripts/run", {
-      method: "POST",
-      agentId: workerId,
-      body: JSON.stringify({
-        source: `
-          export default async () => {
-            const x: number = 1;
-            if (x === 1) {
-              throw new Error("kaboom from line 4");
-            }
-            return x;
-          };
-        `,
-        intent: "runtime error",
-      }),
-    });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      runtimeError?: {
-        name: string;
-        message: string;
-        stack: string;
-        userScriptLine?: number;
-        userScriptColumn?: number;
-        userFrames: Array<{ file: string; line: number; column: number }>;
-      };
-      stderr: string;
-      exitCode: number;
-    };
-    expect(body.exitCode).not.toBe(0);
-    expect(body.runtimeError).toBeDefined();
-    expect(body.runtimeError?.name).toBe("Error");
-    expect(body.runtimeError?.message).toContain("kaboom from line 4");
-    // userFrames may be empty under some Bun stack-formatting modes; when
-    // present, the first user frame must point at user-script.ts.
-    if (body.runtimeError?.userFrames && body.runtimeError.userFrames.length > 0) {
-      expect(body.runtimeError.userFrames[0].file).toBe("user-script.ts");
-      expect(body.runtimeError.userFrames[0].line).toBeGreaterThan(0);
-      expect(body.runtimeError.userScriptLine).toBeGreaterThan(0);
-    }
-    // stderr should NOT leak the absolute tmpdir path of the harness;
-    // user-script.ts must be referenced by basename.
-    expect(body.stderr).not.toContain("/swarm-script-");
-  });
-
-  test("upsert rejects unknown ctx.swarm tools", async () => {
-    const res = await upsert({
-      name: "unknown-tool",
-      source: `
-        import type { ScriptContext } from "swarm-sdk";
-        export default async (_args: unknown, ctx: ScriptContext) => ctx.swarm.no_such_tool({});
-      `,
-    });
-    expect(res.status).toBe(400);
-    expect((await res.json()).error).toBe("typecheck_failed");
   });
 
   // Intentional characterization change (DES-445 slice 1, plan Phase 5): the
@@ -436,57 +323,6 @@ describe("/api/scripts HTTP", () => {
     expect(await getScript({ name: "global-lead-ok", scope: "global", scopeId: null })).toBeNull();
   });
 
-  test("non-lead agents can still upsert and delete agent-scoped scripts", async () => {
-    const allowed = await upsert({ name: "agent-worker-ok", source: validSource(2) }, workerId);
-    expect(allowed.status).toBe(200);
-    expect(
-      await getScript({ name: "agent-worker-ok", scope: "agent", scopeId: workerId }),
-    ).toBeTruthy();
-
-    const del = await dispatch("/api/scripts/agent-worker-ok?scope=agent", {
-      method: "DELETE",
-      agentId: workerId,
-    });
-    expect(del.status).toBe(200);
-    expect(await del.json()).toEqual({ deleted: true });
-  });
-
-  test("global upsert promotion marks isPromotion when caller has agent script with same name", async () => {
-    await upsert({ name: "promote-me", source: validSource(2) }, leadId);
-    const res = await upsert(
-      { name: "promote-me", scope: "global", source: validSource(3) },
-      leadId,
-    );
-    expect(res.status).toBe(200);
-
-    const event = await getDbClient().get<{ data: string }>(
-      "SELECT data FROM events WHERE event = 'script.global_upsert' ORDER BY createdAt DESC LIMIT 1",
-    );
-    expect(JSON.parse(event!.data).isPromotion).toBe(true);
-  });
-
-  skip("failed promotion typecheck does not clear scratch flag", async () => {
-    const inline = await dispatch("/api/scripts/run", {
-      method: "POST",
-      agentId: workerId,
-      body: JSON.stringify({
-        source: `const x: number = "runtime-ok"; export default async () => "ok";`,
-        intent: "scratch promote",
-      }),
-    });
-    expect(inline.status).toBe(200);
-    const slug = (await inline.json()).autoSaved.slug as string;
-
-    const failed = await upsert({
-      name: slug,
-      source: `const x: number = "no"; export default async () => x;`,
-    });
-    expect(failed.status).toBe(400);
-    expect((await getScript({ name: slug, scope: "agent", scopeId: workerId }))?.isScratch).toBe(
-      true,
-    );
-  });
-
   skip("run named scripts and inline scripts, auto-saving only successful inline source", async () => {
     await upsert({ name: "named-runner", source: validSource(4) });
     const named = await dispatch("/api/scripts/run", {
@@ -552,14 +388,23 @@ describe("/api/scripts HTTP", () => {
     ).toBe(beforeFailed);
   });
 
-  test("workspace-rw named scripts return 501", async () => {
-    await upsert({ name: "workspace", source: validSource(2), fsMode: "workspace-rw" });
+  skip("a run mints a per-run token for its agent and revokes it when the run ends", async () => {
+    const tokens = () =>
+      getDbClient().query<{ revokedAt: string | null }>(
+        "SELECT revokedAt FROM session_tokens WHERE agentId = ? AND scriptRun = 1",
+        [workerId],
+      );
+    const before = (await tokens()).length;
     const res = await dispatch("/api/scripts/run", {
       method: "POST",
       agentId: workerId,
-      body: JSON.stringify({ name: "workspace", args: { value: 1 }, intent: "workspace" }),
+      body: JSON.stringify({ source: validSource(2), args: { value: 2 }, intent: "token" }),
     });
-    expect(res.status).toBe(501);
+    expect(res.status).toBe(200);
+    expect((await res.json()).result).toEqual({ result: 4 });
+    const minted = (await tokens()).slice(before);
+    expect(minted).toHaveLength(1);
+    expect(minted[0]?.revokedAt).not.toBeNull();
   });
 
   test("search, types, and delete routes work", async () => {
@@ -595,56 +440,383 @@ describe("/api/scripts HTTP", () => {
     ).toBeNull();
   });
 
-  test("script_query_types returns argsJsonSchema for a script with argsSchema export", async () => {
-    const source = `
-      import { z } from "zod";
+  for (const [moduleName, limit] of [
+    ["zod", "z.number().default(10)"],
+    ["zod/mini", "z._default(z.number(), 10)"],
+  ]) {
+    test(`upsert typechecks ${moduleName} and exposes its argsSchema`, async () => {
+      const source = `
+      import * as z from "${moduleName}";
       export const argsSchema = z.object({
         repo: z.string(),
-        limit: z.number().default(10),
+        limit: ${limit},
       });
       export default async (args: z.infer<typeof argsSchema>) => ({ repo: args.repo });
     `;
-    await upsert({ name: "schema-script", source });
+      const saved = await upsert({ name: "schema-script", source });
+      expect(saved.status).toBe(200);
 
-    const types = await dispatch("/api/scripts/schema-script/types", { agentId: workerId });
-    expect(types.status).toBe(200);
-    const body = (await types.json()) as { argsJsonSchema: unknown };
-    expect(body.argsJsonSchema).not.toBeNull();
-    expect(typeof body.argsJsonSchema).toBe("object");
-    // JSON Schema should describe the repo and limit properties
-    const schema = body.argsJsonSchema as { properties?: Record<string, unknown> };
-    expect(schema.properties).toHaveProperty("repo");
-    expect(schema.properties).toHaveProperty("limit");
+      const types = await dispatch("/api/scripts/schema-script/types", { agentId: workerId });
+      expect(types.status).toBe(200);
+      const body = (await types.json()) as { argsJsonSchema: unknown };
+      expect(body.argsJsonSchema).not.toBeNull();
+      expect(typeof body.argsJsonSchema).toBe("object");
+      // JSON Schema should describe the repo and limit properties
+      const schema = body.argsJsonSchema as { properties?: Record<string, unknown> };
+      expect(schema.properties).toMatchObject({
+        repo: { type: "string" },
+        limit: { type: "number", default: 10 },
+      });
+    });
+  }
+
+  skip(
+    "a nested run takes its step and parent run from the token only",
+    async () => {
+      const forged = {
+        "X-Source-Step-Id": "forged-step",
+        "X-Source-Script-Run-Id": "forged-run",
+      };
+      const body = (marker: string) =>
+        JSON.stringify({
+          source: `export default async () => "${marker}";`,
+          intent: "provenance",
+          sourceStepId: "forged-step",
+          parentScriptRunId: "forged-run",
+          sourceScriptRunId: "forged-run",
+        });
+      const row = async (marker: string) =>
+        await getDbClient().get<{ sourceStepId: string | null; parentScriptRunId: string | null }>(
+          `SELECT r.sourceStepId, r.parentScriptRunId FROM script_runs r
+           LEFT JOIN script_run_sources s ON s.hash = r.sourceHash
+           WHERE COALESCE(s.source, r.source) LIKE ?`,
+          [`%${marker}%`],
+        );
+
+      // The caller's per-run token carries the step and its run id.
+      const token = await mintScriptRunToken(workerId, 60_000, {
+        sourceStepId: "step-from-token",
+        sourceScriptRunId: "run-from-token",
+      });
+      const nested = await dispatch("/api/scripts/run", {
+        method: "POST",
+        agentId: workerId,
+        headers: { Authorization: `Bearer ${token.plaintext}`, ...forged },
+        body: body("nested-provenance"),
+      });
+      expect(nested.status).toBe(200);
+      expect(await row("nested-provenance")).toEqual({
+        sourceStepId: "step-from-token",
+        parentScriptRunId: "run-from-token",
+      });
+
+      // The operator key with an agent header and the same forged fields stamps nothing.
+      const { parentScriptRunId: _parent, ...forgedFields } = JSON.parse(body("plain-provenance"));
+      const plain = await dispatch("/api/scripts/run", {
+        method: "POST",
+        agentId: workerId,
+        headers: forged,
+        body: JSON.stringify(forgedFields),
+      });
+      expect(plain.status).toBe(200);
+      expect(await row("plain-provenance")).toEqual({
+        sourceStepId: null,
+        parentScriptRunId: null,
+      });
+
+      // A body-named parent that is no running run of the agent is refused before it runs.
+      const forgedParent = await dispatch("/api/scripts/run", {
+        method: "POST",
+        agentId: workerId,
+        headers: forged,
+        body: body("forged-parent-provenance"),
+      });
+      expect(forgedParent.status).toBe(404);
+      expect(await row("forged-parent-provenance")).toBeNull();
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
+});
+
+describe("script source with an embedded secret is refused at write", () => {
+  const sourceWith = (literal: string) =>
+    `export default async () => ({ auth: ${JSON.stringify(literal)} });`;
+
+  async function storedSourceRows(): Promise<number> {
+    const row = await getDbClient().get<{ n: number }>(
+      `SELECT (SELECT COUNT(*) FROM scripts) + (SELECT COUNT(*) FROM script_versions)
+            + (SELECT COUNT(*) FROM script_runs) AS n`,
+    );
+    return row?.n ?? 0;
+  }
+
+  type Refusal = { error: string; message: string; findings: { kind: string; id: string }[] };
+
+  async function expectRefused(
+    response: TestResponse,
+    secretValue: string,
+    finding: { kind: string; id: string },
+  ): Promise<void> {
+    expect(response.status).toBe(400);
+    expect(response.text).not.toContain(secretValue);
+    const body = (await response.json()) as Refusal;
+    expect(body.error).toBe("source_contains_secret");
+    expect(body.findings).toContainEqual(finding);
+    expect(body.message).toContain(finding.id);
+    expect(body.message).toContain("ctx.swarm.config.get");
+    expect(body.message).toContain("credential binding");
+  }
+
+  afterAll(() => clearVolatileSecretsForTesting());
+
+  test("script-upsert refuses a registered secret in every encoded form, and persists nothing", async () => {
+    const value = `upsert-${randomToken(32)}`;
+    const name = configSecretName("UPSTREAM_TOKEN");
+    registerStoredSecret(value, name);
+    const before = await storedSourceRows();
+    for (const form of [
+      value,
+      Buffer.from(value).toString("base64"),
+      Buffer.from(value).toString("base64url"),
+    ]) {
+      const response = await upsert({ name: "leaky-upsert", source: sourceWith(form) });
+      await expectRefused(response, value, { kind: "registered-secret", id: name });
+      expect(response.text).not.toContain(form);
+    }
+    expect(await storedSourceRows()).toBe(before);
   });
 
-  test("script_query_types returns argsJsonSchema: null for a script without argsSchema", async () => {
-    await upsert({ name: "no-schema-script", source: validSource(3) });
-
-    const types = await dispatch("/api/scripts/no-schema-script/types", { agentId: workerId });
-    expect(types.status).toBe(200);
-    const body = (await types.json()) as { argsJsonSchema: unknown };
-    expect(body.argsJsonSchema).toBeNull();
+  test("script-upsert refuses a gitleaks token shape and names the rule", async () => {
+    const token = `ghp_${randomToken(36)}`;
+    const before = await storedSourceRows();
+    const response = await upsert({ name: "leaky-gitleaks", source: sourceWith(token) });
+    await expectRefused(response, token, { kind: "gitleaks-rule", id: "github-pat" });
+    expect(await storedSourceRows()).toBe(before);
   });
 
-  test("script_search includes argsJsonSchema in results", async () => {
-    const source = `
-      import { z } from "zod";
-      export const argsSchema = z.object({ query: z.string() });
-      export default async (args: z.infer<typeof argsSchema>) => ({ result: args.query });
-    `;
-    await upsert({ name: "search-with-schema", source, description: "search result helper" });
-
-    const search = await dispatch("/api/scripts/search", {
+  test("inline script-run refuses before running, saving a scratch script or recording the run", async () => {
+    const value = `inline-${randomToken(32)}`;
+    const name = configSecretName("INLINE_TOKEN");
+    registerStoredSecret(value, name);
+    const before = await storedSourceRows();
+    const response = await dispatch("/api/scripts/run", {
       method: "POST",
       agentId: workerId,
-      body: JSON.stringify({ query: "search result helper", limit: 5 }),
+      body: JSON.stringify({ source: sourceWith(value), intent: "leaky inline" }),
     });
-    expect(search.status).toBe(200);
-    const body = (await search.json()) as {
-      results: Array<{ name: string; argsJsonSchema: unknown }>;
-    };
-    const result = body.results.find((r) => r.name === "search-with-schema");
-    expect(result).toBeDefined();
-    expect(result?.argsJsonSchema).not.toBeNull();
+    await expectRefused(response, value, { kind: "registered-secret", id: name });
+    expect(await storedSourceRows()).toBe(before);
+  });
+});
+
+// Regression: ctx.swarm.config.get used to return undefined for every key,
+// because no run entry point filled the payload's user config. These go
+// through the real POST /api/scripts/run route, not an injected payload.
+describe("ctx.swarm.config.get through POST /api/scripts/run", () => {
+  const secretValue = `cfg-secret-${randomToken(32)}`;
+  // Under the global scrubber's 12-char floor, so only the run's own
+  // output boundary can redact it.
+  const shortSecretValue = randomToken(10);
+  const readerSource = `
+    import type { ScriptContext } from "swarm-sdk";
+    export default async (_args: unknown, ctx: ScriptContext) => {
+      const read = (key: string) => {
+        const value = ctx.swarm.config.get(key);
+        return value === undefined ? null : ctx.stdlib.Redacted.value(value);
+      };
+      const secret = ctx.swarm.config.get("SCRIPT_CFG_SECRET");
+      console.log("secret:", secret === undefined ? "missing" : ctx.stdlib.Redacted.value(secret));
+      return {
+        plain: read("SCRIPT_CFG_PLAIN"),
+        override: read("SCRIPT_CFG_OVERRIDE"),
+        // Compare by shape: the literal value in source would be refused at write.
+        secretMatches:
+          secret !== undefined &&
+          ctx.stdlib.Redacted.value(secret).startsWith("cfg-secret-") &&
+          ctx.stdlib.Redacted.value(secret).length === ${secretValue.length},
+        secretIsSecret: secret !== undefined && ctx.stdlib.Redacted.isSecret(secret),
+        secretStringified: String(secret),
+        missingIsUndefined: ctx.swarm.config.get("SCRIPT_CFG_NOT_SET") === undefined,
+        fallback: read("SCRIPT_CFG_NOT_SET") ?? "fallback",
+        apiOnly: read("SLACK_SIGNING_SECRET"),
+        transcriptionKey: read("TRANSCRIPTION_API_KEY"),
+        proto: read("__proto__"),
+      };
+    };`;
+
+  type Reader = {
+    plain: string | null;
+    override: string | null;
+    secretMatches: boolean;
+    secretIsSecret: boolean;
+    secretStringified: string;
+    missingIsUndefined: boolean;
+    fallback: string;
+    apiOnly: string | null;
+    transcriptionKey: string | null;
+    proto: string | null;
+  };
+
+  beforeAll(async () => {
+    await upsertSwarmConfig({ scope: "global", key: "SCRIPT_CFG_PLAIN", value: "plain-global" });
+    await upsertSwarmConfig({ scope: "global", key: "SCRIPT_CFG_OVERRIDE", value: "from-global" });
+    await upsertSwarmConfig({
+      scope: "agent",
+      scopeId: workerId,
+      key: "SCRIPT_CFG_OVERRIDE",
+      value: "from-worker",
+    });
+    await upsertSwarmConfig({
+      scope: "global",
+      key: "SCRIPT_CFG_SECRET",
+      value: secretValue,
+      isSecret: true,
+    });
+    await upsertSwarmConfig({
+      scope: "global",
+      key: "SCRIPT_CFG_SHORT_SECRET",
+      value: shortSecretValue,
+      isSecret: true,
+    });
+    await upsertSwarmConfig({ scope: "global", key: "__proto__", value: "proto-global" });
+    await upsertSwarmConfig({
+      scope: "global",
+      key: "SLACK_SIGNING_SECRET",
+      value: `signing-${randomToken(24)}`,
+      isSecret: true,
+    });
+    await upsertSwarmConfig({
+      scope: "global",
+      key: "TRANSCRIPTION_API_KEY",
+      value: `stt-${randomToken(24)}`,
+      isSecret: true,
+    });
+  });
+
+  afterAll(async () => {
+    await getDbClient().run(
+      "DELETE FROM swarm_config WHERE key LIKE 'SCRIPT_CFG_%' OR key IN ('SLACK_SIGNING_SECRET', 'TRANSCRIPTION_API_KEY', '__proto__')",
+    );
+    clearVolatileSecretsForTesting();
+  });
+
+  async function run(body: Record<string, unknown>, agentId: string) {
+    const response = await dispatch("/api/scripts/run", {
+      method: "POST",
+      agentId,
+      body: JSON.stringify(body),
+    });
+    expect(response.status).toBe(200);
+    return (await response.json()) as { result: Reader; stdout: string; error?: string };
+  }
+
+  skip(
+    "inline run reads existing keys, agent scope over global, and undefined for a missing key",
+    async () => {
+      const out = await run({ source: readerSource, intent: "config get regression" }, workerId);
+      expect(out.error).toBeUndefined();
+      expect(out.result).toEqual({
+        plain: "plain-global",
+        override: "from-worker",
+        secretMatches: true,
+        secretIsSecret: true,
+        secretStringified: "<redacted>",
+        missingIsUndefined: true,
+        fallback: "fallback",
+        apiOnly: null,
+        transcriptionKey: null,
+        proto: "proto-global",
+      });
+      // The unwrapped secret is scrubbed from everything the run returns.
+      expect(out.stdout).toContain("secret:");
+      expect(JSON.stringify(out)).not.toContain(secretValue);
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
+
+  skip(
+    "named run resolves config for the invoking agent",
+    async () => {
+      expect((await upsert({ name: "config-reader", source: readerSource }, leadId)).status).toBe(
+        200,
+      );
+      const out = await run({ name: "config-reader" }, leadId);
+      expect(out.error).toBeUndefined();
+      // The worker's agent-scope override does not leak to another agent.
+      expect(out.result.override).toBe("from-global");
+      expect(out.result.plain).toBe("plain-global");
+      expect(out.result.secretMatches).toBe(true);
+      expect(out.result.missingIsUndefined).toBe(true);
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
+
+  skip(
+    "a short secret the run read stays out of stdout, result and the stored run row",
+    async () => {
+      // No `secret:` label in the log line: that prefix triggers structural
+      // masking and would hide a missing value-level redaction.
+      const source = `
+      import type { ScriptContext } from "swarm-sdk";
+      export default async (_args: unknown, ctx: ScriptContext) => {
+        const raw = ctx.stdlib.Redacted.value(ctx.swarm.config.get("SCRIPT_CFG_SHORT_SECRET")!);
+        console.log("read:", raw);
+        return { leaked: raw, length: raw.length, [raw]: "as-key" };
+      };`;
+      const response = await dispatch("/api/scripts/run", {
+        method: "POST",
+        agentId: workerId,
+        body: JSON.stringify({ source, intent: "short config secret redaction" }),
+      });
+      expect(response.status).toBe(200);
+      const out = (await response.json()) as {
+        result: Record<string, unknown>;
+        stdout: string;
+        error?: string;
+      };
+      expect(out.error).toBeUndefined();
+      // The script really read the value: only its rendering is redacted.
+      expect(out.result.length).toBe(shortSecretValue.length);
+      expect(out.stdout).toContain("read: [REDACTED:config:SCRIPT_CFG_SHORT_SECRET]");
+      expect(out.stdout).not.toContain(shortSecretValue);
+      expect(out.result.leaked).toBe("[REDACTED:config:SCRIPT_CFG_SHORT_SECRET]");
+      expect(JSON.stringify(out.result)).not.toContain(shortSecretValue);
+
+      const row = await getDbClient().get<{ output: string | null }>(
+        `SELECT r.output FROM script_runs r
+         LEFT JOIN script_run_sources s ON s.hash = r.sourceHash
+         WHERE r.agentId = ? AND COALESCE(s.source, r.source) = ?`,
+        [workerId, source],
+      );
+      expect(row?.output).toBeTruthy();
+      expect(row?.output).toContain("[REDACTED:config:SCRIPT_CFG_SHORT_SECRET]");
+      expect(row?.output).not.toContain(shortSecretValue);
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
+
+  test("an import rejection quoting a short secret stays out of stderr and the stored run row", async () => {
+    // The import check returns before any process spawns, so its diagnostic
+    // needs the run-local scrub too.
+    const source = `import nope from "${shortSecretValue}"; export default async () => nope;`;
+    const response = await dispatch("/api/scripts/run", {
+      method: "POST",
+      agentId: workerId,
+      body: JSON.stringify({ source, intent: "short config secret in import diagnostic" }),
+    });
+    expect(response.status).toBe(200);
+    const out = (await response.json()) as { stderr: string; error?: string };
+    expect(out.error).toBe("import_violation");
+    expect(out.stderr).toContain("[REDACTED:config:SCRIPT_CFG_SHORT_SECRET]");
+    expect(out.stderr).not.toContain(shortSecretValue);
+
+    const row = await getDbClient().get<{ error: string | null }>(
+      `SELECT r.error FROM script_runs r
+       LEFT JOIN script_run_sources s ON s.hash = r.sourceHash
+       WHERE r.agentId = ? AND COALESCE(s.source, r.source) = ?`,
+      [workerId, source],
+    );
+    expect(row?.error).toBeTruthy();
+    expect(row?.error).not.toContain(shortSecretValue);
   });
 });

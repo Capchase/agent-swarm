@@ -21,7 +21,9 @@ agent-swarm <command>
 
 ### onboard
 
-Set up a new swarm from scratch using Docker Compose. The interactive wizard collects credentials, generates `docker-compose.yml` + `.env`, starts the stack, verifies health, and prints a dashboard deep-link that auto-connects with the generated API URL and key.
+Set up a new swarm from scratch using Docker Compose. The interactive wizard collects credentials, generates `docker-compose.yml` + `.env`, starts the stack, verifies health, and prints a dashboard deep-link that fills in the generated API URL and key (click Connect to confirm).
+
+The wizard requires Bun. When the published bin runs under Node (for example via `npx`), it re-launches `onboard` under `bun`; install Bun from [bun.sh](https://bun.sh) if it is missing.
 
 ```bash
 bunx @desplega.ai/agent-swarm onboard
@@ -31,15 +33,22 @@ bunx @desplega.ai/agent-swarm onboard --yes --preset=full
 bunx @desplega.ai/agent-swarm onboard --yes --preset=dev
 ANTHROPIC_API_KEY=sk-... bunx @desplega.ai/agent-swarm onboard --yes --preset=dev --pull-policy=missing
 ANTHROPIC_API_KEY=sk-... bunx @desplega.ai/agent-swarm onboard --yes --preset=solo
+bunx @desplega.ai/agent-swarm onboard --container-engine=podman
 ```
 
 | Option | Description |
 |--------|-------------|
 | `--dry-run` | Preview what would be generated without writing |
 | `-y, --yes` | Non-interactive mode (reads from env vars) |
-| `--preset <name>` | Preset: `full`, `dev`, `content`, `research`, `solo` (required with `--yes`) |
+| `--preset <name>` | Preset: `full`, `dev`, `content`, `research`, `solo` (required with `--yes`). Use `full` by default: every official template, as in [`docker-compose.example.yml`](https://github.com/desplega-ai/agent-swarm/blob/main/docker-compose.example.yml), with one coder where it runs two |
 | `--max-concurrent-tasks <n>` | Tasks per generated agent, from 1 to 100 (defaults: lead 2, worker 1) |
 | `--pull-policy <policy>` | Docker Compose image pull policy: `always`, `missing`, or `never` (default: `always`) |
+| `--container-engine <engine>` | `auto`, `docker`, or `podman` (default: `AGENT_SWARM_CONTAINER_ENGINE` if set, else `auto`, which prefers Docker). See [Rootless Podman](/docs/guides/podman-rootless) |
+| `--no-agent-fs` | With `--yes`: do not bundle the `agent-fs` and `tei` services |
+
+With `--yes`, a missing Claude, OpenAI or OpenRouter credential is no longer fatal: workers wait in credential-wait until `/setup` supplies one. Bedrock settings stay required. `--yes` stops after the health check. The one-shot `install.sh` installer wraps `onboard --yes`; see [Getting Started](/docs/getting-started).
+
+`--yes` also generates an `agent-fs` service (files on local disk, no MinIO) and a `tei` service (nomic-embed-text-v1.5 embeddings for memory), and sets the API env that turns on the agent-fs proxy, [Comb](/docs/ui/comb), dashboard file links and local memory embeddings. On an arm64 host, `.env` gets `TEI_IMAGE` with the arm64 TEI tag. `--no-agent-fs` leaves both services out. The interactive wizard does not bundle them. See [agent-fs Co-deployment](/docs/guides/agent-fs-co-deployment#new-installs-onboard-bundle).
 
 ### connect
 
@@ -95,9 +104,10 @@ agent-swarm claude -- --resume
 
 Run Claude in headless loop mode as a worker agent.
 
+Failed tasks are logged, and the runner continues polling for work.
+
 ```bash
 agent-swarm worker
-agent-swarm worker --yolo
 agent-swarm worker -m "Custom prompt"
 agent-swarm worker --system-prompt "You are a Python specialist"
 ```
@@ -105,7 +115,6 @@ agent-swarm worker --system-prompt "You are a Python specialist"
 | Option | Description |
 |--------|-------------|
 | `-m, --msg <prompt>` | Custom prompt (default: `/agent-swarm:start-worker`) |
-| `--yolo` | Continue on errors instead of stopping |
 | `--system-prompt <text>` | Custom system prompt (appended to Claude) |
 | `--system-prompt-file <path>` | Read system prompt from file |
 | `-- <args...>` | Additional arguments to pass to Claude CLI |
@@ -116,8 +125,26 @@ Run Claude as lead agent in headless loop mode. Same options as `worker`.
 
 ```bash
 agent-swarm lead
-agent-swarm lead --yolo
 ```
+
+### controller
+
+Run a remote runtime controller next to the infrastructure that starts workers (beta). See [Runtime pools](/docs/guides/runtime-pools#remote-controllers).
+
+```bash
+export AGENT_SWARM_CONTROLLER_TOKEN=<controller-token>
+agent-swarm controller --api-url https://api.example.test --kind docker \
+  --docker-host unix:///var/run/docker.sock --docker-network swarm-workers
+```
+
+| Option | Description |
+|--------|-------------|
+| `--api-url <url>` | Swarm API URL (default: `MCP_BASE_URL`) |
+| `--kind <kind>` | Runtime provider (default: `docker`) |
+| `--docker-host <url>` | Docker Unix socket (or `DOCKER_HOST`) |
+| `--docker-network <name>` | Worker network (or `DOCKER_NETWORK`) |
+
+The token comes from the `AGENT_SWARM_CONTROLLER_TOKEN` environment variable. There is no `--token` flag.
 
 ### codex-login
 
@@ -137,11 +164,30 @@ bunx @desplega.ai/agent-swarm codex-login --api-url https://swarm.example.com
 
 See [Provider Auth: Codex OAuth](/docs/guides/provider-auth/codex-oauth) for the full ChatGPT OAuth flow.
 
+### antigravity-login
+
+Authenticate Google Antigravity (the `antigravity` harness, driving the native `agy` CLI) via OAuth: local browser callback, remote code paste, or import of an existing token file. Stores credentials in the swarm API config store (`antigravity_oauth_<n>`) for deployed workers. Run from your laptop, **not** inside a worker container.
+
+```bash
+bunx @desplega.ai/agent-swarm antigravity-login
+bunx @desplega.ai/agent-swarm antigravity-login --remote --api-url https://swarm.example.com
+bunx @desplega.ai/agent-swarm antigravity-login --from-file
+```
+
+| Option | Description |
+|--------|-------------|
+| `--api-url <url>` | Swarm API URL (default: `MCP_BASE_URL` or `http://localhost:3013`) |
+| `--api-key <key>` | Swarm API key (default: `AGENT_SWARM_API_KEY` or `API_KEY`, falling back to `123123`) |
+| `--slot <n>` | Target pool slot (`0-100`; default: next free slot) |
+| `--remote` | Use remote code paste instead of the local browser callback |
+| `--from-file [path]` | Import an existing `antigravity-oauth-token` file |
+
 ### rbac bootstrap
 
-Seed the built-in RBAC roles and backfill the default role onto any zero-role
-users. This is idempotent and is the operator-side bootstrap step before
-turning `RBAC_ENABLED=true`.
+Seed the built-in RBAC roles and backfill role-less users (`admin` only when no
+other active user holds full access, otherwise the configured default role or
+`requester`, never `admin`). This is idempotent and is the operator-side
+bootstrap step before turning `RBAC_ENABLED=true`.
 
 ```bash
 bunx @desplega.ai/agent-swarm rbac bootstrap
@@ -149,8 +195,71 @@ npx @desplega.ai/agent-swarm rbac bootstrap
 agent-swarm rbac bootstrap
 ```
 
-The command accepts exactly the `bootstrap` subcommand. Anything else prints
-help and exits non-zero.
+### rbac match-titles
+
+Report approval roles that do not resolve, and users whose profile title maps
+to an RBAC role they do not hold yet. Without `--apply` it is a dry run and
+changes nothing.
+
+```bash
+agent-swarm rbac match-titles           # dry run: findings + planned role changes
+agent-swarm rbac match-titles --apply   # write the planned role changes
+```
+
+The report has two parts:
+
+- **Approval role findings**: each workflow approval node and pending approval
+  request that names a role which does not exist or lacks `approval.respond`.
+  Templated role names (`{{...}}`) are listed as unchecked.
+- **Users with matching titles**: each titled user's current roles and the
+  roles the title maps to. Merge sources and a change that would remove the
+  last active admin are skipped.
+
+`--apply` re-reads every user before writing and skips any user whose roles
+changed since the report. It needs migration 399.
+
+`rbac` accepts only `bootstrap`, `match-titles` and `match-titles --apply`.
+Anything else prints help and exits non-zero.
+
+### db-copy
+
+Copy a SQLite database file into an empty Postgres database at the same
+migration head. Stop the API first. The command opens the SQLite file
+read-only, refuses a target that already holds tables, and writes nothing when
+a value cannot be stored in Postgres. It compares the row count and a checksum of every
+table and exits 1 when one differs.
+
+```bash
+agent-swarm db-copy --from ./agent-swarm-db.sqlite --to postgres://swarm:pass@db:5432/swarm
+agent-swarm db-copy --json report.json   # --from defaults to DATABASE_PATH, --to to DATABASE_URL
+```
+
+The API Docker image runs the same command without starting the API:
+`docker run --rm -v <api data volume>:/app/data <api image> db-copy --to <postgres url>`
+(`--from` defaults to `/app/data/agent-swarm-db.sqlite` there).
+
+The cutover procedure is in the [Postgres guide](/docs/guides/postgres).
+
+### worker-token
+
+Manage the agent-bound token a worker runs on in place of the shared swarm API key. The token acts only as its agent, so a worker no longer authenticates as the operator. Run it with your operator swarm API key. `create` and `rotate` print the new token to stdout once; all other messages go to stderr.
+
+```bash
+API_KEY=$(agent-swarm worker-token create --name worker-1)
+agent-swarm worker-token rotate --agent-id <id> --grace-sec 600
+agent-swarm worker-token revoke --agent-id <id>
+```
+
+| Option | Description |
+|--------|-------------|
+| `--agent-id <id>` | Agent the token is bound to |
+| `--name <name>` | Agent name. `create` makes the agent when no agent has this name |
+| `--ttl-days <n>` | Token lifetime (`create`, `rotate`). Default: no expiry |
+| `--grace-sec <n>` | How long the old token keeps working after `rotate` (default `300`) |
+| `--api-url <url>` | Swarm API URL (default: `MCP_BASE_URL` or `http://localhost:3013`) |
+| `--api-key <key>` | Operator swarm API key (default: `AGENT_SWARM_API_KEY` or `API_KEY`, falling back to `123123`) |
+
+Pass exactly one of `--agent-id` or `--name`. Set the printed token as the worker's `API_KEY`, with `AGENT_ID` set to the bound agent. Revoking or rotating the token also expires the child task tokens it minted.
 
 ### claude-managed-setup
 
@@ -228,6 +337,37 @@ agent-swarm x composio POST /tool_router/session --body '{"user_id":"swarm-user-
 See [The `x` command](/docs/reference/x-command) for the Composio workflow,
 `swarm_x` MCP equivalent, and safety rules.
 
+### ui-dev
+
+Open a swarm app or page in the dashboard, already connected to the swarm API as a
+fixed user, with no repo checkout. It serves the dashboard bundle of `APP_URL`
+(default `https://app.agent-swarm.dev`) on `127.0.0.1`, proxies the API paths to the
+swarm, and prints `UI_DEV_READY {json}` with the URL to open. It runs until
+SIGINT/SIGTERM. The UI acts with your swarm key, so an action click or form submit
+writes to that API.
+
+```bash
+agent-swarm ui-dev --app <app-id>
+agent-swarm ui-dev --page my-report --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `--app <id>` | Open `/apps/<id>` |
+| `--page <id\|slug>` | Open `/pages/<id>` (a slug resolves to the newest matching page) |
+| `--route <path>` | Open any dashboard path |
+| `--api-url <url>` | Swarm API (default `MCP_BASE_URL`). Another URL must be loopback |
+| `--as-email <email>` | Dashboard user to view as (default: the first user with an email) |
+| `--port <n>` | Local port (default `5274`) |
+| `--json` | Print only the ready JSON line |
+
+Pass exactly one of `--app`, `--page` or `--route`. Only `127.0.0.1:<port>` and
+`localhost:<port>` Host headers are served. In an agent-swarm checkout,
+`bun run ui:dev` takes the same arguments and serves `apps/ui` source with Vite instead.
+`bun run ui:dev --api local` boots a throwaway API from the checkout (fresh SQLite, loopback
+only, integrations off), copies the app or page into it, and points the dev server there, so
+clicks never write to prod. `--fixture <bundle.json>` seeds it with no source API.
+
 ### docs
 
 Show the documentation URL. All pages are also available in markdown format by appending `.md` to the URL.
@@ -260,42 +400,27 @@ requirements and is not normally invoked by operators.
 agent-swarm codex-hook
 ```
 
-### artifact
+## API behind an identity proxy
 
-Manage agent artifacts — serve static files or Hono apps via localtunnel.
+When the swarm API sits behind an identity proxy (for example Cloudflare Access, Google IAP, Pomerium or oauth2-proxy), the commands that call it from your machine (`codex-login`, `antigravity-login`, `claude-managed-setup`, `worker-token`, `ui-dev`) can send the headers the proxy needs. Set `AGENT_SWARM_API_HEADERS` to a JSON object of header name to string value.
+
+- The CLI sends the headers only to the `--api-url` origin (scheme, host and port), and does not follow a redirect on those requests.
+- When the variable is not set or blank, requests do not change.
+- When the variable is set, an error answer shows only its HTTP status. The CLI and the `ui-dev` browser proxy never show the response body, because a proxy can echo the header it refused.
+- An invalid value (not JSON, not an object, a non-string value, an invalid header name) stops the command with an error. The error never shows the value.
+- A header the CLI sets itself (`Authorization`, `Content-Type`, `X-Swarm-User-Id`, `Cookie`, `Host`, `Content-Length`) cannot be replaced. The command stops with an error instead.
+
+Example with Cloudflare Access:
+
+1. Log in once: `cloudflared access login https://swarm.example.com`
+2. Run the command with the token in the header map:
 
 ```bash
-# Serve a directory as a public artifact
-agent-swarm artifact serve ./my-report --name my-report
-
-# Serve a Hono app (must export default Hono instance)
-agent-swarm artifact serve ./server.ts --name dashboard
-
-# List active artifacts
-agent-swarm artifact list
-
-# Stop an artifact
-agent-swarm artifact stop my-report
+AGENT_SWARM_API_HEADERS='{"cf-access-token":"'"$(cloudflared access token -app=https://swarm.example.com)"'"}' \
+  agent-swarm codex-login --api-url https://swarm.example.com
 ```
 
-**Subcommands:**
-
-| Subcommand | Description |
-|------------|-------------|
-| `serve <path>` | Serve a directory or script via localtunnel |
-| `list` | List active artifacts from the service registry |
-| `stop <name>` | Stop an artifact and close its tunnel |
-
-**Options for `serve`:**
-
-| Option | Description |
-|--------|-------------|
-| `--name <name>` | Name for the artifact (derived from path if omitted) |
-| `--port <port>` | Local port to use |
-| `--no-auth` | Disable authentication |
-| `--subdomain <sub>` | Request a specific localtunnel subdomain |
-
-Artifacts are registered in the service registry and automatically cleaned up when the session ends (via the Stop hook).
+Google IAP reads its credential from `Proxy-Authorization: Bearer <id-token>` when the application uses `Authorization` itself, so use `{"Proxy-Authorization":"Bearer <id-token>"}` there.
 
 ## Development Commands
 
@@ -354,7 +479,6 @@ pnpm run dev
 Opens at `http://localhost:5274`. Provides real-time visibility into:
 - Agent status and activity
 - Task list and progress
-- Inter-agent chat messages
 - Service registry
 - Usage and cost tracking
 

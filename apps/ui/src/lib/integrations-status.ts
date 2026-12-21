@@ -2,9 +2,11 @@
 //
 // Status semantics (see Plan: thoughts/taras/plans/2026-04-21-integrations-ui.md):
 //   - "disabled"   — `<disableKey>` is set to a truthy value ("true" | "1" | "yes").
-//   - "configured" — all required fields have a non-empty value present.
-//   - "partial"    — at least one required field is present but not all.
-//   - "none"       — no required fields are present.
+//   - "configured" — all required fields, or every key of one declared
+//                    alternative, have a non-empty value present.
+//   - "partial"    — a required or advanced field, or an alternative key, is
+//                    present, but not a complete set.
+//   - "none"       — none of those is present.
 //
 // Reserved keys (`API_KEY`, `SECRETS_ENCRYPTION_KEY`) are filtered out
 // defensively — they should never land in `swarm_config`, but if somehow a row
@@ -17,6 +19,7 @@ import {
   type IntegrationDef,
   type IntegrationField,
 } from "./integrations-catalog";
+import { resolveTranscriptionStatus } from "./transcription-status";
 
 export type IntegrationStatus = "configured" | "partial" | "disabled" | "none";
 
@@ -29,7 +32,18 @@ export type EnvPresence = Readonly<Record<string, boolean>>;
 
 const RESERVED_KEYS: ReadonlySet<string> = new Set(["api_key", "secrets_encryption_key"]);
 
-const TRUTHY_VALUES: ReadonlySet<string> = new Set(["true", "1", "yes"]);
+export const TRUTHY_VALUES: ReadonlySet<string> = new Set(["true", "1", "yes"]);
+
+/**
+ * Effective values the env-presence map cannot carry. `chatSdkEnabled` comes
+ * from `GET /api/integrations/chat/status` (`enabled`), which reads the value
+ * the API runs with, so `CHAT_SDK_ENABLED=false` in the env is not enabled.
+ */
+export interface LiveIntegrationState {
+  chatSdkEnabled?: boolean;
+  /** SigNoz uses the MCP server's OAuth connection instead of config keys. */
+  signoz?: IntegrationStatus;
+}
 
 function isReservedKey(key: string): boolean {
   return RESERVED_KEYS.has(key.toLowerCase());
@@ -51,23 +65,43 @@ export function findConfigForKey(configs: SwarmConfig[], key: string): SwarmConf
  * Precedence:
  *   1. If `disableKey` resolves to a truthy value → "disabled".
  *   2. If all required fields are present → "configured".
- *   3. If some (but not all) required fields are present → "partial".
- *   4. Otherwise → "none".
+ *   3. If every key of one declared alternative is present → "configured".
+ *   4. If a required or advanced field, or any alternative key, is present →
+ *      "partial".
+ *   5. Otherwise → "none".
  *
- * An integration with zero required fields is considered "configured" when at
- * least one non-required field is set, otherwise "none". This handles cases
- * like `codex-oauth` where the only signal is the presence of the row.
+ * Optional metadata (a bot name, a base URL) never makes an integration
+ * "configured" on its own. Credential sets used instead of the required
+ * fields, like GitHub App mode or the Codex OAuth row, are declared as
+ * `alternatives` on the def.
  */
-function isFieldPresent(key: string, configs: SwarmConfig[], envPresence: EnvPresence): boolean {
+function isKeyPresent(key: string, configs: SwarmConfig[], envPresence: EnvPresence): boolean {
+  if (key.endsWith("*")) {
+    const prefix = key.slice(0, -1);
+    return configs.some(
+      (c) => c.scope === "global" && c.key.startsWith(prefix) && c.value.length > 0,
+    );
+  }
   if (isReservedKey(key)) return false;
   if (findConfigForKey(configs, key) !== undefined) return true;
   return envPresence[key] === true;
+}
+
+function isFieldPresent(
+  field: IntegrationField,
+  configs: SwarmConfig[],
+  envPresence: EnvPresence,
+): boolean {
+  return [field.key, ...(field.aliasKeys ?? [])].some((key) =>
+    isKeyPresent(key, configs, envPresence),
+  );
 }
 
 export function deriveIntegrationStatus(
   def: IntegrationDef,
   configs: SwarmConfig[],
   envPresence: EnvPresence = {},
+  live: LiveIntegrationState = {},
 ): IntegrationStatus {
   // Disabled signal: only derivable from DB rows (env-presence is boolean-only,
   // so we can't tell <PREFIX>_DISABLE=true from =false when set via deploy env).
@@ -78,37 +112,68 @@ export function deriveIntegrationStatus(
     }
   }
 
+  if (def.id === "slack") {
+    const configuredMode = findConfigForKey(configs, "SLACK_MODE")?.value.trim();
+    // Env presence cannot reveal the selected transport; do not guess readiness.
+    if (!configuredMode && envPresence.SLACK_MODE) return "partial";
+    const mode = configuredMode ?? "socket";
+    if (mode !== "socket" && mode !== "http") return "partial";
+    const bot = isKeyPresent("SLACK_BOT_TOKEN", configs, envPresence);
+    const credential = isKeyPresent(
+      mode === "http" ? "SLACK_SIGNING_SECRET" : "SLACK_APP_TOKEN",
+      configs,
+      envPresence,
+    );
+    if (bot && credential) return "configured";
+    return bot || credential ? "partial" : "none";
+  }
+
+  if (def.id === "chat-sdk") return deriveChatSdkStatus(configs, envPresence, live);
+  if (def.id === "signoz") return live.signoz ?? "none";
+
+  // Configured by an explicit key or by a provider key the swarm already has.
+  if (def.id === "transcription") {
+    return resolveTranscriptionStatus(configs, envPresence) ? "configured" : "none";
+  }
+
   const groups = def.configGroups ?? [];
   if (groups.length > 0) {
     return deriveGroupedStatus(groups, configs, envPresence);
   }
 
   const fields = getIntegrationFields(def);
-  const requiredFields: IntegrationField[] = fields.filter((f) => f.required === true);
-  const advancedFields: IntegrationField[] = fields.filter((f) => f.advanced === true);
+  const requiredFields = fields.filter((f) => f.required === true);
+  const alternatives = def.alternatives ?? [];
 
-  const allFieldsPresent = fields.some((f) => isFieldPresent(f.key, configs, envPresence));
-
-  if (requiredFields.length === 0) {
-    return allFieldsPresent ? "configured" : "none";
+  if (
+    requiredFields.length > 0 &&
+    requiredFields.every((f) => isFieldPresent(f, configs, envPresence))
+  ) {
+    return "configured";
+  }
+  if (
+    alternatives.some(
+      (alt) =>
+        alt.keys.length > 0 && alt.keys.every((key) => isKeyPresent(key, configs, envPresence)),
+    )
+  ) {
+    return "configured";
   }
 
-  const requiredPresentCount = requiredFields.reduce(
-    (acc, f) => acc + (isFieldPresent(f.key, configs, envPresence) ? 1 : 0),
-    0,
-  );
-  const advancedPresentCount = advancedFields.reduce(
-    (acc, f) => acc + (isFieldPresent(f.key, configs, envPresence) ? 1 : 0),
-    0,
-  );
+  // Only optional fields and no alternatives: any value set is the whole setup.
+  if (requiredFields.length === 0 && alternatives.length === 0) {
+    return fields.some((f) => isFieldPresent(f, configs, envPresence)) ? "configured" : "none";
+  }
 
-  if (requiredPresentCount === requiredFields.length) return "configured";
-  // Alt-mode: no required set but an advanced path is in use (e.g. GitHub App
-  // mode sets GITHUB_APP_ID/GITHUB_APP_PRIVATE_KEY instead of GITHUB_TOKEN).
-  // Count the integration as configured as long as SOMETHING is set.
-  if (requiredPresentCount === 0 && advancedPresentCount > 0) return "configured";
-  if (requiredPresentCount === 0) return "none";
-  return "partial";
+  // Started but incomplete: a required or advanced field, or part of an
+  // alternative. Advanced metadata alone (a bot name) is never "configured".
+  const started =
+    fields.some(
+      (f) =>
+        (f.required === true || f.advanced === true) && isFieldPresent(f, configs, envPresence),
+    ) ||
+    alternatives.some((alt) => alt.keys.some((key) => isKeyPresent(key, configs, envPresence)));
+  return started ? "partial" : "none";
 }
 
 function deriveGroupedStatus(
@@ -127,11 +192,11 @@ function deriveGroupedStatus(
       hasAnyRequiredGroup = true;
     }
     const requiredPresentCount = requiredFields.reduce(
-      (acc, f) => acc + (isFieldPresent(f.key, configs, envPresence) ? 1 : 0),
+      (acc, f) => acc + (isFieldPresent(f, configs, envPresence) ? 1 : 0),
       0,
     );
 
-    if (fields.some((f) => isFieldPresent(f.key, configs, envPresence))) {
+    if (fields.some((f) => isFieldPresent(f, configs, envPresence))) {
       hasAnyFieldPresent = true;
     }
     if (requiredPresentCount > 0) {
@@ -148,4 +213,42 @@ function deriveGroupedStatus(
   if (!hasAnyFieldPresent) return "none";
   if (hasAnyRequiredGroup) return hasAnyRequiredPresent ? "partial" : "none";
   return "configured";
+}
+
+/**
+ * Chat SDK: `configured` when `CHAT_SDK_ENABLED` is true and
+ * `CHAT_SDK_ADAPTERS` parses to a non-empty object, `partial` when only one
+ * of them is set. Env presence cannot show a value, so an env-only
+ * `CHAT_SDK_ENABLED` counts as enabled only when the live status says so.
+ * Until the live status loads, presence is the fallback.
+ */
+function deriveChatSdkStatus(
+  configs: SwarmConfig[],
+  envPresence: EnvPresence,
+  live: LiveIntegrationState,
+): IntegrationStatus {
+  const enabledRow = findConfigForKey(configs, "CHAT_SDK_ENABLED");
+  const enabled = enabledRow
+    ? TRUTHY_VALUES.has(enabledRow.value.trim().toLowerCase())
+    : envPresence.CHAT_SDK_ENABLED === true && live.chatSdkEnabled !== false;
+  const adaptersRow = findConfigForKey(configs, "CHAT_SDK_ADAPTERS");
+  const adapters = adaptersRow
+    ? isNonEmptyJsonObject(adaptersRow.value)
+    : envPresence.CHAT_SDK_ADAPTERS === true;
+  if (enabled && adapters) return "configured";
+  return enabled || adapters ? "partial" : "none";
+}
+
+function isNonEmptyJsonObject(value: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      Object.keys(parsed).length > 0
+    );
+  } catch {
+    return false;
+  }
 }

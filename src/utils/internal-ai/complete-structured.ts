@@ -20,10 +20,15 @@ import { complete } from "@earendil-works/pi-ai/compat";
 import { getBuiltinModel as getModel } from "@earendil-works/pi-ai/providers/all";
 import type { TSchema } from "typebox";
 import { z } from "zod";
-import { DEFAULT_OPENROUTER_BASE_URL, getOpenRouterBaseUrl } from "../openrouter-base-url.js";
+import { selectCredential } from "../credentials.js";
+import {
+  DEFAULT_OPENROUTER_BASE_URL,
+  getOpenRouterAttributionHeaders,
+  getOpenRouterBaseUrl,
+} from "../openrouter-base-url.js";
 import { scrubSecrets } from "../secret-scrubber.js";
 import { type ResolvedCredential, resolveCredential } from "./credentials.js";
-import { parseModelStr } from "./models.js";
+import { internalProviderOrder, MEMORY_RATER_MODEL_ENV, parseModelStr } from "./models.js";
 
 export interface CompleteStructuredOptions<TZod extends z.ZodTypeAny> {
   /** Zod schema used for output validation (final source of truth). */
@@ -55,6 +60,8 @@ export interface CompleteStructuredOptions<TZod extends z.ZodTypeAny> {
   signal?: AbortSignal;
   /** Optional diagnostic tag (e.g. `"session-summary:pi"`). */
   callerTag?: string;
+  /** Calling harness; feeds `internalProviderOrder`. Defaults to `env.HARNESS_PROVIDER`. */
+  harness?: string;
   // Test injection points:
   _resolveCredential?: typeof resolveCredential;
   _complete?: typeof complete;
@@ -62,7 +69,7 @@ export interface CompleteStructuredOptions<TZod extends z.ZodTypeAny> {
     prompt: string,
     model: string,
     signal?: AbortSignal,
-    jsonSchema?: object,
+    jsonSchema?: Record<string, unknown>,
   ) => Promise<string>;
   /**
    * Bypass `resolveCredential` entirely — opencode auth path (and tests)
@@ -107,7 +114,7 @@ export async function defaultSpawnClaudeCli(
   prompt: string,
   model: string,
   signal?: AbortSignal,
-  jsonSchema?: object,
+  jsonSchema?: Record<string, unknown>,
 ): Promise<string> {
   // SWARM_USE_CLAUDE_BRIDGE mirrors the main claude adapter's subscription-pool
   // routing. Otherwise CLAUDE_BINARY may be a single binary, an absolute path,
@@ -129,6 +136,10 @@ export async function defaultSpawnClaudeCli(
   const env: Record<string, string> = { ...(process.env as Record<string, string>) };
   if (!env.CLAUDE_CODE_OAUTH_TOKEN && env.AGENT_SWARM_CLAUDE_OAUTH_TOKEN) {
     env.CLAUDE_CODE_OAUTH_TOKEN = env.AGENT_SWARM_CLAUDE_OAUTH_TOKEN;
+  }
+  // API calls and restarted workers can inherit raw pools.
+  for (const keyVar of ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
+    if (env[keyVar]) env[keyVar] = selectCredential(env[keyVar], undefined, keyVar).selected;
   }
   // Recursion guard: this shellout is itself a full claude session — on exit it
   // fires the same global Stop hook, whose session-summary path would spawn
@@ -192,6 +203,35 @@ export async function defaultSpawnClaudeCli(
   }
 }
 
+/** Parsed output plus the model string that produced it. */
+export interface CompleteStructuredResult<TData> {
+  data: TData;
+  /**
+   * Model that served the call, as resolved from the credential
+   * (`provider/model-id`, or the `claude -p` alias such as `haiku`). Lets
+   * callers record which judge produced the output.
+   */
+  model: string;
+}
+
+/**
+ * Extra pi-ai request options a credential kind needs, or `undefined` for the
+ * providers that need none.
+ *
+ * Only Bedrock: it has no key to pass, so the one thing the adapter cannot
+ * derive is the region, and the resolver established that (from `AWS_REGION` or
+ * `AWS_DEFAULT_REGION`). It goes in as the documented `region` option rather
+ * than an `env` override, because the catalog's model entries carry a
+ * `us-east-1` base URL and an explicit region is what stops that default from
+ * winning over the deployment's actual region. Credentials are deliberately
+ * absent: the AWS SDK reads its own chain from `process.env`, and no AWS
+ * variable is in the swarm-config allowlist, so there is nothing extra to
+ * forward.
+ */
+function providerRequestOptions(cred: ResolvedCredential): Record<string, unknown> | undefined {
+  return cred.kind === "amazon-bedrock" ? { region: cred.region } : undefined;
+}
+
 /**
  * Run a structured-output completion. Returns the parsed object on success,
  * `null` on auth-missing or exhausted retries (errors logged, never thrown).
@@ -199,6 +239,18 @@ export async function defaultSpawnClaudeCli(
 export async function completeStructured<TZod extends z.ZodTypeAny>(
   opts: CompleteStructuredOptions<TZod>,
 ): Promise<z.infer<TZod> | null> {
+  const result = await completeStructuredWithModel(opts);
+  return result ? result.data : null;
+}
+
+/**
+ * Same as {@link completeStructured}, but also reports the model that served
+ * the call. Use it when the output must be attributable (e.g. `llm` memory
+ * ratings record their judge).
+ */
+export async function completeStructuredWithModel<TZod extends z.ZodTypeAny>(
+  opts: CompleteStructuredOptions<TZod>,
+): Promise<CompleteStructuredResult<z.infer<TZod>> | null> {
   const retries = opts.retries ?? 3;
   const callerTag = opts.callerTag ?? "<unset>";
 
@@ -208,11 +260,17 @@ export async function completeStructured<TZod extends z.ZodTypeAny>(
     cred = opts._credentialOverride;
   } else {
     const resolver = opts._resolveCredential ?? resolveCredential;
+    const env = opts.env ?? process.env;
     cred = await resolver({
-      env: (opts.env ?? process.env) as NodeJS.ProcessEnv,
+      env: env as NodeJS.ProcessEnv,
       apiUrl: opts.apiUrl,
       apiKey: opts.apiKey,
       callerTag: opts.callerTag,
+      // `modelDefault` is the rater model, so `MEMORY_RATER_MODEL` picks the kind.
+      kinds: internalProviderOrder(env, {
+        pinnedModel: env[MEMORY_RATER_MODEL_ENV],
+        harness: opts.harness,
+      }),
     });
   }
   if (!cred) {
@@ -233,7 +291,10 @@ export async function completeStructured<TZod extends z.ZodTypeAny>(
     // The CLI flag alone is unreliable — claude sometimes asks "where's
     // the schema?" if the prompt doesn't reference one.
     // The pinned Claude executable validates schemas with Draft 7.
-    const jsonSchema = z.toJSONSchema(opts.zodSchema, { target: "draft-7" }) as object;
+    const jsonSchema = z.toJSONSchema(opts.zodSchema, { target: "draft-7" }) as Record<
+      string,
+      unknown
+    >;
     const schemaStr = JSON.stringify(jsonSchema);
     const claudeUserPrompt = `${opts.userPrompt}\n\nRespond with ONLY a JSON object (no prose, no code fences) matching this schema:\n${schemaStr}`;
     let lastErr: unknown = null;
@@ -254,7 +315,7 @@ export async function completeStructured<TZod extends z.ZodTypeAny>(
         }
         const validated = opts.zodSchema.safeParse(parsedJson);
         if (validated.success) {
-          return validated.data;
+          return { data: validated.data, model: cred.modelDefault };
         }
         lastErr = validated.error;
       } catch (err) {
@@ -269,7 +330,8 @@ export async function completeStructured<TZod extends z.ZodTypeAny>(
     return null;
   }
 
-  // 3. pi-ai path (openrouter / anthropic / openai / openai-codex).
+  // 3. pi-ai path (openrouter / anthropic / openai / openai-codex / fireworks /
+  //    amazon-bedrock).
   const [provider, modelId] = parseModelStr(cred.modelDefault);
   let model: ReturnType<typeof getModel>;
   try {
@@ -284,20 +346,40 @@ export async function completeStructured<TZod extends z.ZodTypeAny>(
     return null;
   }
 
+  // Dynamic IDs can be absent even though the typed catalog overload is non-nullable.
+  if (!model) {
+    console.error(
+      scrubSecrets(`internal-ai: unknown model ${provider}/${modelId} (callerTag=${callerTag})`),
+    );
+    return null;
+  }
+
   // The builtin catalog hardcodes openrouter.ai; OPENROUTER_BASE_URL reroutes
   // through a gateway (pi-ai's stream path uses `model.baseUrl` verbatim).
   // Resolved from the caller's session env when provided — swarm_config
   // overlays don't reach `process.env`.
-  const openRouterBaseUrl = getOpenRouterBaseUrl((opts.env ?? process.env) as NodeJS.ProcessEnv);
+  const env = opts.env ?? process.env;
+  const openRouterBaseUrl = getOpenRouterBaseUrl(env as NodeJS.ProcessEnv);
   if (provider === "openrouter" && openRouterBaseUrl !== DEFAULT_OPENROUTER_BASE_URL) {
     model = { ...model, baseUrl: openRouterBaseUrl };
   }
+  // pi-ai merges `options.headers` over the provider defaults.
+  const headers =
+    provider === "openrouter" ? getOpenRouterAttributionHeaders(model.baseUrl, env) : {};
 
   const completeFn = opts._complete ?? complete;
+  // Bedrock's adapter maps a `{type:"tool"}` choice to `toolChoice: {tool:{name}}`,
+  // which is the same forcing the Anthropic adapter does. Without it the
+  // Converse request carries no toolChoice and the model is free to answer in
+  // prose, which costs a retry per call.
   const toolChoice =
-    model.api === "anthropic-messages"
+    model.api === "anthropic-messages" || model.api === "bedrock-converse-stream"
       ? ({ type: "tool", name: opts.toolName } as const)
       : ("required" as const);
+  // Bedrock is the one provider whose request config is not a key: the SDK
+  // reads its credential chain from the environment, and the region the
+  // resolver established has to travel with the request.
+  const providerOptions = providerRequestOptions(cred);
   let userPrompt = opts.userPrompt;
   let lastErr: unknown = null;
   for (let attempt = 0; attempt < retries; attempt++) {
@@ -317,9 +399,13 @@ export async function completeStructured<TZod extends z.ZodTypeAny>(
         },
         // pi-ai's ProviderStreamOptions type only allows known providers;
         // we pass the validated apiKey through verbatim.
-        { apiKey: cred.apiKey, signal: opts.signal, toolChoice } as Parameters<
-          typeof completeFn
-        >[2],
+        {
+          apiKey: "apiKey" in cred ? cred.apiKey : undefined,
+          signal: opts.signal,
+          toolChoice,
+          headers,
+          ...(providerOptions ?? {}),
+        } as Parameters<typeof completeFn>[2],
       );
 
       const toolCall = msg.content.find(
@@ -335,7 +421,7 @@ export async function completeStructured<TZod extends z.ZodTypeAny>(
           if (parsedText !== undefined) {
             const validatedText = opts.zodSchema.safeParse(parsedText);
             if (validatedText.success) {
-              return validatedText.data;
+              return { data: validatedText.data, model: cred.modelDefault };
             }
           }
         }
@@ -346,7 +432,7 @@ export async function completeStructured<TZod extends z.ZodTypeAny>(
 
       const validated = opts.zodSchema.safeParse(toolCall.arguments);
       if (validated.success) {
-        return validated.data;
+        return { data: validated.data, model: cred.modelDefault };
       }
       userPrompt = `${userPrompt}\n\nThe ${opts.toolName} arguments did not validate: ${validated.error.message}. Please retry with correct arguments.`;
       lastErr = validated.error;

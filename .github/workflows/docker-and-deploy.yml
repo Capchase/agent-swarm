@@ -1,4 +1,4 @@
-name: Docker Build + Publish + Deploy
+name: Docker Build + Publish
 
 on:
   push:
@@ -8,13 +8,19 @@ on:
       - "src/**"
       - "Dockerfile"
       - "Dockerfile.worker"
+      - "Dockerfile.ui"
       - "docker-entrypoint.sh"
       - "api-entrypoint.sh"
       - "package.json"
       - "bun.lock*"
       - "bunfig.toml"
       - ".dockerignore"
-      - "apps/ui/package.json"
+      - "apps/ui/**"
+      - "packages/extensions/**"
+      - "packages/model-catalog/**"
+      - "packages/model-routing/**"
+      - "slack-manifest.json"
+      - "vendored-openapi/**"
       - "apps/templates-ui/package.json"
       - "apps/evals/package.json"
       - "tsconfig.json"
@@ -26,6 +32,10 @@ on:
       - ".github/workflows/docker-and-deploy.yml"
   workflow_dispatch:
 
+# BuildKit layer cache lives in GHCR as `buildcache-<scope>` tags on the two public
+# image packages, not in the GHA cache: six mode=max scopes pushed the repo's GHA
+# cache past its 10 GB cap, so it evicted itself. Public packages also let
+# merge-gate.yml (fork PRs included) read the same refs anonymously.
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
@@ -39,6 +49,7 @@ jobs:
     outputs:
       version_changed: ${{ steps.check.outputs.version_changed }}
       version: ${{ steps.check.outputs.version }}
+      superseded: ${{ steps.supersede.outputs.is_tip == 'false' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,9 +79,36 @@ jobs:
             echo "Version unchanged: $NEW_VERSION"
           fi
 
+      # A newer main commit that touches on.push.paths has its own run, which builds
+      # and promotes. This run's builds would only be thrown away, so skip them. A
+      # release run always builds. Fail-open: a guard error means build.
+      - name: Check for a newer main run
+        id: supersede
+        if: github.ref == 'refs/heads/main' && steps.check.outputs.version_changed != 'true'
+        continue-on-error: true
+        run: bash scripts/deploy-guard.sh
+
+  # Supersede: the merge queue lands each PR of a group as its own main commit, a
+  # few seconds apart, and each push starts this workflow. A run whose commit is
+  # already behind a newer trigger-path main commit skips its builds (job
+  # detect-version-change, output superseded), and with them its merge, promote
+  # and notify jobs. Build jobs never cancel each other: job-level concurrency
+  # orders jobs by when they reach the gate, not by commit, so cancel-in-progress
+  # let an older run whose detect job finished last cancel the main tip's builds
+  # and strand :latest on an older build. queue: max keeps every queued build.
+  # Only the newest run moves :latest and :slim. Prod runs :prod, which only
+  # deploy.yml moves, on a schedule. A run that bumps package.json's version is
+  # the only one that sees the bump (detect-version-change diffs against
+  # github.event.before), so it gets a group of its own and never skips:
+  # its :VERSION images, git tag, npm, E2B and GitHub release all still publish.
   build-and-push-server-amd64:
     runs-on: ubuntu-latest
     needs: [detect-version-change]
+    if: needs.detect-version-change.outputs.superseded != 'true'
+    concurrency:
+      group: ${{ needs.detect-version-change.outputs.version_changed == 'true' && format('docker-release-{0}-server-amd64', github.run_id) || format('docker-build-{0}-server-amd64', github.ref) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -82,7 +120,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -95,23 +133,31 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=server-amd64
-          cache-to: type=gha,scope=server-amd64,mode=max
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-server-amd64
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-server-amd64,mode=max
 
   build-and-push-server-arm64:
     runs-on: ubuntu-24.04-arm
     needs: [detect-version-change]
+    if: needs.detect-version-change.outputs.superseded != 'true'
+    concurrency:
+      group: ${{ needs.detect-version-change.outputs.version_changed == 'true' && format('docker-release-{0}-server-arm64', github.run_id) || format('docker-build-{0}-server-arm64', github.ref) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -123,7 +169,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -136,19 +182,22 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/arm64
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=server-arm64
-          cache-to: type=gha,scope=server-arm64,mode=max
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-server-arm64
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-server-arm64,mode=max
 
   merge-server:
     runs-on: ubuntu-latest
@@ -156,13 +205,15 @@ jobs:
       - detect-version-change
       - build-and-push-server-amd64
       - build-and-push-server-arm64
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
     permissions:
       contents: read
       packages: write
 
     steps:
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -173,28 +224,42 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: latest=false
           tags: |
-            type=raw,value=latest
             type=raw,value=${{ needs.detect-version-change.outputs.version }},enable=${{ needs.detect-version-change.outputs.version_changed == 'true' }}
             type=sha
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Create manifest list and push
+        id: manifest
         run: |
-          docker buildx imagetools create \
+          set -euo pipefail
+
+          docker buildx imagetools create --metadata-file manifest.json \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push-server-amd64.outputs.digest }} \
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push-server-arm64.outputs.digest }}
 
+          digest="$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[0-9a-f]{64}$"))' manifest.json)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Inspect image
         run: |
-          docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.manifest.outputs.digest }}
 
   build-and-push-worker-amd64:
     runs-on: ubuntu-latest
     needs: [detect-version-change]
+    if: needs.detect-version-change.outputs.superseded != 'true'
+    concurrency:
+      group: ${{ needs.detect-version-change.outputs.version_changed == 'true' && format('docker-release-{0}-worker-amd64', github.run_id) || format('docker-build-{0}-worker-amd64', github.ref) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -206,7 +271,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -219,11 +284,14 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile.worker
@@ -231,12 +299,17 @@ jobs:
           platforms: linux/amd64
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker,push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=worker-amd64
-          cache-to: type=gha,scope=worker-amd64,mode=max
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-amd64
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-amd64,mode=max
 
   build-and-push-worker-arm64:
     runs-on: ubuntu-24.04-arm
     needs: [detect-version-change]
+    if: needs.detect-version-change.outputs.superseded != 'true'
+    concurrency:
+      group: ${{ needs.detect-version-change.outputs.version_changed == 'true' && format('docker-release-{0}-worker-arm64', github.run_id) || format('docker-build-{0}-worker-arm64', github.ref) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -248,7 +321,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -261,11 +334,14 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile.worker
@@ -273,8 +349,8 @@ jobs:
           platforms: linux/arm64
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker,push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=worker-arm64
-          cache-to: type=gha,scope=worker-arm64,mode=max
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-arm64
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-arm64,mode=max
 
   merge-worker:
     runs-on: ubuntu-latest
@@ -282,13 +358,15 @@ jobs:
       - detect-version-change
       - build-and-push-worker-amd64
       - build-and-push-worker-arm64
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
     permissions:
       contents: read
       packages: write
 
     steps:
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -299,24 +377,33 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker
+          flavor: latest=false
           tags: |
-            type=raw,value=latest
             type=raw,value=${{ needs.detect-version-change.outputs.version }},enable=${{ needs.detect-version-change.outputs.version_changed == 'true' }}
             type=sha
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Create manifest list and push
+        id: manifest
         run: |
-          docker buildx imagetools create \
+          set -euo pipefail
+
+          docker buildx imagetools create --metadata-file manifest.json \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker@${{ needs.build-and-push-worker-amd64.outputs.digest }} \
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker@${{ needs.build-and-push-worker-arm64.outputs.digest }}
 
+          digest="$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[0-9a-f]{64}$"))' manifest.json)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Inspect image
         run: |
-          docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:latest
+          docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker@${{ steps.manifest.outputs.digest }}
 
   # Slim worker variant (--target worker-slim): all four harness CLIs but no
   # Playwright/agent-browser browsers, postgres/redis servers, glab, or build toolchain.
@@ -324,6 +411,11 @@ jobs:
   build-and-push-worker-slim-amd64:
     runs-on: ubuntu-latest
     needs: [detect-version-change]
+    if: needs.detect-version-change.outputs.superseded != 'true'
+    concurrency:
+      group: ${{ needs.detect-version-change.outputs.version_changed == 'true' && format('docker-release-{0}-worker-slim-amd64', github.run_id) || format('docker-build-{0}-worker-slim-amd64', github.ref) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -335,7 +427,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -348,11 +440,14 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile.worker
@@ -362,13 +457,18 @@ jobs:
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker,push-by-digest=true,name-canonical=true,push=true
           # Reuse the full-image cache too — worker-slim is a prefix of its stage graph.
           cache-from: |
-            type=gha,scope=worker-slim-amd64
-            type=gha,scope=worker-amd64
-          cache-to: type=gha,scope=worker-slim-amd64,mode=max
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-slim-amd64
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-amd64
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-slim-amd64,mode=max
 
   build-and-push-worker-slim-arm64:
     runs-on: ubuntu-24.04-arm
     needs: [detect-version-change]
+    if: needs.detect-version-change.outputs.superseded != 'true'
+    concurrency:
+      group: ${{ needs.detect-version-change.outputs.version_changed == 'true' && format('docker-release-{0}-worker-slim-arm64', github.run_id) || format('docker-build-{0}-worker-slim-arm64', github.ref) }}
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -380,7 +480,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -393,11 +493,14 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile.worker
@@ -406,9 +509,9 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker,push-by-digest=true,name-canonical=true,push=true
           cache-from: |
-            type=gha,scope=worker-slim-arm64
-            type=gha,scope=worker-arm64
-          cache-to: type=gha,scope=worker-slim-arm64,mode=max
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-slim-arm64
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-arm64
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:buildcache-worker-slim-arm64,mode=max
 
   merge-worker-slim:
     runs-on: ubuntu-latest
@@ -416,13 +519,15 @@ jobs:
       - detect-version-change
       - build-and-push-worker-slim-amd64
       - build-and-push-worker-slim-arm64
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
     permissions:
       contents: read
       packages: write
 
     steps:
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -433,24 +538,89 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker
+          flavor: latest=false
           tags: |
-            type=raw,value=slim
             type=raw,value=${{ needs.detect-version-change.outputs.version }}-slim,enable=${{ needs.detect-version-change.outputs.version_changed == 'true' }}
             type=sha,suffix=-slim
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
 
       - name: Create manifest list and push
+        id: manifest
         run: |
-          docker buildx imagetools create \
+          set -euo pipefail
+
+          docker buildx imagetools create --metadata-file manifest.json \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker@${{ needs.build-and-push-worker-slim-amd64.outputs.digest }} \
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker@${{ needs.build-and-push-worker-slim-arm64.outputs.digest }}
 
+          digest="$(jq -er '."containerimage.descriptor".digest | select(test("^sha256:[0-9a-f]{64}$"))' manifest.json)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
       - name: Inspect image
         run: |
-          docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker:slim
+          docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker@${{ steps.manifest.outputs.digest }}
+
+  # One job for both platforms: the builder runs on $BUILDPLATFORM and the nginx
+  # stage only copies files, so arm64 needs no emulation.
+  build-and-push-ui:
+    runs-on: ubuntu-latest
+    needs: [detect-version-change]
+    if: needs.detect-version-change.outputs.superseded != 'true'
+    concurrency:
+      group: ${{ needs.detect-version-change.outputs.version_changed == 'true' && format('docker-release-{0}-ui', github.run_id) || format('docker-build-{0}-ui', github.ref) }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags and labels)
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ui
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ needs.detect-version-change.outputs.version }},enable=${{ needs.detect-version-change.outputs.version_changed == 'true' }}
+            type=sha
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.ui
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ui:buildcache-ui
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ui:buildcache-ui,mode=max
 
   # Keep the ci-metrics `branch/main` baseline fresh so merge-gate PR runs have
   # something to diff against (see agent-fs docs/ci-metrics.md). Measures the
@@ -469,7 +639,7 @@ jobs:
       packages: read
     steps:
       - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -508,56 +678,152 @@ jobs:
             -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
             -d "$BODY" | jq -r '.result.markdown // empty' >> "$GITHUB_STEP_SUMMARY"
 
-  deploy:
-    name: Deploy
+  promote-main-tags:
+    name: Promote :latest and :slim
     runs-on: ubuntu-latest
-    # Checkout + git fetch of origin/main only; the deploy step authenticates to
-    # Dokploy with its own secret, not GITHUB_TOKEN.
+    # Moves the main-tip tags on every merge. No deploy: prod runs :prod, which
+    # only deploy.yml moves. All writes to these tags share this lock, so a stale
+    # run cannot roll them back.
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
+      packages: write
     concurrency:
-      group: agent-swarm-deploy
+      group: agent-swarm-main-tags
+      # A late stale build must not evict a queued main-tip promotion.
+      queue: max
       cancel-in-progress: false
 
     needs:
       - merge-server
       - merge-worker
+      - merge-worker-slim
 
     steps:
       - name: Checkout
-        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Log in to Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
+
+      # Skip only when a newer main commit touches on.push.paths, so it starts its
+      # own run and promotion. A newer docs-only commit starts no run; skipping for
+      # it would leave :latest on an older build. is_tip=true means "this run
+      # promotes". Logic and regression test: scripts/deploy-guard.sh,
+      # src/tests/deploy-guard.test.ts.
       - name: Check running commit is main tip
         id: guard
         shell: bash
+        run: bash scripts/deploy-guard.sh
+
+      - name: Promote moving tags
+        if: steps.guard.outputs.is_tip == 'true'
+        env:
+          API_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          WORKER_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker
+          API_DIGEST: ${{ needs.merge-server.outputs.digest }}
+          WORKER_DIGEST: ${{ needs.merge-worker.outputs.digest }}
+          SLIM_DIGEST: ${{ needs.merge-worker-slim.outputs.digest }}
         run: |
           set -euo pipefail
 
-          git fetch --no-tags origin main:refs/remotes/origin/main
-          main_tip="$(git rev-parse origin/main)"
+          # Use this run's manifest outputs, never a SHA tag that a rerun can move.
+          docker buildx imagetools create -t "${API_IMAGE}:latest" "${API_IMAGE}@${API_DIGEST}"
+          docker buildx imagetools create -t "${WORKER_IMAGE}:latest" "${WORKER_IMAGE}@${WORKER_DIGEST}"
+          docker buildx imagetools create -t "${WORKER_IMAGE}:slim" "${WORKER_IMAGE}@${SLIM_DIGEST}"
 
-          echo "Running commit: ${GITHUB_SHA}"
-          echo "Current origin/main: ${main_tip}"
+  # Same main-tip :latest as the api and worker images, in its own job so a failed
+  # dashboard build never holds back their promotion or the release deploy.
+  promote-ui-latest:
+    name: Promote dashboard :latest
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: agent-swarm-main-tags-ui
+      # A late stale build must not evict a queued main-tip promotion.
+      queue: max
+      cancel-in-progress: false
 
-          if [ "${GITHUB_SHA}" = "${main_tip}" ]; then
-            echo "is_tip=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::Running commit is still the main tip; proceeding with deploy"
-          else
-            echo "is_tip=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping deploy because a newer main commit is available: ${main_tip}"
-          fi
+    needs:
+      - build-and-push-ui
 
-      - name: Deploy Agent Swarm
-        if: steps.guard.outputs.is_tip == 'true'
-        uses: tarasyarema/dokploy-deploy-action@7829eb138736081406180fcb1f07f0d7315a6170 # main
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          deployment_type: compose
-          compose_id: u-iCRBK0Ta-pOedSaTjqc
-          compose_name: swarm-new-22yjmi
-          dokploy_url: https://app.dokploy.com
-          auth_token: ${{ secrets.DOKPLOY_TOKEN }}
-          wait_for_completion: true
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The hosted runner is discarded after the job. Removing the builder took 14 to 23 s.
+          cleanup: false
+
+      # Same guard as promote-main-tags: scripts/deploy-guard.sh.
+      - name: Check running commit is main tip
+        id: guard
+        shell: bash
+        run: bash scripts/deploy-guard.sh
+
+      - name: Promote :latest
+        if: steps.guard.outputs.is_tip == 'true'
+        env:
+          UI_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ui
+          UI_DIGEST: ${{ needs.build-and-push-ui.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          # Use this run's manifest output, never a SHA tag that a rerun can move.
+          docker buildx imagetools create -t "${UI_IMAGE}:latest" "${UI_IMAGE}@${UI_DIGEST}"
+
+  # A version bump (the nightly release PR) also deploys prod, instead of waiting
+  # for the next deploy.yml window. Runs after this run's api and worker images and
+  # the :latest promotion, so deploy.yml's selection (newest main commit with both
+  # images) finds the release commit. GITHUB_TOKEN may dispatch workflow_dispatch
+  # (as create-release does for publish-mcp-registry.yml). A failed dispatch only
+  # warns: the release stands and the next window deploys it.
+  deploy-release:
+    name: Deploy release to prod
+    runs-on: ubuntu-latest
+    needs:
+      - detect-version-change
+      - merge-server
+      - merge-worker
+      - promote-main-tags
+    if: github.ref == 'refs/heads/main' && needs.detect-version-change.outputs.version_changed == 'true'
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch deploy.yml
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.detect-version-change.outputs.version }}
+        run: |
+          if gh workflow run deploy.yml -R "$GITHUB_REPOSITORY" --ref main; then
+            echo "::notice::Dispatched deploy.yml for release v${VERSION}"
+          else
+            echo "::warning::Could not dispatch deploy.yml for v${VERSION}; the next deploy window ships it"
+            exit 1
+          fi
 
   notify-image-release:
     name: Notify Swarm Cloud image release
@@ -567,25 +833,13 @@ jobs:
       - merge-server
       - merge-worker
     if: github.repository == 'desplega-ai/agent-swarm' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    permissions:
-      contents: read
-      packages: read
+    permissions: {}
     env:
       SWARM_CLOUD_BASE_URL: ${{ secrets.SWARM_CLOUD_BASE_URL }}
       IMAGE_RELEASE_INTAKE_SECRET: ${{ secrets.IMAGE_RELEASE_INTAKE_SECRET }}
       SWARM_CLOUD_DEV_BASE_URL: ${{ secrets.SWARM_CLOUD_DEV_BASE_URL }}
       IMAGE_RELEASE_DEV_INTAKE_SECRET: ${{ secrets.IMAGE_RELEASE_DEV_INTAKE_SECRET }}
     steps:
-      - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
-
       # Posts the SAME payload to every configured Swarm Cloud intake:
       #   - prod (SWARM_CLOUD_BASE_URL)     : authoritative, a failure fails the release job
       #   - dev  (SWARM_CLOUD_DEV_BASE_URL) : best-effort, can NEVER fail the release job
@@ -596,6 +850,8 @@ jobs:
         env:
           API_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           WORKER_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-worker
+          API_DIGEST: ${{ needs.merge-server.outputs.digest }}
+          WORKER_DIGEST: ${{ needs.merge-worker.outputs.digest }}
           GIT_SHA: ${{ github.sha }}
           REPOSITORY: ${{ github.repository }}
           VERSION: ${{ needs.detect-version-change.outputs.version_changed == 'true' && needs.detect-version-change.outputs.version || github.ref_name }}
@@ -628,17 +884,31 @@ jobs:
             # curl exits non-zero on transport failures (DNS, refused, timeout). Capture
             # that instead of letting `set -e` abort the step, so the best-effort target
             # can never take the job down.
-            curl_rc=0
-            http_status="$(
-              curl --silent --show-error --location \
-                --max-time 60 \
-                --output "$response_file" \
-                --write-out "%{http_code}" \
-                --header "content-type: application/json" \
-                --header "x-signature: sha256=${signature}" \
-                --data-binary @payload.json \
-                "${base_url%/}/image-releases"
-            )" || curl_rc=$?
+            # Transport errors and HTTP 5xx/429 are retried (the intake sits behind a
+            # hosted backend that has short outages); other 4xx fail at once. The same
+            # payload.json bytes are re-sent, so the signature stays valid.
+            local attempt max_attempts=4 delay=10
+            for attempt in $(seq 1 "$max_attempts"); do
+              curl_rc=0
+              http_status="$(
+                curl --silent --show-error --location \
+                  --max-time 60 \
+                  --output "$response_file" \
+                  --write-out "%{http_code}" \
+                  --header "content-type: application/json" \
+                  --header "x-signature: sha256=${signature}" \
+                  --data-binary @payload.json \
+                  "${base_url%/}/image-releases"
+              )" || curl_rc=$?
+              if [ "$curl_rc" -eq 0 ] && ! [[ "$http_status" =~ ^(5[0-9][0-9]|429)$ ]]; then
+                break
+              fi
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                echo "::warning::${label}: image-release attempt ${attempt}/${max_attempts} failed (curl rc=${curl_rc}, HTTP ${http_status:-none}); retrying in ${delay}s"
+                sleep "$delay"
+                delay=$((delay * 3))
+              fi
+            done
 
             echo "${label} image-release response (curl rc=${curl_rc}, HTTP ${http_status:-none}):"
             if [ -f "$response_file" ]; then
@@ -676,8 +946,8 @@ jobs:
             exit 0
           fi
 
-          api_digest="$(docker buildx imagetools inspect "${API_IMAGE}:latest" --format '{{json .Manifest.Digest}}' | jq -r .)"
-          worker_digest="$(docker buildx imagetools inspect "${WORKER_IMAGE}:latest" --format '{{json .Manifest.Digest}}' | jq -r .)"
+          api_digest="$API_DIGEST"
+          worker_digest="$WORKER_DIGEST"
 
           if ! [[ "$api_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::Unexpected API manifest digest: $api_digest"
@@ -689,8 +959,8 @@ jobs:
             exit 1
           fi
 
-          api_ref="${API_IMAGE}:latest@${api_digest}"
-          worker_ref="${WORKER_IMAGE}:latest@${worker_digest}"
+          api_ref="${API_IMAGE}@${api_digest}"
+          worker_ref="${WORKER_IMAGE}@${worker_digest}"
           published_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
           jq -n \
@@ -837,7 +1107,9 @@ jobs:
 
   publish-npm:
     runs-on: ubuntu-latest
-    needs: [detect-version-change]
+    # `agent-swarm onboard` pins AGENT_SWARM_VERSION to the package version, so
+    # the CLI must not reach npm before the API and worker images carry that tag.
+    needs: [detect-version-change, merge-server, merge-worker]
     if: needs.detect-version-change.outputs.version_changed == 'true'
     permissions:
       id-token: write
@@ -846,7 +1118,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
@@ -879,7 +1151,7 @@ jobs:
 
   create-release:
     runs-on: ubuntu-latest
-    needs: [detect-version-change, create-git-tag, publish-npm, publish-e2b-templates]
+    needs: [detect-version-change, create-git-tag, publish-npm, publish-e2b-templates, build-and-push-ui]
     if: needs.detect-version-change.outputs.version_changed == 'true'
     permissions:
       contents: write
@@ -914,6 +1186,7 @@ jobs:
         run: |
           TAG="v${VERSION}"
           VERSION_SLUG="${VERSION//./-}"
+          AGENT_FS_NOTES=$(bun scripts/agent-fs-release-notes.ts "$TAG")
           cat > /tmp/release-notes.md <<EOF
           ## Install & Run
 
@@ -937,6 +1210,8 @@ jobs:
           docker pull ghcr.io/desplega-ai/agent-swarm:${VERSION}
           # Worker
           docker pull ghcr.io/desplega-ai/agent-swarm-worker:${VERSION}
+          # Dashboard
+          docker pull ghcr.io/desplega-ai/agent-swarm-ui:${VERSION}
           \`\`\`
 
           **E2B templates:**
@@ -949,6 +1224,8 @@ jobs:
           agent-swarm-worker-${VERSION_SLUG}
           agent-swarm-worker-latest
           \`\`\`
+
+          ${AGENT_FS_NOTES}
 
           ---
           EOF

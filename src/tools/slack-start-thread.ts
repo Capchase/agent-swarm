@@ -3,8 +3,11 @@ import * as z from "zod";
 import { getAgentById, getTaskById, recordSlackMessage } from "@/be/db";
 import { can } from "@/rbac";
 import { getSlackApp } from "@/slack/app";
+import { buildMrkdwnSectionBlocks, findReservedActionId } from "@/slack/blocks";
 import { withAutoJoin } from "@/slack/channel-join";
-import { getAgentDisplayName, getAgentEmoji, markdownToSlack } from "@/slack/responses";
+import { resolveSlackConversationId } from "@/slack/dm";
+import { externalChannelToolError, getChannelBlockReason } from "@/slack/external-channel";
+import { getAgentDisplayName, getAgentSlackIcon, markdownToSlack } from "@/slack/responses";
 import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
 
 export const registerSlackStartThreadTool = (server: McpServer) => {
@@ -17,7 +20,12 @@ export const registerSlackStartThreadTool = (server: McpServer) => {
       annotations: { openWorldHint: true },
 
       inputSchema: z.object({
-        channelId: z.string().min(1).describe("The Slack channel ID to post to."),
+        channelId: z
+          .string()
+          .min(1)
+          .describe(
+            "The Slack channel ID to post to. A user ID (U…/W…) opens the bot's DM with that user; use the returned channelId afterwards.",
+          ),
         message: z.string().min(1).max(4000).describe("The message content to post."),
         blocks: z
           .array(z.record(z.string(), z.unknown()))
@@ -31,7 +39,7 @@ export const registerSlackStartThreadTool = (server: McpServer) => {
         messageTs: z.string().optional(),
       }),
     },
-    async ({ channelId, message, blocks }, requestInfo, _meta) => {
+    async ({ channelId: requestedChannelId, message, blocks }, requestInfo, _meta) => {
       if (!requestInfo.agentId) {
         return toolErr("Agent ID not found.");
       }
@@ -51,22 +59,34 @@ export const registerSlackStartThreadTool = (server: McpServer) => {
         return toolErr("Posting to Slack channels requires lead privileges.");
       }
 
+      const reservedActionId = findReservedActionId(blocks);
+      if (reservedActionId) {
+        return toolErr(
+          `blocks use the action_id "${reservedActionId}", which the swarm reserves for its own buttons. Use another action_id.`,
+        );
+      }
+
       const app = getSlackApp();
       if (!app) {
         return toolErr("Slack not configured.");
       }
 
+      let channelId: string;
+      try {
+        channelId = await resolveSlackConversationId(app.client, requestedChannelId);
+      } catch (error) {
+        const errorMsg = error instanceof Error ? error.message : String(error);
+        return toolErr(`Failed to open a DM with ${requestedChannelId}: ${errorMsg}`);
+      }
+
+      const blockReason = await getChannelBlockReason(app.client, channelId);
+      if (blockReason) {
+        return toolErr(externalChannelToolError(channelId, blockReason));
+      }
+
       try {
         const slackMessage = markdownToSlack(message);
-        const messageBlocks = blocks ?? [
-          {
-            type: "section",
-            text: {
-              type: "mrkdwn",
-              text: slackMessage,
-            },
-          },
-        ];
+        const messageBlocks = blocks ?? buildMrkdwnSectionBlocks(slackMessage);
 
         const result = await withAutoJoin(app.client, channelId, () =>
           app.client.chat.postMessage({
@@ -75,7 +95,7 @@ export const registerSlackStartThreadTool = (server: McpServer) => {
             unfurl_links: false,
             unfurl_media: false,
             username: getAgentDisplayName(agent),
-            icon_emoji: getAgentEmoji(agent),
+            ...getAgentSlackIcon(agent),
             // biome-ignore lint/suspicious/noExplicitAny: MCP accepts arbitrary valid Block Kit JSON
             blocks: messageBlocks as any,
           }),

@@ -10,7 +10,10 @@
 
 import { useUsers } from "@/api/hooks/use-users";
 import type { TaskAttachment } from "@/api/types";
+import { stripContextFooter } from "@/components/session-panel/model";
+import { PromptContext } from "@/components/shared/prompt-context";
 import { TaskPromptAttachments } from "@/components/shared/task-attachments-section";
+import { parsePromptDisplay } from "@/lib/prompt-display";
 import { cn } from "@/lib/utils";
 
 export interface UserPromptBubbleProps {
@@ -32,8 +35,12 @@ export function UserPromptBubble({
   className,
 }: UserPromptBubbleProps) {
   const { data: users } = useUsers();
+  // The contextual panel's page-context footer is for the lead, not the reader.
+  const prompt = parsePromptDisplay(stripContextFooter(text));
   const requesterName =
-    (requestedByUserId && users?.find((u) => u.id === requestedByUserId)?.name) || "User";
+    (requestedByUserId && users?.find((u) => u.id === requestedByUserId)?.name) ||
+    prompt.speaker ||
+    "User";
   const date = new Date(createdAt);
   const dateLabel = date.toLocaleString();
   return (
@@ -41,7 +48,7 @@ export function UserPromptBubble({
       aria-label="User message"
       className={cn("flex justify-end pl-10 pb-3 min-w-0", className)}
     >
-      <div className="flex flex-col gap-1 items-end max-w-[85%] min-w-0">
+      <div className="flex flex-col gap-1 items-end w-full min-w-0">
         <div className="flex items-center gap-2 text-[10px] font-mono uppercase tracking-wider text-muted-foreground px-1">
           <span>{requesterName}</span>
           <span aria-hidden="true">·</span>
@@ -52,10 +59,13 @@ export function UserPromptBubble({
           className={cn(
             "rounded-2xl rounded-tr-sm bg-muted px-4 py-2.5",
             "text-sm leading-relaxed text-foreground/95",
-            "whitespace-pre-wrap break-words text-left min-w-0",
+            // `wrap-anywhere`, not `break-words`: a long URL or id must shrink
+            // the bubble's min-content width, or it overflows a narrow panel.
+            "whitespace-pre-wrap wrap-anywhere text-left w-full max-w-full min-w-0 md:w-fit md:min-w-32",
           )}
         >
-          {text}
+          <PromptContext display={prompt} className={prompt.ask ? "mb-2" : undefined} />
+          {prompt.ask}
         </div>
       </div>
     </section>

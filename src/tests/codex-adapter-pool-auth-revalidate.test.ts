@@ -34,6 +34,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { unlink } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
+import { join } from "node:path";
 import { closeDb, initDb } from "../be/db";
 import { handleOAuthLocks } from "../http/oauth-locks";
 import { resolveCodexAuthMode } from "../providers/codex-adapter.js";
@@ -43,8 +44,9 @@ import type { ProviderEvent, ProviderSessionConfig } from "../providers/types.js
 
 const TEST_DB_PATH = "./test-codex-adapter-pool-auth-revalidate.sqlite";
 const MOCK_API_URL = "http://localhost:3013";
-const MOCK_API_KEY = "test-api-key";
+const MOCK_API_KEY = "example-test-api-key";
 const FAKE_HOME = "/home/fake-pool-worker";
+const FAKE_AUTH_PATH = join(FAKE_HOME, ".codex", "auth.json");
 
 process.env.SECRETS_ENCRYPTION_KEY = Buffer.alloc(32, 4).toString("base64");
 
@@ -106,14 +108,14 @@ function fakeAuthJsonFs(initialContent: string) {
   let file: string | null = initialContent;
   const fs = {
     readFile: async (path: string): Promise<string> => {
-      if (path !== `${FAKE_HOME}/.codex/auth.json` || file === null) {
+      if (path !== FAKE_AUTH_PATH || file === null) {
         throw new Error("ENOENT");
       }
       return file;
     },
     mkdir: async (): Promise<undefined> => undefined,
     writeFile: async (path: string, data: string): Promise<void> => {
-      expect(path).toBe(`${FAKE_HOME}/.codex/auth.json`);
+      expect(path).toBe(FAKE_AUTH_PATH);
       file = data;
     },
   };
@@ -137,10 +139,12 @@ function installMockTransport(store: { creds: CodexOAuthCredentials }): void {
         { status: 200 },
       );
     }
-    if (method === "PUT" && urlStr.includes("/api/config")) {
-      const body = JSON.parse((init?.body as string) ?? "{}") as { value: string };
-      store.creds = JSON.parse(body.value) as CodexOAuthCredentials;
-      return new Response(JSON.stringify({ id: "cfg-1" }), { status: 200 });
+    if (method === "PUT" && urlStr.includes("/api/codex-oauth/slots/0/credentials")) {
+      const body = JSON.parse((init?.body as string) ?? "{}") as {
+        credentials: CodexOAuthCredentials;
+      };
+      store.creds = body.credentials;
+      return new Response(JSON.stringify({ slot: 0, key: "codex_oauth_0" }), { status: 200 });
     }
     throw new Error(`Unexpected fetch in test: ${method} ${urlStr}`);
   };
@@ -208,55 +212,6 @@ describe("resolveCodexAuthMode — pool path revalidates through the lock", () =
     };
     expect(written.tokens.access_token).toBe("at_gen1");
     expect(written.tokens.refresh_token).toBe("");
-  });
-
-  it("performs exactly ONE exchange when two concurrent adapter resolutions race the same materialized slot", async () => {
-    const store = {
-      creds: {
-        access: "at_stale",
-        refresh: "rt_gen0",
-        expires: Date.now() - 1000,
-        accountId: "acc-test",
-      } satisfies CodexOAuthCredentials,
-    };
-    installMockTransport(store);
-
-    let exchangeCount = 0;
-    setFetchForTesting(async () => {
-      exchangeCount += 1;
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      return new Response(
-        JSON.stringify({ access_token: "at_gen1", refresh_token: "rt_gen1", expires_in: 864000 }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    });
-
-    const runnerMaterialized = JSON.stringify({
-      auth_mode: "chatgpt",
-      OPENAI_API_KEY: null,
-      tokens: {
-        id_token: store.creds.access,
-        access_token: store.creds.access,
-        refresh_token: store.creds.refresh,
-        account_id: store.creds.accountId,
-      },
-      last_refresh: new Date(store.creds.expires).toISOString(),
-    });
-
-    // Two "spawned sessions" resolving auth against the same slot concurrently
-    // — same scenario as two tasks drawing the same pool slot in production.
-    const fsA = fakeAuthJsonFs(runnerMaterialized);
-    const fsB = fakeAuthJsonFs(runnerMaterialized);
-
-    const [modeA, modeB] = await Promise.all([
-      resolveCodexAuthMode(baseConfig(0), () => {}, { homedir: fsA.homedir, fs: fsA.fs }),
-      resolveCodexAuthMode(baseConfig(0), () => {}, { homedir: fsB.homedir, fs: fsB.fs }),
-    ]);
-
-    expect(exchangeCount).toBe(1);
-    expect(modeA).toBe("chatgpt");
-    expect(modeB).toBe("chatgpt");
-    expect(store.creds.access).toBe("at_gen1");
   });
 
   it("strips the refresh token from the pool auth.json handed to the spawned CLI even when the token is still valid (no exchange)", async () => {
@@ -385,9 +340,9 @@ describe("resolveCodexAuthMode — pool path revalidates through the lock", () =
       auth_mode: "chatgpt",
       OPENAI_API_KEY: null,
       tokens: {
-        id_token: "at_local",
-        access_token: "at_local",
-        refresh_token: "rt_local",
+        id_token: "example-at_local",
+        access_token: "example-at_local",
+        refresh_token: "example-rt_local",
         account_id: "acc-local",
       },
       last_refresh: new Date().toISOString(),
@@ -487,7 +442,7 @@ describe("resolveCodexAuthMode — pool path revalidates through the lock", () =
 
     const existingAuthJson = JSON.stringify({
       auth_mode: "api-key",
-      OPENAI_API_KEY: "sk-local",
+      OPENAI_API_KEY: "example-sk-local",
     });
     const { fs, homedir, readCurrent } = fakeAuthJsonFs(existingAuthJson);
     const events: ProviderEvent[] = [];

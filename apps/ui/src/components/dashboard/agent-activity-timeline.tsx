@@ -1,9 +1,9 @@
 import {
+  Activity,
   ChevronDown,
   ChevronRight,
   Clock,
   History,
-  Loader2,
   Radio,
   RotateCcw,
   ZoomIn,
@@ -16,17 +16,23 @@ import { api } from "@/api/client";
 import { useAgents } from "@/api/hooks/use-agents";
 import { useTasks } from "@/api/hooks/use-tasks";
 import type { AgentTask, AgentTaskStatus, AgentWithTasks } from "@/api/types";
+import { HomeWidget, HomeWidgetCount } from "@/components/home/home-widget";
+import { Spinner } from "@/components/kibo-ui/spinner";
 import { AgentAvatar } from "@/components/shared/agent-avatar";
 import { EmptyState } from "@/components/shared/empty-state";
+import { TaskStatusIcon } from "@/components/shared/task-status-icon";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { formatCost } from "@/lib/cost-format";
 import { formatDurationMs } from "@/lib/format-duration-ms";
 import { formatTokens } from "@/lib/format-tokens";
+import { taskListTitle } from "@/lib/task-title";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 300;
+/** The live 1200-row window is the dashboard's heaviest poll; 30s, not the global 10s. */
+const TIMELINE_REFETCH_MS = 30_000;
 const MIN_BAR_WIDTH = 10;
 const LABEL_WIDTH = 208;
 /**
@@ -82,6 +88,7 @@ const TIMELINE_STATUSES: ReadonlySet<AgentTaskStatus> = new Set<AgentTaskStatus>
   "failed",
   "cancelled",
   "superseded",
+  "skipped",
 ]);
 // Deep end matters: real tasks median ~2min (prod), so the tightest levels
 // resolve sub-minute work — at "30s" the axis splits into 5-second ticks.
@@ -172,6 +179,7 @@ function statusBarClass(status: AgentTaskStatus): string {
     case "offered":
       return "border-status-info bg-status-info/80 text-status-info-foreground";
     case "cancelled":
+    case "skipped":
     case "backlog":
     case "unassigned":
       return "border-status-neutral bg-status-neutral/75 text-status-neutral-foreground";
@@ -182,38 +190,15 @@ function statusBarClass(status: AgentTaskStatus): string {
   }
 }
 
-/** Saturated status fill, for use on surfaces where tinted text would wash out. */
-function statusDotClass(status: AgentTaskStatus): string {
-  switch (status) {
-    case "completed":
-      return "bg-status-success";
-    case "failed":
-      return "bg-status-error";
-    case "in_progress":
-      return "bg-status-active";
-    case "paused":
-    case "reviewing":
-      return "bg-status-paused";
-    case "pending":
-      return "bg-status-pending";
-    case "offered":
-      return "bg-status-info";
-    case "superseded":
-      return "bg-status-warning";
-    default:
-      return "bg-status-neutral";
-  }
-}
-
 function taskEndMs(task: TimelineTask, nowMs: number): number {
   if (task.finishedAt) return new Date(task.finishedAt).getTime();
   if (task.status === "in_progress" || task.status === "paused") return nowMs;
   return new Date(task.lastUpdatedAt || task.createdAt).getTime();
 }
 
-/** Prefer the task's short authored title; fall back to the collapsed prompt. */
+/** Prefer the task's short authored title; fall back to the prompt's ask. */
 function taskTitle(task: TimelineTask): string {
-  return task.title?.trim() || task.task.replace(/\s+/g, " ").trim() || task.id;
+  return taskListTitle(task) || task.id;
 }
 
 function shortId(id: string): string {
@@ -250,10 +235,25 @@ function formatAxisLabel(ms: number, windowMs: number): string {
   }).format(date);
 }
 
-/** Tick spacing for a zoom window: smallest interval giving ≤ ~8 ticks/view. */
-function tickIntervalMs(windowMs: number): number {
+/**
+ * Width an axis label needs, from a sample of its format: ~6.5px per 10px
+ * glyph plus the tick's left padding and a gap. Locale-aware, since "09:00 PM"
+ * is wider than "21:00".
+ */
+function axisLabelPx(windowMs: number): number {
+  return Math.ceil(formatAxisLabel(Date.UTC(2026, 11, 28, 23, 58, 58), windowMs).length * 6.5) + 16;
+}
+
+/** Room the "now" pill takes right of the now-line, in px. */
+const NOW_PILL_PX = 34;
+
+/**
+ * Tick spacing for a zoom window: the smallest interval giving ≤ ~8 ticks per
+ * view whose labels still sit `minLabelPx` apart (phones get fewer ticks).
+ */
+function tickIntervalMs(windowMs: number, pxPerMs: number, minLabelPx: number): number {
   const targetTicks = 8;
-  const rough = windowMs / targetTicks;
+  const rough = Math.max(windowMs / targetTicks, minLabelPx / pxPerMs);
   const intervals = [
     5 * 1000,
     15 * 1000,
@@ -597,7 +597,19 @@ function TimelineIconButton({
   );
 }
 
-export function AgentActivityTimeline() {
+export function AgentActivityTimeline({
+  viewToggle,
+  tv,
+}: {
+  /** Home's Density / Detail switch, pinned to the right end of the header actions. */
+  viewToggle?: ReactNode;
+  /**
+   * TV mode (`/activity/tv`): only zoom in/out next to the live toggle, the
+   * header controls fade out while `controlsHidden`, and live-follow resumes
+   * each time `resumeLive` turns true.
+   */
+  tv?: { controlsHidden: boolean; resumeLive: boolean };
+} = {}) {
   const navigate = useNavigate();
   const isMobile = useIsMobile();
   const labelWidth = isMobile ? LABEL_WIDTH_MOBILE : LABEL_WIDTH;
@@ -629,10 +641,12 @@ export function AgentActivityTimeline() {
       createdAfter,
       limit: 1200,
       orderBy: "createdAt",
+      fields: "timeline",
     },
     // `createdAfter` still rolls forward every bucket. Serve the old rows until
-    // the new key lands so the chart never blinks back to a spinner.
-    { keepPreviousData: true },
+    // the new key lands so the chart never blinks back to a spinner. Running
+    // bars grow from the local clock, so a 30s poll only delays new bars.
+    { keepPreviousData: true, refetchInterval: TIMELINE_REFETCH_MS },
   );
 
   // Deep zoom folds the live drift more often so growing bars step less; the
@@ -753,7 +767,8 @@ export function AgentActivityTimeline() {
   // buffer). `scrollBucket` advances every half viewport, so scrolling only
   // re-renders labels when a new region comes into range.
   const [scrollBucket, setScrollBucket] = useState(0);
-  const intervalMs = tickIntervalMs(windowMs);
+  const labelPx = axisLabelPx(windowMs);
+  const intervalMs = tickIntervalMs(windowMs, pxPerMs, labelPx);
   const intervalPx = intervalMs * pxPerMs;
   // Shared by axis-label AND bar virtualization: the scrolled-to region plus
   // one viewport of buffer each side.
@@ -786,6 +801,7 @@ export function AgentActivityTimeline() {
         createdBefore: historyCursor,
         orderBy: "createdAt",
         limit: PAGE_SIZE,
+        fields: "timeline",
       });
       setHistoryTasks((prev) => mergeTasks(prev, result.tasks));
       if (result.tasks.length > 0) {
@@ -940,8 +956,12 @@ export function AgentActivityTimeline() {
       laneLabelsRef.current.style.transform = `translateY(${-node.scrollTop}px)`;
     }
     // Track which region is in view for axis/bar virtualization. Same-value
-    // sets bail out of re-rendering, so this is cheap per scroll frame.
-    setScrollBucket(Math.floor(node.scrollLeft / Math.max(1, node.clientWidth / 2)));
+    // sets bail out of re-rendering, so this is cheap per scroll frame. The
+    // bucket unit must match `viewportWidth` (floored at MIN_VIEWPORT_WIDTH):
+    // on a phone, half the real clientWidth put the rendered region far right
+    // of the scroll position, and the axis labels and bars in view vanished.
+    const viewport = Math.max(MIN_VIEWPORT_WIDTH, node.clientWidth);
+    setScrollBucket(Math.floor(node.scrollLeft / (viewport / 2)));
     // Our own write echoing back — not user input.
     if (
       lastProgrammaticLeftRef.current !== null &&
@@ -1012,25 +1032,43 @@ export function AgentActivityTimeline() {
   }, []);
 
   const backToLive = useCallback(() => setLive(true), []);
+  const resumeLive = tv?.resumeLive ?? false;
+  useEffect(() => {
+    if (resumeLive) setLive(true);
+  }, [resumeLive]);
 
   // Preset stepping for the zoom buttons over the continuous window.
   const nextPresetIn = [...ZOOM_LEVELS].reverse().find((z) => z.ms < windowMs * 0.99);
   const nextPresetOut = ZOOM_LEVELS.find((z) => z.ms > windowMs * 1.01);
+
+  // The loading and empty cards float the switch; in TV mode it fades like the header's.
+  const floatingToggle = viewToggle ? (
+    <div
+      className={cn(
+        "absolute right-3 top-2 transition-opacity duration-200 ease-swift",
+        tv?.controlsHidden && "pointer-events-none opacity-0",
+      )}
+    >
+      {viewToggle}
+    </div>
+  ) : null;
 
   // Only the *first* load is a spinner. Once data exists, a refetch (or a new
   // `createdAfter` bucket) keeps the chart on screen — `keepPreviousData` means
   // `isLoading` no longer implies "nothing to draw".
   if (!liveTasksQ.data && (agentsQ.isLoading || liveTasksQ.isLoading)) {
     return (
-      <div className="flex h-full items-center justify-center rounded-lg border bg-card">
-        <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+      <div className="relative flex h-full items-center justify-center rounded-xl border bg-card shadow-sm">
+        {floatingToggle}
+        <Spinner className="size-5 text-muted-foreground" />
       </div>
     );
   }
 
   if (visibleTasks.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center rounded-lg border bg-card">
+      <div className="relative flex h-full items-center justify-center rounded-xl border bg-card shadow-sm">
+        {floatingToggle}
         <EmptyState
           icon={Clock}
           title="No task activity yet"
@@ -1041,58 +1079,48 @@ export function AgentActivityTimeline() {
     );
   }
 
-  return (
-    <section className="flex h-full flex-col overflow-hidden rounded-lg border bg-card">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2">
-        {/* Phones get an abbreviated title — at 320px the full one truncates to
-            "Swarm a…", which reads worse than a short honest label. */}
-        <div className="min-w-0">
-          <h2 className="truncate text-sm font-semibold">
-            {isMobile ? "Activity" : "Swarm activity timeline"}
-          </h2>
-          <p className="truncate text-xs text-muted-foreground">
-            {visibleTasks.length.toLocaleString()} tasks ·{" "}
-            {isMobile
-              ? formatWindowLabel(windowMs)
-              : `visible window ${formatWindowLabel(windowMs)}`}
-          </p>
-        </div>
-        {/* Controls stay on a single row: below `sm` the live toggle collapses
-            to its icon so all five buttons fit next to the title. */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            type="button"
-            variant={live ? "secondary" : "outline"}
-            size="sm"
-            onClick={live ? () => setLive(false) : backToLive}
-            className="h-8 w-8 px-0 sm:w-auto sm:px-3"
-            title={live ? "Pause live updates" : "Follow live activity"}
-            aria-label={live ? "Pause live updates" : "Back to live"}
-          >
-            {live ? (
-              <span className="relative flex h-2 w-2">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-status-active opacity-60" />
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-status-active" />
-              </span>
-            ) : (
-              <Radio className="h-3.5 w-3.5" />
-            )}
-            <span className="hidden sm:inline">{live ? "Live" : "Back to live"}</span>
-          </Button>
-          <TimelineIconButton
-            label={nextPresetIn ? `Zoom in (${nextPresetIn.label} window)` : "Zoom in"}
-            onClick={() => nextPresetIn && zoomToWindow(nextPresetIn.ms)}
-            disabled={!nextPresetIn}
-          >
-            <ZoomIn className="h-3.5 w-3.5" />
-          </TimelineIconButton>
-          <TimelineIconButton
-            label={nextPresetOut ? `Zoom out (${nextPresetOut.label} window)` : "Zoom out"}
-            onClick={() => nextPresetOut && zoomToWindow(nextPresetOut.ms)}
-            disabled={!nextPresetOut}
-          >
-            <ZoomOut className="h-3.5 w-3.5" />
-          </TimelineIconButton>
+  const liveButton = (
+    <Button
+      type="button"
+      variant={live ? "secondary" : "outline"}
+      size="sm"
+      onClick={live ? () => setLive(false) : backToLive}
+      className="h-8 w-8 px-0 sm:w-auto sm:px-3"
+      title={live ? "Pause live updates" : "Follow live activity"}
+      aria-label={live ? "Pause live updates" : "Back to live"}
+    >
+      {live ? (
+        <span className="relative flex h-2 w-2">
+          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-status-active opacity-60 motion-reduce:animate-none" />
+          <span className="relative inline-flex h-2 w-2 rounded-full bg-status-active" />
+        </span>
+      ) : (
+        <Radio className="h-3.5 w-3.5" />
+      )}
+      <span className="hidden sm:inline">{live ? "Live" : "Back to live"}</span>
+    </Button>
+  );
+
+  // Zoom, reset and history: in the header on desktop, in a row under it on
+  // phones, where the toggle and four more buttons overrun a 375px header.
+  const zoomControls = (
+    <>
+      <TimelineIconButton
+        label={nextPresetIn ? `Zoom in (${nextPresetIn.label} window)` : "Zoom in"}
+        onClick={() => nextPresetIn && zoomToWindow(nextPresetIn.ms)}
+        disabled={!nextPresetIn}
+      >
+        <ZoomIn className="h-3.5 w-3.5" />
+      </TimelineIconButton>
+      <TimelineIconButton
+        label={nextPresetOut ? `Zoom out (${nextPresetOut.label} window)` : "Zoom out"}
+        onClick={() => nextPresetOut && zoomToWindow(nextPresetOut.ms)}
+        disabled={!nextPresetOut}
+      >
+        <ZoomOut className="h-3.5 w-3.5" />
+      </TimelineIconButton>
+      {tv ? null : (
+        <>
           <TimelineIconButton
             label={`Reset zoom to ${ZOOM_LEVELS[DEFAULT_ZOOM_INDEX].label}`}
             onClick={() => zoomToWindow(DEFAULT_WINDOW_MS)}
@@ -1112,15 +1140,48 @@ export function AgentActivityTimeline() {
             disabled={isLoadingHistory || !hasMoreHistory}
           >
             {isLoadingHistory ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <Spinner className="size-3.5" />
             ) : (
               <History className="h-3.5 w-3.5" />
             )}
           </TimelineIconButton>
-        </div>
-      </div>
+        </>
+      )}
+    </>
+  );
+  // TV mode keeps its two zoom buttons in the header on every width.
+  const zoomRow = isMobile && !tv;
 
-      <div className="flex min-h-0 flex-1">
+  return (
+    <HomeWidget
+      className="h-full"
+      bodyClassName="flex min-h-0 flex-1 flex-col"
+      // Phones get an abbreviated title: at 320px the full one truncates.
+      title={isMobile ? "Activity" : "Swarm activity"}
+      icon={<Activity className="size-4 shrink-0 text-muted-foreground" aria-hidden />}
+      // Phones keep the title: the five controls leave no room for the count.
+      meta={
+        isMobile ? null : (
+          <HomeWidgetCount>
+            {visibleTasks.length.toLocaleString()} tasks · {formatWindowLabel(windowMs)}
+          </HomeWidgetCount>
+        )
+      }
+      action={
+        <div className="flex shrink-0 items-center gap-1.5">
+          {liveButton}
+          {zoomRow ? null : zoomControls}
+          {viewToggle}
+        </div>
+      }
+      actionHidden={tv?.controlsHidden}
+    >
+      {zoomRow ? (
+        <div className="flex shrink-0 items-center justify-end gap-1.5 border-b border-border-subtle px-3 py-1.5">
+          {zoomControls}
+        </div>
+      ) : null}
+      <div className="flex min-h-0 min-w-0 flex-1">
         <div
           className="shrink-0 overflow-hidden border-r bg-muted/35"
           style={{ width: labelWidth, paddingTop: HEADER_HEIGHT }}
@@ -1173,13 +1234,17 @@ export function AgentActivityTimeline() {
             <div className="sticky top-0 z-20 h-10 border-b bg-card/95 backdrop-blur">
               {ticks.map((tick) => {
                 const x = (tick - timelineStartMs) * pxPerMs;
+                const nowX = (nowMs - timelineStartMs) * pxPerMs;
+                // A label that would run under the "now" pill keeps its line only.
+                const underNow = x > nowX - labelPx && x < nowX + NOW_PILL_PX;
                 return (
                   <div
                     key={tick}
-                    className="absolute top-0 h-full border-l border-border/80 pl-2 pt-2 text-[10px] text-muted-foreground"
+                    data-axis-label={underNow ? undefined : ""}
+                    className="absolute top-0 h-full whitespace-nowrap border-l border-border/80 pl-2 pt-2 text-[10px] text-muted-foreground"
                     style={{ left: x }}
                   >
-                    {formatAxisLabel(tick, windowMs)}
+                    {underNow ? null : formatAxisLabel(tick, windowMs)}
                   </div>
                 );
               })}
@@ -1190,7 +1255,10 @@ export function AgentActivityTimeline() {
                 className="absolute top-0 h-full border-l border-primary"
                 style={{ left: (nowMs - timelineStartMs) * pxPerMs }}
               >
-                <div className="ml-1 mt-1 w-fit rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground">
+                <div
+                  data-axis-now
+                  className="ml-1 mt-1 w-fit rounded bg-primary px-1.5 py-0.5 text-[10px] font-medium text-primary-foreground"
+                >
                   now
                 </div>
               </div>
@@ -1289,8 +1357,9 @@ export function AgentActivityTimeline() {
                         {/* Tooltip surface is inverted (`bg-foreground
                             text-background`), so every token in here is keyed to
                             `background`, not `foreground`. A `StatusBadge` would
-                            wash out for the same reason — a saturated dot reads
-                            on both themes. */}
+                            wash out for the same reason — the icon's `inverse`
+                            surface uses the saturated stops, which read on
+                            both themes. */}
                         <TooltipContent side="top" align="start" className="max-w-80">
                           <div className="space-y-2">
                             <div className="space-y-1">
@@ -1298,11 +1367,10 @@ export function AgentActivityTimeline() {
                                 {taskTitle(task)}
                               </div>
                               <div className="flex items-center gap-1.5 text-[10px]">
-                                <span
-                                  className={cn(
-                                    "h-2 w-2 shrink-0 rounded-full",
-                                    statusDotClass(task.status),
-                                  )}
+                                <TaskStatusIcon
+                                  status={task.status}
+                                  surface="inverse"
+                                  className="size-3.5"
                                 />
                                 <span className="font-medium uppercase tracking-wide">
                                   {task.status.replace(/_/g, " ")}
@@ -1375,6 +1443,6 @@ export function AgentActivityTimeline() {
           </div>
         </div>
       </div>
-    </section>
+    </HomeWidget>
   );
 }

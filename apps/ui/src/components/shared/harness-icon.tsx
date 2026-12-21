@@ -1,5 +1,7 @@
 import type { ReactElement, SVGProps } from "react";
+import { isProviderName, type ProviderName } from "@/api/types";
 import { cn } from "@/lib/utils";
+import { AmpMark } from "./amp-mark";
 
 // Inline SVGs (paths from agent-swarm-internal/apps/web/public/harness-logos/).
 // We render them as inline <svg> rather than <img src=...>:
@@ -114,7 +116,84 @@ function DevinIcon(props: IconProps) {
   );
 }
 
-const ICON_BY_HARNESS: Record<string, (p: IconProps) => ReactElement> = {
+const DSH_PATH =
+  "M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z";
+
+function DshIcon(props: IconProps) {
+  // DeepSeek whale mark, same path as public/provider-logos/deepseek.svg.
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, harness label provides accessible name
+    <svg aria-hidden {...ICON_BASE_24} {...props}>
+      <path d={DSH_PATH} />
+    </svg>
+  );
+}
+
+// Cursor logo mark: Simple Icons `cursor` (simple-icons@16.34.0), sourced from https://cursor.com/brand.
+const CURSOR_PATH =
+  "M11.503.131 1.891 5.678a.84.84 0 0 0-.42.726v11.188c0 .3.162.575.42.724l9.609 5.55a1 1 0 0 0 .998 0l9.61-5.55a.84.84 0 0 0 .42-.724V6.404a.84.84 0 0 0-.42-.726L12.497.131a1.01 1.01 0 0 0-.996 0M2.657 6.338h18.55c.263 0 .43.287.297.515L12.23 22.918c-.062.107-.229.064-.229-.06V12.335a.59.59 0 0 0-.295-.51l-9.11-5.257c-.109-.063-.064-.23.061-.23";
+
+function CursorIcon(props: IconProps) {
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, harness label provides accessible name
+    <svg aria-hidden {...ICON_BASE_24} {...props}>
+      <path d={CURSOR_PATH} />
+    </svg>
+  );
+}
+
+// Grok logo mark: the two glyph paths of grok.com's official favicon
+// (https://grok.com/images/favicon.svg), without its app-icon tile.
+const GROK_PATHS = [
+  "M210.484 312.759L343.465 210.383C349.984 205.364 359.302 207.322 362.408 215.117C378.758 256.231 371.454 305.64 338.925 339.563C306.397 373.487 261.137 380.927 219.768 363.983L174.577 385.803C239.394 432.008 318.104 420.581 367.289 369.251C406.303 328.564 418.386 273.104 407.088 223.091L407.19 223.198C390.807 149.726 411.218 120.359 453.03 60.3072C454.02 58.8833 455.01 57.4595 456 56L400.978 113.382V113.204L210.45 312.794",
+  "M183.042 337.641C136.519 291.294 144.54 219.567 184.236 178.203C213.59 147.59 261.683 135.096 303.666 153.464L348.755 131.75C340.632 125.627 330.221 119.042 318.275 114.414C264.277 91.2407 199.63 102.774 155.735 148.516C113.513 192.549 100.236 260.254 123.036 318.027C140.069 361.206 112.148 391.748 84.0229 422.575C74.0561 433.503 64.0553 444.431 56 456L183.007 337.677",
+];
+
+function GrokIcon(props: IconProps) {
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, harness label provides accessible name
+    <svg aria-hidden {...ICON_BASE_24} viewBox="56 56 400 400" {...props}>
+      {GROK_PATHS.map((d) => (
+        <path key={d.slice(0, 16)} d={d} />
+      ))}
+    </svg>
+  );
+}
+
+// fx logo mark: the glyph of fx.sh's published brand asset
+// (https://fx.sh/brand/fx-logo-black.svg), drawn in currentColor.
+const FX_PATH =
+  "M237.89 0C243.18 0 249.38 1.42 253.03 3.07L255.09 4.01L250.08 18.63L247.68 17.75C244.9 16.72 241.94 15.8 238.49 15.8C234.98 15.8 232.79 16.56 231.08 18.32C229.23 20.23 227.63 23.64 226.23 29.76L226.23 29.76L226.23 29.76L225.14 34.85H241.67L260.43 34.95L260.69 34.95L260.84 35.17L278.85 61.63L296.74 34.95H320.87L291.68 76.74L322.1 119.75H299.33L299.18 119.55L241.14 40.48L239.35 49.4H222.07L205.69 127.21C203.93 135.71 201.19 142.84 196.78 147.87C192.27 153.01 186.2 155.75 178.34 155.75C174.18 155.75 170.75 155.11 167.91 154.11L166.24 153.52V137.18L166.9 137.4L169.53 138.28C172.18 139.16 174.41 139.8 177.14 139.8C178.53 139.8 179.7 139.53 180.73 138.98C181.76 138.43 182.68 137.6 183.52 136.44C185.3 133.99 186.72 130.13 187.9 124.67L203.76 49.4H189.87L191.76 39.44L192.04 39.35L206.82 34.47L208.15 28.64C210.52 18.21 213.77 10.94 218.71 6.32C223.74 1.61 230.13 0 237.89 0ZM273.99 99.08L260.07 120.25H234.54L261 82.02L273.99 99.08Z";
+
+function FxIcon(props: IconProps) {
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, harness label provides accessible name
+    <svg
+      aria-hidden
+      {...ICON_BASE_24}
+      fillRule="nonzero"
+      viewBox="166.241 0 155.861 156"
+      {...props}
+    >
+      <path d={FX_PATH} />
+    </svg>
+  );
+}
+
+// Antigravity logo mark (Google Antigravity glyph, drawn in currentColor).
+const ANTIGRAVITY_PATH =
+  "M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z";
+
+function AntigravityIcon(props: IconProps) {
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, harness label provides accessible name
+    <svg aria-hidden {...ICON_BASE_24} {...props}>
+      <path d={ANTIGRAVITY_PATH} />
+    </svg>
+  );
+}
+
+const ICON_BY_HARNESS: Record<ProviderName, (p: IconProps) => ReactElement> = {
   claude: ClaudeIcon,
   "claude-managed": ClaudeManagedIcon,
   codex: CodexIcon,
@@ -122,6 +201,12 @@ const ICON_BY_HARNESS: Record<string, (p: IconProps) => ReactElement> = {
   opencode: OpencodeIcon,
   devin: DevinIcon,
   acp: AcpIcon,
+  dsh: DshIcon,
+  amp: AmpMark,
+  cursor: CursorIcon,
+  grok: GrokIcon,
+  fx: FxIcon,
+  antigravity: AntigravityIcon,
 };
 
 export interface HarnessIconProps extends IconProps {
@@ -130,7 +215,7 @@ export interface HarnessIconProps extends IconProps {
 
 export function HarnessIcon({ harness, className, ...rest }: HarnessIconProps) {
   if (!harness) return null;
-  const Icon = ICON_BY_HARNESS[harness];
+  const Icon = isProviderName(harness) ? ICON_BY_HARNESS[harness] : undefined;
   if (!Icon) return null;
   return <Icon className={cn("h-3.5 w-3.5 shrink-0 opacity-80", className)} {...rest} />;
 }

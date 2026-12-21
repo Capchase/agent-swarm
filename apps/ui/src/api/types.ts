@@ -1,3 +1,7 @@
+import { REASONING_EFFORT_LEVELS, type ReasoningEffortLevel } from "@desplega/model-catalog";
+import type { TaskCitation } from "../../../../src/utils/task-citations";
+import type { TaskUiSpec } from "../../../../src/utils/task-ui-spec";
+import type { AcquisitionSource, TeamSize, UseCase, UserFunction } from "../lib/company-profile";
 // Backend types (mirrored from agent-swarm backend)
 export type AgentStatus = "idle" | "busy" | "offline" | "waiting_for_credentials";
 export type AgentTaskStatus =
@@ -12,7 +16,8 @@ export type AgentTaskStatus =
   | "completed"
   | "failed"
   | "cancelled"
-  | "superseded";
+  | "superseded"
+  | "skipped";
 export type AgentTaskSource =
   | "mcp"
   | "slack"
@@ -20,19 +25,155 @@ export type AgentTaskSource =
   | "ui"
   | "github"
   | "gitlab"
+  | "bitbucket"
   | "agentmail"
   | "system"
   | "schedule"
   | "workflow"
   | "linear"
-  | "jira";
-export type ChannelType = "public" | "dm";
+  | "jira"
+  | "comb"
+  | "chat";
+export type RoutingReason = "skill" | "continuity" | "overflow" | "human_pinned" | "reroute_fault";
 export type ModelTier = "smol" | "regular" | "smart" | "ultra";
-/** Mirrors `REASONING_EFFORT_LEVELS` in `src/providers/reasoning-effort.ts` (backend). */
-export const REASONING_EFFORT_LEVELS = ["off", "low", "medium", "high", "xhigh", "max"] as const;
-export type ReasoningEffortLevel = (typeof REASONING_EFFORT_LEVELS)[number];
+/** Mirrors `ModelSource` in `src/be/model-tier-resolution.ts` (backend). */
+export type ModelSource =
+  | "model"
+  | "worker-env"
+  | "tier-config"
+  | "tier-default"
+  | "fallback:cli-unsupported"
+  | "fallback:cli-unsupported:model"
+  | "profile:task"
+  | "profile:agent-default"
+  | "profile:group"
+  | "profile:tier-alias";
+/**
+ * One row of `GET /api/model-profiles`: a named harness, model and effort.
+ * Not the agent's role profile (`useUpdateAgentProfile`).
+ */
+export interface ModelProfile {
+  id: string;
+  name: string;
+  harness: ProviderName;
+  model: string;
+  effort: ReasoningEffortLevel | null;
+  allowCustomModel: boolean;
+  description: string | null;
+  /** `tier:<tier>` (boot seed), `agent-config`, or null. */
+  seededFrom: string | null;
+  /** Pooled-key allowlist: credential var → allowed key suffixes. Null uses the whole pool. */
+  credentials: Record<string, string[]> | null;
+  /** Same-harness profiles a task hops to, in order, on a provider error. Unset on older APIs. */
+  fallbacks?: string[];
+  createdAt: string;
+  lastUpdatedAt: string;
+  /** Seed status. Null for a custom profile; unset on older APIs. */
+  seed?: ModelProfileSeed | null;
+}
 
-export type AcpTarget = "opencode" | "custom";
+/** The columns a tier seed writes. A PATCH with them resets the profile. */
+export interface ModelProfileSeedDefaults {
+  model: string;
+  effort: null;
+  allowCustomModel: boolean;
+  description: string;
+  fallbacks: string[];
+  credentials: null;
+}
+
+/**
+ * `default`: every column is the seed's. `refresh-pending`: only the model
+ * differs, and the next boot moves it. `edited`: the boot refresh leaves it.
+ */
+export type ModelProfileSeedState = "default" | "refresh-pending" | "edited";
+
+export interface ModelProfileSeed {
+  source: "tier" | "agent-config";
+  tier?: ModelTier;
+  state?: ModelProfileSeedState;
+  defaults?: ModelProfileSeedDefaults;
+}
+
+/** `POST /api/model-profiles`. Name and harness are fixed after create. */
+export interface ModelProfileCreateInput {
+  name: string;
+  harness: ProviderName;
+  model: string;
+  effort?: ReasoningEffortLevel | null;
+  allowCustomModel?: boolean;
+  description?: string | null;
+  fallbacks?: string[];
+}
+
+/** `PATCH /api/model-profiles/{name}`. An omitted field keeps its value. */
+export interface ModelProfileUpdateInput {
+  model?: string;
+  effort?: ReasoningEffortLevel | null;
+  allowCustomModel?: boolean;
+  description?: string | null;
+  fallbacks?: string[];
+  /** Only a reset sends it (null: the whole pool); the dialog never edits the allowlist. */
+  credentials?: null;
+}
+
+/**
+ * One row of `GET /api/model-groups`: a named, ordered list of profiles that
+ * may span harnesses. Not `ModelGroup`, which names a model picker section.
+ */
+export interface SwarmModelGroup {
+  id: string;
+  name: string;
+  description: string | null;
+  /** `tier:<tier>` for a boot seed, null otherwise. */
+  seededFrom: string | null;
+  /** Profile names, first preferred. */
+  members: string[];
+  createdAt: string;
+  lastUpdatedAt: string;
+  /** Seed status. Null for a custom group; unset on older APIs. */
+  seed?: {
+    source: "tier";
+    tier: ModelTier;
+    state: "default" | "edited";
+    defaults: { description: string; members: string[] };
+  } | null;
+}
+/** One check's verdict: only `fail` blocks; `unverified` means nothing to judge yet. */
+export type ModelProfileCheckState = "pass" | "warn" | "fail" | "unverified";
+export interface ModelProfileCheckRow {
+  check: "harness" | "model" | "harness-credentials" | "credential-allowlist";
+  state: ModelProfileCheckState;
+  detail?: string;
+}
+/** `GET /api/agents/{id}/profile-check`: whether an agent can run a model profile. */
+export interface ModelProfileCheckResult {
+  agentId: string;
+  /** False when the primary profile (`profiles[0]`) has a `fail` row. */
+  ok: boolean;
+  profiles: Array<{ name: string; ok: boolean; checks: ModelProfileCheckRow[] }>;
+}
+/** One row of `GET /api/models-catalog/tiers`: what a tier resolves to for a provider. */
+export interface ModelTierPreview {
+  provider: string;
+  tier: ModelTier;
+  /** swarm_config / env key that overrides the tier globally. */
+  key: string;
+  /** The built-in default for the tier. */
+  defaultValue: string;
+  /** The stored `key` value, or null when unset. */
+  configured: string | null;
+  /** Layer that wins today. */
+  source: "tier-config" | "tier-default";
+  /** Concrete model that layer resolves to now (`latest:` aliases resolved). */
+  resolvedModel: string | null;
+  alias: string | null;
+}
+/** The effort enum, one definition shared with the API (`@desplega/model-catalog`). */
+export { REASONING_EFFORT_LEVELS };
+export type { ReasoningEffortLevel };
+
+export type AcpTarget = "opencode" | "gemini" | "copilot" | "qwen" | "kiro" | "goose" | "custom";
 
 export type ClaudeTransport = "cli" | "sdk";
 
@@ -92,9 +233,8 @@ export interface AgentAcpStatus {
   reportedAt: number;
 }
 
-/** Mirrors `AgentAvatarSchema` (backend `src/types.ts`). Discriminated union so
- * future avatar types (emoji, image, ...) can be added with no migration —
- * server validates shape only; the UI owns the icon catalog + fallback. */
+/** The lucide branch of `MediaIcon`. Server validates shape only; the UI owns
+ * the icon catalog + fallback. */
 export interface AgentAvatarLucide {
   type: "lucide";
   /** Kebab-case lucide icon name, e.g. "rocket". Must exist in AVATAR_ICON_CATALOG to render. */
@@ -102,7 +242,27 @@ export interface AgentAvatarLucide {
   /** `#RRGGBB`. Omitted = use the deterministic color derivation. */
   color?: string;
 }
-export type AgentAvatar = AgentAvatarLucide;
+/** Mirrors `MediaIconSchema` (backend `src/types.ts`): a lucide glyph, an https
+ * image link, or an image file in agent-fs. With neither `orgId` nor `driveId`,
+ * an agent-fs icon lives on the swarm drive. */
+export type MediaIcon =
+  | AgentAvatarLucide
+  | { type: "url"; url: string }
+  // Both drive IDs or neither (neither = the swarm drive), as the API enforces.
+  | { type: "agent-fs"; path: string; orgId?: never; driveId?: never }
+  | { type: "agent-fs"; path: string; orgId: string; driveId: string };
+
+/** Mirrors `AgentAvatarSchema`: an agent's avatar takes the same shapes as an app icon. */
+export type AgentAvatar = MediaIcon;
+
+/** Mirrors `AppIconSchema`: an app's dashboard icon. */
+export type AppIcon = MediaIcon;
+
+/** Mirrors `AgentSlackIconSchema` (backend `src/types.ts`): the agent's Slack persona icon. */
+export type AgentSlackIcon =
+  | { type: "emoji"; emoji: string }
+  | { type: "url"; url: string }
+  | { type: "app" };
 
 export interface Agent {
   id: string;
@@ -114,6 +274,8 @@ export interface Agent {
   capabilities?: string[];
   /** Custom avatar. Null/missing = fall back to the deterministic hash-derived icon/color. */
   avatar?: AgentAvatar | null;
+  /** Slack persona icon. Null/missing = :crown: for the lead, a hashed emoji for workers. */
+  slackIcon?: AgentSlackIcon | null;
   claudeMd?: string;
   soulMd?: string;
   identityMd?: string;
@@ -145,11 +307,131 @@ export interface Agent {
    * necessarily the last one that ran.
    */
   claudeTransport?: ClaudeTransport;
+  /** Last heartbeat or activity (ISO). "Alive" in `/status` = within 5 min and not offline. */
+  lastActivityAt?: string;
+  /** Runtime pool this agent is bound to. Absent on APIs without runtime pools. */
+  runtimePoolId?: string | null;
+  /** Offline, but its runtime pool starts a runtime when a task is sent. Absent otherwise. */
+  onDemand?: boolean;
   createdAt: string;
   lastUpdatedAt: string;
 }
 
 export type RuntimeInstanceStatus = "active" | "offline";
+
+// ── Runtime pools (mirror RuntimePoolSchema / RuntimeControllerSchema in src/types.ts) ──
+
+export type RuntimeProviderKind = "static" | "docker" | "e2b" | "boxd" | "k8s";
+export type RuntimeDeliveryMode = "poll" | "push";
+export type RuntimePoolLifecycle = "idle" | "per-task";
+
+export interface RuntimeResources {
+  cpu?: number;
+  memoryMb?: number;
+}
+
+export interface RuntimeController {
+  id: string;
+  name: string;
+  kind: RuntimeProviderKind;
+  placement: "builtin" | "remote";
+  config: Record<string, string>;
+  /** Names of the stored secret keys. The API never returns secret values. */
+  secretConfigKeys: string[];
+  secretConfigError?: boolean;
+  status: "online" | "offline" | "unknown";
+  lastSeenAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  createdBy: string | null;
+  updatedBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** `POST /api/runtime-controllers/{id}/token`. The plaintext is returned once and never stored. */
+export interface RuntimeControllerToken {
+  tokenId: string;
+  plaintext: string;
+  expiresAt: string;
+}
+
+export interface RuntimeControllerInput {
+  name?: string;
+  kind?: RuntimeProviderKind;
+  placement?: "builtin" | "remote";
+  config?: Record<string, string>;
+  /** Write-only. A `null` value deletes that key on update. */
+  secretConfig?: Record<string, string | null>;
+}
+
+/** Persistent `/workspace/personal` per agent and slot. `sizeGb` sizes new k8s claims only. */
+export interface RuntimePoolWorkspace {
+  sizeGb?: number;
+}
+
+export interface RuntimePoolInput {
+  name: string;
+  kind: RuntimeProviderKind;
+  placements: [string];
+  image: string | null;
+  lifecycle: RuntimePoolLifecycle;
+  idleMinutes: number | null;
+  slotsPerRuntime: number;
+  maxRuntimes: number | null;
+  minRuntimes: number;
+  delivery: RuntimeDeliveryMode | null;
+  env: Record<string, string>;
+  resources: RuntimeResources | null;
+  /** Omitted on update keeps the stored value. Absent from an API without the field. */
+  workspace?: RuntimePoolWorkspace | null;
+  ttlSec: number | null;
+  enabled: boolean;
+}
+
+export interface RuntimePool extends RuntimePoolInput {
+  id: string;
+  resolvedImage: string | null;
+  consecutiveFailures: number;
+  circuitOpenUntil: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+  createdBy: string | null;
+  updatedBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** One runtime row from `GET /api/runtime-pools/{id}/runtimes` (RuntimeInstanceSchema). */
+export interface RuntimePoolRuntime {
+  id: string;
+  agentId: string;
+  status: "active" | "offline" | "provisioning";
+  poolId?: string | null;
+  controllerId?: string | null;
+  externalHandle?: Record<string, unknown> | null;
+  provisionAttempts?: number;
+  provisionError?: string | null;
+  provisionRequestedAt?: string | null;
+  draining?: boolean;
+  idleSince?: string | null;
+  leaseExpiresAt?: string | null;
+  taskId?: string | null;
+  reportedSlots: number;
+  credentialReady?: boolean | null;
+  metadata: Record<string, unknown> | null;
+  lastSeenAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RuntimePoolCreateAgentInput {
+  name: string;
+  isLead?: boolean;
+  harnessProvider?: ProviderName;
+  maxTasks?: number;
+  templateId?: string;
+}
 
 export interface RuntimeInstance {
   id: string;
@@ -168,11 +450,23 @@ export interface AgentRuntimeInstancesResponse {
   staleThresholdMinutes: number;
 }
 
+export interface AgentCredStatusKeyResult {
+  keyType: string;
+  index: number;
+  suffix: string;
+  ok: boolean;
+  error?: string;
+  httpStatus?: number;
+  latency_ms: number;
+}
+
 export interface AgentCredStatusLiveTest {
   ok: boolean;
   error?: string | null;
   latency_ms: number;
   testedAt: number;
+  warning?: string;
+  keys?: AgentCredStatusKeyResult[];
 }
 
 export interface AgentBedrockStatusModel {
@@ -188,6 +482,11 @@ export interface AgentBedrockStatus {
   error?: string;
 }
 
+export interface AgentOpencodeGoStatus {
+  probedAt: number;
+  models: string[];
+}
+
 export interface AgentCredStatus {
   ready: boolean;
   missing: string[];
@@ -199,6 +498,10 @@ export interface AgentCredStatus {
   reportKind?: "boot" | "post_task";
   /** Pi-mono Bedrock enumeration block. Null when not in Bedrock mode. */
   bedrock?: AgentBedrockStatus | null;
+  /** Pi-mono only: the `opencode-go` model ids the worker resolves. */
+  opencodeGo?: AgentOpencodeGoStatus | null;
+  /** Provider-qualified models reported by the Pi worker. */
+  piModelIds?: string[];
   /** ACP session options most recently advertised by the target. */
   acp?: AgentAcpStatus | null;
 }
@@ -213,6 +516,31 @@ export interface AgentLatestModel {
   reasoningEffort?: ReasoningEffortLevel;
 }
 
+/** Why a provider session ended in a way another profile may survive. */
+export type ProviderErrorClass =
+  | "rate_limit"
+  | "model_window"
+  | "seat"
+  | "credits"
+  | "overloaded"
+  | "server_error"
+  | "auth"
+  | "pool_empty";
+
+/** One same-agent fallback hop: the work left `from` on `errorClass` and resumed on `profile`. */
+export interface FallbackHop {
+  from: string;
+  profile: string;
+  errorClass: ProviderErrorClass;
+  at: string;
+  skipped?: { profile: string; reason: string }[];
+}
+
+/** Mirrors `DeferredWaitSchema` in `src/types.ts`. */
+export type DeferredWait =
+  | { kind: "event"; source: string; event: string; repo?: string; number?: number }
+  | { kind: "tasks" };
+
 export interface AgentTask {
   id: string;
   key: string;
@@ -222,6 +550,18 @@ export interface AgentTask {
   title?: string;
   status: AgentTaskStatus;
   source: AgentTaskSource;
+  routingReason?: RoutingReason;
+  routingSource?: "declared" | "engine_default";
+  /** Set by `defer-task`: the task ended waiting on something else. */
+  deferredAt?: string;
+  /** The deferral's wake-up ceiling (ISO); the awaited event can resume it sooner. */
+  deferredUntil?: string;
+  /**
+   * What the deferral waits on, from the wait it booked (`GET /api/sessions/:rootTaskId`).
+   * Absent for time-only deferrals and on older servers.
+   */
+  deferredWait?: DeferredWait;
+  routingNote?: string;
   taskType?: string;
   tags: string[];
   priority: number;
@@ -236,14 +576,37 @@ export interface AgentTask {
   createdAt: string;
   lastUpdatedAt: string;
   finishedAt?: string;
+  /** Why a terminal task ended, e.g. `failed` + `agent` vs `failed` + `error`. Absent on older rows. */
+  statusKind?: string;
   failureReason?: string;
   output?: string;
   progress?: string;
   model?: string;
+  /** Latest named model reported by a harness session, on task-list rows. */
+  runModel?: string;
   modelTier?: ModelTier;
+  /** Concrete model the server resolved when a worker claimed the task. */
+  resolvedModel?: string;
+  /** Which layer chose `resolvedModel`. */
+  modelSource?: ModelSource;
+  /** The `latest:` alias `resolvedModel` came from, when any. */
+  modelAlias?: string;
+  /** Model profile the creator asked for. */
+  profile?: string;
+  /** Model group the creator asked for, resolved per agent at claim. */
+  modelGroup?: string;
+  /** Model profile the server applied at claim (the ask, the agent default, or a tier alias). */
+  resolvedProfile?: string;
+  /** Provider-error fallback hops the work took, oldest first. */
+  fallbackHops?: FallbackHop[];
+  /** Effort the task asked for; usually unset, the agent's setting applies. */
   effort?: ReasoningEffortLevel;
+  /** Effort the session ran at (task effort, else the agent's setting). */
+  resolvedEffort?: ReasoningEffortLevel;
   scheduleId?: string;
   parentTaskId?: string;
+  /** The task whose session dispatched this one (send-task). Unset on older rows. */
+  dispatchedByTaskId?: string;
   dir?: string;
   claudeSessionId?: string;
   workflowRunId?: string;
@@ -258,7 +621,11 @@ export interface AgentTask {
   credentialKeyType?: string;
   swarmVersion?: string;
   provider?: ProviderName;
-  providerMeta?: DevinProviderMeta | ClaudeProviderMeta | Record<string, never>;
+  providerMeta?:
+    | DevinProviderMeta
+    | ClaudeProviderMeta
+    | OpencodeProviderMeta
+    | Record<string, never>;
   harnessVariant?: string;
   harnessVariantMeta?: { version?: string; failureArtifact?: string };
   peakContextPercent?: number;
@@ -272,6 +639,12 @@ export interface AgentTask {
   contextKey?: string;
   /** Pointer-based artifacts attached to the task, when included by the API response. */
   attachments?: TaskAttachment[];
+  /** Steering messages attached to the task, when batched on `GET /api/sessions/:rootTaskId`. */
+  steeringMessages?: SteeringMessage[];
+  citations?: TaskCitation[];
+  uiSpec?: TaskUiSpec | null;
+  /** Caller-supplied JSON object, set at task creation. Absent when the caller sent none. */
+  metadata?: Record<string, unknown>;
   /**
    * Steering (≥1.122.1), derived server-side: true when the assigned agent is
    * the Lead. Only present on task *read* responses (`GET /api/tasks/:id`,
@@ -287,14 +660,26 @@ export interface AgentTask {
   supportedSteerModes?: SteerMode[];
 }
 
-export type ProviderName =
-  | "claude"
-  | "codex"
-  | "pi"
-  | "devin"
-  | "claude-managed"
-  | "opencode"
-  | "acp";
+/** Mirrors `ProviderNameSchema` in `src/types.ts`. The single list runtime provider checks derive from. */
+export const PROVIDER_NAMES = [
+  "claude",
+  "codex",
+  "pi",
+  "devin",
+  "claude-managed",
+  "opencode",
+  "acp",
+  "dsh",
+  "amp",
+  "cursor",
+  "grok",
+  "fx",
+  "antigravity",
+] as const;
+export type ProviderName = (typeof PROVIDER_NAMES)[number];
+export function isProviderName(value: string | null | undefined): value is ProviderName {
+  return (PROVIDER_NAMES as readonly (string | null | undefined)[]).includes(value);
+}
 export type DevinProviderMeta = {
   sessionUrl: string;
   maxAcuLimit?: number;
@@ -303,6 +688,10 @@ export type DevinProviderMeta = {
 /** Persisted by the worker at session init (`providerMeta.transport`). */
 export type ClaudeProviderMeta = {
   transport?: ClaudeTransport;
+};
+/** Persisted by the worker at session init: the native agent OpenCode ran, when the task named one. */
+export type OpencodeProviderMeta = {
+  nativeAgent?: string;
 };
 
 // ============================================================================
@@ -314,7 +703,7 @@ export type SteerMode = "steer" | "queue";
 
 export type SteeringStatus = "pending" | "delivered" | "handled" | "promoted" | "cancelled";
 
-export type SteeringSource = "ui" | "mcp" | "script" | "slack" | "api";
+export type SteeringSource = "ui" | "mcp" | "script" | "slack" | "api" | "chat" | "app-page";
 
 /** What the server actually did with the request (the degradation ladder). */
 export type SteerOutcome = "steered" | "queued" | "promoted";
@@ -328,6 +717,7 @@ export interface SteeringMessage {
   /** Mode the worker actually delivered in — may differ from `mode` after a degrade. */
   deliveredMode?: SteerMode;
   source: SteeringSource;
+  senderLabel?: string;
   createdByKind: "user" | "agent" | "system";
   createdByUserId?: string;
   createdByAgentId?: string;
@@ -342,6 +732,14 @@ export interface SteeringMessage {
   createdAt: string;
   deliveredAt?: string;
   handledAt?: string;
+  /** Files sent with the message: task attachments of `taskId` (each names its own task). */
+  attachments?: {
+    id: string;
+    taskId: string;
+    name: string;
+    mimeType?: string;
+    sizeBytes?: number;
+  }[];
 }
 
 export interface SteeringMessagesResponse {
@@ -377,18 +775,13 @@ export interface UserIdentity {
   externalId: string;
 }
 
-/**
- * Coarse user-role union. The backend stores `role` as a free-form string;
- * this union captures the values the UI currently reasons about and gives a
- * declarative type for future RBAC (e.g. `NavItem.minRole`). Loosened to
- * `string` on the `User` row since the wire value is not constrained.
- */
-export type UserRole = "admin" | "member" | "viewer";
-
 export interface User {
   id: string;
   name: string;
   email?: string;
+  /** Free-text profile Title. It grants nothing. From API 2.16.5; read it with `userTitle()`. */
+  title?: string;
+  /** Deprecated alias of `title`, and the only copy on APIs before 2.16.5. */
   role?: string;
   notes?: string;
   emailAliases: string[];
@@ -403,7 +796,13 @@ export interface User {
   // Phase 064: NULL/undefined = unlimited.
   dailyBudgetUsd?: number | null;
   status: "invited" | "active" | "suspended";
+  /** Set while a merge job still moves this user into another one; the row disappears when it is done. */
+  mergedIntoUserId?: string | null;
   metadata?: Record<string, unknown>;
+  /** Custom avatar, same shapes as an agent's. Null/missing = initials. */
+  avatar?: MediaIcon | null;
+  /** RBAC role names. Only on `GET /api/users`, from API 2.16.4. */
+  roles?: string[];
   createdAt: string;
   lastUpdatedAt: string;
 }
@@ -424,6 +823,23 @@ export interface UserResponse {
 export interface WhoamiResponse {
   kind: "operator" | "user";
   user: User | null;
+  /** The caller's RBAC grants. Absent on APIs older than 2.6.1. */
+  grants?: WhoamiGrants;
+  /**
+   * Whether the caller may use the "All users" read scope. On the operator
+   * key it answers for the picked user (`X-Swarm-User-Id`). Absent on older APIs.
+   */
+  sessionReadAll?: boolean;
+}
+
+/** RBAC grants from whoami. `grantsAll` is also true when RBAC is off. */
+export interface WhoamiGrants {
+  grantsAll: boolean;
+  verbs: string[];
+  /** Role names, e.g. `["requester"]`. */
+  roles: string[];
+  /** Dashboard pages the role lists (`src/rbac/sections.ts`). Absent on older APIs. */
+  sections?: string[];
 }
 
 export interface MintTokenResponse {
@@ -432,9 +848,143 @@ export interface MintTokenResponse {
   user: User;
 }
 
+export interface ConnectorCodeResponse {
+  code: string;
+  expiresAt: string;
+  connectUrl: string;
+}
+
+/** `POST /api/invites` body. */
+export interface CreateInviteInput {
+  email: string;
+  name?: string;
+  /** A main role by name. APIs before 2.16.4 accept admin, requester and viewer only. */
+  role: string;
+}
+
+/** `POST /api/invites` 201. `inviteUrl` carries the one-time code: never log it. */
+export interface CreateInviteResponse {
+  user: User | null;
+  inviteUrl: string;
+  /** Absent on older APIs. */
+  appUrl?: string;
+  expiresAt: string;
+  /** `local` when teammates' browsers likely cannot reach the API URL. */
+  apiReachable: "public" | "local";
+}
+
+/** `POST /api/invites/exchange` 200. */
+export interface InviteExchangeResponse {
+  token: string;
+  userId: string;
+}
+
+export type RbacLevel = "none" | "view" | "manage";
+
+/**
+ * One role of `GET /api/rbac/roles`. An API older than `RBAC_ROLES_MIN_VERSION`
+ * omits `sections`, `areas` and `holders`: read them only behind `useRolesGate`,
+ * on a response that carries the area catalog.
+ */
+export interface RbacRole {
+  id: string;
+  name: string;
+  description: string | null;
+  isBuiltin: boolean;
+  grantsAll: boolean;
+  primary: boolean;
+  createdAt: string;
+  verbs: string[];
+  /** Dashboard page ids the role shows. */
+  sections: string[];
+  /** Level per area id. Custom roles only. */
+  areas?: Record<string, RbacLevel>;
+  /** How many people hold the role. */
+  holders: number;
+}
+
+/** One product area a custom role can grant a level on. */
+export interface RbacArea {
+  id: string;
+  label: string;
+  /** Dashboard page ids. */
+  pages: string[];
+  levels: RbacLevel[];
+  /** The label of the view level, when it is not "View". */
+  viewLabel?: string;
+}
+
+export interface RbacRolesResponse {
+  roles: RbacRole[];
+  areas: RbacArea[];
+  /** The role of people created outside invites. `effective` is what they get. */
+  defaultRole: { configured: string; effective: string; source: "config" | "env" | "builtin" };
+}
+
+/** Body of `POST /api/rbac/roles`. The name cannot change later. */
+export interface RbacRoleCreateInput {
+  name: string;
+  description: string | null;
+  areas: Record<string, RbacLevel>;
+  sections: string[];
+}
+
+/**
+ * Body of `PATCH /api/rbac/roles/{id}`. `areas` replaces every level. Without
+ * `areas` and `sections` the stored access stays as it is.
+ */
+export type RbacRoleInput = Partial<Omit<RbacRoleCreateInput, "name">> & {
+  /** The access the editor started from. Other stored access fails with `role_changed`. */
+  expected?: Pick<RbacRoleCreateInput, "areas" | "sections">;
+};
+
+/** `GET` and `PUT /api/users/{id}/roles`. */
+export interface UserRbacRoles {
+  userId: string;
+  roles: RbacRole[];
+}
+
 export interface McpUserConfigResponse {
   mcpBaseUrl: string;
   mcpUserUrl: string;
+}
+
+/** `GET /api/integrations/chat/status`. Never carries secret values. */
+export interface ChatSdkAdapterStatus {
+  name: "telegram" | "slack" | "discord" | "teams" | "rocketchat";
+  configured: boolean;
+  /** False when the entry carries `enabled: false`: configured and kept, not started. */
+  enabled: boolean;
+  /** `incomplete`: saved with a missing field or an unresolvable `$config`; `error` names it. */
+  health: "ok" | "error" | "disabled" | "incomplete";
+  /** `configured && enabled && health === "ok"`. Absent from APIs before Connect › Channels. */
+  connected?: boolean;
+  error?: string;
+  webhookUrl: string;
+  mode?: string;
+  gateway?: { state: "running" | "backoff" | "stopped"; since: string; restarts: number };
+  /** Discord only, while the Gateway runs: the servers the bot was invited to. */
+  guilds?: { count: number; names: string[] };
+}
+
+export interface ChatSdkStatusResponse {
+  enabled: boolean;
+  slackClash: boolean;
+  /** Config problem that keeps every adapter from starting. */
+  error?: string;
+  adapters: ChatSdkAdapterStatus[];
+}
+
+/** `POST /api/integrations/chat/telegram/register-webhook`. */
+export interface ChatSdkTelegramWebhookResponse {
+  webhookUrl: string;
+  webhookInfo: {
+    url: string;
+    pending_update_count?: number;
+    last_error_date?: number;
+    last_error_message?: string;
+    [key: string]: unknown;
+  };
 }
 
 export interface CreateUserInput {
@@ -471,6 +1021,8 @@ export interface UserCommsPrefs {
 export interface UpdateUserInput {
   name?: string;
   email?: string;
+  /** APIs before 2.16.5 drop it: send `role` there (`TITLE_MIN_VERSION`). */
+  title?: string;
   role?: string;
   notes?: string;
   emailAliases?: string[];
@@ -481,6 +1033,8 @@ export interface UpdateUserInput {
   status?: "invited" | "active" | "suspended";
   metadata?: Record<string, unknown> | null;
   comms?: UserCommsPrefs | null;
+  /** `null` resets to initials. */
+  avatar?: MediaIcon | null;
 }
 
 /**
@@ -552,7 +1106,12 @@ export interface UnmappedIdentity {
   count: number;
   sampleEventType: string | null;
   sampleContext: unknown | null;
+  /** Set only on rows from the dismissed view. */
+  dismissedAt?: string;
+  dismissedBy?: string;
 }
+
+export type UnmappedIdentityRef = Pick<UnmappedIdentity, "kind" | "externalId">;
 
 export interface UnmappedResponse {
   unmapped: UnmappedIdentity[];
@@ -569,6 +1128,35 @@ export interface MergeUsersInput {
   sourceUserId: string;
 }
 
+export type UserMergeJobStatus = "pending" | "running" | "done" | "failed";
+
+/**
+ * Background merge queued by `POST /api/users/{id}/merge` (202). The route
+ * moves identities and aliases at once; the job rewrites attribution in
+ * batches and deletes the source. `progress` counts rewritten rows per step,
+ * keyed like `phase` (`workflow-context`, `<table>.<column>`, `delete-user`).
+ * A failed attempt keeps the job `pending` with `error` set and `nextAttemptAt`
+ * in the future until the attempt cap, then the job is `failed`.
+ */
+export interface UserMergeJob {
+  id: string;
+  sourceUserId: string;
+  targetUserId: string;
+  status: UserMergeJobStatus;
+  phase: string | null;
+  progress: Record<string, number>;
+  error: string | null;
+  attempts: number;
+  nextAttemptAt: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface UserMergeJobResponse {
+  job: UserMergeJob;
+}
+
 /**
  * Sessions surface (Phase 4 ≥1.76.0). Mirrors `SessionListItem` from
  * `src/be/db.ts:8816-8821` — root task plus chain-wide summary used by the
@@ -579,6 +1167,97 @@ export interface SessionListItem {
   chainTaskCount: number;
   lastActivityAt: string;
   latestStatus: AgentTaskStatus;
+  /** The viewer's read state (sessions v2 servers). Omitted for callers that act for no user. */
+  readState?: SessionReadState;
+  /** The Later wake time, when `readState` is `later`. */
+  snoozeUntil?: string | null;
+  /** Unread with a failed latest status, or a pending approval in the chain. */
+  needsYou?: boolean;
+  /** The root key without its `<kind>:<id>/` leaf (`shared/northwind/pricing/`). */
+  groupKey?: string;
+  /** The root has an active share. */
+  shared?: boolean;
+  /** Up to 8 people: the requester, then chain requesters, then share users. */
+  people?: SessionPerson[];
+  /** Everyone counted, also past the 8 in `people`. */
+  peopleCount?: number;
+  /** The newest chain output, cut to 200 characters. */
+  preview?: string | null;
+  /** Active shares with their access level. `userId` null means everyone on the swarm. */
+  shares?: SessionShareSummary[];
+}
+
+export interface SessionShareSummary {
+  userId: string | null;
+  name: string | null;
+  access: "read" | "write";
+}
+
+/** A session's read state for the viewer (`inbox_item_state`, the D5 rule on the server). */
+export type SessionReadState = "unread" | "read" | "later" | "done";
+
+export interface SessionPerson {
+  id: string;
+  name: string;
+}
+
+/** `triage` filter on `GET /api/sessions`. Inbox excludes Later and Done. */
+export type SessionTriageFilter = "inbox" | "working" | "later" | "done" | "unread";
+
+/** `status` filter on `GET /api/sessions`. `needs` is "Needs you". */
+export type SessionStatusFilter = "running" | "failed" | "needs";
+
+/** Counts for one sidebar section or group (`GET /api/session-tree`). */
+export interface SessionSectionCounts {
+  total: number;
+  unread: number;
+  running: number;
+  needsYou: number;
+}
+
+/** One group (an asset key prefix) with its own counts. The client nests groups by `/`. */
+export interface SessionTreeGroup extends SessionSectionCounts {
+  key: string;
+  lastActivityAt: string;
+}
+
+/** `GET /api/session-tree`: every visible group plus the section counts. */
+export interface SessionTreeResponse {
+  labels?: Record<string, string>;
+  groups: SessionTreeGroup[];
+  inbox: SessionSectionCounts;
+  /** Inbox sessions with a task running and nothing to answer. Missing on servers before Working. */
+  working?: SessionSectionCounts;
+  later: SessionSectionCounts;
+  done: SessionSectionCounts;
+  noGroup: SessionSectionCounts;
+  /** Each root source in this view with its session count, hidden sources included. */
+  sources?: { source: string; total: number }[];
+}
+
+/** A pending approval request in a session chain (`GET /api/sessions/:rootTaskId`). */
+export interface SessionApproval {
+  id: string;
+  status: "pending";
+  sourceTaskId: string;
+  title: string;
+}
+
+/** A session a move did not touch, and why. */
+export interface SessionMoveSkip {
+  rootTaskId: string;
+  reason: string;
+}
+
+/** `POST /api/session-moves`. */
+export interface SessionMoveResult {
+  moved: string[];
+  skipped: SessionMoveSkip[];
+}
+
+/** `POST /api/session-moves/prefix`. Repeat the call while `remaining > 0`. */
+export interface SessionPrefixMoveResult extends SessionMoveResult {
+  remaining: number;
 }
 
 /**
@@ -594,7 +1273,8 @@ export type InboxItemType =
   | "credential_missing"
   | "broken_task"
   | "to_read"
-  | "to_start_template";
+  | "to_start_template"
+  | "notification";
 
 export type InboxItemStatus = "open" | "snoozed" | "dismissed" | "done";
 
@@ -607,6 +1287,10 @@ export interface InboxItemState {
   snoozeUntil?: string;
   dismissedAt?: string;
   doneAt?: string;
+  /** First-viewed timestamp, set once on first notification panel open. */
+  readAt?: string;
+  /** Read cursor: the activity time the user last read up to. Clients may move it back. */
+  lastReadAt?: string;
   createdAt: string;
   lastUpdatedAt: string;
 }
@@ -619,7 +1303,15 @@ export interface InboxStateUpsertResponse {
   item: InboxItemState;
 }
 
-export type FavoriteItemType = "page" | "workflow" | "schedule";
+export type FavoriteItemType =
+  | "page"
+  | "workflow"
+  | "schedule"
+  | "agent-fs-path"
+  | "key"
+  | "session"
+  | "hidden-key"
+  | "app";
 
 export interface UserFavorite {
   id: string;
@@ -642,6 +1334,56 @@ export interface FavoriteSetResponse {
   itemType: FavoriteItemType;
   itemId: string;
   row?: UserFavorite | null;
+}
+
+/** Post-onboarding checklist. Mirrors `ChecklistItemSchema` in `src/types.ts`. */
+export type ChecklistScope = "swarm" | "user";
+export type ChecklistKind = "channel" | "tool" | "use_case" | "custom";
+export type ChecklistStatus = "open" | "done" | "removed";
+export type ChecklistAction = "remove" | "restore" | "done" | "reorder";
+
+export interface ChecklistItem {
+  id: string;
+  scope: ChecklistScope;
+  userId: string | null;
+  kind: ChecklistKind;
+  label: string;
+  href: string | null;
+  meta: Record<string, unknown> | null;
+  sortOrder: number;
+  status: ChecklistStatus;
+  statusChangedAt: string | null;
+  statusChangedBy: string | null;
+  statusChangedByName: string | null;
+  statusReason: string | null;
+  nudgedAt: string | null;
+  nudgedTaskId: string | null;
+  /** Null for custom items: they have no signal. */
+  signal: boolean | null;
+  /** `status === "done"` or the signal is true. */
+  done: boolean;
+  editable: boolean;
+  createdAt: string;
+  lastUpdatedAt: string;
+}
+
+export interface ChecklistResponse {
+  items: ChecklistItem[];
+  canEditSwarm: boolean;
+}
+
+export interface ChecklistAddRequest {
+  kind: ChecklistKind;
+  label: string;
+  scope: ChecklistScope;
+  href?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface ChecklistUpdateRequest {
+  action: ChecklistAction;
+  reason?: string;
+  sortOrder?: number;
 }
 
 /**
@@ -690,6 +1432,22 @@ export interface CredentialMissingAgentsResponse {
 
 export interface SessionsListResponse {
   sessions: SessionListItem[];
+  /** Every session that matches the filters, for paging. */
+  total: number;
+  /** The page size the server used (it clamps `limit` to 200). */
+  limit: number;
+  offset: number;
+}
+
+/**
+ * `GET /api/tasks/{id}/lineage`: the tree a task belongs to, as slim task rows
+ * linked by `parentTaskId`. Root first; always holds the path root → task.
+ */
+export interface TaskLineageResponse {
+  rootTaskId: string;
+  tasks: AgentTask[];
+  /** A server cap (depth, nodes or ancestors) cut the walk. */
+  truncated: boolean;
 }
 
 /**
@@ -700,6 +1458,57 @@ export interface SessionsListResponse {
 export interface SessionDetailResponse {
   root: AgentTask;
   chain: AgentTask[];
+  /**
+   * The caller's access to this session (session sharing). Older servers omit
+   * it: treat a missing value as full access, never as read-only.
+   */
+  access?: SessionAccess;
+  /** The root's requester. Null for Slack/schedule sessions; omitted by older servers. */
+  owner?: SessionOwner | null;
+  /**
+   * The root's group with the list's rule: a source thread with two or more
+   * roots is its own group. Omitted by older servers (use `detailGroupKey`).
+   */
+  groupKey?: string;
+  /** Pending approval requests in the chain. Missing means none. */
+  approvals?: SessionApproval[];
+  /** The viewer's read state (the list's rule). Omitted with no picked user. */
+  readState?: SessionReadState;
+  /** Newest chain activity: the read cursor that "mark read" writes. With `readState`. */
+  lastActivityAt?: string;
+  /** Active shares for owners, batched on `GET /api/sessions/:rootTaskId`. */
+  shares?: SessionShares;
+}
+
+/** What the caller may do in a session: `owner` and `write` can post, `read` can only view. */
+export type SessionAccess = "owner" | "write" | "read";
+
+export interface SessionOwner {
+  id: string;
+  name: string;
+}
+
+/** General access for a session: nobody beyond the people added, or everyone. */
+export type SessionEveryoneAccess = "none" | "read" | "write";
+
+export type SessionShareAccess = "read" | "write";
+
+export interface SessionUserShare {
+  userId: string;
+  access: SessionShareAccess;
+  createdAt?: string;
+}
+
+/** Active shares of a session (`GET`/`PUT /api/sessions/:rootTaskId/shares`). */
+export interface SessionShares {
+  everyone: SessionEveryoneAccess;
+  users: SessionUserShare[];
+}
+
+/** Desired share state for `PUT /api/sessions/:rootTaskId/shares`. Omitted users are revoked. */
+export interface SessionSharesInput {
+  everyone: SessionEveryoneAccess;
+  users: { userId: string; access: SessionShareAccess }[];
 }
 
 export type AgentLogEventType =
@@ -742,27 +1551,6 @@ export interface SessionLogsResponse {
   logs: SessionLog[];
 }
 
-export interface Channel {
-  id: string;
-  name: string;
-  description?: string;
-  type: ChannelType;
-  createdBy?: string;
-  participants: string[];
-  createdAt: string;
-}
-
-export interface ChannelMessage {
-  id: string;
-  channelId: string;
-  agentId?: string | null;
-  agentName?: string;
-  content: string;
-  replyToId?: string;
-  mentions: string[];
-  createdAt: string;
-}
-
 export interface DashboardStats {
   agents: {
     total: number;
@@ -784,6 +1572,8 @@ export interface DashboardStats {
    * Optional for compatibility with older API servers.
    */
   steeringEnabled?: boolean;
+  /** Dev deployments can bypass UI version checks. Absent on older APIs. */
+  devMode?: boolean;
 }
 
 export type TaskStatus = AgentTaskStatus;
@@ -795,19 +1585,12 @@ export interface AgentsResponse {
 
 export interface TasksResponse {
   tasks: AgentTask[];
-  total: number;
+  /** Present only when the request set `includeTotal`. */
+  total?: number;
 }
 
 export interface LogsResponse {
   logs: AgentLog[];
-}
-
-export interface ChannelsResponse {
-  channels: Channel[];
-}
-
-export interface MessagesResponse {
-  messages: ChannelMessage[];
 }
 
 /**
@@ -856,37 +1639,15 @@ export interface TaskWithLogs extends AgentTask {
 
 export type ServiceStatus = "starting" | "healthy" | "unhealthy" | "stopped";
 
-export interface Service {
-  id: string;
-  agentId: string;
-  name: string;
-  port: number;
-  description?: string;
-  url?: string;
-  healthCheckPath: string;
-  status: ServiceStatus;
-  script: string;
-  cwd?: string;
-  interpreter?: string;
-  args?: string[];
-  env?: Record<string, string>;
-  metadata: Record<string, unknown>;
-  createdAt: string;
-  lastUpdatedAt: string;
-}
-
-export interface ServicesResponse {
-  services: Service[];
-}
-
 /**
  * Phase 2 + Phase 12b: tells the UI where `totalCostUsd` came from so we can
  * render a badge. See `SessionCostSourceSchema` in `src/types.ts`.
  *  - 'harness'        — value reported by the harness as-is.
  *  - 'pricing-table'  — value recomputed by the API from `pricing` rows.
  *  - 'unpriced'       — recompute attempted but no matching pricing rows.
+ *  - 'estimated'      — fallback token counts priced at an assumed model.
  */
-export type SessionCostSource = "harness" | "pricing-table" | "unpriced";
+export type SessionCostSource = "harness" | "pricing-table" | "unpriced" | "estimated";
 
 export interface SessionCostModelBreakdown {
   model: string;
@@ -904,10 +1665,13 @@ export interface SessionCost {
   sessionId: string;
   taskId?: string;
   agentId: string;
+  credentialKeyType?: string | null;
+  credentialKeySuffix?: string | null;
+  harness?: string | null;
   totalCostUsd: number;
   inputTokens: number;
   outputTokens: number;
-  cacheReadTokens: number;
+  cacheReadTokens: number | null;
   // Migration 063 nullable — adapters that can't honestly report this
   // (e.g. Codex SDK) leave it null instead of mixing fake-0 with real-0.
   cacheWriteTokens: number | null;
@@ -920,6 +1684,7 @@ export interface SessionCost {
   isError: boolean;
   // Phase 12b: surfaced on each row for the UI badge.
   costSource: SessionCostSource;
+  kind?: "harness" | "system-one";
   harnessCostUsd?: number | null;
   cacheWrite5mTokens?: number | null;
   cacheWrite1hTokens?: number | null;
@@ -952,6 +1717,11 @@ export interface UsageSummaryTotals {
   excludedCostUsd?: number;
   /** Distinct tasks behind `excludedCostUsd` — name the exclusion, don't just show a percentage. */
   excludedTaskCount?: number;
+  /** API-priced cost of sessions on subscription credentials (Claude OAuth, Codex OAuth). Older API servers omit it. */
+  subscriptionCostUsd?: number;
+  /** Cost whose credential and billing type are unknown. */
+  credentialUnattributedCostUsd?: number;
+  credentialUnattributedSessions?: number;
 }
 
 /**
@@ -979,6 +1749,47 @@ export interface UsageSummaryDailyRow {
   inputTokens: number;
   outputTokens: number;
   sessions: number;
+  /** Part of `costUsd` on subscription credentials. Older API servers omit it. */
+  subscriptionCostUsd?: number;
+  /** Cost whose credential and billing type are unknown. */
+  credentialUnattributedCostUsd?: number;
+  credentialUnattributedSessions?: number;
+}
+
+/** Spend per credential in the window (`groupBy=both` only). */
+export interface UsageSummaryByCredentialRow {
+  /** `null` when the task recorded no credential. */
+  keyType: string | null;
+  keySuffix: string | null;
+  /** Label set on the API Keys page. */
+  name: string | null;
+  /** Billed as a flat subscription (Claude OAuth, Codex OAuth) rather than per token. */
+  subscription: boolean;
+  /** Plan id from `GET /api/keys/plans`, or null when unknown. */
+  plan: string | null;
+  /** `estimated` = Claude plan guessed from rate-limit utilization. The server applies the precedence. */
+  planSource: "detected" | "manual" | "estimated" | null;
+  /** API-priced cost of the sessions. */
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  sessions: number;
+  firstSessionAt: string;
+  lastSessionAt: string;
+}
+
+export interface SubscriptionPlan {
+  id: string;
+  label: string;
+  keyType: string;
+  /** Monthly list price in USD. */
+  monthlyUsd: number;
+}
+
+export interface SubscriptionPlansResponse {
+  /** Date the list prices were checked. */
+  checkedAt: string;
+  plans: SubscriptionPlan[];
 }
 
 export interface UsageSummaryByAgentRow {
@@ -1005,6 +1816,8 @@ export interface UsageSummaryResponse {
   daily: UsageSummaryDailyRow[];
   byAgent: UsageSummaryByAgentRow[];
   byUser?: UsageSummaryByUserRow[];
+  /** Spend per credential (`groupBy=both` only). Older API servers omit it. */
+  byCredential?: UsageSummaryByCredentialRow[];
 }
 
 export interface DashboardCostResponse {
@@ -1050,6 +1863,8 @@ export type AutomationIntegrationId =
   | "agentfs";
 
 export interface ScheduledTask {
+  /** The extension that owns it. Absent when no extension owns it, or on an older API. */
+  managedBy?: ManagedBy;
   id: string;
   key: string;
   name: string;
@@ -1064,10 +1879,17 @@ export interface ScheduledTask {
   enabled: boolean;
   lastRunAt?: string;
   nextRunAt?: string;
+  consecutiveErrors?: number;
+  lastErrorAt?: string;
+  lastErrorMessage?: string;
   createdByAgentId?: string;
   timezone: string;
   model?: string;
   modelTier?: ModelTier;
+  /** Model profile name; exclusive with `model`, `modelTier` and `modelGroup`. */
+  profile?: string | null;
+  /** Model group name; exclusive with `model`, `modelTier` and `profile`. */
+  modelGroup?: string | null;
   scheduleType?: "recurring" | "one_time";
   targetType?: ScheduledTaskTargetType;
   workflowId?: string;
@@ -1084,8 +1906,17 @@ export interface ScheduledTask {
   favorite?: boolean;
 }
 
+/**
+ * `/api/scheduled-tasks?fields=slim` list row: the full `taskTemplate` is
+ * swapped for a bounded `taskTemplatePreview`. Read the template from
+ * `GET /api/schedules/{id}`.
+ */
+export type ScheduledTaskSummary = Omit<ScheduledTask, "taskTemplate"> & {
+  taskTemplatePreview?: string;
+};
+
 export interface ScheduledTasksResponse {
-  scheduledTasks: ScheduledTask[];
+  scheduledTasks: ScheduledTaskSummary[];
 }
 
 export type SwarmConfigScope = "global" | "agent" | "repo";
@@ -1104,6 +1935,8 @@ export interface SwarmConfig {
   // True when the row's value is stored as ciphertext server-side. Plaintext
   // rows return encrypted=false. Mirrors SwarmConfigSchema in src/types.ts.
   encrypted: boolean;
+  // Whether workers export this row into agent process env.
+  exportToEnv: boolean;
 }
 
 export interface SwarmConfigsResponse {
@@ -1191,6 +2024,10 @@ export type WebhookVerification =
       header?: string;
     }
   | {
+      format: "hmac-sha1";
+      header?: string;
+    }
+  | {
       format: "timestamped-hmac-sha256";
       header: string;
       timestampKey?: string;
@@ -1200,6 +2037,10 @@ export type WebhookVerification =
   | {
       format: "token-equality";
       header: string;
+    }
+  | {
+      format: "standard-webhooks";
+      toleranceSeconds?: number;
     };
 
 export interface TriggerConfig {
@@ -1217,6 +2058,8 @@ export interface CooldownConfig {
 }
 
 export interface Workflow {
+  /** The extension that owns it. Absent when no extension owns it, or on an older API. */
+  managedBy?: ManagedBy;
   id: string;
   key: string;
   name: string;
@@ -1253,6 +2096,18 @@ export interface WorkflowRun {
   startedAt: string;
   lastUpdatedAt: string;
   finishedAt?: string;
+  /** The `sub-workflow` step that started this run. Unset on a top-level run. */
+  parentStepId?: string;
+  /** The schedule that triggered this run. */
+  scheduleId?: string;
+}
+
+/** The run and `sub-workflow` step that started a child run. */
+export interface WorkflowRunParent {
+  runId: string;
+  workflowId: string;
+  stepId: string;
+  nodeId: string;
 }
 
 export type WorkflowRunStepStatus =
@@ -1285,6 +2140,7 @@ export interface WorkflowRunStep {
 
 export interface WorkflowRunWithSteps extends WorkflowRun {
   steps: WorkflowRunStep[];
+  parent?: WorkflowRunParent;
 }
 
 export interface WorkflowVersion {
@@ -1321,8 +2177,28 @@ export interface WorkflowsResponse {
   workflows: WorkflowSummary[];
 }
 
-export interface WorkflowRunsResponse {
-  runs: WorkflowRun[];
+/** List row of a run: no `context`, which `GET /api/workflow-runs/{id}` serves. */
+export type WorkflowRunSummary = Omit<WorkflowRun, "context">;
+
+/** Step of `GET /api/workflow-runs/{id}?fields=slim`: no `input`, the context snapshot. */
+export type WorkflowRunStepSlim = Omit<WorkflowRunStep, "input">;
+
+/** `GET /api/workflow-runs/{id}?fields=slim`: the run without `context`, steps without `input`. */
+export interface WorkflowRunSlimWithSteps extends WorkflowRunSummary {
+  steps: WorkflowRunStepSlim[];
+  parent?: WorkflowRunParent;
+}
+
+/** One page of `GET /api/workflows/{id}/runs`, newest first. */
+export interface WorkflowRunsPage {
+  runs: WorkflowRunSummary[];
+  page: {
+    limit: number;
+    offset: number;
+    total: number;
+    hasMore: boolean;
+    nextOffset?: number;
+  };
 }
 
 export type ScriptRunStatus =
@@ -1352,6 +2228,15 @@ export interface ScriptRun {
   lastHeartbeatAt?: string;
   idempotencyKey?: string;
   requestedByUserId?: string;
+  /** Set on a durable object call: the class script, the object id and the method. */
+  objectScriptId?: string;
+  objectId?: string;
+  objectMethod?: string;
+  /** Set on a workflow swarm-script step's row: its run and step (output stays on the step). */
+  workflowRunId?: string;
+  sourceStepId?: string;
+  /** Set when this script run was triggered by a schedule. */
+  scheduleId?: string;
 }
 
 export type ScriptRunListItem = Omit<ScriptRun, "source" | "args" | "output">;
@@ -1395,6 +2280,8 @@ export type ScriptFsMode = "none" | "workspace-rw";
 
 /** Lean projection served by `GET /api/scripts` — omits `source` and raw JSON blobs. */
 export interface ScriptListItem {
+  /** The extension that owns it. Absent when no extension owns it, or on an older API. */
+  managedBy?: ManagedBy;
   id: string;
   name: string;
   scope: ScriptScope;
@@ -1408,6 +2295,8 @@ export interface ScriptListItem {
   createdByAgentId: string | null;
   createdAt: string;
   updatedAt: string;
+  /** `durable` for a DurableObject class script. */
+  kind?: "function" | "durable";
 }
 
 /** Full record served by `GET /api/scripts/{id}` — includes `source` plus parsed `signature`/`argsJsonSchema`. */
@@ -1417,6 +2306,20 @@ export interface ScriptDetail extends ScriptListItem {
   contentHash: string;
   signature: unknown;
   argsJsonSchema: unknown;
+}
+
+/** One durable object, read from the KV namespace `durable:<scriptId>` (key `state/<id>`). */
+export interface DurableObjectEntry {
+  id: string;
+  codeVersion: number | null;
+  stateVersion: number | null;
+  /** Secrets are scrubbed by the KV read. */
+  state: unknown;
+  updatedAt: number;
+  /** Idle TTL expiry (epoch ms), or null when the object never expires. */
+  expiresAt: number | null;
+  /** A call holds the object's lease right now. */
+  busy: boolean;
 }
 
 /** Row served by `GET /api/scripts/{id}/versions` — mirrors ScriptVersionRecord in src/types.ts. */
@@ -1442,6 +2345,285 @@ export interface ScriptTypeDefs {
 
 export interface ScriptsResponse {
   scripts: ScriptListItem[];
+}
+
+// Extensions (`extensions` table — mirrors Extension/ExtensionVersion/ExtensionRun in src/types.ts)
+
+/** The asset kinds an extension manages. Mirrors `ExtensionAssetKindSchema` in src/types.ts. */
+export type ExtensionAssetKind = "script" | "schedule" | "workflow" | "skill" | "app";
+
+/**
+ * The extension that owns an asset. Mirrors `ManagedBySchema` in src/types.ts.
+ * `managed`: the extension owns the package fields and upgrades update them.
+ * `replaced`: the asset was detached, edited or renamed. It is the user's, and
+ * upgrades skip it.
+ */
+export interface ManagedBy {
+  extensionId: string;
+  extensionName: string;
+  state: "managed" | "replaced";
+}
+
+/**
+ * The kinds in an extension's asset list. An agent profile has no page and no edit form of its
+ * own here, so it is not an `ExtensionAssetKind`.
+ */
+export type ExtensionLiveAssetKind = ExtensionAssetKind | "agent-profile";
+
+/** One live asset of an extension, from `GET /api/extensions/{id}`. */
+export interface ExtensionLiveAsset {
+  kind: ExtensionLiveAssetKind;
+  id: string;
+  name: string;
+  state: "managed" | "replaced";
+}
+
+/** `POST /api/assets/{kind}/{id}/detach`. `detached` is false when it was detached already. */
+export interface AssetDetachResult {
+  kind: ExtensionAssetKind;
+  id: string;
+  name: string;
+  detached: boolean;
+  managedBy: ManagedBy;
+}
+
+export type ExtensionRuntime = "api" | "worker";
+
+export type ExtensionStatus = "disabled" | "enabled" | "error" | "auto-disabled";
+
+/** A global script a bundle ships — mirrors `ExtensionScriptAssetSchema` in src/types.ts. */
+export interface ExtensionScriptAsset {
+  /** Global script name; starts with `<extension name>-`. */
+  name: string;
+  /** Bundle path of the script source. */
+  file: string;
+  description: string;
+  intent?: string;
+}
+
+/** A schedule a bundle ships — mirrors `ExtensionScheduleAssetSchema` in src/types.ts. */
+export interface ExtensionScheduleAsset {
+  /** Schedule name; starts with `<extension name>-`. */
+  name: string;
+  description?: string;
+  /** Name of a script declared in `assets.scripts`. */
+  script: string;
+  cronExpression?: string;
+  intervalMs?: number;
+  timezone?: string;
+  args?: Record<string, unknown>;
+}
+
+/** Bundle manifest — mirrors `ExtensionManifestSchema` in src/types.ts. */
+export interface ExtensionManifest {
+  $schema?: string;
+  name: string;
+  description: string;
+  version: string;
+  runtime: ExtensionRuntime;
+  assets: {
+    /** Absent when the bundle ships only assets. */
+    hooks?: string;
+    scripts?: ExtensionScriptAsset[];
+    schedules?: ExtensionScheduleAsset[];
+    /** Each skill ships as a directory holding SKILL.md and optional files/. */
+    skills?: Array<{ dir: string }>;
+    /** Each workflow ships as a YAML or JSON file. */
+    workflows?: Array<{ file: string }>;
+  };
+  homepage?: string;
+  author?: string;
+}
+
+/** Row served by `GET /api/extensions/catalog` — a predefined bundle from `templates/extensions/`. */
+export interface ExtensionCatalogItem {
+  name: string;
+  description: string;
+  /** Semver of the catalog manifest. */
+  version: string;
+  /** `manifest.yaml`, `manifest.yml`, or `manifest.json`. */
+  manifestFile: string;
+  /** Declared asset counts by kind (`scripts`, `schedules`, `skills`, `workflows`); hooks are not counted. */
+  assets: Record<string, number>;
+  /** README markdown, when the template ships one. */
+  readme: string | null;
+  installed: { id: string; version: number; enabled: boolean } | null;
+}
+
+export interface Extension {
+  id: string;
+  name: string;
+  description: string;
+  runtime: ExtensionRuntime;
+  manifestJson: string;
+  contentHash: string;
+  version: number;
+  activeVersion: number;
+  enabled: boolean;
+  priority: number;
+  /** Scrubbed server-side on every read path — never round-trip it back into a PATCH. */
+  configJson: string;
+  status: ExtensionStatus;
+  consecutiveFailures: number;
+  lastError: string | null;
+  agentId: string | null;
+  createdByAgentId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  /**
+   * `principal`: it runs as the extension itself, with the runtime grants of
+   * its active version. `legacy`: it acts through its `ext:<name>` agent.
+   * Absent on an older API.
+   */
+  identityMode?: ExtensionIdentityMode;
+}
+
+export type ExtensionIdentityMode = "legacy" | "principal";
+
+/** Row served by `GET /api/extensions/{id}/versions`. */
+export interface ExtensionVersion {
+  id: string;
+  extensionId: string;
+  version: number;
+  manifestJson: string;
+  filesJson: string;
+  contentHash: string;
+  changedByAgentId: string | null;
+  changedAt: string;
+  changeReason: string | null;
+  /** How the installation runs once this version is active. Absent on an older API. */
+  identityMode?: ExtensionIdentityMode;
+}
+
+/** What one stored version's code uses and is granted (`ExtensionVersionRuntimeOperations`). */
+export interface ExtensionVersionRuntimeOperations {
+  version: number;
+  contentHash: string;
+  /** Grantable operations that the code names (a scan of its source). */
+  used: string[];
+  /** Operations granted to this version and content hash. */
+  granted: string[];
+  /** Used operations without a grant. */
+  ungranted: string[];
+  /** Operations the code names that no grant allows. */
+  unsupported: string[];
+}
+
+/** `GET`/`PUT /api/extensions/{id}/runtime-grants`. */
+export interface ExtensionRuntimeGrants {
+  extensionId: string;
+  activeVersion: number;
+  activeContentHash: string | null;
+  operations: string[];
+  grantedBy: string | null;
+  grantedAt: string | null;
+  staged?: { version: number; contentHash: string; operations: string[] } | null;
+}
+
+/**
+ * `PATCH /api/extensions/{id}/runtime-grants` body: operations to add to and remove from the
+ * grants of one stored version. A grant that it does not name stays as it is.
+ */
+export interface ExtensionRuntimeGrantsChange {
+  version: number;
+  contentHash: string;
+  add?: string[];
+  remove?: string[];
+}
+
+export type ExtensionRunAction =
+  | "continue"
+  | "modify"
+  | "block"
+  | "error"
+  | "timeout"
+  | "load-error";
+
+/** Row served by `GET /api/extensions/{id}/runs`. */
+export interface ExtensionRun {
+  id: string;
+  extensionId: string;
+  version: number;
+  event: string;
+  action: ExtensionRunAction;
+  durationMs: number | null;
+  message: string | null;
+  agentId: string | null;
+  subject: string | null;
+  createdAt: string;
+}
+
+/** `GET /api/extensions/{id}` — the stored record plus its parsed manifest and files. */
+export interface ExtensionBundle {
+  extension: Extension;
+  manifest: ExtensionManifest;
+  files: Record<string, string>;
+  /** The live assets it tracks. Absent on an older API. */
+  assets?: ExtensionLiveAsset[];
+  /** What the active and a staged version use and are granted. Absent on an older API. */
+  runtimeOperations?: {
+    active: ExtensionVersionRuntimeOperations | null;
+    staged: ExtensionVersionRuntimeOperations | null;
+  };
+}
+
+/**
+ * `POST /api/extensions/install` body as the dashboard sends it: a catalog template.
+ * The API also takes an inline `manifest` + `files` bundle when
+ * `EXTENSION_ALLOW_INLINE_INSTALL` is on; the dashboard does not send one.
+ */
+export interface ExtensionInstallInput {
+  /** Catalog name from `GET /api/extensions/catalog`. */
+  template: string;
+  priority?: number;
+  config?: Record<string, unknown>;
+}
+
+/** Global assets the install reconciled, by name. */
+export interface ExtensionInstallAssets {
+  created: string[];
+  updated: string[];
+  skipped: string[];
+}
+
+export interface ExtensionInstallResult {
+  extension: Extension;
+  manifest: ExtensionManifest;
+  /** True when the template matched the stored content, so no new version was staged. */
+  contentDeduped: boolean;
+  assets?: ExtensionInstallAssets;
+  /** What the newest stored version uses and is granted. Absent on an older API. */
+  runtimeOperations?: ExtensionVersionRuntimeOperations | null;
+  /**
+   * The operations that this install granted, sorted. Install is consent: a caller who may
+   * grant, or catalog content of this image, grants what the code uses. Absent on an older API.
+   */
+  autoGranted?: string[];
+  /** Why the install granted nothing although someone consents (the grant limit), or null. */
+  autoGrantSkipped?: string | null;
+}
+
+/** `POST /api/extensions/{id}/activate-version` response. */
+export interface ExtensionActivateResult {
+  extension: Extension;
+  /** What the activated version uses and is granted. Absent on an older API. */
+  runtimeOperations?: ExtensionVersionRuntimeOperations | null;
+  /** The operations that this activation granted, sorted. Absent on an older API. */
+  autoGranted?: string[];
+  /** Why the activation granted nothing although someone consents, or null. */
+  autoGrantSkipped?: string | null;
+}
+
+/** `DELETE /api/extensions/{id}` response. */
+export interface ExtensionDeleteResult {
+  deleted: true;
+  assets?: { deleted: string[]; detached: string[] };
+}
+
+export interface ExtensionPatchInput {
+  priority?: number;
+  config?: Record<string, unknown>;
+  description?: string;
 }
 
 // Script connections (`ctx.api.<slug>` / `ctx.mcp.<slug>`)
@@ -1747,6 +2929,8 @@ export interface OAuthPreset {
   requiresRefreshTokenRotation?: boolean;
   extraParams?: Record<string, string>;
   setupHints: string[];
+  /** Left out of the "add" pickers (Linear, Jira: use their integration page). */
+  hiddenInCatalog?: boolean;
 }
 
 export interface UpsertOAuthAppResult {
@@ -1926,18 +3110,79 @@ export interface RenderResponse {
 
 export type ApprovalRequestStatus = "pending" | "approved" | "rejected" | "timeout" | "cancelled";
 
+/** Settings of a `config` question: one swarm config key a person sets. */
+export interface ApprovalConfigSettings {
+  key: string;
+  scope: "global" | "agent" | "repo";
+  scopeId?: string;
+  /** Resolved at creation; an existing secret row is always secret. */
+  isSecret?: boolean;
+  helpUrl?: string;
+  options?: Array<{ value: string; label: string; description?: string }>;
+  defaultValue?: string;
+}
+
+/** Live state of a config question's key, read when the request is fetched. */
+export interface ApprovalConfigState {
+  exists: boolean;
+  isSecret: boolean;
+  updatedAt: string | null;
+  /** Present only for non-secret keys. */
+  value?: string;
+}
+
+/** What the dashboard sends for a config question. */
+export type ApprovalConfigAnswer =
+  | { action: "set"; value: string }
+  | { action: "keep" }
+  | { action: "skip" };
+
+/** What the server stores for a config question. Never holds a secret value. */
+export interface ApprovalConfigResult {
+  key: string;
+  scope: "global" | "agent" | "repo";
+  scopeId: string | null;
+  isSecret: boolean;
+  status: "set" | "kept" | "skipped";
+  updatedAt: string | null;
+  value?: string;
+}
+
 export interface ApprovalQuestion {
   id: string;
-  type: "approval" | "text" | "single-select" | "multi-select" | "boolean";
+  type: "approval" | "text" | "single-select" | "multi-select" | "boolean" | "config";
   label: string;
   description?: string;
   required?: boolean;
   placeholder?: string;
   multiline?: boolean;
+  /** Text questions: the input's native `maxLength`. UI-only, the server schema has no such field. */
+  maxLength?: number;
   options?: Array<{ value: string; label: string; description?: string }>;
   minSelections?: number;
   maxSelections?: number;
+  /** Select questions: also offer "Other" with a free-text answer, stored as the typed string. */
+  allowOther?: boolean;
   defaultValue?: boolean;
+  config?: ApprovalConfigSettings;
+}
+
+/** One accepted answer. The server takes `responder` from the credential, never from the body. */
+export interface ApprovalVote {
+  /** A user id, or `operator` for the shared key. */
+  responder: string;
+  approved: boolean;
+  responses: Record<string, unknown>;
+  /** The `respondedBy` the client sent. Unverified; display only. */
+  claimedRespondedBy?: string;
+  respondedAt: string;
+}
+
+export interface ApprovalProgress {
+  /** Approvals that count toward the policy so far. */
+  approved: number;
+  /** Approvals the policy needs before the request resolves. */
+  required: number;
 }
 
 export interface ApprovalRequest {
@@ -1951,6 +3196,13 @@ export interface ApprovalRequest {
   };
   status: ApprovalRequestStatus;
   responses: Record<string, unknown> | null;
+  /** Every accepted answer, in order. `all` / `{ min: N }` requests collect several before resolving. */
+  approvals?: ApprovalVote[] | null;
+  /** Quorum progress while pending; null once resolved. */
+  approvalProgress?: ApprovalProgress | null;
+  /** Live state per config question id (single-request reads only). */
+  configState?: Record<string, ApprovalConfigState>;
+  /** From the credential: a user id, `operator` for the shared key, or an agent id for a cancellation. */
   resolvedBy: string | null;
   resolvedAt: string | null;
   resolutionReason: string | null;
@@ -1968,11 +3220,36 @@ export interface ApprovalRequestsResponse {
   approvalRequests: ApprovalRequest[];
 }
 
+/**
+ * `/api/approval-requests?fields=slim` list row: question bodies, answers,
+ * approvers and notification targets are dropped; `questionCount` is added.
+ * Read the full request from `GET /api/approval-requests/{id}`.
+ */
+export type ApprovalRequestSummary = Omit<
+  ApprovalRequest,
+  | "questions"
+  | "approvers"
+  | "responses"
+  | "approvals"
+  | "resolutionReason"
+  | "notificationChannels"
+> & {
+  questionCount: number;
+  /** Pending rows only: the viewer may answer (server rule of the respond route). */
+  viewerCanRespond?: boolean;
+};
+
+export interface ApprovalRequestSummariesResponse {
+  approvalRequests: ApprovalRequestSummary[];
+}
+
 // Skills
 export type SkillType = "remote" | "personal";
 export type SkillScope = "global" | "swarm" | "agent";
 
 export interface Skill {
+  /** The extension that owns it. Absent when no extension owns it, or on an older API. */
+  managedBy?: ManagedBy;
   id: string;
   name: string;
   description: string;
@@ -1996,6 +3273,9 @@ export interface Skill {
   version: number;
   isEnabled: boolean;
   systemDefault: boolean;
+  /** All-time loads, at most one per runner session. */
+  invocationCount: number;
+  lastInvokedAt: string | null;
   createdAt: string;
   lastUpdatedAt: string;
   lastFetchedAt: string | null;
@@ -2037,6 +3317,107 @@ export interface SkillFilesResponse {
   total: number;
 }
 
+// Skill usage (GET /api/skills/usage, GET /api/skills/:id/usage)
+export type SkillUsageWindow = "7d" | "30d" | "all";
+
+export interface SkillUsageDailyRow {
+  /** The viewer's local day (`YYYY-MM-DD`). */
+  date: string;
+  invocations: number;
+  skills: number;
+  tasks: number;
+}
+
+export interface SkillUsageCountRow {
+  key: string;
+  invocations: number;
+}
+
+export interface SkillUsageBySkillRow {
+  /** Null for a name that matches no skill row (a harness-native skill). */
+  skillId: string | null;
+  skillName: string;
+  invocations: number;
+  agents: number;
+  tokens: number;
+  lastInvokedAt: string;
+}
+
+export interface SkillUsageAgentRow {
+  agentId: string;
+  agentName: string;
+  isLead: boolean;
+  installed: number;
+  installedUsed: number;
+  skillsUsed: number;
+  invocations: number;
+  lastInvokedAt: string | null;
+}
+
+export interface SkillUsageUnusedRow {
+  id: string;
+  name: string;
+  scope: string;
+  type: string;
+  systemDefault: boolean;
+  installedEverywhere: boolean;
+  installedAgents: number;
+  invocationCount: number;
+  lastInvokedAt: string | null;
+}
+
+export interface SkillUsageSummary {
+  window: SkillUsageWindow;
+  since: string | null;
+  trackingSince: string | null;
+  generatedAt: string;
+  totals: {
+    invocations: number;
+    distinctSkills: number;
+    distinctAgents: number;
+    distinctTasks: number;
+    unresolved: number;
+    tokens: number;
+  };
+  taskAdoption: { tasks: number; tasksWithSkill: number; since: string | null };
+  daily: SkillUsageDailyRow[];
+  byHarness: SkillUsageCountRow[];
+  bySkill: SkillUsageBySkillRow[];
+  agents: SkillUsageAgentRow[];
+  unused: SkillUsageUnusedRow[];
+}
+
+export interface SkillUsageRecentRow {
+  id: string;
+  agentId: string | null;
+  agentName: string | null;
+  taskId: string | null;
+  taskTitle: string | null;
+  harness: string | null;
+  via: string | null;
+  skillVersion: number | null;
+  tokenCount: number | null;
+  createdAt: string;
+}
+
+export interface SkillUsageDetail {
+  skillId: string;
+  window: SkillUsageWindow;
+  since: string | null;
+  generatedAt: string;
+  totals: { invocations: number; distinctAgents: number; distinctTasks: number; tokens: number };
+  daily: SkillUsageDailyRow[];
+  byAgent: {
+    agentId: string;
+    agentName: string | null;
+    invocations: number;
+    lastInvokedAt: string;
+  }[];
+  byHarness: SkillUsageCountRow[];
+  byVia: SkillUsageCountRow[];
+  recent: SkillUsageRecentRow[];
+}
+
 // MCP Servers
 export type McpServerTransport = "stdio" | "http" | "sse";
 export type McpServerScope = "global" | "swarm" | "agent";
@@ -2060,6 +3441,8 @@ export interface McpServer {
   version: number;
   createdAt: string;
   lastUpdatedAt: string;
+  /** Agents with an active install. Set by the list route only. */
+  installCount?: number;
 }
 
 export type McpOAuthStatus = "connected" | "expired" | "error" | "revoked";
@@ -2096,7 +3479,10 @@ export interface McpOAuthMetadataResponse {
   tokenUrl?: string;
   revocationUrl?: string | null;
   registrationEndpoint?: string | null;
+  /** Requested when Connect names no scopes. */
   scopes?: string[];
+  /** Everything the resource and its authorization server advertise. */
+  availableScopes?: string[];
   dcrSupported?: boolean;
   bearerMethodsSupported?: string[] | null;
 }
@@ -2170,6 +3556,123 @@ export interface TaskContextResponse {
 // API Key Status
 export type ApiKeyStatusType = "available" | "rate_limited";
 
+/**
+ * One provider quota window. `utilization` is a fraction and can exceed 1.
+ * `resetsAt` is in epoch seconds. `lastSeenAt` is when the utilization arrived;
+ * `fieldObservedAt` dates the metadata facts that can be older.
+ */
+export interface RateLimitWindow {
+  status: string;
+  utilization?: number;
+  resetsAt?: number;
+  isUsingOverage?: boolean;
+  surpassedThreshold?: number;
+  lastSeenAt: string;
+  fieldObservedAt?: Partial<
+    Record<"durationMins" | "resetsAt" | "label" | "normalModelSlug", string>
+  >;
+  durationMins?: number;
+  source?: "claude" | "codex" | "antigravity";
+  limitId?: string;
+  label?: string;
+  /** Display metadata only: it does not prove which models the quota charges. */
+  normalModelSlug?: string;
+  overageStatus?: string;
+  overageDisabledReason?: string;
+}
+
+/** Facts per provider limit. Each field carries its own time in `fieldObservedAt`. */
+export interface ProviderLimitTelemetry {
+  observedAt: string;
+  fieldObservedAt?: Partial<
+    Record<
+      | "planRaw"
+      | "label"
+      | "normalModelSlug"
+      | "credits"
+      | "spend"
+      | "spendControlReached"
+      | "reachedType",
+      string
+    >
+  >;
+  /** Explicit removals of a Codex slot. An older window for that slot no longer applies. */
+  windowRemovedAt?: { primary?: string; secondary?: string };
+  planRaw?: string | null;
+  label?: string | null;
+  normalModelSlug?: string | null;
+  /** `balance` keeps the provider's unit. Null means not reported, never zero. */
+  credits?: { hasCredits: boolean; unlimited: boolean; balance?: string | null } | null;
+  /** Raw provider units with no verified currency. */
+  spend?: { limit: string; used: string; remainingPercent: number; resetsAt: number } | null;
+  spendControlReached?: boolean | null;
+  reachedType?: string | null;
+}
+
+export interface ProviderAccountTelemetry {
+  source: "codex" | "claude";
+  /** The latest report. Not the age of every retained fact. */
+  observedAt: string;
+  fieldObservedAt?: Partial<Record<"ordinaryUsageAllowed" | "resetCreditsAvailable", string>>;
+  ordinaryUsageAllowed?: boolean | null;
+  resetCreditsAvailable?: number | null;
+  limits?: Record<string, ProviderLimitTelemetry>;
+}
+
+/** A Swarm-observed counter. A non-null value can sum only part of the sessions. */
+export interface WindowUsageCounter {
+  value: number | null;
+  measuredSessions: number;
+  missingSessions: number;
+}
+
+export type WindowUsageUnavailableReason =
+  | "missing_reset"
+  | "unknown_duration"
+  | "unknown_model_scope"
+  | "window_not_started";
+
+/** `GET /api/keys/window-usage`: Swarm runs inside one current provider window. */
+export interface KeyWindowUsage {
+  statusId: string;
+  keyType: string;
+  keySuffix: string;
+  scope: string;
+  scopeId: string | null;
+  windowKey: string;
+  durationMins: number | null;
+  startsAt: string | null;
+  endsAt: string | null;
+  dataThrough: string;
+  observedAt: string;
+  observationAgeMs: number;
+  modelScope: { kind: "account" | "family" | "unknown"; model: string | null };
+  unavailableReason: WindowUsageUnavailableReason | null;
+  usage: {
+    sessions: number;
+    errorSessions: number;
+    completedTasks: number;
+    tokens: {
+      uncachedInput: WindowUsageCounter;
+      output: WindowUsageCounter;
+      cacheRead: WindowUsageCounter;
+      cacheWrite: WindowUsageCounter;
+      reasoning: WindowUsageCounter;
+      thinking: WindowUsageCounter;
+    };
+    modelUnattributedSessions: number;
+    /** Swarm-wide reports without a credential in this interval. Not this key's missing usage. */
+    swarmUnattributedSessions: number;
+  } | null;
+}
+
+export interface KeyWindowUsageResponse {
+  success: true;
+  asOf: string;
+  accounting: "session_cost_receipt_time";
+  windows: KeyWindowUsage[];
+}
+
 export interface ApiKeyStatus {
   id: string;
   keyType: string;
@@ -2187,17 +3690,24 @@ export interface ApiKeyStatus {
   provider: string;
   /** Optional human-friendly label set from the dashboard. */
   name: string | null;
-  rateLimitWindows: Record<
-    string,
-    {
-      status: string;
-      utilization?: number;
-      resetsAt?: number;
-      isUsingOverage?: boolean;
-      surpassedThreshold?: number;
-      lastSeenAt: string;
-    }
-  >;
+  /** Subscription plan id (see `GET /api/keys/plans`), when known. */
+  plan: string | null;
+  planSource: "manual" | "detected" | "estimated" | null;
+  detectedPlanRaw?: string | null;
+  /** The provider rejected this key in a worker live test (`HTTP 401`), until it passes or leaves the pool. */
+  lastValidationError?: string | null;
+  lastValidationFailedAt?: string | null;
+  rateLimitWindows: Record<string, RateLimitWindow>;
+  /** Account facts from the provider (credits, spend control). Older API servers omit it. */
+  providerAccount?: ProviderAccountTelemetry | null;
+  /** Derived, readable view of any rejected model-scoped window (Fable/Opus/Sonnet) on this key. */
+  modelLimits: Array<{
+    model: string;
+    window: string;
+    resetsAt: number;
+    resetsAtIso: string;
+    active: boolean;
+  }>;
   createdAt: string;
   updatedAt: string;
 }
@@ -2227,11 +3737,16 @@ export interface DbQueryRequest {
   params?: unknown[];
 }
 
+/** SQL dialect of the API's storage engine. */
+export type DbQueryDialect = "sqlite" | "postgres";
+
 export interface DbQueryResponse {
   columns: string[];
   rows: unknown[][];
   elapsed: number;
   total: number;
+  /** Absent on an API from before the Postgres engine (SQLite only). */
+  dialect?: DbQueryDialect;
 }
 
 // Budgets & Pricing — see src/types.ts in the API repo for the source of truth.
@@ -2321,6 +3836,86 @@ export interface MemoryEntry {
   chunkIndex: number;
   totalChunks: number;
   tags: string[];
+  /** Absent on API servers older than the memory browser. */
+  key?: string | null;
+  updatedAt?: string | null;
+  /** Usefulness posterior mean alpha / (alpha + beta); 0.5 = no signal yet. */
+  rating?: number;
+}
+
+/** One keyed memory from `GET /api/memory/keys`, aggregated over its chunk rows. */
+export interface MemoryKeySummary {
+  key: string;
+  scope: MemoryScope;
+  agentId: string | null;
+  memoryId: string;
+  name: string;
+  source: MemorySource;
+  chunkRows: number;
+  totalChunks: number;
+  complete: boolean;
+  chars: number;
+  estTokens: number;
+  accessCount: number;
+  lastAccessedAt: string | null;
+  rating: number;
+  alpha: number;
+  beta: number;
+  usefulRatings: number;
+  notUsefulRatings: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryKeysResponse {
+  prefix: string;
+  keys: MemoryKeySummary[];
+  truncated: boolean;
+}
+
+export interface MemoryChunk {
+  id: string;
+  agentId: string | null;
+  scope: MemoryScope;
+  key: string | null;
+  name: string;
+  content: string;
+  source: MemorySource;
+  sourceTaskId: string | null;
+  sourcePath: string | null;
+  chunkIndex: number;
+  totalChunks: number;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string | null;
+  accessedAt: string;
+  expiresAt: string | null;
+  accessCount: number;
+  embeddingModel: string | null;
+  rating: number;
+  alpha: number;
+  beta: number;
+  version: number;
+  estTokens: number;
+}
+
+/** `GET /api/memory/chunks`: every chunk row of one memory, in chunkIndex order. */
+export interface MemoryChunksResponse {
+  key: string | null;
+  scope: MemoryScope;
+  agentId: string | null;
+  chunks: MemoryChunk[];
+  estTokens: number;
+  integrity: {
+    ok: boolean;
+    expectedChunks: number;
+    presentIndexes: number[];
+    missingIndexes: number[];
+    duplicateIndexes: number[];
+    conflictingTotals: number[];
+    outOfRangeIds: string[];
+    issues: string[];
+  };
 }
 
 export interface MemoryListResponse {
@@ -2421,27 +4016,198 @@ export interface StatusIdentity {
   hide_cloud_promo: boolean;
   /** Stable org/tenant identifier (set via `SWARM_ORG_ID`); null on self-host. */
   org_id: string | null;
+  /** The swarm's public dashboard URL (`APP_URL`, else `DASHBOARD_URL`). Null when unset, absent on older APIs. */
+  dashboard_url?: string | null;
+}
+
+/** Effective telemetry opt-out state (`ANONYMIZED_TELEMETRY`) as reported by the API. */
+export interface StatusTelemetry {
+  enabled: boolean;
+}
+
+/** Counts behind the feedback pop-up triggers (`/status` `instance`). */
+export interface StatusInstance {
+  /** Oldest agent registration; the install-age anchor when telemetry is off. */
+  first_seen_at: string | null;
+  tasks_completed: number;
+  tasks_failed: number;
+  workflow_runs_completed: number;
 }
 
 export interface FeedbackInput {
   submission_id: string;
   user_id: string;
-  install_id: string | null;
-  installed_at: string | null;
-  org_name: string;
+  /** Left out when telemetry is off: such an install has no ID to send. */
+  install_id?: string;
+  installed_at?: string | null;
+  /** Left out when telemetry is off, unless the user opts to include it. */
+  org_name?: string;
   swarm_version: string;
   name?: string;
   email?: string;
   newsletter_consent: boolean;
-  nps?: 1 | 2 | 3 | 4 | 5;
+  /** 0-10 with `scale: "0-10"`; older clients sent 1-5 with no scale. */
+  nps?: number;
+  scale?: "0-10";
   message?: string;
   submitted_at: string;
+  /** Company profile answers (`lib/company-profile.ts` values). Older proxies drop them. */
+  user_function?: UserFunction;
+  team_size?: TeamSize;
+  use_case?: UseCase;
+  acquisition_source?: AcquisitionSource;
+  /** What the person works on. Max 500 characters. */
+  working_on?: string;
+  /** The Slack Connect invite moment that sent this submission. */
+  moment?: SlackConnectMoment;
 }
+
+/** When the Slack Connect invite shows in the notification bell. */
+export type SlackConnectMoment = "task_failed" | "first_workflow" | "default";
+
+/** Body of `POST /api/used-by`. */
+export type ImprovementStatus = "pending_approval" | "sending" | "sent" | "failed" | "discarded";
+
+/** A product improvement for desplega. Agents draft; only a person approves and sends. */
+export interface Improvement {
+  id: string;
+  text: string;
+  email: string | null;
+  status: ImprovementStatus;
+  source: "mcp" | "api" | "ui";
+  requestedByAgentId: string | null;
+  /** A user id or `operator`, from the approver's credential. */
+  approvedBy: string | null;
+  approvedAt: string | null;
+  sentAt: string | null;
+  proxyStatus: number | null;
+  proxyId: string | null;
+  proxyError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  /** Install-specific substrings to warn the approver about (pending and failed rows). */
+  leakHints?: string[];
+}
+
+export interface ImprovementsResponse {
+  enabled: boolean;
+  improvements: Improvement[];
+}
+
+export interface SubmitImprovementInput {
+  text: string;
+  /** Required with `sendNow` (the API answers 400 without it). */
+  email?: string;
+  sendNow?: boolean;
+  source?: "ui" | "api";
+}
+
+export interface UsedByConsentInput {
+  granted: boolean;
+  /** Required when `granted` is true (the API answers 400 without it). */
+  contactEmail?: string;
+  contactFunction?: UserFunction;
+  /** Max 280 characters. A person reviews it before anything is public. */
+  quote?: string;
+}
+
+/** Where `POST /api/telemetry/enable` was called from (`telemetry.enabled.via`). */
+export type TelemetryEnableVia = "banner" | "settings" | "benchmark";
 
 export interface StatusActivity {
   agents_online: number;
   leads_online: number;
+  /** Leads with status idle or busy (not the heartbeat). Absent on servers that predate it. */
+  leads_ready?: number;
   recent_tasks_count: number;
+}
+
+/** Comb, the agent-fs review space in the dashboard (`/file`). */
+export interface StatusComb {
+  /** Files is on: `AGENT_FS_API_URL` is set and `COMB_ENABLED` is not `false`. */
+  enabled: boolean;
+  /** What is missing while Files is off. Null when on. Absent on older APIs. */
+  reason?: string | null;
+  /** Browser-facing agent-fs URL (`AGENT_FS_PUBLIC_URL`, else the API's `/agentfs` proxy). */
+  api_url: string | null;
+  /** agent-fs live UI host, for "Open in agent-fs" links. */
+  live_url: string;
+  /** The swarm's shared agent-fs org and drive. */
+  org_id: string | null;
+  drive_id: string | null;
+  /**
+   * agent-fs user id of the swarm service account, which writes the
+   * "[comb:sent ...]" replies. Null when unknown. Absent on older APIs.
+   */
+  service_user_id?: string | null;
+  /** The API supports sending review batches as follow-ups. */
+  review_follow_ups?: boolean;
+}
+
+/**
+ * `GET /api/fs/me`: the current swarm user's agent-fs account. The dashboard
+ * takes the identity of a minted key from here, because a minted key is
+ * scoped to the shared org.
+ */
+export interface FsMeResponse {
+  status: "ready" | "pending" | "off" | "unsupported";
+  agentFsUserId?: string;
+  email?: string;
+  displayName?: string;
+  orgId?: string;
+  driveId?: string;
+  reason?: string;
+}
+
+/** `POST /api/fs/keys`: a named agent-fs key for this browser, returned once. */
+export interface MintedFsKey {
+  apiKey: string;
+  keyId: string;
+  label: string;
+  agentFsUserId: string;
+  orgId: string;
+  driveId: string;
+}
+
+/** Why "Send to swarm" left a comment out (`POST /api/comb/review-batches`). */
+export type CombSkipReason = "not-found" | "reply" | "resolved" | "already-sent";
+
+export interface CombSkippedComment {
+  id: string;
+  reason: CombSkipReason;
+  /** The task an "already-sent" comment went to, when known. */
+  taskId?: string;
+}
+
+/** A comment of an earlier send whose missing "sent" reply this send posted. */
+export interface CombRepairedComment {
+  id: string;
+  taskId: string;
+}
+
+export interface CombReviewBatchInput {
+  parentTaskId?: string;
+  orgId: string;
+  driveId: string;
+  /** agent-fs root comment ids, 1 to 50. */
+  commentIds: string[];
+  /** The file or folder the batch is sent from ("/docs/a.md", "/docs/"). */
+  scopePath: string;
+  /** A note for the lead about the whole batch, at most `COMB_NOTE_MAX` characters. */
+  note?: string;
+}
+
+export interface CombReviewBatchResult {
+  /** The new task. Null when the send only posted missing "sent" replies again (HTTP 200). */
+  taskId: string | null;
+  sent: string[];
+  skipped: CombSkippedComment[];
+  repaired: CombRepairedComment[];
+  /**
+   * With a new task only: `online` (a lead got it), `offline` (every lead is
+   * offline), or `none` (no lead, so it waits in the pool). Absent on older servers.
+   */
+  lead?: "online" | "offline" | "none";
 }
 
 export interface StatusAgentFs {
@@ -2449,6 +4215,8 @@ export interface StatusAgentFs {
   base_url: string | null;
   provider_id: string;
   capabilities: Record<string, unknown>;
+  /** Absent when the dashboard talks to an API that predates Comb. */
+  comb?: StatusComb;
 }
 
 export interface StatusAutomation {
@@ -2484,6 +4252,14 @@ export interface StatusResponse {
   automations?: StatusAutomation[];
   /** Phase 2: rolled-up health for the always-on header badge. */
   health: StatusHealth;
+  /** Absent when the dashboard talks to an older API; treat absence as enabled. */
+  telemetry?: StatusTelemetry;
+  /** Absent on APIs without runtime pools; treat absence as disabled. */
+  runtime_pools?: { enabled: boolean };
+  /** Absent on servers that predate it. */
+  instance?: StatusInstance;
+  /** The GitHub web base (`GITHUB_URL`). Absent on servers that predate it; treat absence as github.com. */
+  github?: { web_url: string; enterprise: boolean };
 }
 
 export interface TestConnectionResponse {
@@ -2512,6 +4288,29 @@ export interface PageMetadata {
   body: string;
 }
 
+/** Body of `POST /api/pages/:id/feedback`, as collected by the in-page feedback overlay. */
+export interface PageFeedbackPayload {
+  pageUrl?: string;
+  note?: string;
+  comments: Array<{
+    selector: string;
+    comment: string;
+    tagName?: string;
+    text?: string;
+    html?: string;
+  }>;
+  /** Session-panel context key, `task:ui:page:<id or slug>:<uuid>`. */
+  contextKey?: string;
+  requestedByUserId?: string;
+}
+
+export interface PageFeedbackResult {
+  taskId: string;
+  status: string;
+  agentId: string | null;
+  task_url: string;
+}
+
 /**
  * Public view-count payload — the page-public JSON path doesn't expose
  * `viewCount` (it would imply re-rendering every time view_count changes,
@@ -2525,6 +4324,24 @@ export interface PageMetadata {
  * one exposes `agentId` (the listing is bearer-gated, so the creator is
  * visible) — used by the SPA's `/pages` page for the "My pages only" toggle.
  */
+/** `GET /api/link-preview`: `ok: false` when the page could not be read. */
+export interface LinkPreview {
+  url: string;
+  ok: boolean;
+  title: string | null;
+  description: string | null;
+  image: string | null;
+  siteName: string | null;
+}
+
+/** One answer of `POST /api/vcs/link-states`. `unknown`: no token, no support, or a failed read. */
+export interface VcsLinkState {
+  kind: "pull" | "issue" | "unknown";
+  state: "open" | "draft" | "merged" | "closed" | "unknown";
+  /** Set for an open or draft PR/MR. */
+  ci: "pending" | "pass" | "fail" | "none" | "unknown";
+}
+
 export interface PageListItem {
   id: string;
   key: string;
@@ -2741,14 +4558,19 @@ export interface SwarmMetrics {
 // ─── Swarm apps (spike) ─────────────────────────────────────────────────────
 // Mirrors the frozen `AppDefinition` contract served by `/api/apps/*`.
 
-export type AppColumnKind = "string" | "number" | "boolean" | "date" | "enum";
+export type AppColumnKind = "string" | "number" | "boolean" | "date" | "enum" | "json" | "ref";
+
+export type JsonDef = Record<string, unknown> | unknown[];
 
 export interface AppColumnDef {
   kind: AppColumnKind;
   required?: boolean;
   enum?: string[];
   index?: boolean;
-  default?: string | number | boolean;
+  default?: string | number | boolean | JsonDef;
+  /** `ref` only: a model of the same app, or `swarm:task`. The value is a row (or task) id. */
+  to?: string;
+  onDelete?: "restrict" | "nullify";
 }
 
 export interface AppModelDef {
@@ -2792,6 +4614,18 @@ export interface AppPageDef {
   /** Display title (breadcrumb / header); defaults to the page name. */
   title?: string;
   params?: Record<string, AppPageParamDef>;
+  /** Sidebar layout: a catalog icon name shown next to the page in the sidebar. */
+  icon?: string;
+  /** Sidebar layout: one line under the title in the sticky page header. */
+  description?: string;
+  /** Sidebar layout: element key rendered in the sticky header's actions slot. */
+  headerActions?: string;
+  /** Sidebar layout: element key pinned to the bottom of the sidebar (desktop). */
+  sidebarFooter?: string;
+  /** Sidebar layout: `false` leaves the page out of the sidebar. */
+  nav?: boolean;
+  /** Page-local state: initial values, read and written at `/local/<name>`. */
+  state?: Record<string, unknown>;
 }
 
 /** One declared prop of a reusable element (`definition.elements.<name>`). */
@@ -2866,6 +4700,12 @@ export interface AppDefinition {
    * reserved `$theme` user-config value overrides it per-user.
    */
   theme?: string;
+  /** Icon on the dashboard Apps page. Missing or unrecognized falls back to a generic icon. */
+  icon?: AppIcon;
+  /** `sidebar` renders the app shell: page sidebar plus sticky page header. */
+  layout?: "sidebar";
+  /** App-wide state: initial values, read and written at `/app/<name>` from every page. */
+  state?: Record<string, unknown>;
 }
 
 /**
@@ -2887,12 +4727,18 @@ export interface AppListItem {
   id: string;
   name: string;
   description?: string | null;
+  /** Projected from `definition.icon`. Missing or unrecognized falls back to a generic icon. */
+  icon?: AppIcon | null;
   createdAt: string;
   updatedAt: string;
+  /** Whether the viewer starred the app. Set on the list, not on the detail. */
+  favorite?: boolean;
 }
 
 export interface AppDetail extends AppListItem {
   definition: AppDefinition;
+  /** Set when an extension installed the app. Set on the detail, not on the list. */
+  managedBy?: ManagedBy;
 }
 
 /** A row from `app/<appId>/<model>/row/<rowId>`. */
@@ -2901,3 +4747,532 @@ export type AppRow = Record<string, unknown> & {
   createdAt: string;
   updatedAt: string;
 };
+
+// ─── Onboarding (GET/PUT /api/onboarding) ────────────────────────────────────
+// Contract: thoughts/taras/plans-yolo/2026-09-24-ui-onboarding.md § API contract.
+
+export type OnboardingStepId =
+  | "connect"
+  | "name"
+  | "source"
+  | "ai"
+  | "agents"
+  | "memory"
+  | "integrations"
+  | "files"
+  | "first_task";
+
+export type OnboardingStepStatus = "todo" | "done" | "skipped" | "failed";
+
+export type OnboardingErrorClass =
+  | "auth"
+  | "network"
+  | "timeout"
+  | "dimension"
+  | "model"
+  | "endpoint"
+  | "not_enabled"
+  | "expired"
+  | "unknown";
+
+export type OnboardingAiMethod =
+  | "claude_setup_token"
+  | "claude_api_key"
+  | "codex_device"
+  | "codex_cli"
+  | "openrouter"
+  | "openai_gateway"
+  | "deepseek"
+  | "devin";
+
+/** The dial level every agent got, or `mixed` (different levels or a custom model). */
+export type OnboardingAgentsMethod = "cheap" | "optimal" | "max" | "mixed";
+
+export type OnboardingMemoryPreset =
+  | "openai"
+  | "openrouter"
+  | "vercel"
+  | "azure"
+  | "custom"
+  | "existing";
+
+/**
+ * Where the embeddings endpoint runs: `local` (the server or its private
+ * network), the hosted preset whose host it calls, or `custom`.
+ */
+export type OnboardingMemoryProvider =
+  | "local"
+  | "openai"
+  | "openrouter"
+  | "vercel"
+  | "azure"
+  | "custom";
+
+export type OnboardingIntegrationMethod =
+  | "slack"
+  | "github"
+  | "gitlab"
+  | "bitbucket"
+  | "linear_oauth"
+  | "jira_oauth";
+
+export interface OnboardingStepState {
+  status: OnboardingStepStatus;
+  at: string | null;
+  method: string | null;
+  errorClass: OnboardingErrorClass | null;
+}
+
+export interface OnboardingState {
+  version: 1;
+  startedAt: string;
+  currentStep: OnboardingStepId;
+  minimizedAt: string | null;
+  dismissedAt: string | null;
+  completedAt: string | null;
+  autoCompleted: boolean;
+  firstTaskId: string | null;
+  steps: Record<OnboardingStepId, OnboardingStepState>;
+}
+
+export interface OnboardingProviderSignal {
+  provider: ProviderName;
+  state: "unverified" | "configured" | "verified";
+  workers: number;
+  verifiedWorkers: number;
+  /** The latest live test failed: its error. */
+  error?: string | null;
+  /** The latest live test passed, but some pool keys failed: names them. */
+  warning?: string | null;
+}
+
+export interface OnboardingSignals {
+  providers: OnboardingProviderSignal[];
+  embeddings: {
+    configured: boolean;
+    dimensions: number;
+    /** The model memory search uses. Null while off, absent on an older API. */
+    model?: string | null;
+    /** The endpoint runs on the server or its private network. Absent on an older API. */
+    local?: boolean;
+    /** Where the endpoint runs, from its host. Null while off, absent on an older API. */
+    provider?: OnboardingMemoryProvider | null;
+    /**
+     * The local setup of the deployment (its environment), also while a stored
+     * hosted setup replaces it. Null without one, absent on an older API.
+     */
+    localDefault?: { model: string } | null;
+  };
+  integrations: {
+    slack: boolean;
+    github: boolean;
+    gitlab: boolean;
+    bitbucket: boolean;
+    linear: boolean;
+    jira: boolean;
+  };
+  agents: { leadsOnline: number; workersOnline: number };
+  firstTask: { id: string; status: string } | null;
+  /** The Files step applies (Comb is on). Absent on an API from before the step. */
+  files?: { enabled: boolean };
+}
+
+export interface OnboardingResponse {
+  state: OnboardingState;
+  signals: OnboardingSignals;
+}
+
+export type OnboardingAction =
+  | { action: "view"; step: OnboardingStepId }
+  | { action: "complete"; step: "connect"; method: "api_key" }
+  | { action: "complete"; step: "name"; method: "custom_name" | "default_name" }
+  | { action: "complete"; step: "source"; method: AcquisitionSource }
+  | { action: "complete"; step: "ai"; method: OnboardingAiMethod }
+  | { action: "complete"; step: "agents"; method: OnboardingAgentsMethod }
+  | { action: "complete"; step: "integrations"; method: OnboardingIntegrationMethod }
+  | { action: "complete"; step: "files"; method: "created" | "connected" }
+  | { action: "skip"; step: Exclude<OnboardingStepId, "connect"> }
+  | { action: "fail"; step: OnboardingStepId; errorClass: OnboardingErrorClass }
+  | { action: "first_task"; taskId: string; method: "suggestion" | "free_form" }
+  | { action: "minimize" }
+  | { action: "resume" }
+  | { action: "dismiss" };
+
+export interface OnboardingMemoryTestRequest {
+  preset: OnboardingMemoryPreset;
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  reuseKey?: "OPENAI_API_KEY" | "OPENROUTER_API_KEY";
+  /**
+   * With preset `existing`: test the deployment's own setup, and when it
+   * works, delete the stored embeddings config so it applies again.
+   */
+  restoreDefault?: boolean;
+}
+
+export interface OnboardingMemoryTestResponse {
+  ok: boolean;
+  dimensions?: number;
+  latencyMs: number;
+  error?: string;
+  errorClass?: OnboardingErrorClass;
+}
+
+export interface CodexDeviceStartResponse {
+  flowId: string;
+  userCode: string;
+  verificationUrl: string;
+  intervalSeconds: number;
+  expiresAt: string;
+}
+
+export interface CodexDevicePollResponse {
+  status: "pending" | "complete" | "failed" | "expired";
+  slot?: number;
+  error?: string;
+}
+
+// ─── Credential pool keys (`/api/config/pool-keys`) ─────────────────────────
+
+/** From the global `api_key_status` row of the key (same `keyType` and `keySuffix`). */
+export type PoolKeyStatus = "ok" | "rejected" | "rate_limited" | "spend_capped" | "unchecked";
+
+/** A provider spend limit a key hit (OpenRouter key limit, out of credits). */
+export interface SpendCap {
+  limitUsd: number | null;
+  spendUsd: number | null;
+  /** Null when the provider names no reset: the key stays benched until edited. */
+  resetsAt: string | null;
+}
+
+/** One key of a stored credential pool. Only the suffix leaves the server. */
+export interface PoolKey {
+  /** Position in the stored pool, 0-based. */
+  index: number;
+  /** The last 5 characters, the same as `api_key_status.keySuffix`. */
+  suffix: string;
+  status: PoolKeyStatus;
+  /** The last validation error when `rejected`, else null. */
+  error: string | null;
+  checkedAt: string | null;
+  rateLimitedUntil: string | null;
+  /** Set with `spend_capped`. Absent on an older API. */
+  spendCap?: SpendCap | null;
+}
+
+export interface PoolKeysResponse {
+  /** The env var name. */
+  key: string;
+  /** `stored`: a global swarm_config row. `env`: the deployment env only. */
+  source: "stored" | "env" | "none";
+  /** True when `source` is `env`: change the keys in the deployment env. */
+  readOnly: boolean;
+  keys: PoolKey[];
+}
+
+export type PoolKeyCheckResult = "verified" | "rejected" | "not_tested";
+
+/** The instant check of one new key in `POST /api/config/pool-keys`. */
+export interface PoolKeyCheck {
+  suffix: string;
+  result: PoolKeyCheckResult;
+  httpStatus: number | null;
+  /** Short and scrubbed. Never contains the key. */
+  error: string | null;
+}
+
+export interface PoolKeysAddResponse extends PoolKeysResponse {
+  checks: PoolKeyCheck[];
+}
+
+// ─── Codex ChatGPT accounts (`/api/codex-oauth/accounts`) ───────────────────
+
+export type CodexAccountStatus = "ok" | "needs_login" | "unchecked";
+
+export interface CodexAccount {
+  /** 0 for the legacy `codex_oauth` row when no `codex_oauth_0` exists. */
+  slot: number;
+  /** `codex_oauth_<n>` or `codex_oauth`. */
+  configKey: string;
+  legacy: boolean;
+  suffix: string | null;
+  plan: string | null;
+  email: string | null;
+  status: CodexAccountStatus;
+}
+
+export interface CodexAccountsResponse {
+  /** Sorted by slot. */
+  accounts: CodexAccount[];
+}
+
+// ─── Antigravity Google OAuth (`/api/antigravity-oauth/*`) ──────────────────
+
+export interface AntigravityAuthStartResponse {
+  flowId: string;
+  authorizationUrl: string;
+  expiresAt: string;
+  mode: "cli" | "direct";
+}
+
+export interface AntigravityAuthCompleteResponse {
+  status: "complete" | "failed" | "expired";
+  slot?: number;
+  email?: string | null;
+  error?: string;
+}
+
+export type AntigravityAccountStatus = "ok" | "needs_login" | "unchecked";
+
+export interface AntigravityAccount {
+  slot: number;
+  configKey: string;
+  suffix: string | null;
+  email: string | null;
+  authMethod: "consumer" | "enterprise" | null;
+  tier: string | null;
+  status: AntigravityAccountStatus;
+}
+
+export interface AntigravityAccountsResponse {
+  accounts: AntigravityAccount[];
+}
+
+// ─── Fleet benchmark (`GET /api/fleet-benchmark`) ───────────────────────────
+
+export type FleetBenchmarkState =
+  | "ready"
+  | "telemetry_off"
+  | "no_org_name"
+  | "not_enough_tasks"
+  | "unavailable";
+export type FleetBucket = "1" | "2-5" | "6+";
+export type FleetBand = "top_10" | "top_25" | "above_median" | "below_median" | "bottom_25";
+
+export interface FleetComparison {
+  key: "tasksPerWeek" | "taskSuccessRate";
+  value: number;
+  p50: number;
+  band: FleetBand;
+  peers: FleetBucket | "all";
+  installs: number;
+}
+
+/** The proxy's peer group for a `full` benchmark: swarms with the same team size and use case. */
+export interface FleetPeerGroup {
+  teamSize: string | null;
+  useCase: string | null;
+  orgs: number;
+}
+
+export interface FleetBenchmarkResponse {
+  state: FleetBenchmarkState;
+  /** `full` once the org website, team size and use case are all set. Older APIs omit it. */
+  level?: "basic" | "full";
+  /** Set at `full` level; null when the proxy falls back to the whole fleet. Older APIs omit it. */
+  peerGroup?: FleetPeerGroup | null;
+  /** This swarm's own numbers. Also set in the `telemetry_off` state (no proxy call). */
+  local: {
+    tasksPerWeek: number;
+    taskSuccessRate: number | null;
+    finishedTasks: number;
+    agents: number;
+    bucket: FleetBucket | null;
+  } | null;
+  minFinishedTasks: number;
+  generatedAt: string | null;
+  comparisons: FleetComparison[];
+}
+
+// ─── Automation savings (GET /api/savings/jobs) ─────────────────────────────
+
+export type SavingsTier = "smol" | "regular" | "smart" | "ultra";
+
+/** An 80% range: p10 and p90 around the p50 point estimate. */
+export interface SavingsBand {
+  p10: number;
+  p50: number;
+  p90: number;
+}
+
+/** One workflow or one script (by name; scripts of one name share a row across scopes). */
+export type SavingsTarget = { workflowId: string } | { scriptName: string };
+
+export interface SavingsJobRow {
+  /**
+   * `script-scheduled`: a schedule targets the script, priced as a standalone
+   * agent task. `script-agent-invoked`: priced as the extra turns it adds to
+   * the calling agent's session.
+   */
+  kind: "workflow" | "script-scheduled" | "script-agent-invoked";
+  /** Set on workflow rows. */
+  workflowId?: string;
+  /** Set on script rows. */
+  scriptName?: string;
+  name: string;
+  basis: "modelled";
+  /** True when only the runs with a downstream effect count (an event router). */
+  enabledOnlyRule: boolean;
+  runs: number;
+  substitutedRuns: number;
+  effectRuns: number;
+  enabledOnlyRuns: number;
+  capApplied: boolean;
+  opsPerRun: number;
+  /** Measured spend of every run in the window. */
+  measuredUsd: number;
+  /** LLM spend estimated from tokens and output size, not measured; 0 when recorded. */
+  estimatedLlmUsd: number;
+  /**
+   * Scaled estimate: `(measuredUsd + estimatedLlmUsd) * substitutedRuns / runs`,
+   * the cost the saving subtracts.
+   */
+  actualUsd: number;
+  agentOnlyUsd: SavingsBand;
+  savingUsd: SavingsBand;
+  /** Scaled estimate like `actualUsd`. */
+  actualHours: number;
+  agentOnlyHours: SavingsBand;
+  hoursSaved: SavingsBand;
+  agentOnlyUsdPerRun: number;
+}
+
+export interface SavingsTotals {
+  runs: number;
+  substitutedRuns: number;
+  enabledOnlyRuns: number;
+  measuredUsd: number;
+  /** LLM spend estimated from tokens and output size, not measured. */
+  estimatedLlmUsd: number;
+  actualUsd: number;
+  agentOnlyUsd: SavingsBand;
+  savingUsd: SavingsBand;
+  actualHours: number;
+  hoursSaved: SavingsBand;
+}
+
+export interface SavingsJobsResponse {
+  window: { start: string; end: string; days: number };
+  tier: SavingsTier;
+  calibrationModel: string;
+  calibratedAt: string;
+  calibrationSource: "shipped" | "deployment";
+  /** Newest rollup time of the window; null before the first rollup. */
+  computedAt: string | null;
+  valid: boolean;
+  reason: "not-computed" | "no-runs" | null;
+  rows: SavingsJobRow[];
+  total: SavingsTotals | null;
+  /** With `components=true`: what the workflow's runs caused, each priced as on its own row. */
+  components?: SavingsComponent[];
+  /** With `components=true`: own runs plus every component. Never part of a list or fleet total. */
+  withComponents?: SavingsTotals | null;
+}
+
+/** A child workflow, nested script or unowned tasks below a workflow's runs. */
+export interface SavingsComponent {
+  kind: "workflow" | "script" | "task";
+  workflowId?: string;
+  scriptName?: string;
+  name: string;
+  linkKind: "sub-workflow" | "step-workflow" | "step-script" | "step-task" | "descendant-task";
+  /** 1 for a direct child. */
+  depth: number;
+  /** Runs (tasks for a task component) in this tree; fractional below the first level. */
+  runs: number;
+  actualUsd: number;
+  agentOnlyUsd: SavingsBand;
+  savingUsd: SavingsBand;
+  hoursSaved: SavingsBand;
+  /** Unowned tasks: their spend is already in the workflow's own row. */
+  inOwnRow: boolean;
+}
+
+/** A schedule's row: the schedule's workflow or script target (runs carry no schedule link), or its measured spend. */
+export interface SavingsScheduleRef {
+  scheduleId: string;
+  scheduleName: string;
+  scheduleEnabled: boolean;
+}
+
+/** The target job's whole row, shared with any other schedule of the same target. */
+export type SavingsTargetRow = SavingsJobRow & SavingsScheduleRef & { scope: "target-job" };
+
+/** An agent-task schedule: what its tasks cost, with no saving to model. */
+export interface SavingsMeasuredRow extends SavingsScheduleRef {
+  kind: "agent-task-schedule";
+  name: string;
+  basis: "measured";
+  /** Agent tasks the schedule created in the window. */
+  runs: number;
+  /** Recorded cost of those tasks; a floor, as their reviews and follow-ups are not linked to the schedule. */
+  actualUsd: number;
+  actualHours: number;
+  savingUsd: null;
+}
+
+export type SavingsScheduleRow = SavingsTargetRow | SavingsMeasuredRow;
+
+export interface SavingsScheduleResponse extends Omit<SavingsJobsResponse, "rows" | "reason"> {
+  /** `target-missing`: the schedule's workflow or script no longer exists. */
+  reason: SavingsJobsResponse["reason"] | "target-missing";
+  rows: SavingsScheduleRow[];
+}
+
+/** GET /api/savings/daily: the p50 saving per UTC day; the points sum to the jobs row's p50. */
+export interface SavingsDailyPoint {
+  day: string;
+  savingUsd: number;
+  /** Scaled estimate: the day's measured and estimated spend times the substituted share. */
+  actualUsd: number;
+  /** The day's measured spend. */
+  measuredUsd: number;
+  /** The day's LLM spend estimated from tokens and output size, not measured. */
+  estimatedLlmUsd: number;
+}
+
+export interface SavingsDailyResponse {
+  window: { start: string; end: string; days: number };
+  tier: SavingsTier;
+  calibrationModel: string;
+  calibratedAt: string;
+  calibrationSource: "shipped" | "deployment";
+  computedAt: string | null;
+  valid: boolean;
+  reason: "not-computed" | "no-runs" | null;
+  points: SavingsDailyPoint[];
+}
+
+/** One kind of job in the fleet savings summary; p50 values. */
+export interface SavingsKindTotals {
+  jobs: number;
+  runs: number;
+  substitutedRuns: number;
+  savingUsd: number;
+  hoursSaved: number;
+}
+
+/** GET /api/savings/summary: every workflow and script, with the fleet band. */
+export interface SavingsSummaryResponse {
+  window: { start: string; end: string; days: number };
+  tier: SavingsTier;
+  calibrationModel: string;
+  calibratedAt: string;
+  calibrationSource: "shipped" | "deployment";
+  computedAt: string | null;
+  valid: boolean;
+  reason: "not-computed" | "no-runs" | null;
+  total: SavingsTotals | null;
+  byKind: {
+    workflows: SavingsKindTotals;
+    scheduledScripts: SavingsKindTotals;
+    agentInvokedScripts: SavingsKindTotals;
+  } | null;
+  /** Measured session spend of the whole swarm in the window. */
+  fleetLlmUsd: number;
+  /** `(fleetLlmUsd + savingUsd.p50) / fleetLlmUsd`; null without spend or a valid total. */
+  selfOptimizationRatio: number | null;
+  excluded: { enabledOnlyRuns: number } | null;
+  assumptions: string[];
+}

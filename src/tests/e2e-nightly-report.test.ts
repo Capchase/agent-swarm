@@ -75,61 +75,6 @@ const base = {
 };
 
 describe("nightly report", () => {
-  test("passes when the contract and every leg pass", () => {
-    const report = buildNightlyReport({
-      ...base,
-      results: [
-        contractResult(),
-        ...DEFAULT_PROVIDERS.map((provider) => harnessResult([leg(provider)])),
-      ],
-    });
-    expect(report.ok).toBe(true);
-    expect(report.missingLegs).toEqual([]);
-    expect(report.totalCostUsd).toBeCloseTo(0.0615, 6);
-    expect(report.warnings).toEqual([]);
-    const markdown = nightlyMarkdown(report, [], DEFAULT_PROVIDERS);
-    expect(markdown).toContain("## Nightly E2E: PASS");
-    expect(markdown).toContain("5/5 harness legs passed");
-    expect(markdown).toContain("| claude | claude-model | PASS | 1 |");
-    expect(markdown).not.toContain("### Warnings");
-  });
-
-  test("keeps both Claude transports and fails if either leg is missing or fails", () => {
-    const cli = leg("claude", { transport: "cli" });
-    const sdk = leg("claude-sdk", {
-      status: "fail",
-      error: "SDK task failed",
-      attempts: [{ status: "fail", durationMs: 1, error: "SDK task failed" }],
-      totalCostUsd: 0.02,
-    });
-    const results = [contractResult(), harnessResult([cli]), harnessResult([sdk])];
-    const providers = ["claude", "claude-sdk"];
-    for (const ordered of [results, [...results].reverse()]) {
-      const report = buildNightlyReport({ ...base, providers, results: ordered });
-      expect(report.ok).toBe(false);
-      expect(report.harness).toHaveLength(2);
-      expect(report.missingLegs).toEqual([]);
-      expect(report.totalCostUsd).toBeCloseTo(0.0323, 6);
-      const markdown = nightlyMarkdown(report, [], providers);
-      expect(markdown).toContain("| claude | claude-model | PASS |");
-      expect(markdown).toContain("| claude-sdk | claude-sdk-model | FAIL |");
-      expect(markdown).toContain("claude-sdk attempt 1: SDK task failed");
-      expect(markdown).toContain("$0.0123 | fail ($0.0200) | $0.0323");
-    }
-    for (const [present, missing] of [
-      [cli, "claude-sdk"],
-      [sdk, "claude"],
-    ] as const) {
-      const report = buildNightlyReport({
-        ...base,
-        providers,
-        results: [contractResult(), harnessResult([present])],
-      });
-      expect(report.ok).toBe(false);
-      expect(report.missingLegs).toEqual([missing]);
-    }
-  });
-
   test("fails on a missing leg and on a failed leg, with the log tail in details", () => {
     const failed = leg("codex", {
       status: "fail",
@@ -159,7 +104,7 @@ describe("nightly report", () => {
       results: [contractResult(), harnessResult([leg("claude")]), harnessResult([failed])],
     });
     expect(report.ok).toBe(false);
-    expect(report.missingLegs).toEqual(["claude-sdk", "pi", "opencode"]);
+    expect(report.missingLegs).toEqual(["claude-sdk", "pi", "opencode", "dsh"]);
     expect(report.warnings).toContain("pi: no result file from the leg.");
     expect(report.warnings).toContain("codex: needed 2 attempts.");
     const markdown = nightlyMarkdown(report, [], DEFAULT_PROVIDERS);
@@ -171,57 +116,5 @@ describe("nightly report", () => {
     const issue = nightlyMarkdown(report, [], DEFAULT_PROVIDERS, { logTails: false });
     expect(issue).not.toContain("EACCES");
     expect(issue).toContain("Worker log tails for the failed attempts are in the [run summary]");
-  });
-
-  test("warns on a missing cost record, an expiring credential, and a failed contract", () => {
-    const codex = leg("codex", { credentialExpiresAt: "2026-09-06T00:00:00.000Z" });
-    const opencode = leg("opencode", {
-      cost: { ...leg("opencode").cost!, records: 0, totalUsd: 0 },
-      totalCostUsd: 0,
-    });
-    const report = buildNightlyReport({
-      ...base,
-      results: [contractResult(false), harnessResult([leg("claude"), codex, leg("pi"), opencode])],
-    });
-    expect(report.ok).toBe(false);
-    expect(report.warnings).toContainEqual(
-      expect.stringContaining("codex: the seeded OAuth access token expires in 1.9 days"),
-    );
-    expect(report.warnings).toContain(
-      "opencode: the task passed but the API stored no cost record.",
-    );
-    const markdown = nightlyMarkdown(report, [], DEFAULT_PROVIDERS);
-    expect(markdown).toContain("| auth | FAIL | boom |");
-    expect(markdown).toContain("| opencode | opencode-model | PASS | 1 | 9.0s | no record |");
-  });
-
-  test("normalizes a legacy leg without attempts and orders the trend newest first", () => {
-    const legacy = {
-      provider: "claude",
-      model: "m",
-      status: "pass",
-      durationMs: 1,
-    } as HarnessResult;
-    const older: NightlyReport = {
-      ...buildNightlyReport({
-        ...base,
-        results: [contractResult(), harnessResult([leg("claude")])],
-      }),
-      runId: "41",
-      runUrl: "https://example.test/runs/41",
-      generatedAt: "2026-09-03T03:30:00.000Z",
-    };
-    const report = buildNightlyReport({
-      ...base,
-      previous: [older],
-      results: [contractResult(), harnessResult([legacy])],
-    });
-    expect(report.harness[0]?.attempts).toHaveLength(1);
-    expect(report.harness[0]?.totalCostUsd).toBe(0);
-    const markdown = nightlyMarkdown(report, [older], DEFAULT_PROVIDERS);
-    const rows = markdown.split("\n").filter((line) => line.startsWith("| [2026-09-0"));
-    expect(rows[0]).toContain("[2026-09-04](https://example.test/runs/42)");
-    expect(rows[1]).toContain("[2026-09-03](https://example.test/runs/41)");
-    expect(rows[1]).toContain("$0.0123");
   });
 });

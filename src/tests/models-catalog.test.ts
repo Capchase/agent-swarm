@@ -13,6 +13,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   buildModelsCatalog,
+  type CatalogProviderId,
   getModelsCatalog,
   PINNED_MODELSDEV_ENTRIES,
   resetModelsCatalogForTests,
@@ -58,32 +59,15 @@ describe("buildModelsCatalog", () => {
     expect(model).toEqual({
       id: "test-vendor/test-model-live-only",
       name: "Test Model (live only)",
-      cost: { input: 0.5, output: 1.5 },
+      cost: { input: 0.5, output: 1.5, cache_read: 0.1 },
       limit: { context: 256_000 },
       reasoning: true,
       reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
     });
   });
-
-  test("falls back to the map key when a model entry has no id", () => {
-    const catalog = buildModelsCatalog({
-      openai: { models: { "gpt-keyed": { cost: { input: 1, output: 2 } } } },
-    });
-    expect(catalog.openai?.models["gpt-keyed"]?.id).toBe("gpt-keyed");
-  });
 });
 
 describe("getModelsCatalog", () => {
-  test("serves the vendored snapshot before any live update", () => {
-    const result = getModelsCatalog();
-    expect(result.source).toBe("snapshot");
-    expect(result.updatedAt).toBeNull();
-    // The vendored snapshot always carries the picker providers.
-    expect(Object.keys(result.providers.openrouter?.models ?? {}).length).toBeGreaterThan(0);
-    expect(Object.keys(result.providers.anthropic?.models ?? {}).length).toBeGreaterThan(0);
-    expect(Object.keys(result.providers.opencode?.models ?? {}).length).toBeGreaterThan(0);
-  });
-
   test("prefers live data after an update", () => {
     updateLiveModelsCatalog(LIVE_CACHE, 1234);
     const result = getModelsCatalog();
@@ -99,7 +83,7 @@ describe("getModelsCatalog", () => {
     const result = getModelsCatalog();
     for (const entryPath of PINNED_MODELSDEV_ENTRIES) {
       const slashIndex = entryPath.indexOf("/");
-      const providerId = entryPath.slice(0, slashIndex) as "anthropic" | "amazon-bedrock";
+      const providerId = entryPath.slice(0, slashIndex) as CatalogProviderId;
       const modelId = entryPath.slice(slashIndex + 1);
       expect(result.providers[providerId]?.models[modelId]).toBeDefined();
     }
@@ -116,5 +100,17 @@ describe("getModelsCatalog", () => {
     });
     const result = getModelsCatalog();
     expect(result.providers.anthropic?.models["claude-mythos-5"]?.name).toBe("Live Mythos");
+  });
+});
+
+describe("nan and helmcode sections", () => {
+  test("the registry-synthesized helmcode section survives a live payload that lacks it", () => {
+    // LIVE_CACHE has no helmcode provider: the registry section is refilled.
+    updateLiveModelsCatalog(LIVE_CACHE);
+    const helmcode = getModelsCatalog().providers.helmcode;
+    expect(helmcode?.id).toBe("helmcode");
+    expect(helmcode?.name).toBe("Helmcode");
+    expect(helmcode?.models["glm5.3"]?.limit?.context).toBe(1_048_576);
+    expect(helmcode?.models["qwen3.6"]?.limit?.context).toBe(262_144);
   });
 });

@@ -8,6 +8,9 @@
  *
  *   bun scripts/e2e/redact.ts --out <dir> <file>...   # writes redacted copies
  */
+
+import { openAICompatibleKeyVars } from "@desplega/model-catalog";
+
 const REDACTED = "[REDACTED]";
 
 const PATTERNS: RegExp[] = [
@@ -29,6 +32,12 @@ const CREDENTIAL_ENV_KEYS = [
   "ANTHROPIC_API_KEY",
   "OPENAI_API_KEY",
   "OPENROUTER_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "AMP_API_KEY",
+  "CURSOR_API_KEY",
+  "XAI_API_KEY",
+  // OpenAI-compatible registry provider keys, canonical and alias.
+  ...openAICompatibleKeyVars(),
   "CODEX_OAUTH",
 ];
 

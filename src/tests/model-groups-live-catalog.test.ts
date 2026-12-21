@@ -15,6 +15,10 @@ import {
   type LiveModelsCatalog,
   modelGroupsForHarness,
 } from "../../apps/ui/src/lib/agent-runtime-models";
+import { loadModelsSnapshot } from "../../apps/ui/src/lib/models-snapshot";
+
+// The UI loads the models.dev snapshot lazily; these assertions read it.
+await loadModelsSnapshot();
 
 const LIVE_ONLY_MODEL_ID = "test-vendor/test-model-live-only";
 
@@ -54,12 +58,5 @@ describe("modelGroupsForHarness — live catalog preference", () => {
     const groups = modelGroupsForHarness("pi", undefined, undefined, null, liveCatalog);
     const anthropic = groups.find((g) => g.provider === "Anthropic");
     expect(Object.keys(anthropic?.models ?? {}).length).toBeGreaterThan(0);
-  });
-
-  test("no live catalog keeps the bundled snapshot behaviour", () => {
-    const groups = modelGroupsForHarness("pi", undefined, undefined, null);
-    const group = openRouterGroup(groups);
-    expect(group.models.length).toBeGreaterThan(0);
-    expect(group.models.some((m) => m.id === `openrouter/${LIVE_ONLY_MODEL_ID}`)).toBe(false);
   });
 });

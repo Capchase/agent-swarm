@@ -1,13 +1,22 @@
 import { source } from "@/lib/source";
-import { DocsPage, DocsBody, DocsTitle, DocsDescription } from "fumadocs-ui/layouts/docs/page";
+import { DocsBody, DocsTitle, DocsDescription } from "fumadocs-ui/layouts/docs/page";
+import { DocsPage } from "@/components/docs-page";
 import { notFound } from "next/navigation";
 import { getMDXComponents } from "@/mdx-components";
 import type { Metadata } from "next";
 import type { MDXContent } from "mdx/types";
 import type { TOCItemType } from "fumadocs-core/toc";
 
-const docsOgImage =
-  "https://www.agent-swarm.dev/api/og?title=agent-swarm.dev+Documentation&subtitle=Reference+guides%2C+architecture%2C+and+operating+manuals+for+multi-agent+AI+coding+teams.";
+const DEFAULT_DOCS_SUBTITLE =
+  "Guides, architecture, playbooks, and API reference for the open-source company OS.";
+
+function buildDocsOgImage(title: string, subtitle?: string) {
+  const params = new URLSearchParams({
+    title,
+    subtitle: subtitle?.trim() || DEFAULT_DOCS_SUBTITLE,
+  });
+  return `https://www.agent-swarm.dev/api/og?${params.toString()}`;
+}
 
 interface DocsPageData {
   title: string;
@@ -45,12 +54,14 @@ export async function generateMetadata(props: {
 }): Promise<Metadata> {
   const params = await props.params;
   const page = source.getPage(params.slug);
-  if (!page) notFound();
+  // The page component calls notFound() for an unknown slug; this only names the tab.
+  if (!page) return { title: "Page not found" };
 
   const title = page.data.title;
   const description = page.data.description;
   const slug = params.slug?.join("/") ?? "";
   const url = `https://docs.agent-swarm.dev/docs${slug ? `/${slug}` : ""}`;
+  const ogImage = buildDocsOgImage(title, description);
 
   return {
     title,
@@ -59,25 +70,27 @@ export async function generateMetadata(props: {
       canonical: url,
     },
     openGraph: {
-      title: `${title} | agent-swarm.dev`,
+      title: `${title} | Agent Swarm Docs`,
       description,
       url,
-      siteName: "agent-swarm.dev Docs",
+      siteName: "Agent Swarm Docs",
       type: "article",
       images: [
         {
-          url: docsOgImage,
+          url: ogImage,
           width: 1200,
           height: 630,
-          alt: `${title} — agent-swarm.dev Documentation`,
+          alt: `${title} | Agent Swarm Documentation`,
         },
       ],
     },
     twitter: {
       card: "summary_large_image",
-      title: `${title} | agent-swarm.dev`,
+      site: "@agent__swarm",
+      creator: "@agent__swarm",
+      title: `${title} | Agent Swarm Docs`,
       description,
-      images: [docsOgImage],
+      images: [ogImage],
     },
   };
 }

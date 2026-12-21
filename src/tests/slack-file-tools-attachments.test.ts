@@ -3,7 +3,7 @@
  * the calling agent's task instead of on the API server's disk, where a worker
  * container can't read them.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdtemp, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
   closeDb,
   createAgent,
+  createInboxMessage,
   createTaskExtended,
   getDbClient,
   getTaskAttachments,
@@ -18,12 +19,14 @@ import {
 } from "../be/db";
 import { getFileStorageProvider, resetFileStorageProviderForTests } from "../fs/registry";
 import type { SlackFile } from "../slack/files";
+import * as slackFileModule from "../slack/files";
 import { createSlackTaskWithFiles, fetchSlackFiles } from "../slack/inbound-files";
 
 const TEST_DB_PATH = "./test-slack-file-tools-attachments.sqlite";
-const BOT_TOKEN = "xoxb-file-tools-test";
+const BOT_TOKEN = "example-slack-file-tools-token";
 const AGENT_ID = "aaaaaaaa-0000-4000-8000-00000000f001";
 const OTHER_ID = "aaaaaaaa-0000-4000-8000-00000000f002";
+const LEAD_ID = "aaaaaaaa-0000-4000-8000-00000000f003";
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9]);
 const PNG_2 = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 8, 8, 8]);
 
@@ -32,19 +35,33 @@ let fsDir: string;
 const slackFiles = new Map<string, SlackFile>();
 const bytesById = new Map<string, Uint8Array>();
 let threadMessages: Array<Record<string, unknown>> = [];
+/** users.info calls, and a hook a test can use to hold one open. */
+const usersInfoCalls: string[] = [];
+let usersInfoGate: (() => Promise<void>) | null = null;
+async function usersInfo(user: string) {
+  usersInfoCalls.push(user);
+  await usersInfoGate?.();
+  return { user: { real_name: `name-${user}` } };
+}
+/** Per-test overrides for auth.test, conversations.replies and conversations.join. */
+let authTestImpl: (() => Promise<{ user_id: string }>) | null = null;
+let repliesImpl: (() => Promise<{ messages: Array<Record<string, unknown>> }>) | null = null;
+let joinImpl: (() => Promise<unknown>) | null = null;
 
 mock.module("../slack/app", () => ({
   getSlackApp: () => ({
     client: {
       token: BOT_TOKEN,
-      auth: { test: async () => ({ user_id: "U_BOT" }) },
-      users: { info: async ({ user }: { user: string }) => ({ user: { real_name: user } }) },
+      auth: { test: async () => (authTestImpl ? authTestImpl() : { user_id: "U_BOT" }) },
+      users: { info: async ({ user }: { user: string }) => usersInfo(user) },
       files: {
         info: async ({ file }: { file: string }) =>
           slackFiles.has(file) ? { ok: true, file: slackFiles.get(file) } : { ok: false },
       },
       conversations: {
-        replies: async () => ({ messages: threadMessages }),
+        replies: async () => (repliesImpl ? repliesImpl() : { messages: threadMessages }),
+        join: async () => joinImpl?.(),
+        info: async () => ({ ok: true, channel: { id: "C0THREAD", is_ext_shared: false } }),
         history: async () => ({ messages: threadMessages }),
       },
     },
@@ -52,6 +69,7 @@ mock.module("../slack/app", () => ({
   initSlackApp: async () => null,
   startSlackApp: async () => {},
   stopSlackApp: async () => {},
+  stopSlackAppUnderLifecycleLock: async () => {},
 }));
 
 function addSlackFile(id: string, name: string, bytes: Uint8Array, path = "files-pri"): SlackFile {
@@ -120,6 +138,7 @@ beforeAll(async () => {
   initDb(TEST_DB_PATH);
   await createAgent({ id: AGENT_ID, name: "Worker", isLead: false, status: "idle" });
   await createAgent({ id: OTHER_ID, name: "Other", isLead: false, status: "idle" });
+  await createAgent({ id: LEAD_ID, name: "Lead", isLead: true, status: "idle" });
 
   const [{ registerSlackDownloadFileTool }, { registerSlackReadTool }] = await Promise.all([
     import("../tools/slack-download-file"),
@@ -128,10 +147,18 @@ beforeAll(async () => {
   const server = new McpServer({ name: "slack-file-tools", version: "1.0.0" });
   registerSlackDownloadFileTool(server);
   registerSlackReadTool(server);
-  const tools = (server as unknown as { _registeredTools: Record<string, { handler: Handler }> })
-    ._registeredTools;
+  const tools = (
+    server as unknown as {
+      _registeredTools: Record<
+        string,
+        { handler: Handler; inputSchema: { parse(args: unknown): unknown } }
+      >;
+    }
+  )._registeredTools;
   downloadTool = tools["slack-download-file"]!.handler;
-  readTool = tools["slack-read"]!.handler;
+  const registeredRead = tools["slack-read"]!;
+  readTool = (args, context) =>
+    registeredRead.handler(registeredRead.inputSchema.parse(args), context);
 });
 
 afterAll(async () => {
@@ -149,6 +176,11 @@ beforeEach(async () => {
   await getDbClient().run("DELETE FROM agent_tasks");
   slackFiles.clear();
   bytesById.clear();
+  usersInfoCalls.length = 0;
+  usersInfoGate = null;
+  authTestImpl = null;
+  repliesImpl = null;
+  joinImpl = null;
   taskId = (
     await createTaskExtended("look at the thread", {
       agentId: AGENT_ID,
@@ -158,6 +190,10 @@ beforeEach(async () => {
   ).id;
   othersTaskId = (await createTaskExtended("not yours", { agentId: OTHER_ID })).id;
 });
+
+/** The text channel keeps `details`; the structured channel omits it on success. */
+const textOf = (result: { content: unknown }): string =>
+  (result.content as Array<{ text?: string }>).map((part) => part.text ?? "").join("\n");
 
 describe("slack-download-file", () => {
   test("attaches the file to the task the agent is working on", async () => {
@@ -244,17 +280,21 @@ describe("slack-download-file", () => {
     expect(await storedBytes(taskId, "by-url.png")).toEqual(PNG);
   });
 
-  test("without a task it still saves on the API server, and says so", async () => {
+  test("without a task it refuses a save path outside the download directory", async () => {
     addSlackFile("F0SHOT0001", "screenshot.png", PNG);
     const dir = join(fsDir, "legacy");
+    process.env.SLACK_API_URL = host.url.toString();
+    try {
+      const result = await downloadTool({ fileId: "F0SHOT0001", savePath: `${dir}/` }, extra({}));
 
-    const result = await downloadTool({ fileId: "F0SHOT0001", savePath: `${dir}/` }, extra({}));
-
-    expect(result.isError).toBeFalsy();
-    expect(result.structuredContent.savedPath).toBe(`${dir}/screenshot.png`);
-    expect(String(result.structuredContent.message)).toContain("on the API server");
-    expect(String(result.structuredContent.nudge)).toContain("not in your container");
-    expect(new Uint8Array(await Bun.file(`${dir}/screenshot.png`).arrayBuffer())).toEqual(PNG);
+      expect(result.isError).toBe(true);
+      expect(String(result.structuredContent.message)).toContain(
+        "must be inside /workspace/shared/downloads",
+      );
+      expect(await Bun.file(`${dir}/screenshot.png`).exists()).toBe(false);
+    } finally {
+      delete process.env.SLACK_API_URL;
+    }
   });
 
   test("a source-task header for someone else's task falls back instead of attaching there", async () => {
@@ -265,7 +305,8 @@ describe("slack-download-file", () => {
       extra({ "x-source-task-id": othersTaskId }),
     );
 
-    expect(result.structuredContent.savedPath).toBeDefined();
+    // The no-task path runs, and its URL check refuses the local mock host.
+    expect(String(result.structuredContent.message)).toContain("not a Slack file URL");
     expect(await getTaskAttachments(othersTaskId)).toEqual([]);
   });
 
@@ -354,7 +395,7 @@ describe("slack-read", () => {
     expect(messages[0]!.files[0]!.attachmentId).toBe(attachment!.id);
     expect(messages[0]!.files[0]!.fetchCommand).toContain(`/files/${attachment!.id}/raw`);
     expect(messages[0]!.files[0]!.localPath).toBeUndefined();
-    expect(String(result.structuredContent.details)).toContain(`Task attachment ${attachment!.id}`);
+    expect(textOf(result)).toContain(`Task attachment ${attachment!.id}`);
   });
 
   test("a file that can't be downloaded is reported per file", async () => {
@@ -371,38 +412,77 @@ describe("slack-read", () => {
     )[0]!.files;
     expect(files.find((f) => f.id === "F0GOOD0001")?.attachmentId).toBeDefined();
     expect(files.find((f) => f.id === "F0BAD00001")?.notAttached).toContain("HTTP 403");
-    expect(String(result.structuredContent.details)).toContain(
-      "[Not attached: download failed (HTTP 403)]",
-    );
+    expect(textOf(result)).toContain("[Not attached: download failed (HTTP 403)]");
     expect(await getTaskAttachments(taskId)).toHaveLength(1);
   });
 
-  test("includeFiles: false stores nothing", async () => {
-    threadMessages = [
-      {
-        user: "U_HUMAN",
-        text: "x",
-        ts: "1700000000.000100",
-        files: [addSlackFile("F0SKIP0001", "s.png", PNG)],
-      },
-    ];
-
-    await readTool({ taskId, includeFiles: false }, extra({}));
-
-    expect(await getTaskAttachments(taskId)).toEqual([]);
-  });
-
-  test("attaches to the source task when reading by inbox/channel context", async () => {
+  test("explicit includeFiles attaches a direct channel read to the source task", async () => {
     await getDbClient().run("UPDATE agents SET isLead = 1 WHERE id = ?", [AGENT_ID]);
     const file = addSlackFile("F0CHAN0001", "chan.png", PNG);
     threadMessages = [{ user: "U_HUMAN", text: "c", ts: "1700000000.000200", files: [file] }];
 
     try {
-      await readTool({ channelId: "C0THREAD" }, extra({ "x-source-task-id": taskId }));
+      await readTool(
+        { channelId: "C0THREAD", includeFiles: true },
+        extra({ "x-source-task-id": taskId }),
+      );
     } finally {
       await getDbClient().run("UPDATE agents SET isLead = 0 WHERE id = ?", [AGENT_ID]);
     }
 
     expect((await getTaskAttachments(taskId)).map((a) => a.name)).toEqual(["chan.png"]);
+  });
+
+  test.each([
+    undefined,
+    "1700000000.000100",
+  ])("direct reads skip file work by default, with threadTs=%s", async (threadTs) => {
+    const file = addSlackFile("F0HEAVY001", "recording.mp4", PNG);
+    threadMessages = [{ user: "U_HUMAN", text: "recording", ts: "1", files: [file] }];
+    const download = spyOn(slackFileModule, "downloadFile").mockResolvedValue({ success: false });
+    try {
+      const result = await readTool(
+        { channelId: "C0THREAD", threadTs, limit: 100 },
+        extra({ "x-agent-id": LEAD_ID }),
+      );
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent.messages).toMatchObject([{ text: "recording" }]);
+      expect(
+        (result.structuredContent.messages as Array<{ files?: unknown }>)[0]!.files,
+      ).toBeUndefined();
+      expect(download).not.toHaveBeenCalled();
+    } finally {
+      download.mockRestore();
+    }
+  });
+
+  test("direct reads with a source task still skip files by default", async () => {
+    const file = addSlackFile("F0SOURCE01", "recording.mp4", PNG);
+    threadMessages = [{ user: "U_HUMAN", text: "recording", ts: "1", files: [file] }];
+    const task = await createTaskExtended("lead task", { agentId: LEAD_ID });
+    const result = await readTool(
+      { channelId: "C0THREAD", threadTs: "1", limit: 100 },
+      extra({ "x-agent-id": LEAD_ID, "x-source-task-id": task.id }),
+    );
+    expect(result.isError).toBeFalsy();
+    expect(await getTaskAttachments(task.id)).toEqual([]);
+    expect(
+      (result.structuredContent.messages as Array<{ files?: unknown }>)[0]!.files,
+    ).toBeUndefined();
+  });
+
+  test("inbox context keeps attachments enabled when channelId is also supplied", async () => {
+    const file = addSlackFile("F0INBOX001", "inbox.png", PNG);
+    threadMessages = [{ user: "U_HUMAN", text: "see this", ts: "1", files: [file] }];
+    const inbox = await createInboxMessage(AGENT_ID, "read this", {
+      slackChannelId: "C0THREAD",
+      slackThreadTs: "1",
+    });
+    const result = await readTool(
+      { inboxMessageId: inbox.id, channelId: "C0IGNORED" },
+      extra({ "x-source-task-id": taskId }),
+    );
+    expect(result.isError).toBeFalsy();
+    expect((await getTaskAttachments(taskId)).map((a) => a.name)).toEqual(["inbox.png"]);
   });
 });

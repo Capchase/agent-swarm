@@ -1,5 +1,7 @@
+import { webApi } from "@slack/bolt";
 import type { WebClient } from "@slack/web-api";
-import { getLogsByTaskIdChronological, getSlackTasksInThread } from "../be/db";
+import { getLogsByTaskIdChronological, getSlackTasksInThread, getTaskById } from "../be/db";
+import { terminalReactionEvent } from "../integrations/reaction-events";
 import { recordSlackReactionInvalidName } from "../otel";
 import { type AgentTask, isTerminalTaskStatus } from "../types";
 import { scrubSecrets } from "../utils/secret-scrubber";
@@ -10,6 +12,7 @@ import {
   SLACK_REACTION_DEFAULTS,
   type SlackReactionEvent,
 } from "./reaction-shortcode";
+import { deferralWakes, isAwaitingWake, isDeferredTask } from "./task-output";
 
 export { reactionName, type SlackReactionEvent } from "./reaction-shortcode";
 
@@ -22,6 +25,26 @@ type SlackReactionClient = Pick<WebClient, "reactions">;
  * events, resolved through the same `SLACK_REACTION_*` keys that applied them.
  */
 const ACCEPTANCE_EVENTS: readonly SlackReactionEvent[] = ["accepted", "buffered", "now", "steered"];
+
+const reactionClients = new WeakMap<WebClient, SlackReactionClient>();
+
+/**
+ * The client reactions go through. On a 429 a Web API client pauses its queue
+ * for every method, so a rate-limited reaction on the shared Bolt client holds
+ * back replies and cards. This sibling has its own queue. Anything that is not
+ * a real `WebClient` (a test double) is used as it is.
+ */
+function reactionClient(client: SlackReactionClient): SlackReactionClient {
+  if (!(client instanceof webApi.WebClient)) return client;
+  let sibling = reactionClients.get(client);
+  if (!sibling) {
+    sibling = new webApi.WebClient(client.token ?? process.env.SLACK_BOT_TOKEN, {
+      slackApiUrl: client.slackApiUrl,
+    });
+    reactionClients.set(client, sibling);
+  }
+  return sibling;
+}
 
 function slackErrorCode(error: unknown): string | undefined {
   if (!error || typeof error !== "object") return undefined;
@@ -39,11 +62,13 @@ async function addReaction(
   client: SlackReactionClient,
   channel: string,
   timestamp: string,
-  name: string,
+  name: string | null,
   event: SlackReactionEvent | undefined,
 ): Promise<void> {
+  if (!name) return;
+  const reactions = reactionClient(client).reactions;
   try {
-    await client.reactions.add({ channel, name, timestamp });
+    await reactions.add({ channel, name, timestamp });
   } catch (error) {
     if (slackErrorCode(error) === "already_reacted") return;
     if (slackErrorCode(error) === "invalid_name") {
@@ -60,7 +85,7 @@ async function addReaction(
       // built-in reaction rather than leaving the message with none at all).
       const fallback = event ? SLACK_REACTION_DEFAULTS[event] : SLACK_REACTION_DEFAULTS.completed;
       try {
-        await client.reactions.add({ channel, name: fallback, timestamp });
+        await reactions.add({ channel, name: fallback, timestamp });
       } catch (fallbackError) {
         console.log(
           scrubSecrets(
@@ -89,7 +114,7 @@ export async function ackSlackMessage(
   client: SlackReactionClient,
   channel: string,
   timestamp: string,
-  name: string,
+  name: string | null,
   event?: SlackReactionEvent,
 ): Promise<void> {
   await addReaction(client, channel, timestamp, name, event);
@@ -110,26 +135,58 @@ export async function finalizeSlackMessageReaction(
   client: SlackReactionClient,
   channel: string,
   timestamp: string,
-  outcome: string,
+  outcome: string | null,
   event?: SlackReactionEvent,
 ): Promise<void> {
-  const names = new Set(ACCEPTANCE_EVENTS.map((acceptanceEvent) => reactionName(acceptanceEvent)));
-  for (const name of names) {
-    try {
-      await client.reactions.remove({ channel, name, timestamp });
-    } catch (error) {
-      const code = slackErrorCode(error);
-      if (code === "no_reaction" || code === "message_not_found" || code === "invalid_name")
-        continue;
-      console.log(
-        scrubSecrets(
-          `[Slack] ${name} acknowledgement reaction removal failed: ${error instanceof Error ? error.message : error}`,
-        ),
-      );
-    }
-  }
+  const names = new Set(
+    ACCEPTANCE_EVENTS.map((acceptanceEvent) => reactionName(acceptanceEvent)).filter(
+      (name): name is string => name !== null,
+    ),
+  );
+  const reactions = reactionClient(client).reactions;
+  // Each removal targets a different name and absorbs its own error, so the
+  // (at most ACCEPTANCE_EVENTS.length) calls run together. The outcome
+  // reaction still waits for all of them: an outcome name that matches an
+  // acceptance name must not be removed after it is added.
+  await Promise.all(
+    Array.from(names, async (name) => {
+      try {
+        await reactions.remove({ channel, name, timestamp });
+      } catch (error) {
+        const code = slackErrorCode(error);
+        if (code === "no_reaction" || code === "message_not_found" || code === "invalid_name")
+          return;
+        console.log(
+          scrubSecrets(
+            `[Slack] ${name} acknowledgement reaction removal failed: ${error instanceof Error ? error.message : error}`,
+          ),
+        );
+      }
+    }),
+  );
 
   await addReaction(client, channel, timestamp, outcome, event);
+}
+
+/**
+ * Mark a Slack message as seen but not taken: drop this bot's acceptance
+ * reactions and add the configured skip reaction (`SLACK_REACTION_SKIPPED`,
+ * default `mute`). Shared by the `skipped` task status and the
+ * `pre.task.create` extension block, so both look the same in the thread.
+ * Reactions only: a skip never posts a message, so it notifies no one.
+ */
+export async function skipSlackMessageReaction(
+  client: SlackReactionClient,
+  channel: string,
+  timestamp: string,
+): Promise<void> {
+  await finalizeSlackMessageReaction(
+    client,
+    channel,
+    timestamp,
+    reactionName("skipped"),
+    "skipped",
+  );
 }
 
 /**
@@ -138,12 +195,25 @@ export async function finalizeSlackMessageReaction(
  * is a fixed built-in shortcode, so it opts out of the `invalid_name` fallback
  * that only makes sense for operator-configured names.
  */
-export type SlackReactionChoice = { name: string; event?: SlackReactionEvent };
+export type SlackReactionChoice = { name: string | null; event?: SlackReactionEvent };
 
 /** The reaction choice for a task's terminal outcome, honouring operator config. */
 export function terminalReactionChoice(task: AgentTask): SlackReactionChoice {
-  const event: SlackReactionEvent = task.status === "completed" ? "completed" : "failed";
+  const event: SlackReactionEvent =
+    task.status === "skipped" ? "skipped" : terminalReactionEvent(task.status);
   return { name: reactionName(event), event };
+}
+
+/**
+ * The trigger message's terminal event. A skipped task did not answer, so it
+ * does not count against the tasks that did: the skip reaction shows only when
+ * every linked task skipped. A deferral is stored `completed` but its outcome
+ * is its wake-up's, which is also linked, so it does not count either.
+ */
+function linkedTasksReactionEvent(linkedTasks: AgentTask[]): SlackReactionEvent {
+  const answered = linkedTasks.filter((task) => task.status !== "skipped" && !isDeferredTask(task));
+  if (answered.length === 0) return "skipped";
+  return answered.every((task) => task.status === "completed") ? "completed" : "failed";
 }
 
 /** Finalize acknowledgement reactions that were added to Slack steer messages. */
@@ -170,41 +240,77 @@ export async function finalizeSlackSteerReactions(
   }
 }
 
+// Deferral chains are short; the cap only guards against a parent cycle.
+const MAX_DEFERRAL_CHAIN_HOPS = 10;
+
+/**
+ * The Slack message a task answers. A deferral's wake-up does not inherit
+ * `slackTriggerMessageTs`, so walk its `parentTaskId` chain back to the task
+ * that deferred on the human's message.
+ */
+async function triggerMessageTs(task: AgentTask): Promise<string | undefined> {
+  let current: AgentTask | null = task;
+  for (let hop = 0; current && hop <= MAX_DEFERRAL_CHAIN_HOPS; hop++) {
+    if (current.slackTriggerMessageTs) return current.slackTriggerMessageTs;
+    if (current.taskType !== "deferred" || !current.parentTaskId) return undefined;
+    current = await getTaskById(current.parentTaskId);
+  }
+  return undefined;
+}
+
+/** The tasks answering `timestamp`, plus the wake-ups that continue them. */
+function tasksAnsweringTrigger(threadTasks: AgentTask[], timestamp: string): AgentTask[] {
+  const linked = threadTasks.filter((task) => task.slackTriggerMessageTs === timestamp);
+  for (let index = 0; index < linked.length; index++) {
+    for (const wake of deferralWakes(linked[index]!, threadTasks)) {
+      if (!linked.includes(wake)) linked.push(wake);
+    }
+  }
+  return linked;
+}
+
 export async function finalizeTerminalSlackReactions(tasks: AgentTask[]): Promise<void> {
   const app = getSlackApp();
   if (!app) return;
 
   const triggers = new Map<string, { channelId: string; threadTs: string; timestamp: string }>();
   for (const task of tasks) {
-    if (!task.slackChannelId || !task.slackThreadTs || !task.slackTriggerMessageTs) continue;
-    const key = `${task.slackChannelId}\0${task.slackTriggerMessageTs}`;
+    if (!task.slackChannelId || !task.slackThreadTs) continue;
+    const timestamp = await triggerMessageTs(task);
+    if (!timestamp) continue;
+    const key = `${task.slackChannelId}\0${timestamp}`;
     triggers.set(key, {
       channelId: task.slackChannelId,
       threadTs: task.slackThreadTs,
-      timestamp: task.slackTriggerMessageTs,
+      timestamp,
     });
   }
 
   for (const { channelId, threadTs, timestamp } of triggers.values()) {
-    const linkedTasks = (await getSlackTasksInThread(channelId, threadTs)).filter(
-      (task) => task.slackTriggerMessageTs === timestamp,
-    );
+    const threadTasks = await getSlackTasksInThread(channelId, threadTs);
+    const linkedTasks = tasksAnsweringTrigger(threadTasks, timestamp);
+    // A parked deferral is stored `completed`, but the message is not
+    // answered yet: keep 👀 until its wake-up settles.
     if (
       linkedTasks.length === 0 ||
-      linkedTasks.some((task) => !isTerminalTaskStatus(task.status))
+      linkedTasks.some(
+        (task) => !isTerminalTaskStatus(task.status) || isAwaitingWake(task, threadTasks),
+      )
     ) {
       continue;
     }
-    const event: SlackReactionEvent = linkedTasks.every((task) => task.status === "completed")
-      ? "completed"
-      : "failed";
-    void finalizeSlackMessageReaction(
-      app.client,
-      channelId,
-      timestamp,
-      reactionName(event),
-      event,
-    ).catch((error) =>
+    const event = linkedTasksReactionEvent(linkedTasks);
+    const finalized =
+      event === "skipped"
+        ? skipSlackMessageReaction(app.client, channelId, timestamp)
+        : finalizeSlackMessageReaction(
+            app.client,
+            channelId,
+            timestamp,
+            reactionName(event),
+            event,
+          );
+    void finalized.catch((error) =>
       console.error(`[Slack] Failed to finalize reaction for ${channelId}/${timestamp}:`, error),
     );
   }

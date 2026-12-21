@@ -7,6 +7,7 @@ Thanks for your interest in contributing to Agent Swarm!
 - [Development Setup](#development-setup)
 - [Running the Project](#running-the-project)
 - [Code Quality](#code-quality)
+- [Pull Requests](#pull-requests)
 - [Building](#building)
 - [Releasing](#releasing)
 - [Project Structure](#project-structure)
@@ -56,7 +57,7 @@ bun run dev:http # HTTP
 
 ### MCP Inspector
 
-Debug and test MCP tools interactively:
+The HTTP inspector targets the local Portless endpoint. Complete the [Portless setup](#local-development-with-portless) below, then start the API with `bun run dev:http` before launching the inspector:
 
 ```bash
 bun run inspector:http # HTTP transport
@@ -115,8 +116,8 @@ bun run dev:http
 cd apps/ui && bun run dev
 # → https://ui.swarm.localhost:1355
 
-# Or start everything with PM2
-bun run pm2-start
+# Or run API + lead + worker in Docker
+docker compose -f docker-compose.local.yml up --build
 ```
 
 **Environment:** Set these in your `.env`:
@@ -169,6 +170,8 @@ Run all checks before committing:
 bun run lint && bun run tsc:check
 ```
 
+Before you push, run `bun run check:local`: it adds the changed-file lint, drift, the unit-test allowlist (`bun run check:unit-test-allowlist`), affected tests and E2E checks that Merge Gate runs.
+
 ### Running Tests
 
 ```bash
@@ -176,6 +179,31 @@ bun run test:root
 ```
 
 No extra environment variables are required. `src/tests/preload.ts` seeds a fixture `SECRETS_ENCRYPTION_KEY` into the process so that the `swarm_config` encryption layer boots cleanly under test.
+
+---
+
+## Pull Requests
+
+Every PR description fills [.github/pull_request_template.md](./.github/pull_request_template.md). Keep its `**Why:**` and `**Risk:**` lines and its `##` headings, and replace each HTML comment with your text. The comments say what each part needs and how long it should be.
+
+GitHub pre-fills the template only in the web UI. `gh pr create --body` and `--fill` skip it, and so does a coding agent that calls them. Write the body to a file, check it, then open the PR from the file:
+
+```bash
+bun scripts/check-pr-body.ts --title "<title>" --body-file /tmp/pr-body.md
+gh pr create --title "<title>" --body-file /tmp/pr-body.md
+```
+
+The **PR Body** check runs the same script on every PR, and **Merge Gate** (the required check) fails while it is red. Edit the PR description to fix it; no push is needed. The detailed section rules are in the pull request block of [CLAUDE.md](./CLAUDE.md).
+
+### Open a design issue first for big or core changes
+
+Open an issue with the design before you write code when your PR will be over 400 code lines, or touches a core surface: DB migrations, task, agent or schedule types, or the public API or MCP tool schemas. Code lines exclude tests, docs, lockfiles and generated files. The issue says the problem, the shape you chose and the existing mechanisms you checked. Link it in the PR body's `## Design` section. A PR without one is asked for the issue before line review.
+
+[REVIEW.md](./REVIEW.md) lists the invariants every PR is reviewed against. Three of them shape the PR body:
+
+- **Existing mechanisms checked** (invariant 5): new core code says which extension hooks, workflows, scripts, skills or generic fields like task `metadata` you checked, and why they don't fit.
+- **Why a migration** (invariant 6): a PR with a migration says what data it holds, why an existing column or `metadata` won't do, and how to roll back.
+- **Recording** (invariant 8): a changed user flow gets one recording that starts at the user's trigger and ends at the outcome. A video of toggling a flag or a settings page does not count.
 
 ---
 

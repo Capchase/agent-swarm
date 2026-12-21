@@ -3,6 +3,8 @@ import { unlink } from "node:fs/promises";
 import { z } from "zod";
 import {
   closeDb,
+  completeTask,
+  createTaskExtended,
   createWorkflow,
   deleteWorkflow,
   getWorkflowRun,
@@ -10,7 +12,7 @@ import {
   initDb,
 } from "../be/db";
 import type { Workflow, WorkflowDefinition } from "../types";
-import { startWorkflowExecution } from "../workflows/engine";
+import { isWorkflowRunActive, startWorkflowExecution } from "../workflows/engine";
 import { InProcessEventBus } from "../workflows/event-bus";
 import {
   BaseExecutor,
@@ -19,6 +21,7 @@ import {
 } from "../workflows/executors/base";
 import { ExecutorRegistry } from "../workflows/executors/registry";
 import { setupWorkflowResumeListener } from "../workflows/resume";
+import { waitForRunStatus } from "./workflow-wait";
 
 const TEST_DB_PATH = "./test-workflow-hitl-routing.sqlite";
 
@@ -84,15 +87,25 @@ class MockAsyncTaskExecutor extends BaseExecutor<
   readonly configSchema = MockAsyncTaskExecutor.schema;
   readonly outputSchema = MockAsyncTaskExecutor.outSchema;
 
-  /** Store run/step info so the test can simulate task completion */
-  lastMeta: { runId: string; stepId: string; nodeId: string } | null = null;
+  /** Store run/step/task info so the test can complete the bound task */
+  lastMeta: { runId: string; stepId: string; nodeId: string; taskId: string } | null = null;
 
   protected async execute(
     _config: z.infer<typeof MockAsyncTaskExecutor.schema>,
     _context: Readonly<Record<string, unknown>>,
     meta: import("../types").ExecutorMeta,
   ): Promise<ExecutorResult<z.infer<typeof MockAsyncTaskExecutor.outSchema>>> {
-    this.lastMeta = { runId: meta.runId, stepId: meta.stepId, nodeId: meta.nodeId };
+    // The resume listener only acts on a task row bound to the step.
+    const task = await createTaskExtended("Generate a question", {
+      workflowRunId: meta.runId,
+      workflowRunStepId: meta.stepId,
+    });
+    this.lastMeta = {
+      runId: meta.runId,
+      stepId: meta.stepId,
+      nodeId: meta.nodeId,
+      taskId: task.id,
+    };
     return {
       status: "success",
       async: true,
@@ -128,6 +141,19 @@ const mockDeps: ExecutorDependencies = {
   interpolate: (t: string) => t,
 };
 
+/** Store the answer on the request row, as the respond route does before it emits. */
+async function storeAnswer(
+  requestId: string,
+  status: "approved" | "rejected" | "timeout" | "cancelled",
+  responses: Record<string, unknown> | null,
+): Promise<void> {
+  if (status === "cancelled") {
+    await db.cancelApprovalRequestById(requestId, { reason: "test", resolvedBy: null });
+  } else {
+    await db.resolveApprovalRequest(requestId, { status, responses });
+  }
+}
+
 let workflowCounter = 0;
 const createdWorkflowIds: string[] = [];
 
@@ -141,15 +167,33 @@ async function makeWorkflow(def: WorkflowDefinition): Promise<Workflow> {
   return workflow;
 }
 
+/** True once the walk has parked on a waiting `nodeId` step other than `notStepId`. */
+async function stepIsWaiting(runId: string, nodeId: string, notStepId?: string): Promise<boolean> {
+  if (isWorkflowRunActive(runId)) return false;
+  return (await getWorkflowRunStepsByRunId(runId)).some(
+    (s) => s.nodeId === nodeId && s.status === "waiting" && s.id !== notStepId,
+  );
+}
+
 /**
  * Helper: creates a workflow with a HITL node that has port-based routing,
  * starts it, waits for it to go async, then emits an approval event.
  * Returns the run ID and step details for verification.
+ *
+ * `notify` sends a misleading approval.resolved for the step before the answer
+ * is stored: one naming its still-pending request ("pending"), or one naming a
+ * resolved request bound to another step ("foreign"), each carrying `status`.
+ * `eventStatus` makes the real event's payload disagree with the stored answer.
+ * The step must route only on the stored request bound to it.
  */
 async function runHITLWorkflow(
-  approvalStatus: "approved" | "rejected" | "timeout",
+  approvalStatus: "approved" | "rejected" | "timeout" | "cancelled",
   eventBus: InProcessEventBus,
   registry: ExecutorRegistry,
+  opts: {
+    notify?: { request: "pending" | "foreign"; status: "approved" | "rejected" | "timeout" };
+    eventStatus?: "approved" | "rejected" | "timeout";
+  } = {},
 ) {
   const def: WorkflowDefinition = {
     nodes: [
@@ -187,22 +231,44 @@ async function runHITLWorkflow(
   const requestId = hitlExecutor.lastRequestId!;
   expect(requestId).toBeTruthy();
 
-  // Emit approval.resolved event — this triggers resumeFromApprovalResolution
-  // Use a small delay to let the event handler finish
-  const resumePromise = new Promise<void>((resolve) => {
-    // Give the event handler time to run walkGraph
-    setTimeout(resolve, 10);
-  });
+  if (opts.notify) {
+    let notifiedId = requestId;
+    if (opts.notify.request === "foreign") {
+      notifiedId = crypto.randomUUID();
+      await db.createApprovalRequest({
+        id: notifiedId,
+        title: "Another step's card",
+        questions: [{ id: "q1", type: "approval", label: "Approve?", required: true }],
+        approvers: { policy: "any" },
+        workflowRunId: runId,
+        workflowRunStepId: steps.find((s) => s.nodeId === "start")!.id,
+      });
+      await storeAnswer(notifiedId, opts.notify.status, { q1: true });
+    }
+    eventBus.emit("approval.resolved", {
+      requestId: notifiedId,
+      status: opts.notify.status,
+      responses: { q1: true },
+      workflowRunId: runId,
+      workflowRunStepId: reviewStep!.id,
+    });
+  }
 
+  // Emit approval.resolved event — this triggers resumeFromApprovalResolution
+  await storeAnswer(requestId, approvalStatus, approvalStatus === "approved" ? { q1: true } : null);
+  const eventStatus = opts.eventStatus ?? approvalStatus;
   eventBus.emit("approval.resolved", {
     requestId,
-    status: approvalStatus,
-    responses: approvalStatus === "approved" ? { q1: true } : null,
+    status: eventStatus,
+    responses: eventStatus === "approved" ? { q1: true } : null,
     workflowRunId: runId,
     workflowRunStepId: reviewStep!.id,
   });
 
-  await resumePromise;
+  // The handler walks the graph fire-and-forget. A cancelled approval routes
+  // nowhere, so there is no state to poll: give it a fixed window to (wrongly) act.
+  if (approvalStatus === "cancelled") await Bun.sleep(10);
+  else await waitForRunStatus(runId, "completed");
 
   return { runId, workflow };
 }
@@ -244,7 +310,10 @@ describe("HITL port-based routing", () => {
     registry.register(new EchoExecutor({ ...mockDeps, eventBus }));
     setupWorkflowResumeListener(eventBus, registry);
 
-    const { runId } = await runHITLWorkflow("approved", eventBus, registry);
+    // A notification for the still-pending card must not route the step.
+    const { runId } = await runHITLWorkflow("approved", eventBus, registry, {
+      notify: { request: "pending", status: "rejected" },
+    });
 
     const run = await getWorkflowRun(runId);
     expect(run!.status).toBe("completed");
@@ -269,7 +338,10 @@ describe("HITL port-based routing", () => {
     registry.register(new EchoExecutor({ ...mockDeps, eventBus }));
     setupWorkflowResumeListener(eventBus, registry);
 
-    const { runId } = await runHITLWorkflow("rejected", eventBus, registry);
+    // The stored answer wins over an event payload that disagrees with it.
+    const { runId } = await runHITLWorkflow("rejected", eventBus, registry, {
+      eventStatus: "approved",
+    });
 
     const run = await getWorkflowRun(runId);
     expect(run!.status).toBe("completed");
@@ -285,6 +357,28 @@ describe("HITL port-based routing", () => {
     // Should NOT have the approved or timeout paths
     expect(stepNodeIds).not.toContain("deploy");
     expect(stepNodeIds).not.toContain("notify-timeout");
+    expect(steps.find((s) => s.nodeId === "review")!.output).toMatchObject({ status: "rejected" });
+  });
+
+  test("cancelled → routes to no port; the step stays waiting", async () => {
+    const eventBus = new InProcessEventBus();
+    const registry = new ExecutorRegistry();
+    registry.register(new MockHITLExecutor({ ...mockDeps, eventBus }));
+    registry.register(new EchoExecutor({ ...mockDeps, eventBus }));
+    setupWorkflowResumeListener(eventBus, registry);
+
+    const { runId } = await runHITLWorkflow("cancelled", eventBus, registry);
+
+    const run = await getWorkflowRun(runId);
+    expect(run!.status).toBe("waiting");
+
+    const steps = await getWorkflowRunStepsByRunId(runId);
+    expect(steps.find((s) => s.nodeId === "review")!.status).toBe("waiting");
+    expect(steps.map((s) => s.nodeId).sort()).toEqual(["review", "start"]);
+    const tasks = await db
+      .getDbClient()
+      .query<{ id: string }>("SELECT id FROM agent_tasks WHERE workflowRunId = ?", [runId]);
+    expect(tasks).toHaveLength(0);
   });
 
   test("timeout → routes to 'timeout' port successor (notify-timeout)", async () => {
@@ -294,7 +388,10 @@ describe("HITL port-based routing", () => {
     registry.register(new EchoExecutor({ ...mockDeps, eventBus }));
     setupWorkflowResumeListener(eventBus, registry);
 
-    const { runId } = await runHITLWorkflow("timeout", eventBus, registry);
+    // A resolved card bound to another step must not route this one.
+    const { runId } = await runHITLWorkflow("timeout", eventBus, registry, {
+      notify: { request: "foreign", status: "approved" },
+    });
 
     const run = await getWorkflowRun(runId);
     expect(run!.status).toBe("completed");
@@ -360,7 +457,7 @@ describe("HITL port-based routing", () => {
     const requestId1 = hitlExecutor.lastRequestId!;
 
     // REJECT — should loop back to generate-question
-    const reject1Promise = new Promise<void>((resolve) => setTimeout(resolve, 10));
+    await storeAnswer(requestId1, "rejected", null);
     eventBus.emit("approval.resolved", {
       requestId: requestId1,
       status: "rejected",
@@ -368,7 +465,9 @@ describe("HITL port-based routing", () => {
       workflowRunId: runId,
       workflowRunStepId: reviewStep1!.id,
     });
-    await reject1Promise;
+    await waitForRunStatus(runId, "waiting", () =>
+      stepIsWaiting(runId, "review-question", reviewStep1!.id),
+    );
 
     // After rejection: generate-question should have re-executed (2nd time),
     // and review-question should be waiting again (2nd time)
@@ -392,7 +491,7 @@ describe("HITL port-based routing", () => {
     expect(requestId2).not.toBe(requestId1); // Different request
 
     // APPROVE — should go to success
-    const approve2Promise = new Promise<void>((resolve) => setTimeout(resolve, 10));
+    await storeAnswer(requestId2, "approved", { q1: true });
     eventBus.emit("approval.resolved", {
       requestId: requestId2,
       status: "approved",
@@ -400,7 +499,7 @@ describe("HITL port-based routing", () => {
       workflowRunId: runId,
       workflowRunStepId: reviewStep2!.id,
     });
-    await approve2Promise;
+    await waitForRunStatus(runId, "completed");
 
     // Final state: completed with all steps
     run = await getWorkflowRun(runId);
@@ -458,14 +557,15 @@ describe("HITL port-based routing", () => {
 
     // Simulate async task completion for generate-question (1st iteration)
     const genMeta1 = asyncTaskExecutor.lastMeta!;
-    const taskComplete1Promise = new Promise<void>((resolve) => setTimeout(resolve, 10));
+    const output1 = JSON.stringify({ question: "What is 2+2?" });
+    await completeTask(genMeta1.taskId, output1);
     eventBus.emit("task.completed", {
-      taskId: "fake-task-1",
-      output: JSON.stringify({ question: "What is 2+2?" }),
+      taskId: genMeta1.taskId,
+      output: output1,
       workflowRunId: runId,
       workflowRunStepId: genMeta1.stepId,
     });
-    await taskComplete1Promise;
+    await waitForRunStatus(runId, "waiting", () => stepIsWaiting(runId, "review-question"));
 
     // Now review-question should be waiting for HITL approval
     run = await getWorkflowRun(runId);
@@ -478,7 +578,7 @@ describe("HITL port-based routing", () => {
     const requestId1 = hitlExecutor.lastRequestId!;
 
     // REJECT — should loop back to generate-question (async)
-    const reject1Promise = new Promise<void>((resolve) => setTimeout(resolve, 10));
+    await storeAnswer(requestId1, "rejected", null);
     eventBus.emit("approval.resolved", {
       requestId: requestId1,
       status: "rejected",
@@ -486,7 +586,9 @@ describe("HITL port-based routing", () => {
       workflowRunId: runId,
       workflowRunStepId: reviewStep1!.id,
     });
-    await reject1Promise;
+    await waitForRunStatus(runId, "waiting", () =>
+      stepIsWaiting(runId, "generate-question", genMeta1.stepId),
+    );
 
     // After rejection: generate-question should be waiting again (2nd async task)
     run = await getWorkflowRun(runId);
@@ -496,14 +598,17 @@ describe("HITL port-based routing", () => {
     expect(genMeta2.stepId).not.toBe(genMeta1.stepId); // Different step
 
     // Simulate async task completion for generate-question (2nd iteration)
-    const taskComplete2Promise = new Promise<void>((resolve) => setTimeout(resolve, 10));
+    const output2 = JSON.stringify({ question: "What is 3+3?" });
+    await completeTask(genMeta2.taskId, output2);
     eventBus.emit("task.completed", {
-      taskId: "fake-task-2",
-      output: JSON.stringify({ question: "What is 3+3?" }),
+      taskId: genMeta2.taskId,
+      output: output2,
       workflowRunId: runId,
       workflowRunStepId: genMeta2.stepId,
     });
-    await taskComplete2Promise;
+    await waitForRunStatus(runId, "waiting", () =>
+      stepIsWaiting(runId, "review-question", reviewStep1!.id),
+    );
 
     // KEY ASSERTION: review-question should be WAITING again (not auto-completed)
     // This is the bug: without the fix, findReadyNodes would skip review-question
@@ -523,7 +628,7 @@ describe("HITL port-based routing", () => {
     expect(requestId2).not.toBe(requestId1);
 
     // APPROVE — should go to success
-    const approve2Promise = new Promise<void>((resolve) => setTimeout(resolve, 10));
+    await storeAnswer(requestId2, "approved", { q1: true });
     eventBus.emit("approval.resolved", {
       requestId: requestId2,
       status: "approved",
@@ -531,7 +636,7 @@ describe("HITL port-based routing", () => {
       workflowRunId: runId,
       workflowRunStepId: reviewStep2!.id,
     });
-    await approve2Promise;
+    await waitForRunStatus(runId, "completed");
 
     // Final state: completed
     run = await getWorkflowRun(runId);

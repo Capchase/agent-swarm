@@ -1,3 +1,6 @@
+import type { SlackMode } from "../../slack/config";
+import type { ContainerEnginePreference } from "./container-engine.ts";
+
 export type OnboardStep =
   | "welcome"
   | "deploy_type"
@@ -79,6 +82,8 @@ export interface OnboardState {
   githubName: string;
   slackBotToken: string;
   slackAppToken: string;
+  slackSigningSecret: string;
+  slackMode: SlackMode;
   gitlabToken: string;
   gitlabEmail: string;
   sentryToken: string;
@@ -86,8 +91,14 @@ export interface OnboardState {
   apiPort: number;
   maxConcurrentTasks: number | null;
   pullPolicy: PullPolicy;
+  /** `auto` until the prereq check resolves it to the engine that passed. */
+  containerEngine: ContainerEnginePreference;
   outputDir: string;
   nonInteractive: boolean;
+  /** Bundle agent-fs (local disk) and TEI. Only `--yes` without `--no-agent-fs` sets it. */
+  bundleAgentFs: boolean;
+  /** TEI image override for the host arch; `null` keeps the compose default (amd64). */
+  teiImage: string | null;
   error: string | null;
   logs: LogLine[];
 }
@@ -106,6 +117,8 @@ export interface OnboardProps {
   preset?: string;
   maxConcurrentTasks?: string;
   pullPolicy?: string;
+  containerEngine?: string;
+  noAgentFs?: boolean;
 }
 
 export type PullPolicy = "always" | "missing" | "never";
@@ -133,7 +146,7 @@ export const STEP_LABELS: { step: OnboardStep; label: string }[] = [
   { step: "integration_menu", label: "Integrations" },
   { step: "review", label: "Review" },
   { step: "generate", label: "Generate" },
-  { step: "prereq_check", label: "Docker" },
+  { step: "prereq_check", label: "Engine" },
   { step: "start", label: "Start" },
   { step: "health_check", label: "Health" },
   { step: "post_connect", label: "Connect" },
@@ -192,6 +205,8 @@ export const INITIAL_STATE: OnboardState = {
   githubName: "",
   slackBotToken: "",
   slackAppToken: "",
+  slackSigningSecret: "",
+  slackMode: "socket",
   gitlabToken: "",
   gitlabEmail: "",
   sentryToken: "",
@@ -199,8 +214,11 @@ export const INITIAL_STATE: OnboardState = {
   apiPort: 0,
   maxConcurrentTasks: null,
   pullPolicy: "always",
+  containerEngine: "auto",
   outputDir: process.cwd(),
   nonInteractive: false,
+  bundleAgentFs: false,
+  teiImage: null,
   error: null,
   logs: [],
 };
@@ -232,7 +250,7 @@ const STEP_DAG: Record<OnboardStep, OnboardStep[]> = {
   generate: ["prereq_check"],
   prereq_check: ["start", "done"],
   start: ["health_check"],
-  health_check: ["post_connect"],
+  health_check: ["post_connect", "done"],
   post_connect: ["post_dashboard"],
   post_dashboard: ["post_task", "done"],
   post_task: ["done"],
@@ -287,7 +305,7 @@ export function nextStep(current: OnboardStep, state: OnboardState): OnboardStep
       return "generate";
 
     case "prereq_check":
-      // If Docker is missing and user chose "files only", skip to done
+      // If the container engine is missing and user chose "files only", skip to done
       // Default: proceed to start
       return "start";
 

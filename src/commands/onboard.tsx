@@ -1,10 +1,24 @@
 import crypto from "node:crypto";
+import os from "node:os";
 import { Select } from "@inkjs/ui";
 import { Box, Text, useApp, useInput } from "ink";
 import { useCallback, useEffect, useRef, useState } from "react";
 import pkg from "../../package.json";
+import { getSlackConfiguration, isSlackConfigured } from "../slack/config.ts";
 import { getApiKey } from "../utils/api-key.ts";
-import { buildOnboardDashboardUrl } from "./onboard/dashboard-url.ts";
+import { scrubSecrets } from "../utils/secret-scrubber.ts";
+import {
+  CONTAINER_ENGINE_LABELS,
+  composeCommandText,
+  engineForCommands,
+  isContainerEnginePreference,
+  resolveContainerEnginePreference,
+} from "./onboard/container-engine.ts";
+import {
+  buildOnboardDashboardUrl,
+  maskDashboardUrlApiKey,
+  SETUP_URL_PATH,
+} from "./onboard/dashboard-url.ts";
 import {
   parseMaxConcurrentTasks,
   resolveNonInteractiveProvider,
@@ -27,6 +41,7 @@ import { PostTaskStep } from "./onboard/steps/post-task.tsx";
 import { PrereqCheckStep } from "./onboard/steps/prereq-check.tsx";
 import { ReviewStep } from "./onboard/steps/review.tsx";
 import { StartStep } from "./onboard/steps/start.tsx";
+import { teiImageForArch } from "./onboard/tei-image.ts";
 import {
   getStepProgress,
   INITIAL_STATE,
@@ -52,6 +67,8 @@ export function Onboard({
   preset,
   maxConcurrentTasks,
   pullPolicy,
+  containerEngine,
+  noAgentFs = false,
 }: OnboardProps) {
   const { exit } = useApp();
   const [state, setState] = useState<OnboardState>(() => {
@@ -74,6 +91,13 @@ export function Onboard({
       }
       initial.pullPolicy = pullPolicy;
     }
+    const engine = resolveContainerEnginePreference(containerEngine, process.env);
+    if (!engine.ok) {
+      initial.step = "error";
+      initial.error = engine.error;
+      return initial;
+    }
+    initial.containerEngine = engine.value;
     return initial;
   });
 
@@ -112,7 +136,7 @@ export function Onboard({
     (log: string, isDryRunAction = false) => {
       const prefix = isDryRunAction && dryRun ? "[DRY-RUN] Would: " : "";
       const id = nextLogId.current++;
-      setState((s) => ({ ...s, logs: [...s.logs, { id, text: `${prefix}${log}` }] }));
+      setState((s) => ({ ...s, logs: [...s.logs, { id, text: scrubSecrets(`${prefix}${log}`) }] }));
     },
     [dryRun],
   );
@@ -189,9 +213,10 @@ export function Onboard({
       }
     }
 
+    const slackConfig = getSlackConfiguration(process.env);
     const integrations = {
       github: !!process.env.GITHUB_TOKEN,
-      slack: !!process.env.SLACK_BOT_TOKEN,
+      slack: isSlackConfigured(process.env),
       gitlab: !!process.env.GITLAB_TOKEN,
       sentry: !!process.env.SENTRY_AUTH_TOKEN,
     };
@@ -202,6 +227,9 @@ export function Onboard({
     addLog(
       `Provider: ${providerConfig.state.provider} → ${providerConfig.state.harness} (${providerConfig.credentialLabel})`,
     );
+    if (providerConfig.missingCredentialWarning) {
+      addLog(`Warning: ${providerConfig.missingCredentialWarning}`);
+    }
     if (Object.values(integrations).some(Boolean)) {
       const enabled = Object.entries(integrations)
         .filter(([, v]) => v)
@@ -209,8 +237,15 @@ export function Onboard({
       addLog(`Integrations: ${enabled.join(", ")}`);
     }
 
+    const bundleAgentFs = !noAgentFs;
+    if (bundleAgentFs) {
+      addLog("Bundling agent-fs and TEI (local files and memory; --no-agent-fs to skip)");
+    }
+
     goToStep("generate", {
       nonInteractive: true,
+      bundleAgentFs,
+      teiImage: bundleAgentFs ? teiImageForArch(os.arch()) : null,
       deployType: "local",
       presetId: selectedPreset.id,
       services: selectedPreset.services,
@@ -223,12 +258,14 @@ export function Onboard({
       githubName: process.env.GITHUB_NAME || "",
       slackBotToken: process.env.SLACK_BOT_TOKEN || "",
       slackAppToken: process.env.SLACK_APP_TOKEN || "",
+      slackSigningSecret: process.env.SLACK_SIGNING_SECRET || "",
+      slackMode: slackConfig.mode ?? "socket",
       gitlabToken: process.env.GITLAB_TOKEN || "",
       gitlabEmail: process.env.GITLAB_EMAIL || "",
       sentryToken: process.env.SENTRY_AUTH_TOKEN || "",
       sentryOrg: process.env.SENTRY_ORG || "",
     });
-  }, [yes, preset, state.step, addLog, goToStep, goToError]);
+  }, [yes, preset, noAgentFs, state.step, addLog, goToStep, goToError]);
 
   // Interactive welcome: auto-advance after detecting existing setup
   useEffect(() => {
@@ -256,7 +293,7 @@ export function Onboard({
   if (state.step === "error") {
     return (
       <Box flexDirection="column" padding={1}>
-        <Text color="red">Onboard failed: {state.error}</Text>
+        <Text color="red">Onboard failed: {scrubSecrets(state.error)}</Text>
       </Box>
     );
   }
@@ -299,16 +336,30 @@ export function Onboard({
             <Text>
               API: <Text color="cyan">{apiUrl}</Text>
             </Text>
-            <Text>
-              Dashboard: <Text color="cyan">{dashUrl}</Text>
-            </Text>
+            {process.env.AGENT_SWARM_INSTALLER !== "1" && (
+              <>
+                <Text>
+                  Dashboard:{" "}
+                  <Text color="cyan">{scrubSecrets(maskDashboardUrlApiKey(dashUrl))}</Text>
+                </Text>
+                {!dryRun && (
+                  <Text dimColor>Full link (contains API key): cat {SETUP_URL_PATH}</Text>
+                )}
+              </>
+            )}
             {agentCount > 0 && <Text>Agents: {agentCount} configured</Text>}
             <Text dimColor>Files: docker-compose.yml, .env, .agent-swarm/config.json</Text>
           </Box>
           <Box marginTop={1} flexDirection="column">
             <Text bold>Useful commands:</Text>
-            <Text dimColor> docker compose logs -f</Text>
-            <Text dimColor> docker compose down</Text>
+            <Text dimColor>
+              {" "}
+              {composeCommandText(engineForCommands(state.containerEngine), "logs -f")}
+            </Text>
+            <Text dimColor>
+              {" "}
+              {composeCommandText(engineForCommands(state.containerEngine), "down")}
+            </Text>
             <Text dimColor> agent-swarm setup</Text>
           </Box>
         </Box>
@@ -337,8 +388,22 @@ function renderStep(step: OnboardStep, props: StepProps) {
           <Text bold>How would you like to deploy your swarm?</Text>
           <Box marginTop={1}>
             <Select
-              options={[{ label: "Local (Docker Compose)", value: "local" }]}
-              onChange={() => props.goToNext({ deployType: "local" })}
+              defaultValue={props.state.containerEngine}
+              options={[
+                {
+                  label: "Local, auto-detect engine (Docker if installed, else Podman)",
+                  value: "auto",
+                },
+                { label: `Local (${CONTAINER_ENGINE_LABELS.docker} Compose)`, value: "docker" },
+                {
+                  label: `Local (${CONTAINER_ENGINE_LABELS.podman} Compose, rootless)`,
+                  value: "podman",
+                },
+              ]}
+              onChange={(value) => {
+                if (!isContainerEnginePreference(value)) return;
+                props.goToNext({ deployType: "local", containerEngine: value });
+              }}
             />
           </Box>
           <Text dimColor>Remote (SSH) — Coming soon</Text>

@@ -1,8 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { resolveHttpAuditUserId } from "@/be/audit-user";
+import { resolveHttpAuditUserId, resolveHttpRequesterUserId } from "@/be/audit-user";
 import { normalizeDate } from "@/be/date-utils";
-import { getAgentById, getDbClient } from "@/be/db";
 import {
   createOAuthApp,
   deleteAuthorizationById,
@@ -26,6 +25,7 @@ import {
   type ConnectionAuthSummary,
   connectionAuthInputFromFlat,
   connectionAuthSummary,
+  deleteScriptConnection,
   findCredentialBindingByIdentity,
   getCredentialBindingById,
   getScriptConnectionById,
@@ -37,10 +37,12 @@ import {
   type ScriptConnectionKind,
   type ScriptConnectionRecord,
   type ScriptCredentialBindingRecord,
+  SqlDsnInputSchema,
   setScriptConnectionEnabled,
   upsertCredentialBinding,
   upsertScriptConnection,
 } from "@/be/script-connections";
+import { getStorage } from "@/be/storage";
 import { listVendoredOpenapiEntries } from "@/be/vendored-openapi";
 import { assertOAuthAppUrlsSafe, assertOAuthEgressUrlSafe } from "@/oauth/app-validation";
 import { forceRefreshAuthorizationOrThrow, forceRefreshTokenOrThrow } from "@/oauth/ensure-token";
@@ -52,7 +54,6 @@ import {
   listOAuthPresets,
 } from "@/oauth/presets";
 import { buildAuthorizationUrl } from "@/oauth/wrapper";
-import { can } from "@/rbac";
 import {
   CredentialBindingSchema,
   placeholderForConfigKey,
@@ -65,9 +66,10 @@ import {
   type IntegrationType,
 } from "@/telemetry";
 import type { OAuthApp } from "@/tracker/types";
-import { getRequestAuth } from "@/utils/request-auth-context";
+import { createSsrfGuardedFetch, EgressDeniedError } from "@/utils/egress-guard";
 import { resolveScopedResourceId, scopedResourceScopeIdSchema } from "@/utils/scoped-resource";
 import { registerVolatileSecret, scrubSecrets } from "@/utils/secret-scrubber";
+import { ensureHttpPermission } from "./config";
 import { staticOAuthCallbackUri } from "./oauth-callback";
 import { route } from "./route-def";
 import { jsonError } from "./utils";
@@ -79,7 +81,7 @@ const providerSchema = z
   .regex(/^[A-Za-z0-9_-]+$/);
 
 const scopeSchema = z.enum(["global", "agent", "repo"]);
-const connectionKindSchema = z.enum(["openapi", "graphql", "mcp"]);
+const connectionKindSchema = z.enum(["openapi", "graphql", "mcp", "sql"]);
 
 const idParamsSchema = z.object({ id: z.string().uuid() });
 const providerParamsSchema = z.object({ provider: providerSchema });
@@ -132,6 +134,7 @@ const upsertConnectionBodySchema = z.discriminatedUnion("kind", [
     kind: z.literal("mcp"),
     mcpServerId: z.string().uuid(),
   }),
+  connectionBaseBodySchema.extend({ kind: z.literal("sql"), dsn: SqlDsnInputSchema.optional() }),
 ]);
 
 const disableConnectionBodySchema = z.object({ enabled: z.boolean() });
@@ -231,7 +234,7 @@ const connectionAuthTypeResponseSchema = z.enum(["none", "bearer", "header", "qu
 // value (never written via this handler's upsert path, but readable via the
 // list/get routes for rows written elsewhere) — wider than the HTTP-body-only
 // `connectionKindSchema` above.
-const connectionRecordKindSchema = z.enum(["raw", "openapi", "mcp", "graphql"]);
+const connectionRecordKindSchema = z.enum(["raw", "openapi", "mcp", "graphql", "sql"]);
 
 const bindingSummarySchema = z.object({
   id: z.string(),
@@ -369,6 +372,7 @@ const oauthPresetSchema = z.object({
   requiresRefreshTokenRotation: z.boolean().optional(),
   extraParams: z.record(z.string(), z.string()).optional(),
   setupHints: z.array(z.string()),
+  hiddenInCatalog: z.boolean().optional(),
 });
 
 const sanitizedAuthorizationSchema = z.object({
@@ -547,6 +551,27 @@ const setConnectionEnabledRoute = route({
     200: {
       description: "Updated script connection",
       schema: z.object({ connection: decoratedConnectionSchema }),
+    },
+    403: { description: "Only the lead agent can manage script connections" },
+    404: { description: "Script connection not found" },
+  },
+  rbac: { permission: "script-connection.manage" },
+});
+
+const deleteConnectionRoute = route({
+  method: "delete",
+  path: "/api/script-connections/{id}",
+  pattern: ["api", "script-connections", null],
+  operationId: "script_connections_delete",
+  summary: "Delete a script connection",
+  description:
+    "Hard-deletes the connection, its auto-managed credential binding, and any derived inline secret it owns.",
+  tags: ["Script Connections"],
+  params: idParamsSchema,
+  responses: {
+    200: {
+      description: "Script connection deleted",
+      schema: z.object({ deleted: z.literal(true), id: z.string() }),
     },
     403: { description: "Only the lead agent can manage script connections" },
     404: { description: "Script connection not found" },
@@ -1035,36 +1060,18 @@ const integrationsSurfaceCache = new Map<
 
 class SurfaceNotFoundError extends Error {}
 
-function singleHeader(req: IncomingMessage, name: string): string | undefined {
-  const raw = req.headers[name];
-  return Array.isArray(raw) ? raw[0] : raw;
-}
-
 async function ensureConnectionAdmin(
   req: IncomingMessage,
   res: ServerResponse,
   agentId: string | undefined,
 ): Promise<boolean> {
-  const auth = getRequestAuth(req);
-  if (auth?.kind === "operator" || auth?.kind === "user") return true;
-
-  const callerAgentId = agentId ?? singleHeader(req, "x-agent-id");
-  const agent = callerAgentId ? await getAgentById(callerAgentId) : undefined;
-  const decision = can({
-    principal: {
-      kind: "agent",
-      agentId: callerAgentId ?? "",
-      isLead: agent?.isLead ?? false,
-    },
-    verb: "script-connection.manage",
-    resource: { kind: "none" },
-    source: "http",
-  });
-  if (!decision.allow) {
-    jsonError(res, "Only the lead can manage script connections.", 403);
-    return false;
-  }
-  return true;
+  return ensureHttpPermission(
+    req,
+    res,
+    "script-connection.manage",
+    "Only the lead can manage script connections.",
+    agentId,
+  );
 }
 
 /**
@@ -1079,22 +1086,7 @@ async function ensureVerbAdmin(
   verb: "oauth-app.manage" | "oauth-authorization.manage",
   denyMessage: string,
 ): Promise<boolean> {
-  const auth = getRequestAuth(req);
-  if (auth?.kind === "operator" || auth?.kind === "user") return true;
-
-  const callerAgentId = agentId ?? singleHeader(req, "x-agent-id");
-  const agent = callerAgentId ? await getAgentById(callerAgentId) : undefined;
-  const decision = can({
-    principal: { kind: "agent", agentId: callerAgentId ?? "", isLead: agent?.isLead ?? false },
-    verb,
-    resource: { kind: "none" },
-    source: "http",
-  });
-  if (!decision.allow) {
-    jsonError(res, denyMessage, 403);
-    return false;
-  }
-  return true;
+  return ensureHttpPermission(req, res, verb, denyMessage, agentId);
 }
 
 async function ensureOAuthAppAdmin(
@@ -1330,14 +1322,16 @@ async function decorateConnections(
   );
 }
 
-function listConnections(
+async function listConnections(
   query: z.infer<typeof listConnectionsQuerySchema>,
 ): Promise<DecoratedConnection[]> {
-  const connections = listScriptConnections({
-    includeDisabled: true,
-    allScopes: true,
-    kind: query.kind as ScriptConnectionKind | undefined,
-  }).filter((connection) => {
+  const connections = (
+    await listScriptConnections({
+      includeDisabled: true,
+      allScopes: true,
+      kind: query.kind as ScriptConnectionKind | undefined,
+    })
+  ).filter((connection) => {
     if (query.scope && connection.scope !== query.scope) return false;
     if (query.scopeId && connection.scopeId !== query.scopeId) return false;
     return true;
@@ -1447,16 +1441,7 @@ async function sanitizeOAuthApp(row: OAuthAppRow) {
 }
 
 async function listOAuthApps() {
-  const rows = await getDbClient().query<OAuthAppRow>(
-    `SELECT a.id, a.provider, a.clientId, a.authorizeUrl, a.tokenUrl, a.redirectUri,
-            a.scopes, a.extraParamsJson, a.tokenAuthStyle, a.tokenBodyFormat, a.source,
-            z.id AS authorizationId, z.expiresAt AS tokenExpiresAt,
-            z.updatedAt AS tokenUpdatedAt, a.createdAt, a.updatedAt
-     FROM oauth_apps a
-     LEFT JOIN oauth_authorizations z ON z.appId = a.id AND z.label = 'default'
-     WHERE a.mcpServerId IS NULL
-     ORDER BY a.provider ASC`,
-  );
+  const rows: OAuthAppRow[] = await getStorage().repos.oauth.listProviderAppsWithDefaultToken();
   return Promise.all(rows.map(sanitizeOAuthApp));
 }
 
@@ -1465,7 +1450,10 @@ async function listOAuthApps() {
  * request was attempted (a revocationUrl is configured), false otherwise.
  * Network/HTTP failures are logged (scrubbed) and never fail the caller.
  */
-async function attemptRemoteRevocation(app: OAuthApp, accessToken: string): Promise<boolean> {
+export async function attemptRemoteRevocation(
+  app: OAuthApp,
+  accessToken: string,
+): Promise<boolean> {
   const revocationUrl = app.revocationUrl ?? undefined;
   if (!revocationUrl) return false;
 
@@ -1501,7 +1489,8 @@ async function attemptRemoteRevocation(app: OAuthApp, accessToken: string): Prom
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5_000);
   try {
-    await fetch(revocationUrl, {
+    // Guarded: a public name that resolves to a private address is refused too.
+    await createSsrfGuardedFetch(publicEndpointSsrfOptions())(revocationUrl, {
       method: "POST",
       headers,
       body: body.toString(),
@@ -1536,9 +1525,11 @@ function oauthDiscoveryUrls(inputUrl: string): string[] {
 
 async function fetchJsonMetadata(url: string, signal: AbortSignal): Promise<unknown> {
   let current = assertUrlSafe(url, publicEndpointSsrfOptions());
+  // Checks each hop's resolved address; the loop below still owns redirects.
+  const guardedFetch = createSsrfGuardedFetch(publicEndpointSsrfOptions());
   let response: Response | null = null;
   for (let hop = 0; hop <= 5; hop += 1) {
-    response = await fetch(current, {
+    response = await guardedFetch(current, {
       headers: { accept: "application/json" },
       signal,
       redirect: "manual",
@@ -1582,7 +1573,7 @@ function extractOAuthDiscovery(metadata: unknown) {
   };
 }
 
-async function discoverOAuthApp(url: string) {
+export async function discoverOAuthApp(url: string) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), DISCOVERY_TIMEOUT_MS);
   const failures: string[] = [];
@@ -1613,6 +1604,7 @@ async function discoverOAuthApp(url: string) {
 function isUrlSafetyError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return (
+    error instanceof EgressDeniedError ||
     error.message.startsWith("Refusing ") ||
     error.message.startsWith("Invalid URL:") ||
     error.message.startsWith("Missing hostname:")
@@ -1875,13 +1867,13 @@ async function deleteOAuthApp(
   const existing = (await getOAuthAppById(idOrProvider)) ?? (await getOAuthApp(idOrProvider));
   if (!existing || existing.mcpServerId !== null) return { deleted: false, warnings: [] };
   const warnings = collectOAuthAppDeletionWarnings(existing);
-  await getDbClient().transaction(async (tx) => {
+  await getStorage().transaction(async () => {
     // Revoke by THIS app's id — not the provider-keyed `deleteOAuthTokens`,
     // which targets the oldest same-provider app and would disconnect a
     // surviving sibling. The app DELETE also CASCADEs its authorizations; this
     // explicit delete keeps the scoping correct regardless of FK enforcement.
     await deleteAuthorizationsForApp(existing.id);
-    await tx.run("DELETE FROM oauth_apps WHERE id = ?", [existing.id]);
+    await getStorage().repos.oauth.deleteAppById(existing.id);
   });
   return { deleted: true, warnings };
 }
@@ -1912,7 +1904,7 @@ export async function handleScriptConnections(
     const parsed = await getConnectionRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
     const connection =
-      listScriptConnections({ includeDisabled: true, allScopes: true }).find(
+      (await listScriptConnections({ includeDisabled: true, allScopes: true })).find(
         (candidate) => candidate.id === parsed.params.id,
       ) ?? null;
     if (!connection) {
@@ -2032,6 +2024,7 @@ export async function handleScriptConnections(
           ? existingOpenapiConnection?.openapiSpecFetchedAt
           : undefined,
         mcpServerId: parsed.body.kind === "mcp" ? parsed.body.mcpServerId : null,
+        sqlDsn: parsed.body.kind === "sql" ? parsed.body.dsn : undefined,
         enabled,
         agentId,
         userId,
@@ -2100,6 +2093,19 @@ export async function handleScriptConnections(
     setConnectionEnabledRoute.respond(res, 200, {
       connection: (await decorateConnections([updated]))[0]!,
     });
+    return true;
+  }
+
+  if (deleteConnectionRoute.match(req.method, pathSegments)) {
+    const parsed = await deleteConnectionRoute.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+    if (!(await ensureConnectionAdmin(req, res, agentId))) return true;
+    const deleted = await deleteScriptConnection(parsed.params.id);
+    if (!deleted) {
+      jsonError(res, "Script connection not found.", 404);
+      return true;
+    }
+    deleteConnectionRoute.respond(res, 200, { deleted: true, id: deleted.id });
     return true;
   }
 
@@ -2379,7 +2385,7 @@ export async function handleScriptConnections(
         label,
         flow: "generic",
         ...(parsed.body?.finalRedirect ? { finalRedirect: parsed.body.finalRedirect } : {}),
-        userId: await resolveHttpAuditUserId(req, agentId),
+        userId: await resolveHttpRequesterUserId(req, agentId),
       });
       authorizeUrlRoute.respond(res, 200, {
         authorizeUrl: result.url,

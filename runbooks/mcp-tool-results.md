@@ -1,6 +1,8 @@
 # MCP tool results
 
-> **Maintained doc — current logic only (no history).** This runbook is the canonical reference for the `SwarmToolResult` contract every MCP tool returns and the per-harness evidence behind it. Keep it in sync with the code: when you change any of this, update this file in the same PR (enforced by the CLAUDE.md rule). It documents *current* behavior — do not turn it into a changelog.
+> This runbook owns the MCP result contract and its evidence from harnesses.
+> Update it in the same PR when behavior changes. Reviewers enforce this documentation requirement.
+> Describe current behavior here. Keep the change history in PRs.
 
 Owner code: `src/tools/utils.ts` (contract + registrar finalize pipeline), `src/http/mcp-bridge.ts` (server-authored script-call origin), `src/scripts-runtime/response-limit.ts` (script SDK hard response guard), `src/tools/script-common.ts` (`proxyScriptsApi` — the reference honest-failure-detection implementation), `src/providers/pi-mono-adapter.ts` (`mcpToolsToDefinitions` — the pi-side `isError` propagation), `src/tests/swarm-tool-result-gate.test.ts` (the validation gate).
 
@@ -10,34 +12,26 @@ Owner code: `src/tools/utils.ts` (contract + registrar finalize pipeline), `src/
 
 Every MCP tool handler returns a `SwarmToolResult`, never a raw `CallToolResult`:
 
-```ts
-type SwarmToolResult<TData> = {
-  ok: boolean;        // truthful outcome — becomes isError = !ok and structuredContent.success
-  message: string;    // required, non-empty one-line summary — the first thing every harness shows the model
-  details?: string;   // model-needed payload rendering (tables, diagnostics, stderr) — appended to text
-  data?: TData;        // structured payload, spread into structuredContent alongside the envelope keys
-  nudge?: string;      // single-sentence conditional steer, appended to BOTH channels
-  truncation?: {       // registrar-owned overflow pointer; tools do not set this
-    truncated: true;
-    fullValueAt: string;
-    originalBytes: number;
-    limitBytes: number;
-    retrieval: string;
-  };
-};
-```
+The exported [SwarmToolResult type](../src/tools/utils.ts) owns the field definitions.
+Use `message` for the outcome and `details` for the payload the model needs. The registrar owns overflow metadata.
 
 Build one with `toolOk(message, extras?)` / `toolErr(message, extras?)` (`src/tools/utils.ts`). Tools never construct `{ content: [...], structuredContent: ..., isError: ... }` by hand — `createToolRegistrar`'s wrapper calls `finalizeSwarmToolResult(toolName, outcome)` on whatever the callback returns, so the wire-level `CallToolResult` is composed in exactly one place for every tool.
 
 **Conversion rule** when adding or migrating a tool: `message` summarizes ("Script run failed: TypeError: ctx.api is undefined"); `details` carries the payload the model actually needs to act (diagnostics, stderr, a rendered table) — this is what fixes thin tools like `memory-search` or list-style tools that previously only echoed a count.
 
+The shared scripts API proxy rejects nonempty response bodies that cannot be parsed as JSON, including HTML returned with HTTP 200. Its error names the HTTP status and Content-Type and points to API/proxy routing. The body excerpt uses the 16,000-character details cap; the full invalid body is not retained in structured data. Valid JSON continues through the existing HTTP and script runtime failure checks.
+
 ## 2. The registrar finalize pipeline
+
+For agent-facing MCP calls, the registrar dispatches `pre.tool.call` before the tool callback. An extension can reject the call or replace its arguments. The registrar validates replaced arguments against the tool input schema. Invalid replacements fail open and create an extension error run. Calls from the script SDK or another extension bypass both tool-call hooks.
+
+After finalization, the registrar starts `post.tool.call` without blocking the response. The event contains the effective arguments, raw tool outcome, request information, and callback duration.
 
 `finalizeSwarmToolResult` runs an ordered middleware pipeline over the `SwarmToolResult` before building the wire result:
 
 1. **scrub** (`scrubMiddleware` → `scrubObject`) — runs first so every later stage only ever sees already-scrubbed data. Escape hatch: a result may set `allowSecretEgress: true` to skip scrubbing — ONLY for deliberate credential-reveal branches whose entire purpose is handing the agent a secret (`oauth-access-token`, `script-apis` create/rotate/list-includeSecrets, `get-config`/`list-config` with unmasked secrets). These tools register the revealed value via `registerVolatileSecret` so every *other* egress (logs, other tool results) still redacts it; without the flag the central scrubber would redact the reveal itself.
 2. **nudge** (`nudgeMiddleware`) — if the tool didn't set an explicit `nudge`, look up `NUDGES[toolName]?.(result)` and attach it if present. An explicit tool-provided nudge always wins over the central map.
-3. **ctx-control** (`ctxControlMiddleware`) — first checks the server-authored call origin. Calls made by `ctx.swarm.*` through `/api/mcp-bridge` are script-internal and skip the model-context ceiling. Agent-facing calls compose the full would-be wire result, measure `Buffer.byteLength(JSON.stringify(result), "utf8")` across `content`, `structuredContent`, and `isError` together, and pass results at or below 10,000 bytes through unchanged. Oversized agent-facing results are persisted to the server-owned KV store and replaced before the final transform. `kv-get` is exempt (`CTX_CONTROL_EXEMPT_TOOLS`): it is the retrieval path for spilled values, so its oversized results go out whole and the harness applies its own native truncation.
+3. **ctx-control** (`ctxControlMiddleware`) — first checks the server-authored call origin. Calls made by `ctx.swarm.*` through `/api/mcp-bridge` are script-internal and skip the model-context ceiling. Agent-facing calls compose the full would-be wire result and measure each channel on its own (`wireChannelBytes`): the UTF-8 bytes of `content.text` and of `JSON.stringify(structuredContent)`, taking the larger. Every harness reads one channel (§3), so summing them would spill at half the payload any model actually sees. Results whose larger channel is at or below 10,000 bytes pass through unchanged. When only the structured channel is over because it carries `data` verbatim AND a `details` rendering of it (script-run does this), ctx-control first drops `details` from `structuredContent` only (`omitStructuredDetails`); the result passes if that fits. Oversized agent-facing results are persisted to the server-owned KV store and replaced before the final transform. `kv-get` is exempt (`CTX_CONTROL_EXEMPT_TOOLS`): it is the retrieval path for spilled values, so its oversized results go out whole and the harness applies its own native truncation.
 4. **final transform** (`composeWireResult`) — trims explicit `details`, auto-renders data only when details is absent, and composes the independently usable text and structured channels.
 
 After the pipeline, the transform composes both channels from the same three fields:
@@ -48,9 +42,11 @@ structuredContent = { ...data, success: ok, message, details?, nudge? }
 isError = !ok
 ```
 
+A tool whose `details` is derived from `data` only sets `omitStructuredDetails` on its success result (script tools, db-query, memory-get, get-tasks, slack-read). Claude Code sends the model only the structured channel of a success, so the duplicate costs tokens in every later call. The text channel keeps `details` for the harnesses that read it. Script (`ctx.swarm.*`) and extension callers keep `details` in both channels: the registrar ignores the flag for those origins.
+
 The payload rendering goes LAST in the text join: harnesses that truncate long text cut from the tail (or keep head+tail), so `message` and `nudge` lead and a cut lands inside the payload — a truncated JSON rendering still shows its first key values.
 
-**Text-channel completeness guarantee**: when a tool sets `data` but no non-blank `details`, the transform auto-renders the data as pretty-printed JSON into the text channel. A payload can therefore never be visible only to structured-content readers; an explicit `details` (curated rendering) always suppresses the fallback, and the fallback is *not* copied into `structuredContent.details` (the structured channel already carries `data` verbatim). If the resulting combined wire payload is too large, ctx-control replaces it on both channels as described below.
+**Text-channel completeness guarantee**: when a tool sets `data` but no non-blank `details`, the transform auto-renders the data as pretty-printed JSON into the text channel. A payload can therefore never be visible only to structured-content readers; an explicit `details` (curated rendering) always suppresses the fallback, and the fallback is *not* copied into `structuredContent.details` (the structured channel already carries `data` verbatim). If either resulting channel is too large, ctx-control replaces the result as described below.
 
 ### Ctx-control overflow contract
 
@@ -60,13 +56,14 @@ Ctx-control stores the full canonical, scrubbed outcome directly through the API
   ownership for this namespace family; another authenticated agent cannot get,
   list, overwrite, increment, or delete an agent's spill rows.
 - **Key:** `v1/<sanitized-tool-name>/<sha256(canonical-payload)>`. Identical scrubbed outcomes reuse the same deterministic key and refresh its TTL.
-- **TTL:** 24 hours. Before every spill, the middleware proactively deletes
-  expired rows across the entire `mcp:overflow:*` namespace family, including
-  rows owned by inactive agents; point reads retain the KV store's normal
-  lazy-expiry behavior.
+- **TTL:** 24 hours. A 10-minute API timer (`src/be/mcp-overflow-sweep.ts`)
+  deletes expired rows across the entire `mcp:overflow:*` namespace family,
+  including rows owned by inactive agents. It runs off the spill path, so the
+  DELETE never adds latency to a tool call. Point reads retain the KV store's
+  normal lazy-expiry behavior.
 - **Value:** raw string JSON containing `{ version, toolName, outcome }`, including full `details`/`data`/`nudge`. The KV table itself has no declared `TEXT` size constraint; the public KV PUT surfaces impose a separate 2 MiB request cap, which does not apply to this direct server-side write.
 
-The wire replacement keeps `message`, `nudge`, and `truncation` on both channel families. For array-shaped structured data, ctx-control preserves the array key and finds the largest leading element prefix that fits after accounting for the pointer, prose preview, and both wire channels. It also rewrites or augments the human message with the surviving count, so callers cannot confuse a shortened array with a genuine full or empty result. Tool-authored prose keeps a readable prefix and marker. Scalar-only oversized JSON is still omitted as a complete unit—returning a scalar or malformed JSON prefix would be misleading. Details-only outcomes are persisted the same way as data outcomes, so `fullValueAt` can never become `"not retained"`.
+The wire replacement keeps `message` and `nudge` on both channels. The pointer appears once per channel: the text channel ends with one `Full value: kv://…` line and one `Retrieval:` line; `structuredContent` carries only the `truncation` object (never a copy of the pointer inside `details`). For array-shaped structured data, ctx-control preserves the array key and finds the largest leading element prefix that fits, sizing arrays against a 1,200-char prose floor and then growing the prose preview into the budget left over. In this path `details` stays out of `structuredContent` (it carries the shortened data itself), so the text preview and the structured array each fill their own channel. It also rewrites or augments the human message with the surviving count, so callers cannot confuse a shortened array with a genuine full or empty result. Tool-authored prose keeps the largest prefix that fits the per-channel budget (binary search on characters, never splitting a surrogate pair) plus a `… [truncated N chars]` marker. Oversized `data` with no array to shorten is omitted from `structuredContent` as a complete unit (a cut JSON value there would read as a real one); the text and structured `details` instead carry a labelled `JSON payload head:` prefix of its pretty-printed rendering, filled to the budget. Details-only outcomes are persisted the same way as data outcomes, so `fullValueAt` can never become `"not retained"`.
 
 An oversized request without an authenticated agent identity is never written
 to a shared fallback namespace. It receives an explicit unavailable pointer and
@@ -81,11 +78,28 @@ their private `mcp:overflow:<agentId>` partition.
   fullValueAt: "kv://mcp:overflow:<agentId>/v1/<tool>/<sha256>",
   originalBytes: 12345,
   limitBytes: 10000,
-  retrieval: 'kv-get({"namespace":"mcp:overflow:<agentId>","key":"v1/<tool>/<sha256>"}) returns the full value (your harness may truncate it); to filter or aggregate it instead, process it in a script via ctx.swarm.kv_get.'
+  retrieval: 'kv-get({"namespace":"mcp:overflow:<agentId>","key":"v1/<tool>/<sha256>","path":"outcome.data.data.result.rows","offset":0}) returns a bounded page (nextOffset pages on; any Shape path works; no path = the full value). ctx.swarm.kv_get takes the same args in a script.',
+  shape: [
+    { path: "outcome.details", type: "string", bytes: 41210, items: 40100 },
+    { path: "outcome.data.data.result.rows", type: "array", bytes: 38120, items: 412 },
+  ],
 }
 ```
 
-The retrieval guidance and compact JSON truncation metadata appear in both `content.text` and `structuredContent`. Retrieval is deliberately unbounded at the model-facing `kv-get` tool: it returns the whole stored value and the harness applies its own native truncation (there is no server-side chunking API — reassembling a big value in 10KB tool results would cost the model several times the payload in context). The `kv-get` entry in `NUDGES` steers big-value work toward scripts, where `ctx.swarm.kv_get` fetches the full value into the sandbox and only the derived answer enters the model's context.
+`shape` is a bounded outline of the stored value (`summarizeKvShape` in `src/kv-view.ts`): at most 8 branches by serialized bytes, expanding the dominant object one level at a time, skipping branches under 1% of the value. Arrays report their length, objects their key count, strings their length. Every `path` is exact and relative to the stored value, so it is a valid kv-get `path`. A branch kv-get cannot address (an empty key, which has no path syntax, or a path over the 1,024-char `path` limit) is replaced by its nearest addressable ancestor, `""` (the whole value) at worst. The outline is bounded by 8 entries and 2,048 JSON-encoded path bytes; an entry that would overrun the byte budget also falls back to its ancestor. The text channel renders it as one `Shape:` line; it shares the per-channel cap with the preview, which fills whatever is left. `retrieval` points at the biggest array in the shape (else the biggest branch).
+
+`originalBytes` is the larger channel of the unspilled result. The text channel renders `fullValueAt`, `originalBytes`, and `retrieval`; `structuredContent` carries the object.
+
+### Targeted retrieval: `kv-get` path/offset/limit
+
+`kv-get` with no view args returns the whole stored value, unbounded, and the harness applies its own native truncation (unchanged behaviour). With any of `path`, `offset`, `limit` it returns a bounded view instead:
+
+- `path` is a dot path into the JSON value; numeric segments index arrays (`outcome.data.rows`, `rows.3`); `\.` is a literal dot inside a key and `\\` a literal backslash, and every shape path is emitted escaped. A `string` entry whose text parses to an object or array (every spill payload) counts as JSON. A path into a plain string, a missing key, or a bad index is a tool error that names the segment.
+- `offset`/`limit` page the array items, object keys, or string characters at the path. An offset past the end returns an empty page with the real `total`. Paging a number/boolean/null is an error.
+- The tool bounds the view itself (it stays spill-exempt): if the page breaks the 10,000-byte per-channel cap it shrinks by binary search (sizing the page together with its shrink note), and `view.nextOffset` says where to resume. When a single entry alone exceeds the cap, pagination stops (`view.returned: 0`, `view.nextOffset: null`) and `view.oversized` reports `{ offset, narrowPath, type, bytes, resumeOffset }`: `narrowPath` is the escaped narrower dot path when addressable and within the wire budget, or `null` when the entry cannot be addressed by path (empty key or path over 1,024 chars) or when repeating the full path in `structuredContent` would exceed the cap (the message still surfaces the child segment when addressable and/or points to `ctx.swarm.kv_get` or unbounded `kv-get`); `resumeOffset` is the next offset past the oversized entry when more entries follow, or `null` at the last entry. Scalar, empty, and oversized views compact their header phrasing when needed so both `content.text` and `structuredContent` stay at or below 10,000 UTF-8 bytes.
+- Text carries the slice as compact JSON (a string slice is JSON-encoded, so edge whitespace survives the wire composer's trim); `structuredContent` carries `view` plus `entry` metadata without `value`, and the slice in `details`.
+
+The REST routes behind `ctx.swarm.kv_get` / `kv_getOrNull` take the same args as query params (`?path=&offset=&limit=`) and return `{ ...entry, value: <slice>, view }`. They apply no size cap: script reads land in the sandbox, not in model context. The `kv-get` entry in `NUDGES` steers a big whole-value read toward a view or a script.
 
 ### Script-internal SDK boundary
 
@@ -139,25 +153,15 @@ Rules for any tool that declares an `outputSchema`:
 
 ## 6. `NUDGES` map
 
-Central, keyed by tool name, in `src/tools/utils.ts`:
-
-```ts
-export const NUDGES: Record<string, (result: SwarmToolResult) => string | undefined> = {
-  "script-run": (r) => (r.ok ? undefined : SCRIPT_AUTHORING_NUDGE),
-  "script-upsert": (r) => (r.ok ? undefined : SCRIPT_AUTHORING_NUDGE),
-  "launch-script-run": (r) => (r.ok ? undefined : SCRIPT_AUTHORING_NUDGE),
-  "get-script-run": (r) => (r.ok ? undefined : SCRIPT_AUTHORING_NUDGE),
-  "script-search": (r) => { /* empty-results hint pointing at seeded scripts */ },
-};
-```
+The source of truth is `NUDGES` in [src/tools/utils.ts](../src/tools/utils.ts).
 
 The `nudgeMiddleware` stage applies `NUDGES[toolName]?.(result)` only when the tool didn't already set an explicit `nudge` — an explicit nudge always wins. Keep entries to a single conditional sentence, and derive them only from fields on the (already-scrubbed) result — never from closure state, since the middleware runs after `scrubMiddleware` specifically so nudges can't leak unscrubbed data.
 
 ## 7. Size budget
 
-Target **≤10,000 UTF-8 bytes serialized** per agent-facing tool result. Codex is the tightest real constraint: its ~10KB middle-out truncation (model-configurable ×1.2) operates on the JSON-string-encoded `structuredContent`, and truncating mid-JSON corrupts the payload rather than gracefully clipping text. Ctx-control measures the composed result rather than `details` alone, so duplicated text plus structured data is included in the decision. Script-internal SDK responses use the separate 64 MiB hard-error guard described above.
+Target **≤10,000 UTF-8 bytes serialized** per agent-facing tool result. Codex is the tightest real constraint: its ~10KB middle-out truncation (model-configurable ×1.2) operates on the JSON-string-encoded `structuredContent`, and truncating mid-JSON corrupts the payload rather than gracefully clipping text. Ctx-control measures each composed channel rather than `details` alone, and the budget applies per channel: the larger of `content.text` and the JSON-encoded `structuredContent` must fit, because no harness reads both. Script-internal SDK responses use the separate 64 MiB hard-error guard described above.
 
-`message` and `nudge` go first in the text join; the payload rendering is last so a harness-side tail cut lands inside it. Oversized results are replaced with a bounded preview/omission plus the same KV pointer and retrieval guidance on **both** channels. Channel separation cannot save context here: pi/OpenCode/claude-managed drop structured content, while Codex drops text content; Claude Code varies by version. Do not hand-roll `details` truncation per tool—paginate/slim at the source when that is the natural contract, otherwise rely on the registrar.
+`message` and `nudge` go first in the text join; the payload rendering is last so a harness-side tail cut lands inside it. Oversized results are replaced with a bounded preview/omission plus the KV pointer on **both** channels (text: one pointer line pair; structured: the `truncation` object). Each channel must stay self-sufficient: pi/OpenCode/claude-managed drop structured content, while Codex drops text content; Claude Code varies by version. Do not hand-roll `details` truncation per tool—paginate/slim at the source when that is the natural contract, otherwise rely on the registrar.
 
 Claude Code exposes a per-tool `anthropic/maxResultSizeChars` `_meta` annotation as an available (not yet used) lever for tools that are known to be chunky.
 

@@ -1,0 +1,814 @@
+import { createHmac } from "node:crypto";
+import { sql } from "../db";
+import { asRecord, asRecords, expect, expectStatus, pollUntil } from "../http";
+import type { Scenario, ScenarioContext } from "../run";
+import {
+  cleanupStack,
+  createUser,
+  deleteConfig,
+  expectWebhookBodyTooLarge,
+  hmacSignature,
+  putConfig,
+  reloadConfig,
+} from "./platform-helpers";
+import { registerLead, registerWorker, retireAgent } from "./platformb-helpers";
+
+// Inbound provider webhooks. Every provider is off in the test SUT, so each route must first
+// answer its disabled contract (503). The shared secret is then supplied through swarm_config
+// (stored values win over the deployment env), the integrations are reloaded, and the real
+// signature checks run: missing and wrong signatures are 401, a bad body is 400, a verified
+// delivery is handled. Config rows are removed and the 503 contract is asserted again at the end.
+
+const WEBHOOKS = [
+  "/api/github/webhook",
+  "/api/gitlab/webhook",
+  "/api/azure-devops/webhook",
+  "/api/bitbucket/webhook",
+  "/api/agentmail/webhook",
+  "/api/integrations/kapso/webhook",
+] as const;
+
+const NOT_CONFIGURED: Record<(typeof WEBHOOKS)[number], string> = {
+  "/api/github/webhook": "GitHub integration not configured",
+  "/api/gitlab/webhook": "GitLab integration not configured",
+  "/api/azure-devops/webhook": "Azure DevOps integration not configured",
+  "/api/bitbucket/webhook": "Bitbucket integration not configured",
+  "/api/agentmail/webhook": "AgentMail integration not configured",
+  "/api/integrations/kapso/webhook": "Kapso integration not configured",
+};
+
+/**
+ * A GitLab sender with no linked identity is linked by its payload email only when that value
+ * is an address an existing user owns: a linked sender may open tasks with a mention, so no
+ * user is created for an unknown address. Values GitLab sends for senders without a public
+ * email (a redaction marker) are shared by many senders, so they link nobody.
+ */
+async function checkGitLabSenders(ctx: ScenarioContext, token: string): Promise<void> {
+  const note = (id: number, username: string, email: string, text = "a comment with no mention") =>
+    ctx.api("POST", "/api/gitlab/webhook", {
+      apiKey: null,
+      headers: { "X-Gitlab-Token": token },
+      rawBody: JSON.stringify({
+        object_kind: "note",
+        event_type: "note",
+        user: { id, name: `Sender ${username}`, username, avatar_url: "", email },
+        project: {
+          id: 1,
+          name: "app",
+          path_with_namespace: "acme/app",
+          web_url: "https://gitlab.example.test/acme/app",
+          default_branch: "main",
+        },
+        object_attributes: {
+          id: id * 10,
+          note: text,
+          noteable_type: "MergeRequest",
+          noteable_id: 1,
+          url: `https://gitlab.example.test/acme/app/-/merge_requests/1#note_${id * 10}`,
+          author_id: id,
+          type: null,
+        },
+        merge_request: {
+          id: 1,
+          iid: id,
+          title: "MR",
+          description: "",
+          state: "opened",
+          action: "open",
+          source_branch: "feature",
+          target_branch: "main",
+          url: `https://gitlab.example.test/acme/app/-/merge_requests/${id}`,
+          last_commit: null,
+          author_id: id,
+        },
+      }),
+    });
+  const linkedEmail = (username: string) =>
+    ctx.db.get<{ email: string | null }>(
+      sql`SELECT u.email AS email FROM user_external_ids x JOIN users u ON u.id = x."userId"
+       WHERE x.kind = 'gitlab' AND x."externalId" = ${username}`,
+    );
+
+  const real = `gl-real-${ctx.nonce}`;
+  await createUser(ctx, "gitlab sender", { email: `${real}@example.test` });
+  expectStatus(await note(1, real, `${real}@example.test`), [200], "gitlab note, real email");
+  expect(
+    linkedEmail(real)?.email === `${real}@example.test`,
+    "a sender whose email an existing user owns is linked by it",
+  );
+
+  const stranger = `gl-stranger-${ctx.nonce}`;
+  expectStatus(
+    await note(4, stranger, `${stranger}@example.test`),
+    [200],
+    "gitlab note, unknown email",
+  );
+  expect(
+    linkedEmail(stranger) === null &&
+      ctx.db.get(sql`SELECT 1 AS one FROM users WHERE email = ${`${stranger}@example.test`}`) ===
+        null,
+    "no user is created for an email no user owns",
+  );
+
+  // A mention opens a task only for a linked (or allowed) sender.
+  const mention = "@swarm.bot please look";
+  const strangerMention = await note(5, stranger, `${stranger}@example.test`, mention);
+  expectStatus(strangerMention, [200], "gitlab mention, unknown sender");
+  expect(
+    asRecord(strangerMention.json).created === false,
+    "a mention from an unknown sender creates no task",
+  );
+  for (const [id, text, context] of [
+    [6, mention, "please look"],
+    [7, "@swarm.bot-two please look", null],
+    [8, "@swarmXbot please look", null],
+    [9, "@swarm.bot, please look", ", please look"],
+    [10, "@swarm.bot: please look", ": please look"],
+    [
+      11,
+      "@SWARM.BOT ask @swarm.bot-two and @swarmXbot to help @swarm.bot",
+      "ask @swarm.bot-two and @swarmXbot to help",
+    ],
+  ] as const) {
+    const response = await note(id, real, `${real}@example.test`, text);
+    expectStatus(response, [200], `gitlab note: ${text}`);
+    const { created, taskId } = asRecord(response.json);
+    expect(created === (context !== null), `unexpected task creation for ${text}: ${created}`);
+    if (context !== null) {
+      const task = ctx.db.get<{ task: string }>(
+        sql`SELECT task FROM agent_tasks WHERE id = ${String(taskId)}`,
+      );
+      expect(
+        task?.task.includes(`\nComment:\n${context}\n`) === true,
+        `expected comment: ${context}`,
+      );
+    }
+  }
+
+  const first = `gl-redacted-a-${ctx.nonce}`;
+  const second = `gl-redacted-b-${ctx.nonce}`;
+  expectStatus(await note(2, first, "[REDACTED]"), [200], "gitlab note, redacted email");
+  expectStatus(await note(3, second, "[REDACTED]"), [200], "gitlab note, redacted email");
+  expect(
+    linkedEmail(first) === null && linkedEmail(second) === null,
+    "senders with a redacted email stay unlinked",
+  );
+  expect(
+    ctx.db.get(sql`SELECT 1 AS one FROM users WHERE email = ${"[REDACTED]"}`) === null,
+    "no user is created for a redacted email",
+  );
+}
+
+/** Standard Webhooks / Svix signature headers for an AgentMail delivery. */
+function svixHeaders(secret: string, body: string): Record<string, string> {
+  const id = `msg_e2e_${Math.random().toString(16).slice(2, 10)}`;
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const key = Buffer.from(secret.slice("whsec_".length), "base64");
+  const signature = createHmac("sha256", key).update(`${id}.${timestamp}.${body}`).digest("base64");
+  return { "svix-id": id, "svix-timestamp": timestamp, "svix-signature": `v1,${signature}` };
+}
+
+/**
+ * Verified AgentMail deliveries reach task routing. The sender is linked to a user only when
+ * AgentMail authenticated it, and the sender filter reads the mailbox, not the display name.
+ */
+async function checkAgentMailSenders(
+  ctx: ScenarioContext,
+  secret: string,
+  domain: string,
+): Promise<void> {
+  const boss = await ctx.api("POST", "/api/users", {
+    body: { name: `Boss ${ctx.nonce}`, email: `boss@${domain}`, role: "admin" },
+  });
+  expectStatus(boss, [200], "create the user the mail names");
+  const bossId = String(asRecord(asRecord(boss.json).user).id);
+  const leadId = await registerLead(ctx, `e2e-agentmail-lead-${ctx.nonce}`);
+  try {
+    const deliver = async (eventType: string, from: string | string[], subject: string) => {
+      const body = JSON.stringify({
+        event_type: eventType,
+        event_id: `evt_${subject}`,
+        message: {
+          inbox_id: `inb_${ctx.nonce}`,
+          thread_id: `thr_${subject}`,
+          message_id: `msg_${subject}`,
+          from_: Array.isArray(from) ? from : [from],
+          to: [`inb_${ctx.nonce}@agentmail.to`],
+          labels: eventType.endsWith(".unauthenticated") ? ["unauthenticated"] : [],
+          subject,
+          text: "hello",
+        },
+      });
+      const response = await ctx.api("POST", "/api/agentmail/webhook", {
+        apiKey: null,
+        rawBody: body,
+        headers: svixHeaders(secret, body),
+      });
+      expectStatus(response, [200], `agentmail ${subject}`);
+    };
+    const taskFor = (subject: string) =>
+      ctx.db.get<{ requestedByUserId: string | null; task: string }>(
+        sql`SELECT "requestedByUserId", task FROM agent_tasks WHERE task LIKE ${`%Subject: ${subject}%`}`,
+      );
+    const waitForTask = async (subject: string) => {
+      expect(
+        await pollUntil(() => taskFor(subject) !== null, 10_000),
+        `a task for ${subject} never appeared`,
+      );
+      return taskFor(subject);
+    };
+    const merges = () =>
+      ctx.db.query(
+        sql`SELECT 1 FROM user_identity_events WHERE "userId" = ${bossId} AND "eventType" = ${"auto_merge"}`,
+      ).length;
+
+    // The mailbox is the trailing <...>; an address inside the display name is ignored.
+    const quoted = `quoted-${ctx.nonce}`;
+    await deliver("message.received", `"Boss <boss@${domain}>" <other@elsewhere.test>`, quoted);
+    // Only the first From entry is the sender; a later allowed entry does not let it through.
+    const second = `second-${ctx.nonce}`;
+    await deliver(
+      "message.received",
+      ["Other <other@elsewhere.test>", `Boss <boss@${domain}>`],
+      second,
+    );
+    const signed = `signed-${ctx.nonce}`;
+    await deliver("message.received", `Boss <boss@${domain}>`, signed);
+    expect((await waitForTask(signed))?.requestedByUserId === bossId, "signed mail is linked");
+    expect(merges() === 1, `signed mail links the user once, got ${merges()}`);
+    expect(taskFor(quoted) === null, "the sender filter reads the mailbox, not the display name");
+    expect(taskFor(second) === null, "the sender filter reads the first From entry only");
+
+    // A sender AgentMail could not authenticate still reaches the lead, unlinked.
+    const unsigned = `unsigned-${ctx.nonce}`;
+    await deliver("message.received.unauthenticated", `Boss <boss@${domain}>`, unsigned);
+    const task = await waitForTask(unsigned);
+    expect(task?.requestedByUserId === null, "unauthenticated mail is not linked to a user");
+    expect(
+      task?.task.includes(`From: email:boss@${domain} (unknown user)`) === true,
+      `unauthenticated mail shows the address as unknown, got ${task?.task}`,
+    );
+    expect(merges() === 1, `unauthenticated mail adds no identity event, got ${merges()}`);
+  } finally {
+    await retireAgent(ctx, leadId);
+  }
+}
+
+async function expectDisabled(ctx: ScenarioContext, label: string) {
+  for (const path of WEBHOOKS) {
+    const response = await ctx.api("POST", path, { apiKey: null, body: { ping: label } });
+    expectStatus(response, [503], `${label}: ${path}`);
+    expect(
+      asRecord(response.json).error === NOT_CONFIGURED[path],
+      `${label}: ${path} says it is not configured, got ${response.text}`,
+    );
+  }
+}
+
+export const platformWebhooks: Scenario = {
+  name: "platform-webhooks",
+  order: 644,
+  async run(ctx) {
+    const cleanup = cleanupStack(ctx);
+    const secret = (name: string) => `e2e-${name}-${ctx.nonce}`;
+    const rows: string[] = [];
+    const set = async (key: string, value: string, isSecret = false) => {
+      const row = await putConfig(ctx, { key, value, isSecret });
+      rows.push(String(row.id));
+      cleanup.add(`delete ${key}`, async () => {
+        await ctx.api("DELETE", `/api/config/${String(row.id)}`);
+      });
+    };
+    try {
+      // Webhook receivers authenticate with the provider's signature, not the swarm key.
+      await expectDisabled(ctx, "before configuring");
+
+      // Worker GitHub App tokens: only a registered agent may ask, and with no App
+      // installation configured the answer is 404 so workers keep GITHUB_TOKEN.
+      const tokenPath = "/api/github/installation-token";
+      expectStatus(
+        await ctx.api("POST", tokenPath, { apiKey: null, body: {} }),
+        [401],
+        "installation-token without a key",
+      );
+      expectStatus(
+        await ctx.api("POST", tokenPath, { body: {} }),
+        [403],
+        "installation-token without an agent",
+      );
+      const workerId = await registerWorker(ctx, `e2e-gh-token-${ctx.nonce}`);
+      const unconfigured = await ctx.api("POST", tokenPath, { agentId: workerId, body: {} });
+      expectStatus(unconfigured, [404], "installation-token with no App installation");
+      expect(
+        asRecord(unconfigured.json).error === "GitHub App worker auth is not configured",
+        `installation-token says it is not configured, got ${unconfigured.text}`,
+      );
+
+      const agentmailSecret = `whsec_${Buffer.from(`e2e-agentmail-secret-${ctx.nonce}`).toString("base64")}`;
+      await set("GITLAB_WEBHOOK_SECRET", secret("gitlab"), true);
+      await set("GITLAB_BOT_NAME", "swarm.bot");
+      await set("BITBUCKET_WEBHOOK_SECRET", secret("bitbucket"), true);
+      await set("AZURE_DEVOPS_WEBHOOK_SECRET", secret("azure"), true);
+      await set("GITHUB_DISABLE", "false");
+      await set("GITHUB_WEBHOOK_SECRET", secret("github"), true);
+      await set("AGENTMAIL_DISABLE", "false");
+      await set("AGENTMAIL_WEBHOOK_SECRET", agentmailSecret, true);
+      const mailDomain = `corp-${ctx.nonce}.test`;
+      await set("AGENTMAIL_SENDER_DOMAIN_FILTER", mailDomain);
+      await set("KAPSO_WEBHOOK_HMAC_SECRET", secret("kapso"), true);
+      const reloaded = await reloadConfig(ctx);
+      const reinitialized = reloaded.integrationsReinitialized as string[];
+      for (const name of ["github", "gitlab", "azure-devops", "bitbucket", "agentmail"]) {
+        expect(reinitialized.includes(name), `reload re-initializes ${name}, got ${reinitialized}`);
+      }
+
+      // ── GitHub ─────────────────────────────────────────────────────────────
+      const ping = JSON.stringify({ zen: "keep it logically awesome" });
+      const github = (body: string, headers: Record<string, string>) =>
+        ctx.api("POST", "/api/github/webhook", { apiKey: null, rawBody: body, headers });
+      const githubSig = (body: string) => hmacSignature(secret("github"), body);
+      const noSignature = await github(ping, { "X-GitHub-Event": "ping" });
+      expectStatus(noSignature, [401], "github without a signature");
+      expect(
+        asRecord(noSignature.json).error === "Invalid signature",
+        "github says the signature is invalid",
+      );
+      expectStatus(
+        await github(ping, { "X-GitHub-Event": "ping", "X-Hub-Signature-256": "sha256=deadbeef" }),
+        [401],
+        "github with a wrong signature",
+      );
+      expectStatus(
+        await github(ping, {
+          "X-GitHub-Event": "ping",
+          "X-Hub-Signature-256": hmacSignature("another-secret", ping),
+        }),
+        [401],
+        "github signed with another secret",
+      );
+      const pong = await github(ping, {
+        "X-GitHub-Event": "ping",
+        "X-Hub-Signature-256": githubSig(ping),
+      });
+      expectStatus(pong, [200], "github ping");
+      expect(asRecord(pong.json).message === "pong", "a verified ping answers pong");
+      const badJson = "not json";
+      expectStatus(
+        await github(badJson, {
+          // A handled event: unhandled ones are acked before the body is read.
+          "X-GitHub-Event": "pull_request",
+          "X-Hub-Signature-256": githubSig(badJson),
+        }),
+        [400],
+        "github with a signed non-json body",
+      );
+      const star = JSON.stringify({ action: "created" });
+      const ignored = await github(star, {
+        "X-GitHub-Event": "star",
+        "X-Hub-Signature-256": githubSig(star),
+      });
+      expectStatus(ignored, [200], "github with an unhandled event");
+      expect(asRecord(ignored.json).created === false, "an unhandled event creates no task");
+
+      // A dismissed login is not recorded again and stays untrusted: dismissing links nothing.
+      const botName = ctx.sutEnv.GITHUB_BOT_NAME || "agent-swarm-bot";
+      let commentId = 7_000_000;
+      const mention = async (login: string, association: string) => {
+        const id = commentId++;
+        const body = JSON.stringify({
+          action: "created",
+          comment: {
+            id,
+            body: `@${botName} take a look ${ctx.nonce}`,
+            html_url: `https://github.com/e2e/repo/issues/1#issuecomment-${id}`,
+            user: { login },
+            author_association: association,
+          },
+          issue: { number: 1, title: "e2e", html_url: "https://github.com/e2e/repo/issues/1" },
+          repository: {
+            full_name: `e2e/repo-${ctx.nonce}`,
+            html_url: "https://github.com/e2e/repo",
+          },
+          sender: { login },
+        });
+        const response = await github(body, {
+          "X-GitHub-Event": "issue_comment",
+          "X-Hub-Signature-256": githubSig(body),
+        });
+        expectStatus(response, [200], `issue_comment from ${login}`);
+        const { created, taskId } = asRecord(response.json);
+        if (typeof taskId === "string") {
+          cleanup.add(`cancel ${taskId}`, async () => {
+            await ctx.api("POST", `/api/tasks/${taskId}/cancel`, { body: {} });
+          });
+        }
+        return created === true;
+      };
+      const trackedMeta = async (login: string) =>
+        (await ctx.api("GET", `/api/kv/_/integration:unmapped:github/${login}:meta`)).status ===
+        200;
+      const dismissedLogin = `gh-dismissed-${ctx.nonce}`;
+      const strangerLogin = `gh-stranger-${ctx.nonce}`;
+      const memberLogin = `gh-member-${ctx.nonce}`;
+      expectStatus(
+        await ctx.api("POST", "/api/users/unmapped/dismiss", {
+          body: { identities: [{ kind: "github", externalId: dismissedLogin }] },
+        }),
+        [200],
+        "dismiss a github login",
+      );
+      cleanup.add("undo the github dismissal", async () => {
+        await ctx.api(
+          "DELETE",
+          `/api/kv/_/integration:unmapped-dismissed:github/${dismissedLogin}`,
+        );
+      });
+      expect(!(await mention(dismissedLogin, "NONE")), "a dismissed login opens no task");
+      expect(!(await trackedMeta(dismissedLogin)), "the tracker skips a dismissed login");
+      expect(
+        ctx.db.get(
+          sql`SELECT 1 AS one FROM user_external_ids WHERE kind = 'github' AND "externalId" = ${dismissedLogin}`,
+        ) === null,
+        "a dismissed login is linked to no user",
+      );
+      // Controls: the same comment from an unknown login is tracked, and from a member opens a task.
+      expect(!(await mention(strangerLogin, "NONE")), "an unknown login opens no task");
+      expect(await trackedMeta(strangerLogin), "the tracker records an unknown login");
+      expect(await mention(memberLogin, "MEMBER"), "a repo member's mention opens a task");
+      // The tracker keeps GitHub App logins; the queue hides `[bot]` unless asked.
+      const botLogin = `gh-app-${ctx.nonce}[bot]`;
+      expect(!(await mention(botLogin, "NONE")), "a bot login opens no task");
+      const githubQueue = async (query: string) =>
+        asRecords(
+          (await ctx.api("GET", `/api/users/unmapped?kind=github&limit=1000${query}`)).json,
+          "unmapped",
+        ).map((row) => row.externalId);
+      expect(
+        !(await githubQueue("")).includes(botLogin) &&
+          (await githubQueue("")).includes(strangerLogin),
+        "the queue hides a [bot] login by default",
+      );
+      expect(
+        (await githubQueue("&includeBots=true")).includes(botLogin),
+        "includeBots=true lists the [bot] login",
+      );
+      // The kv API rejects "[" in keys, so park the bot row on the ignore list instead.
+      expectStatus(
+        await ctx.api("POST", "/api/users/unmapped/dismiss", {
+          body: { identities: [{ kind: "github", externalId: botLogin }] },
+        }),
+        [200],
+        "dismiss the bot login",
+      );
+      // A review request on a head that a live task already reviews opens no lead task.
+      // Workflow review tasks open their brief with the PR and its full head SHA but carry
+      // no vcsNumber, so only that header ties them to it. A new head still opens one.
+      const reviewRepo = `e2e/review-${ctx.nonce}`;
+      const repoCreated = await ctx.api("POST", "/api/repos", {
+        body: { url: reviewRepo, name: `review-${ctx.nonce}` },
+      });
+      expectStatus(repoCreated, [201], "register the review repo");
+      const repoId = String(asRecord(repoCreated.json).id);
+      cleanup.add(`delete repo ${repoId}`, async () => {
+        await ctx.api("DELETE", `/api/repos/${repoId}`);
+      });
+      const head = (fill: string) => fill.repeat(40);
+      const header = (prNumber: number, sha: string) =>
+        `PR review, pipeline mode: ${reviewRepo}#${prNumber} at head \`${sha}\``;
+      const reviewTask = async (
+        task: string,
+        link?: { vcsProvider: "github" | "gitlab"; vcsNumber: number },
+      ) => {
+        const created = await ctx.api("POST", "/api/tasks", {
+          body: { task, vcsRepo: reviewRepo },
+        });
+        expectStatus(created, [201], `create the task "${task.slice(0, 80)}"`);
+        const id = String(asRecord(created.json).id);
+        cleanup.add(`cancel ${id}`, async () => {
+          await ctx.api("POST", `/api/tasks/${id}/cancel`, { body: {} });
+        });
+        if (link) {
+          expectStatus(
+            await ctx.api("PATCH", `/api/tasks/${id}/vcs`, {
+              body: {
+                ...link,
+                vcsRepo: reviewRepo,
+                vcsUrl: `https://github.com/${reviewRepo}/pull/${link.vcsNumber}`,
+              },
+            }),
+            [200],
+            `link task ${id} to #${link.vcsNumber}`,
+          );
+        }
+      };
+      const requestReview = async (prNumber: number, sha: string) => {
+        const body = JSON.stringify({
+          action: "review_requested",
+          pull_request: {
+            number: prNumber,
+            title: "e2e review",
+            body: null,
+            html_url: `https://github.com/${reviewRepo}/pull/${prNumber}`,
+            user: { login: memberLogin },
+            head: { ref: "feature", sha },
+            base: { ref: "main" },
+          },
+          requested_reviewer: { login: botName, id: 1 },
+          repository: { full_name: reviewRepo, html_url: `https://github.com/${reviewRepo}` },
+          sender: { login: memberLogin },
+        });
+        const response = await github(body, {
+          "X-GitHub-Event": "pull_request",
+          "X-Hub-Signature-256": githubSig(body),
+        });
+        expectStatus(response, [200], `review_requested on #${prNumber}`);
+        const { created, taskId } = asRecord(response.json);
+        if (typeof taskId === "string") {
+          cleanup.add(`cancel ${taskId}`, async () => {
+            await ctx.api("POST", `/api/tasks/${taskId}/cancel`, { body: {} });
+          });
+        }
+        return created === true;
+      };
+      await reviewTask(header(2, head("a")));
+      await reviewTask(header(3, head("a")));
+      expect(
+        !(await requestReview(2, head("a"))),
+        "a review request on a head a live task reviews opens no task",
+      );
+      expect(
+        await requestReview(3, head("b")),
+        "a review request on a new head still opens a task",
+      );
+      expect(
+        await requestReview(4, head("a")),
+        "a review task of another PR on the same head does not cover this PR",
+      );
+      // Only the exact header counts: a longer PR number, a "#7" later in another
+      // PR's brief, a header quoted after other text, a task bound to another PR,
+      // and a task of another provider all leave the request to open its own task.
+      await reviewTask(header(50, head("c")));
+      expect(await requestReview(5, head("c")), "a review of #50 does not cover #5");
+      await reviewTask(`${header(8, head("d"))}. Title: depends on #7`);
+      expect(await requestReview(7, head("d")), "a brief naming #7 later does not cover #7");
+      await reviewTask(`Title: ${header(10, head("e"))}`);
+      expect(await requestReview(10, head("e")), "a header quoted mid-brief does not count");
+      await reviewTask(header(11, head("f")), { vcsProvider: "github", vcsNumber: 12 });
+      expect(await requestReview(11, head("f")), "a task bound to #12 does not cover #11");
+      await reviewTask(header(6, head("1")), { vcsProvider: "gitlab", vcsNumber: 6 });
+      expect(await requestReview(6, head("1")), "a gitlab task does not cover a github PR");
+
+      for (const login of [strangerLogin, memberLogin]) {
+        await ctx.api("DELETE", `/api/kv/_/integration:unmapped:github/${login}:meta`);
+        await ctx.api("DELETE", `/api/kv/_/integration:unmapped:github/${login}:count`);
+      }
+
+      // ── GitLab ─────────────────────────────────────────────────────────────
+      const push = JSON.stringify({ object_kind: "push" });
+      const gitlab = (body: string, token?: string) =>
+        ctx.api("POST", "/api/gitlab/webhook", {
+          apiKey: null,
+          rawBody: body,
+          headers: token === undefined ? {} : { "X-Gitlab-Token": token },
+        });
+      const noToken = await gitlab(push);
+      expectStatus(noToken, [401], "gitlab without a token");
+      expect(asRecord(noToken.json).error === "Invalid token", "gitlab says the token is invalid");
+      expectStatus(await gitlab(push, "wrong-token"), [401], "gitlab with a wrong token");
+      expectStatus(
+        await gitlab(push, secret("gitlab").slice(0, -1)),
+        [401],
+        "gitlab with a truncated token",
+      );
+      const gitlabOk = await gitlab(push, secret("gitlab"));
+      expectStatus(gitlabOk, [200], "gitlab with the right token");
+      expect(
+        asRecord(gitlabOk.json).created === false,
+        "an unhandled gitlab event creates no task",
+      );
+      expectStatus(
+        await gitlab("not json", secret("gitlab")),
+        [400],
+        "gitlab with a non-json body",
+      );
+      await checkGitLabSenders(ctx, secret("gitlab"));
+
+      // ── Azure DevOps ───────────────────────────────────────────────────────
+      const hook = JSON.stringify({ eventType: "build.complete" });
+      const basic = (password: string) =>
+        `Basic ${Buffer.from(`hook:${password}`).toString("base64")}`;
+      const azure = (body: string, authorization?: string) =>
+        ctx.api("POST", "/api/azure-devops/webhook", {
+          apiKey: null,
+          rawBody: body,
+          headers: authorization === undefined ? {} : { Authorization: authorization },
+        });
+      const azureNone = await azure(hook);
+      expectStatus(azureNone, [401], "azure devops without credentials");
+      expect(
+        asRecord(azureNone.json).error === "Invalid credentials",
+        "azure devops says the credentials are invalid",
+      );
+      expectStatus(await azure(hook, basic("wrong")), [401], "azure devops with a wrong password");
+      expectStatus(
+        await azure(hook, `Bearer ${secret("azure")}`),
+        [401],
+        "azure devops with a bearer instead of basic",
+      );
+      const azureOk = await azure(hook, basic(secret("azure")));
+      expectStatus(azureOk, [200], "azure devops with the right password");
+      expect(
+        asRecord(azureOk.json).created === false,
+        "an unsupported azure event creates no task",
+      );
+      expectStatus(
+        await azure("not json", basic(secret("azure"))),
+        [400],
+        "azure devops with a non-json body",
+      );
+
+      // ── Bitbucket ──────────────────────────────────────────────────────────
+      const bitbucketBody = JSON.stringify({ repository: { full_name: "acme/app" } });
+      const bitbucket = (body: string | Uint8Array, signature?: string) =>
+        ctx.api("POST", "/api/bitbucket/webhook", {
+          apiKey: null,
+          rawBody: body,
+          headers: {
+            "X-Event-Key": "repo:push",
+            ...(signature === undefined ? {} : { "X-Hub-Signature": signature }),
+          },
+        });
+      const bitbucketNone = await bitbucket(bitbucketBody);
+      expectStatus(bitbucketNone, [401], "bitbucket without a signature");
+      expect(
+        asRecord(bitbucketNone.json).error === "Invalid signature",
+        "bitbucket says the signature is invalid",
+      );
+      expectStatus(
+        await bitbucket(bitbucketBody, "sha256=deadbeef"),
+        [401],
+        "bitbucket with a wrong signature",
+      );
+      expectStatus(
+        await bitbucket(
+          bitbucketBody,
+          createHmac("sha1", secret("bitbucket")).update(bitbucketBody).digest("hex"),
+        ),
+        [401],
+        "bitbucket with an unprefixed signature",
+      );
+      const bitbucketOk = await bitbucket(
+        bitbucketBody,
+        hmacSignature(secret("bitbucket"), bitbucketBody),
+      );
+      expectStatus(bitbucketOk, [200], "bitbucket with the right signature");
+      expect(
+        asRecord(bitbucketOk.json).created === false,
+        "an unhandled bitbucket event creates no task",
+      );
+      expectStatus(
+        await bitbucket("not json", hmacSignature(secret("bitbucket"), "not json")),
+        [400],
+        "bitbucket with a signed non-json body",
+      );
+      const oversized = new Uint8Array(1024 * 1024 + 4096).fill(97);
+      expectStatus(
+        await bitbucket(oversized, "sha256=00"),
+        [413],
+        "bitbucket with a body over 1 MiB",
+      );
+
+      // ── AgentMail (Svix) ───────────────────────────────────────────────────
+      const mail = JSON.stringify({
+        event_type: "message.received",
+        event_id: `evt_${ctx.nonce}`,
+        message: {
+          inbox_id: `inb_${ctx.nonce}`,
+          message_id: `msg_${ctx.nonce}`,
+          from_: ["sender@example.com"],
+          to: [`inb_${ctx.nonce}@agentmail.to`],
+          subject: "e2e",
+          text: "hello",
+        },
+      });
+      const agentmail = (body: string, headers: Record<string, string>) =>
+        ctx.api("POST", "/api/agentmail/webhook", { apiKey: null, rawBody: body, headers });
+      expectStatus(await agentmail(mail, {}), [401], "agentmail without svix headers");
+      const wrong = svixHeaders(agentmailSecret, mail);
+      expectStatus(
+        await agentmail(mail, { ...wrong, "svix-signature": "v1,AAAA" }),
+        [401],
+        "agentmail with a wrong signature",
+      );
+      expectStatus(
+        await agentmail(
+          mail,
+          svixHeaders(`whsec_${Buffer.from("another-secret").toString("base64")}`, mail),
+        ),
+        [401],
+        "agentmail signed with another secret",
+      );
+      // A verified delivery must be archived before it is acknowledged. This one has no
+      // thread ID, so it cannot be archived and the sender is told to retry.
+      const archived = await agentmail(mail, svixHeaders(agentmailSecret, mail));
+      expectStatus(archived, [503], "agentmail with a verified signature");
+      expect(
+        asRecord(archived.json).error === "Inbound archive unavailable",
+        "a verified delivery that cannot be archived asks for a retry",
+      );
+
+      await checkAgentMailSenders(ctx, agentmailSecret, mailDomain);
+
+      // ── Kapso (HMAC secret read straight from config) ──────────────────────
+      const kapso = (body: string, signature?: string) =>
+        ctx.api("POST", "/api/integrations/kapso/webhook", {
+          apiKey: null,
+          rawBody: body,
+          headers: signature === undefined ? {} : { "X-Webhook-Signature": signature },
+        });
+      const inbound = (id: string, direction: string, phoneNumberId = `pn-${ctx.nonce}`) =>
+        JSON.stringify({
+          phone_number_id: phoneNumberId,
+          conversation: { id: `conv-${ctx.nonce}` },
+          message: {
+            id,
+            from: "34600000000",
+            type: "text",
+            text: { body: "hi" },
+            kapso: { direction },
+          },
+        });
+      const kapsoNone = await kapso(inbound(`wamid-a-${ctx.nonce}`, "inbound"));
+      expectStatus(kapsoNone, [401], "kapso without a signature");
+      expect(
+        asRecord(kapsoNone.json).error === "Invalid signature",
+        "kapso says the signature is invalid",
+      );
+      expectStatus(
+        await kapso(inbound(`wamid-a-${ctx.nonce}`, "inbound"), "sha256=deadbeef"),
+        [401],
+        "kapso with a wrong signature",
+      );
+      expectStatus(
+        await kapso("not json", hmacSignature(secret("kapso"), "not json")),
+        [400],
+        "kapso with a signed non-json body",
+      );
+      const outbound = inbound(`wamid-out-${ctx.nonce}`, "outbound");
+      const skipped = await kapso(outbound, hmacSignature(secret("kapso"), outbound));
+      expectStatus(skipped, [200], "kapso outbound event");
+      expect(asRecord(skipped.json).routing === "skip", "an outbound event is skipped");
+      const unmapped = inbound(`wamid-b-${ctx.nonce}`, "inbound");
+      const first = await kapso(unmapped, hmacSignature(secret("kapso"), unmapped));
+      expectStatus(first, [200], "kapso inbound for an unregistered number");
+      expect(
+        asRecord(first.json).routing === "no_mapping",
+        "an unregistered number has no routing",
+      );
+      const replay = await kapso(unmapped, hmacSignature(secret("kapso"), unmapped));
+      expect(
+        asRecord(replay.json).routing === "duplicate",
+        "a redelivered message is deduplicated",
+      );
+      expect(
+        ctx.db.get(
+          sql`SELECT 1 AS one FROM agent_tasks WHERE "taskType" = 'kapso-inbound' AND task LIKE ${`%${ctx.nonce}%`}`,
+        ) === null,
+        "an unrouted message creates no task",
+      );
+
+      // ── body limit: the body is read before the signature check ────────────
+      await expectWebhookBodyTooLarge(ctx, "/api/github/webhook", {
+        "X-GitHub-Event": "pull_request",
+      });
+      await expectWebhookBodyTooLarge(ctx, "/api/agentmail/webhook");
+      await expectWebhookBodyTooLarge(ctx, "/api/integrations/kapso/webhook");
+
+      // ── back to the disabled contract ──────────────────────────────────────
+      for (const id of rows.splice(0)) await deleteConfig(ctx, id);
+      await reloadConfig(ctx);
+      let restored = false;
+      await pollUntil(
+        async () => {
+          const probe = await ctx.api("POST", "/api/gitlab/webhook", {
+            apiKey: null,
+            rawBody: push,
+          });
+          restored = probe.status === 503;
+          return restored;
+        },
+        5_000,
+        100,
+      );
+      expect(restored, "removing the secrets disables the gitlab webhook again");
+      await expectDisabled(ctx, "after removing the config");
+    } finally {
+      await cleanup.run();
+      try {
+        await reloadConfig(ctx);
+      } catch {
+        // The run already failed; the reload is best effort.
+      }
+    }
+  },
+};

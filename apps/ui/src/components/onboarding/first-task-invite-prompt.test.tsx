@@ -1,0 +1,142 @@
+import { afterAll, afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test";
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
+import { act } from "react";
+
+// A DOM: the prompt opens from an effect. Removed after this file.
+GlobalRegistrator.register();
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const { createRoot } = await import("react-dom/client");
+afterAll(async () => {
+  await GlobalRegistrator.unregister();
+});
+
+const API_URL = "http://swarm.test";
+const USER_ID = "user-1";
+
+type StepStatus = "todo" | "done";
+let firstTask: StepStatus = "todo";
+let isAdmin = true;
+let supported = true;
+let userId: string | null = USER_ID;
+let teamSize: string | null = null;
+// Payloads arrive after the prompt mounts, unless a test says otherwise.
+let fetchedAt = () => Date.now() + 60_000;
+
+mock.module("@/api/hooks/use-onboarding", () => ({
+  useOnboarding: () => ({
+    data: { state: { steps: { first_task: { status: firstTask } } } },
+    dataUpdatedAt: fetchedAt(),
+    isFetchedAfterMount: true,
+  }),
+}));
+mock.module("@/api/hooks/use-config-api", () => ({
+  useConfigs: () => ({
+    data: teamSize === null ? [] : [{ key: "SWARM_ORG_TEAM_SIZE", value: teamSize }],
+  }),
+}));
+mock.module("@/lib/company-profile", () => require("../../lib/company-profile"));
+mock.module("@/api/hooks/use-invites-support", () => ({ useInvitesSupport: () => supported }));
+mock.module("@/lib/use-can", () => ({
+  ...require("../../lib/use-can"),
+  // Only a fresh answer that grants role management opens the prompt.
+  useCanPrompt: (verb: string) => isAdmin && verb === "user.role.manage",
+}));
+mock.module("@/contexts/current-user-context", () => ({
+  useCurrentUser: () => ({ userId }),
+}));
+mock.module("@/hooks/use-config", () => ({
+  useConfig: () => ({ config: { apiUrl: API_URL } }),
+}));
+// The real modules: a root `bun test` does not resolve the `@/` alias by itself.
+mock.module("@/hooks/use-dismissible-card-key", () =>
+  require("../../hooks/use-dismissible-card-key"),
+);
+mock.module("@/hooks/use-other-dialog-open", () => require("../../hooks/use-other-dialog-open"));
+// The dialog itself is the People page's: here only whether it opens matters.
+mock.module("@/pages/people/invite-dialog", () => ({
+  InviteDialog: ({
+    open,
+    intro,
+  }: {
+    open: boolean;
+    intro?: { title: string; description: string };
+  }) => (open ? <p data-testid="invite">{intro?.description}</p> : null),
+}));
+
+const { FirstTaskInvitePrompt, firstTaskInviteKey, resetFirstTaskInviteWatchForTests } =
+  await import("./first-task-invite-prompt");
+
+async function mount() {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const render = async () => {
+    await act(async () => {
+      root.render(<FirstTaskInvitePrompt />);
+    });
+  };
+  await render();
+  return {
+    rerender: render,
+    opened: () => container.querySelector('[data-testid="invite"]') !== null,
+    text: () => container.querySelector('[data-testid="invite"]')?.textContent ?? "",
+    unmount: () => act(() => root.unmount()),
+  };
+}
+
+/** The prompt opens this long after the step turns done. */
+const OPEN_DELAY_MS = 2_000;
+
+async function elapse(ms = OPEN_DELAY_MS) {
+  await act(async () => {
+    jest.advanceTimersByTime(ms);
+  });
+}
+
+beforeEach(() => {
+  firstTask = "todo";
+  isAdmin = true;
+  supported = true;
+  userId = USER_ID;
+  teamSize = null;
+  fetchedAt = () => Date.now() + 60_000;
+  localStorage.clear();
+  document.body.innerHTML = "";
+  resetFirstTaskInviteWatchForTests();
+  jest.useFakeTimers();
+});
+
+afterEach(() => {
+  jest.useRealTimers();
+});
+
+describe("FirstTaskInvitePrompt", () => {
+  test("opens once when the first task completes while the tab watches", async () => {
+    const view = await mount();
+    expect(view.opened()).toBe(false);
+
+    firstTask = "done";
+    await view.rerender();
+    await elapse();
+    expect(view.opened()).toBe(true);
+    expect(localStorage.getItem(firstTaskInviteKey(API_URL, USER_ID))).toBe("1");
+    await view.unmount();
+
+    // A new page load with the same swarm and user: never again.
+    firstTask = "todo";
+    const again = await mount();
+    firstTask = "done";
+    await again.rerender();
+    await elapse();
+    expect(again.opened()).toBe(false);
+  });
+
+  test("stays closed for a user who cannot invite", async () => {
+    isAdmin = false;
+    const view = await mount();
+    firstTask = "done";
+    await view.rerender();
+    await elapse();
+    expect(view.opened()).toBe(false);
+  });
+});

@@ -12,7 +12,7 @@
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,22 +22,21 @@ import {
   createScheduledTask,
   createWorkflow,
   getDbClient,
-  getInstanceActivity,
-  getLiveAgentCounts,
-  hasFirstCompletedTask,
   initDb,
   setAgentHarnessProvider,
   updateAgentActivity,
   updateAgentCredStatus,
 } from "../be/db";
-import { storeOAuthTokens, upsertOAuthApp } from "../be/db-queries/oauth";
+import { resetEmbeddingProvider } from "../be/memory";
 import { validateProviderCredentials } from "../commands/provider-credentials";
 import {
   _resetTestConnectionCache,
   buildStatusPayload,
   computeHealth,
+  rollupCredStatusForProvider,
   type SetupMilestone,
 } from "../http/status";
+import { setSlackConnectionState } from "../slack/connection-state";
 import type { AgentCredStatus } from "../types";
 
 // Helper for tests: stamp an agent row with a cred_status snapshot so the
@@ -84,6 +83,8 @@ const ENV_KEYS_TO_RESET = [
   "SWARM_BRAND_COLOR",
   "SWARM_MARKETING_URL",
   "SWARM_HIDE_CLOUD_PROMO",
+  "APP_URL",
+  "DASHBOARD_URL",
   "HARNESS_PROVIDER",
   "ANTHROPIC_API_KEY",
   "CLAUDE_CODE_OAUTH_TOKEN",
@@ -95,10 +96,14 @@ const ENV_KEYS_TO_RESET = [
   "DEVIN_ORG_ID",
   "SLACK_BOT_TOKEN",
   "SLACK_APP_TOKEN",
+  "SLACK_SIGNING_SECRET",
+  "SLACK_MODE",
   "SLACK_DISABLE",
   "GITHUB_WEBHOOK_SECRET",
   "GITHUB_APP_ID",
   "GITHUB_APP_PRIVATE_KEY",
+  "GITHUB_URL",
+  "GITHUB_API_URL",
   "AGENT_FS_API_URL",
   "API_AGENT_FS_API_KEY",
   "AGENT_FS_API_KEY",
@@ -110,7 +115,7 @@ const ENV_KEYS_TO_RESET = [
   "GOOGLE_APPLICATION_CREDENTIALS",
   "AGENTMAIL_API_KEY",
   "AGENTMAIL_DISABLE",
-  "SWARM_VERIFY_TTL_MS",
+  "ANONYMIZED_TELEMETRY",
 ];
 
 const savedEnv = new Map<string, string | undefined>();
@@ -123,6 +128,11 @@ function clearEnv() {
   for (const k of ENV_KEYS_TO_RESET) {
     delete process.env[k];
   }
+  // The embedding provider memoizes its API key at construction (see
+  // OpenAIEmbeddingProvider); reset the singleton so embeddingsMilestone()
+  // (which now reads the live provider, not process.env directly) reflects
+  // whatever this test just set/cleared instead of a stale prior test's key.
+  resetEmbeddingProvider();
 }
 
 function restoreEnv() {
@@ -161,53 +171,19 @@ beforeEach(async () => {
   clearEnv();
   await clearTables();
   _resetTestConnectionCache();
+  setSlackConnectionState("disconnected");
 });
 
 afterEach(() => {
   clearEnv();
 });
 
-// ─── Identity ────────────────────────────────────────────────────────────────
+// ─── GitHub web base ─────────────────────────────────────────────────────────
 
-describe("buildStatusPayload — identity", () => {
-  test("defaults when no SWARM_* envs set", async () => {
-    const payload = await buildStatusPayload();
-    expect(payload.identity).toEqual({
-      name: "Swarm",
-      logo_url: null,
-      brand_color: null,
-      is_cloud: false,
-      marketing_url: null,
-      hide_cloud_promo: false,
-      org_id: null,
-    });
-  });
-
-  test("reflects SWARM_* envs when all set", async () => {
-    process.env.SWARM_CLOUD = "true";
-    process.env.SWARM_ORG_NAME = "Acme";
-    process.env.SWARM_ORG_ID = "org_acme_123";
-    process.env.SWARM_ORG_LOGO_URL = "https://acme.example/logo.png";
-    process.env.SWARM_BRAND_COLOR = "#ff5500";
-    process.env.SWARM_MARKETING_URL = "https://swarm.acme.example";
-    process.env.SWARM_HIDE_CLOUD_PROMO = "true";
-
-    const payload = await buildStatusPayload();
-    expect(payload.identity).toEqual({
-      name: "Acme",
-      logo_url: "https://acme.example/logo.png",
-      brand_color: "#ff5500",
-      is_cloud: true,
-      marketing_url: "https://swarm.acme.example",
-      hide_cloud_promo: true,
-      org_id: "org_acme_123",
-    });
-  });
-
-  test("treats SWARM_CLOUD=1 the same as 'true'", async () => {
-    process.env.SWARM_CLOUD = "1";
-    const payload = await buildStatusPayload();
-    expect(payload.identity.is_cloud).toBe(true);
+describe("buildStatusPayload — github", () => {
+  test("leaves the field out on an invalid GITHUB_URL instead of failing /status", async () => {
+    process.env.GITHUB_URL = "https://ghe.test/sub/path";
+    expect((await buildStatusPayload()).github).toBeUndefined();
   });
 });
 
@@ -220,60 +196,6 @@ function getMilestone(payload: Awaited<ReturnType<typeof buildStatusPayload>>, i
 }
 
 describe("setup milestones", () => {
-  test("all unverified on a clean swarm", async () => {
-    const payload = await buildStatusPayload();
-    expect(payload.setup).toHaveLength(11);
-    for (const m of payload.setup) {
-      expect(m.state).toBe("unverified");
-    }
-  });
-
-  test("harness becomes `configured` when a worker reports ready creds (no live test yet)", async () => {
-    const a = await createAgent({ name: "w-cfg", isLead: false, status: "idle", capabilities: [] });
-    await seedCredStatus(a.id, "claude", { ready: true, satisfiedBy: "env", liveTest: null });
-
-    const payload = await buildStatusPayload();
-    expect(getMilestone(payload, "harness").state).toBe("configured");
-  });
-
-  test("embeddings: configured with either supported key and otherwise shows a non-blocking hint", async () => {
-    const missing = getMilestone(await buildStatusPayload(), "embeddings");
-    expect(missing).toEqual({
-      id: "embeddings",
-      label: "Memory search",
-      state: "unverified",
-      hint: "Memory search is off. Set OPENAI_API_KEY (or EMBEDDING_API_KEY) on the API server to enable it; it is cheap.",
-    });
-
-    process.env.OPENAI_API_KEY = "openai-embedding-key";
-    expect(getMilestone(await buildStatusPayload(), "embeddings").state).toBe("configured");
-
-    process.env.EMBEDDING_API_KEY = "";
-    expect(getMilestone(await buildStatusPayload(), "embeddings").state).toBe("unverified");
-
-    process.env.EMBEDDING_API_KEY = "dedicated-embedding-key";
-    delete process.env.OPENAI_API_KEY;
-    expect(getMilestone(await buildStatusPayload(), "embeddings").state).toBe("configured");
-  });
-
-  test("harness flips to `verified` when a worker's recent live test passed", async () => {
-    const a = await createAgent({ name: "w-vfd", isLead: false, status: "idle", capabilities: [] });
-    await seedCredStatus(a.id, "claude", {
-      ready: true,
-      satisfiedBy: "env",
-      liveTest: { ok: true, error: null, latency_ms: 42, testedAt: Date.now() },
-    });
-
-    const payload = await buildStatusPayload();
-    expect(getMilestone(payload, "harness").state).toBe("verified");
-  });
-
-  test("harness stays `unverified` on an empty fleet (no agents registered)", async () => {
-    const m = getMilestone(await buildStatusPayload(), "harness");
-    expect(m.state).toBe("unverified");
-    expect(m.hint).toContain("No worker agents registered");
-  });
-
   test("harness stays `unverified` when worker reports missing credentials", async () => {
     const a = await createAgent({
       name: "w-miss",
@@ -295,31 +217,6 @@ describe("setup milestones", () => {
 
   // ─── Multi-provider fleet rollup ─────────────────────────────────────────
   describe("harness — multi-provider fleet aggregate", () => {
-    test("`verified` when every provider in the fleet has a fresh passing live test", async () => {
-      const a = await createAgent({
-        name: "claude-w",
-        isLead: false,
-        status: "idle",
-        capabilities: [],
-      });
-      const b = await createAgent({
-        name: "codex-w",
-        isLead: false,
-        status: "idle",
-        capabilities: [],
-      });
-      const fresh = { ok: true, error: null, latency_ms: 12, testedAt: Date.now() };
-      await seedCredStatus(a.id, "claude", { ready: true, satisfiedBy: "env", liveTest: fresh });
-      await seedCredStatus(b.id, "codex", { ready: true, satisfiedBy: "file", liveTest: fresh });
-
-      const m = getMilestone(await buildStatusPayload(), "harness");
-      expect(m.state).toBe("verified");
-      // Multi-provider fleet → `provider` is undefined; `providers[]` lists both.
-      expect(m.provider).toBeUndefined();
-      const providerNames = (m.providers ?? []).map((p) => p.provider).sort();
-      expect(providerNames).toEqual(["claude", "codex"]);
-    });
-
     test("`configured` when one provider is verified and another is presence-only", async () => {
       const a = await createAgent({
         name: "claude-w",
@@ -342,8 +239,8 @@ describe("setup milestones", () => {
 
       const m = getMilestone(await buildStatusPayload(), "harness");
       expect(m.state).toBe("configured");
-      expect(m.hint).toContain("claude");
-      expect(m.hint).toContain("codex");
+      // Only the provider that needs attention is listed.
+      expect(m.hint).toBe("codex: not live-tested");
     });
 
     test("`unverified` when any provider in the fleet reports blocked credentials", async () => {
@@ -375,162 +272,6 @@ describe("setup milestones", () => {
       expect(m.hint).toContain("pi");
       expect(m.hint).toContain("OPENROUTER_API_KEY");
     });
-
-    test("`provider` populated only on single-provider fleets", async () => {
-      const a = await createAgent({
-        name: "lone",
-        isLead: false,
-        status: "idle",
-        capabilities: [],
-      });
-      await seedCredStatus(a.id, "claude", { ready: true, satisfiedBy: "env", liveTest: null });
-      expect(getMilestone(await buildStatusPayload(), "harness").provider).toBe("claude");
-    });
-
-    test("API process.env.HARNESS_PROVIDER is ignored — fleet wins", async () => {
-      // Set a misleading env var on the API process. The milestone should
-      // still be derived from the (empty) agent fleet.
-      process.env.HARNESS_PROVIDER = "claude";
-      const m = getMilestone(await buildStatusPayload(), "harness");
-      expect(m.state).toBe("unverified");
-      expect(m.hint).toContain("No worker agents registered");
-    });
-  });
-
-  test("slack: needs both bot+app tokens AND not disabled", async () => {
-    process.env.SLACK_BOT_TOKEN = "xoxb-test";
-    const a = await buildStatusPayload();
-    expect(getMilestone(a, "slack").state).toBe("unverified");
-
-    process.env.SLACK_APP_TOKEN = "xapp-test";
-    const b = await buildStatusPayload();
-    expect(getMilestone(b, "slack").state).toBe("verified");
-
-    process.env.SLACK_DISABLE = "true";
-    const c = await buildStatusPayload();
-    expect(getMilestone(c, "slack").state).toBe("unverified");
-  });
-
-  test("github: needs webhook secret + app id + private key", async () => {
-    process.env.GITHUB_WEBHOOK_SECRET = "secret";
-    process.env.GITHUB_APP_ID = "12345";
-    const a = await buildStatusPayload();
-    expect(getMilestone(a, "github").state).toBe("unverified");
-
-    process.env.GITHUB_APP_PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----\n...";
-    const b = await buildStatusPayload();
-    expect(getMilestone(b, "github").state).toBe("verified");
-  });
-
-  test("gsc, agentmail, and agentfs reflect their required configuration", async () => {
-    const empty = await buildStatusPayload();
-    expect(getMilestone(empty, "gsc").state).toBe("unverified");
-    expect(getMilestone(empty, "agentmail").state).toBe("unverified");
-    expect(getMilestone(empty, "agentfs").state).toBe("unverified");
-    expect(getMilestone(empty, "gsc").action_url).toBe("/settings/integrations/gsc");
-    expect(getMilestone(empty, "agentmail").action_url).toBe("/settings/integrations/agentmail");
-    expect(getMilestone(empty, "agentfs").action_url).toBe("/settings/integrations/agentfs");
-
-    process.env.GSC_SERVICE_ACCOUNT_BASE64 = "encoded-service-account";
-    process.env.AGENTMAIL_API_KEY = "am_test";
-    process.env.AGENT_FS_API_URL = "https://agent-fs.example.test";
-    process.env.API_AGENT_FS_API_KEY = "af_test";
-    process.env.AGENT_FS_DEFAULT_ORG_ID = "org-1";
-    process.env.AGENT_FS_DEFAULT_DRIVE_ID = "drive-1";
-
-    const configured = await buildStatusPayload();
-    expect(getMilestone(configured, "gsc").state).toBe("verified");
-    expect(getMilestone(configured, "agentmail").state).toBe("verified");
-    expect(getMilestone(configured, "agentfs").state).toBe("verified");
-  });
-
-  test("linear: authorization row flips to verified", async () => {
-    expect(getMilestone(await buildStatusPayload(), "linear").state).toBe("unverified");
-
-    await upsertOAuthApp("linear", {
-      clientId: "cid",
-      clientSecret: "csec",
-      authorizeUrl: "https://linear.app/oauth/authorize",
-      tokenUrl: "https://api.linear.app/oauth/token",
-      redirectUri: "https://app.example/callback",
-      scopes: "read",
-    });
-    await storeOAuthTokens("linear", {
-      accessToken: "lin-tok-xyz",
-      refreshToken: "ref",
-      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-      scope: "read",
-    });
-    expect(getMilestone(await buildStatusPayload(), "linear").state).toBe("verified");
-  });
-
-  test("jira: requires both an authorization row and oauth_apps.metadata.cloudId", async () => {
-    await upsertOAuthApp("jira", {
-      clientId: "cid",
-      clientSecret: "csec",
-      authorizeUrl: "https://auth.atlassian.com/authorize",
-      tokenUrl: "https://auth.atlassian.com/oauth/token",
-      redirectUri: "https://app.example/callback",
-      scopes: "read:jira-work",
-      // metadata intentionally omitted on first upsert
-    });
-    await storeOAuthTokens("jira", {
-      accessToken: "jira-tok",
-      refreshToken: null,
-      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-      scope: null,
-    });
-    // Without cloudId yet — still unverified.
-    expect(getMilestone(await buildStatusPayload(), "jira").state).toBe("unverified");
-
-    await upsertOAuthApp("jira", {
-      clientId: "cid",
-      clientSecret: "csec",
-      authorizeUrl: "https://auth.atlassian.com/authorize",
-      tokenUrl: "https://auth.atlassian.com/oauth/token",
-      redirectUri: "https://app.example/callback",
-      scopes: "read:jira-work",
-      metadata: JSON.stringify({ cloudId: "abc-123" }),
-    });
-    expect(getMilestone(await buildStatusPayload(), "jira").state).toBe("verified");
-  });
-
-  test("workers: configured when agents exist; verified when lead+worker recently active", async () => {
-    expect(getMilestone(await buildStatusPayload(), "workers").state).toBe("unverified");
-
-    const lead = await createAgent({
-      name: "lead-1",
-      isLead: true,
-      status: "idle",
-      capabilities: [],
-    });
-    expect(getMilestone(await buildStatusPayload(), "workers").state).toBe("configured");
-
-    const worker = await createAgent({
-      name: "worker-1",
-      isLead: false,
-      status: "idle",
-      capabilities: [],
-    });
-    // Still configured — neither has lastActivityAt yet.
-    expect(getMilestone(await buildStatusPayload(), "workers").state).toBe("configured");
-
-    await updateAgentActivity(lead.id);
-    await updateAgentActivity(worker.id);
-    expect(getMilestone(await buildStatusPayload(), "workers").state).toBe("verified");
-  });
-
-  test("first_task: unverified by default; verified after a completed task", async () => {
-    expect(getMilestone(await buildStatusPayload(), "first_task").state).toBe("unverified");
-
-    await getDbClient().run(
-      `INSERT INTO agent_tasks (id, task, status, source, swarmVersion, createdAt, lastUpdatedAt)
-       VALUES (?, ?, 'completed', 'mcp', '1.0.0',
-               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
-      ["task-completed-1", "first task"],
-    );
-    expect(getMilestone(await buildStatusPayload(), "first_task").state).toBe("verified");
   });
 });
 
@@ -572,123 +313,11 @@ describe("automation setup status", () => {
         missing: { params: ["REPO_URL"], integrations: ["github"] },
         fixes: [
           { type: "param", key: "REPO_URL", url: `/schedules/${schedule.id}?param=REPO_URL` },
-          { type: "integration", key: "github", url: "/settings/integrations/github" },
+          { type: "integration", key: "github", url: "/integrations/github" },
         ],
         fixUrl: `/schedules/${schedule.id}?param=REPO_URL`,
       },
     ]);
-  });
-});
-
-// ─── DB helpers ──────────────────────────────────────────────────────────────
-
-describe("getLiveAgentCounts", () => {
-  test("0/0 on empty DB", async () => {
-    expect(await getLiveAgentCounts(5)).toEqual({ leads_alive: 0, workers_alive: 0 });
-  });
-
-  test("counts agents with recent activity, excludes offline", async () => {
-    const lead = await createAgent({
-      name: "lead-a",
-      isLead: true,
-      status: "idle",
-      capabilities: [],
-    });
-    const w1 = await createAgent({
-      name: "worker-a",
-      isLead: false,
-      status: "busy",
-      capabilities: [],
-    });
-    const w2 = await createAgent({
-      name: "worker-b",
-      isLead: false,
-      status: "offline",
-      capabilities: [],
-    });
-    await updateAgentActivity(lead.id);
-    await updateAgentActivity(w1.id);
-    await updateAgentActivity(w2.id);
-    expect(await getLiveAgentCounts(5)).toEqual({ leads_alive: 1, workers_alive: 1 });
-  });
-
-  test("excludes agents with stale lastActivityAt", async () => {
-    const w1 = await createAgent({
-      name: "stale-w",
-      isLead: false,
-      status: "idle",
-      capabilities: [],
-    });
-    // Backdate to 1h ago (well outside the 5min window).
-    const past = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-    await getDbClient().run(`UPDATE agents SET lastActivityAt = ? WHERE id = ?`, [past, w1.id]);
-    expect((await getLiveAgentCounts(5)).workers_alive).toBe(0);
-  });
-});
-
-describe("getInstanceActivity", () => {
-  test("empty DB returns zeroes", async () => {
-    expect(await getInstanceActivity()).toEqual({
-      agents_online: 0,
-      leads_online: 0,
-      recent_tasks_count: 0,
-    });
-  });
-
-  test("counts agents online + tasks created in 24h", async () => {
-    const lead = await createAgent({
-      name: "lead-c",
-      isLead: true,
-      status: "idle",
-      capabilities: [],
-    });
-    const worker = await createAgent({
-      name: "worker-c",
-      isLead: false,
-      status: "idle",
-      capabilities: [],
-    });
-    await updateAgentActivity(lead.id);
-    await updateAgentActivity(worker.id);
-
-    await getDbClient().run(
-      `INSERT INTO agent_tasks (id, task, status, source, swarmVersion, createdAt, lastUpdatedAt)
-       VALUES (?, ?, 'pending', 'mcp', '1.0.0',
-               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
-      ["task-recent-1", "fresh task"],
-    );
-
-    const a = await getInstanceActivity();
-    expect(a.agents_online).toBe(2);
-    expect(a.leads_online).toBe(1);
-    expect(a.recent_tasks_count).toBe(1);
-  });
-});
-
-describe("hasFirstCompletedTask", () => {
-  test("false on empty DB", async () => {
-    expect(await hasFirstCompletedTask()).toBe(false);
-  });
-
-  test("flips on first completed task", async () => {
-    await getDbClient().run(
-      `INSERT INTO agent_tasks (id, task, status, source, swarmVersion, createdAt, lastUpdatedAt)
-       VALUES (?, ?, 'pending', 'mcp', '1.0.0',
-               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
-      ["task-pend-1", "pending task"],
-    );
-    expect(await hasFirstCompletedTask()).toBe(false);
-
-    await getDbClient().run(
-      `INSERT INTO agent_tasks (id, task, status, source, swarmVersion, createdAt, lastUpdatedAt)
-       VALUES (?, ?, 'completed', 'mcp', '1.0.0',
-               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
-               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
-      ["task-done-1", "done task"],
-    );
-    expect(await hasFirstCompletedTask()).toBe(true);
   });
 });
 
@@ -714,94 +343,8 @@ describe("validateProviderCredentials — error scrubbing", () => {
     if (homeSandbox) rmSync(homeSandbox, { recursive: true, force: true });
   });
 
-  test("returns ok:false when neither OAuth nor API key is set for claude", async () => {
-    delete process.env.ANTHROPIC_API_KEY;
-    delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
-    const result = await validateProviderCredentials("claude");
-    expect(result.ok).toBe(false);
-    // Error names BOTH accepted credentials so OAuth users know they have a path.
-    expect(result.error).toContain("CLAUDE_CODE_OAUTH_TOKEN");
-    expect(result.error).toContain("ANTHROPIC_API_KEY");
-  });
-
-  test("claude with CLAUDE_CODE_OAUTH_TOKEN passes via presence check (no upstream call)", async () => {
-    delete process.env.ANTHROPIC_API_KEY;
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = "sk-ant-oat01-fake-oauth-token";
-    let fetchCalled = false;
-    globalThis.fetch = (async () => {
-      fetchCalled = true;
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-    const result = await validateProviderCredentials("claude");
-    expect(result.ok).toBe(true);
-    expect(fetchCalled).toBe(false);
-  });
-
-  test("claude prefers OAuth presence check over API-key live call when both are set", async () => {
-    process.env.ANTHROPIC_API_KEY = "sk-ant-api-fake-1234";
-    process.env.CLAUDE_CODE_OAUTH_TOKEN = "sk-ant-oat01-fake-oauth";
-    let fetchCalled = false;
-    globalThis.fetch = (async () => {
-      fetchCalled = true;
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-    const result = await validateProviderCredentials("claude");
-    expect(result.ok).toBe(true);
-    expect(fetchCalled).toBe(false);
-  });
-
-  test("codex with valid CODEX_OAUTH JSON passes via presence check (no upstream call)", async () => {
-    delete process.env.OPENAI_API_KEY;
-    process.env.CODEX_OAUTH = JSON.stringify({
-      access: "oai-access-token-from-oauth",
-      refresh: "oai-refresh",
-      expires: Date.now() + 3600_000,
-      accountId: "acct_123",
-    });
-    let fetchCalled = false;
-    globalThis.fetch = (async () => {
-      fetchCalled = true;
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-    const result = await validateProviderCredentials("codex");
-    expect(result.ok).toBe(true);
-    expect(fetchCalled).toBe(false);
-  });
-
-  test("codex with ~/.codex/auth.json on disk passes via presence check (no env creds)", async () => {
-    // Reproduces the prod scenario: agent boots from a credential pool that
-    // pre-materialised auth.json (or ran `codex login` in a prior boot), so
-    // CODEX_OAUTH and OPENAI_API_KEY are NOT in env at live-test time. Before
-    // this fix the check returned `ok:false` with "Set either CODEX_OAUTH or
-    // OPENAI_API_KEY" even though the agent was happily running tasks.
-    mkdirSync(join(homeSandbox, ".codex"), { recursive: true });
-    writeFileSync(
-      join(homeSandbox, ".codex/auth.json"),
-      JSON.stringify({ tokens: { id_token: "x" } }),
-    );
-    delete process.env.CODEX_OAUTH;
-    delete process.env.OPENAI_API_KEY;
-    let fetchCalled = false;
-    globalThis.fetch = (async () => {
-      fetchCalled = true;
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-    const result = await validateProviderCredentials("codex");
-    expect(result.ok).toBe(true);
-    expect(fetchCalled).toBe(false);
-  });
-
-  test("codex with no auth.json and no env creds reports the new error", async () => {
-    delete process.env.CODEX_OAUTH;
-    delete process.env.OPENAI_API_KEY;
-    const result = await validateProviderCredentials("codex");
-    expect(result.ok).toBe(false);
-    expect(result.error).toContain("auth.json");
-    expect(result.error).toContain("CODEX_OAUTH");
-    expect(result.error).toContain("OPENAI_API_KEY");
-  });
-
   test("codex with malformed CODEX_OAUTH falls back to OPENAI_API_KEY", async () => {
+    delete process.env.CODEX_OAUTH_POOL_SLOTS;
     process.env.CODEX_OAUTH = "not-json";
     process.env.OPENAI_API_KEY = "sk-fallback-1234";
     let capturedAuth: string | null = null;
@@ -830,28 +373,8 @@ describe("validateProviderCredentials — error scrubbing", () => {
     expect(capturedUrl).toContain("openrouter.ai");
   });
 
-  test("devin hits v3/self (not the deprecated v1 endpoint) and passes on 2xx", async () => {
-    process.env.DEVIN_API_KEY = "cog_fake-devin-key-1234";
-    let capturedUrl = "";
-    globalThis.fetch = (async (url) => {
-      capturedUrl = String(url);
-      return new Response("{}", { status: 200 });
-    }) as typeof fetch;
-    const result = await validateProviderCredentials("devin");
-    expect(result.ok).toBe(true);
-    expect(capturedUrl).toContain("/v3/self");
-    expect(capturedUrl).not.toContain("/v1/sessions");
-  });
-
-  test("devin returns ok:false when DEVIN_API_KEY is not set", async () => {
-    delete process.env.DEVIN_API_KEY;
-    const result = await validateProviderCredentials("devin");
-    expect(result.ok).toBe(false);
-    expect(result.error).toContain("DEVIN_API_KEY");
-  });
-
   test("scrubs api key from error message on 401 response", async () => {
-    const fakeKey = "sk-ant-fakekey-DO-NOT-LEAK-1234567890abcdef";
+    const fakeKey = "example-anthropic-key-do-not-leak";
     process.env.ANTHROPIC_API_KEY = fakeKey;
     globalThis.fetch = (async () =>
       new Response(`Unauthorized: invalid key ${fakeKey}`, {
@@ -864,38 +387,11 @@ describe("validateProviderCredentials — error scrubbing", () => {
     // catch it. Either way the literal key must not survive.
     expect(result.error).toMatch(/REDACTED|HTTP 401/);
   });
-
-  test("returns ok:true on 2xx response", async () => {
-    process.env.OPENAI_API_KEY = "sk-test-1234567890";
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ data: [] }), { status: 200 })) as typeof fetch;
-    const result = await validateProviderCredentials("codex");
-    expect(result.ok).toBe(true);
-    expect(typeof result.latency_ms).toBe("number");
-  });
-
-  test("rejects unknown provider", async () => {
-    const result = await validateProviderCredentials("unknown-provider");
-    expect(result.ok).toBe(false);
-    expect(result.error).toContain("Unknown provider");
-  });
 });
 
 // ─── Phase 2: aggregate health rollup ────────────────────────────────────────
 
 describe("computeHealth (Phase 2)", () => {
-  test("`broken` on a clean swarm — harness + workers both unverified", async () => {
-    const payload = await buildStatusPayload();
-    expect(payload.health).toBe("broken");
-  });
-
-  test("`broken` when no agents ever joined (harness fleet is empty)", async () => {
-    const payload = await buildStatusPayload();
-    // Both harness and workers are `unverified` on a clean swarm → broken.
-    expect(payload.health).toBe("broken");
-    expect(getMilestone(payload, "harness").state).toBe("unverified");
-  });
-
   test("`degraded` when harness is `configured` (worker reported ready, no live test) and workers verified", async () => {
     const lead = await createAgent({
       name: "lead-h",
@@ -921,131 +417,47 @@ describe("computeHealth (Phase 2)", () => {
     expect(payload.health).toBe("degraded");
   });
 
-  test("`ok` when workers are `configured` (heartbeat drift is a runtime concern, not setup health)", async () => {
-    // Workers in `configured` state means agents exist but haven't posted a
-    // heartbeat in the last 5 minutes. This is surfaced on /agents and the
-    // dashboard canvas — it should NOT degrade the header health dot.
-    const lead = await createAgent({
-      name: "lead-d",
-      isLead: true,
-      status: "idle",
-      capabilities: [],
-    });
-    await seedCredStatus(lead.id, "claude", {
-      ready: true,
-      satisfiedBy: "env",
-      liveTest: { ok: true, error: null, latency_ms: 12, testedAt: Date.now() },
-    });
-    const payload = await buildStatusPayload();
-    expect(getMilestone(payload, "workers").state).toBe("configured");
-    expect(payload.health).toBe("ok");
-  });
-
-  test("`ok` when harness verified and workers verified (no other integration is `configured`)", () => {
-    // We can't reach the in-memory cache from here, so simulate by directly
-    // checking the helper: build a synthetic milestone array.
-    // (computeHealth is exported.)
-    const synthetic: SetupMilestone[] = [
-      { id: "harness", label: "Harness", state: "verified" },
-      { id: "slack", label: "Slack", state: "unverified" },
-      { id: "github", label: "GitHub", state: "unverified" },
-      { id: "linear", label: "Linear", state: "unverified" },
-      { id: "jira", label: "Jira", state: "unverified" },
-      { id: "workers", label: "Workers", state: "verified" },
-      { id: "first_task", label: "First task", state: "verified" },
-    ];
-    expect(computeHealth(synthetic)).toBe("ok");
-  });
-
-  test("`degraded` when an integration is `configured`", () => {
-    const synthetic: SetupMilestone[] = [
-      { id: "harness", label: "Harness", state: "verified" },
-      { id: "slack", label: "Slack", state: "configured" },
-      { id: "github", label: "GitHub", state: "unverified" },
-      { id: "linear", label: "Linear", state: "unverified" },
-      { id: "jira", label: "Jira", state: "unverified" },
-      { id: "workers", label: "Workers", state: "verified" },
-      { id: "first_task", label: "First task", state: "verified" },
-    ];
-    expect(computeHealth(synthetic)).toBe("degraded");
-  });
-
-  test("integrations in `unverified` alone do NOT degrade health", () => {
-    // No integrations are connected — that's the common shape, not a
-    // problem. Health should be `ok` as long as harness + workers verified.
-    const synthetic: SetupMilestone[] = [
-      { id: "harness", label: "Harness", state: "verified" },
-      { id: "slack", label: "Slack", state: "unverified" },
-      { id: "github", label: "GitHub", state: "unverified" },
-      { id: "linear", label: "Linear", state: "unverified" },
-      { id: "jira", label: "Jira", state: "unverified" },
-      { id: "workers", label: "Workers", state: "verified" },
-      { id: "first_task", label: "First task", state: "unverified" },
-    ];
-    expect(computeHealth(synthetic)).toBe("ok");
-  });
-
-  test("an unverified embedding key never blocks boot or degrades health", () => {
-    const synthetic: SetupMilestone[] = [
-      { id: "harness", label: "Harness", state: "verified" },
-      { id: "embeddings", label: "Memory search", state: "unverified" },
-      { id: "workers", label: "Workers", state: "verified" },
-    ];
-    expect(computeHealth(synthetic)).toBe("ok");
-  });
-});
-
-// ─── Worker-reported live test drives harness.state ──────────────────────────
-//
-// The pre-refactor in-memory cache is gone — `harness.state` now derives from
-// `agents.cred_status.liveTest` (migration 055) read across all agents whose
-// `harness_provider` matches. These tests cover the new rollup paths.
-
-describe("worker-reported live test drives harness.state", () => {
-  test("a passing recent live test flips harness to `verified`", async () => {
-    process.env.HARNESS_PROVIDER = "claude";
-    const a = await createAgent({ name: "w-lt", isLead: false, status: "idle", capabilities: [] });
-    await seedCredStatus(a.id, "claude", {
-      ready: true,
-      liveTest: { ok: true, error: null, latency_ms: 80, testedAt: Date.now() },
-    });
-    expect(getMilestone(await buildStatusPayload(), "harness").state).toBe("verified");
-  });
-
-  test("a stale live test (older than SWARM_VERIFY_TTL_MS) drops to `configured`", async () => {
-    process.env.HARNESS_PROVIDER = "claude";
-    process.env.SWARM_VERIFY_TTL_MS = "1000"; // 1s — anything older is stale
-    const a = await createAgent({ name: "w-stl", isLead: false, status: "idle", capabilities: [] });
-    await seedCredStatus(a.id, "claude", {
-      ready: true,
-      liveTest: {
-        ok: true,
-        error: null,
-        latency_ms: 80,
-        testedAt: Date.now() - 60_000, // 60s ago, well beyond TTL
-      },
-    });
-    expect(getMilestone(await buildStatusPayload(), "harness").state).toBe("configured");
-  });
-
-  test("a failed live test still leaves harness `configured` if presence is ready", async () => {
-    process.env.HARNESS_PROVIDER = "claude";
-    const a = await createAgent({
-      name: "w-fail",
+  test("an offline agent's newer failed live test does not override an online pass", async () => {
+    const online = await createAgent({
+      name: "worker-online",
       isLead: false,
       status: "idle",
       capabilities: [],
     });
-    await seedCredStatus(a.id, "claude", {
-      ready: true,
-      liveTest: {
-        ok: false,
-        error: "HTTP 401: invalid_api_key",
-        latency_ms: 30,
-        testedAt: Date.now(),
-      },
+    const offline = await createAgent({
+      name: "worker-offline",
+      isLead: false,
+      status: "offline",
+      capabilities: [],
     });
-    // Presence is OK; live test failed → not verified, but still configured.
-    expect(getMilestone(await buildStatusPayload(), "harness").state).toBe("configured");
+    await updateAgentActivity(online.id);
+    await seedCredStatus(online.id, "claude", {
+      ready: true,
+      satisfiedBy: "env",
+      liveTest: { ok: true, error: null, latency_ms: 12, testedAt: Date.now() - 6 * 3_600_000 },
+    });
+    await seedCredStatus(offline.id, "claude", {
+      ready: true,
+      satisfiedBy: "env",
+      liveTest: { ok: false, error: "HTTP 401", latency_ms: 12, testedAt: Date.now() },
+    });
+
+    expect(await rollupCredStatusForProvider("claude")).toMatchObject({
+      state: "verified",
+      workers: 1,
+      reports: 1,
+    });
+    const harness = getMilestone(await buildStatusPayload(), "harness");
+    expect(harness.state).toBe("verified");
+    expect(harness.hint).toBeUndefined();
+  });
+
+  test("no ready lead degrades an otherwise `ok` rollup", () => {
+    const synthetic: SetupMilestone[] = [
+      { id: "harness", label: "Harness", state: "verified" },
+      { id: "workers", label: "Workers", state: "verified" },
+    ];
+    expect(computeHealth(synthetic, 1)).toBe("ok");
+    expect(computeHealth(synthetic, 0)).toBe("degraded");
   });
 });

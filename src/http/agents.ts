@@ -1,17 +1,22 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ensure } from "@desplega.ai/business-use";
+import { isAlias } from "@desplega/model-catalog";
 import { z } from "zod";
 import {
   computeContentHash,
   createAgent,
   deleteSwarmConfigByKey,
+  EXTENSION_AGENT_ROLE,
+  getActiveTaskCounts,
   getAgentById,
+  getAgentDailyTaskCounts,
+  getAgentHeader,
   getAgentWithTasks,
   getAllAgents,
   getAllAgentsWithTasks,
-  getDbClient,
   getResolvedConfig,
   getSwarmConfigs,
+  isAgentDeleted,
+  ReservedAgentRoleError,
   resetEmptyPollCount,
   setAgentHarnessProvider,
   updateAgentActivity,
@@ -25,7 +30,19 @@ import {
   updateAgentStatus,
   upsertSwarmConfig,
 } from "../be/db";
+import {
+  getModelProfileByName,
+  MODEL_PROFILE_CONFIG_KEY,
+  modelProfileRefError,
+} from "../be/db/model-profiles";
 import { createEvent } from "../be/events";
+import { setAgentHarnessCliVersion } from "../be/harness-model-support";
+import { checkProfileForAgent, formatProfileCheckFailures } from "../be/model-profile-check";
+import {
+  sanitizeModelTierOverrides,
+  setAgentModelTierOverrides,
+} from "../be/model-tier-resolution";
+import { explicitModelError, harnessModelErrorFor } from "../be/model-validation";
 import {
   getRuntimeInstanceById,
   listRuntimeInstancesForAgent,
@@ -35,8 +52,14 @@ import {
   setRuntimeCredentialReady,
   upsertRuntimeInstance,
 } from "../be/multi-runtime";
+import { choosePromptCacheTtl, PROMPT_CACHE_TTL_REASONS } from "../be/prompt-cache-ttl";
+import { getUserGrant } from "../be/rbac-roles";
+import { getPoolForAgent, resolvePoolDelivery } from "../be/runtime-pools/db";
+import { isAgentOnDemand, listOnDemandAgentIds } from "../be/runtime-pools/reachability";
+import { getStorage } from "../be/storage";
 import { ACP_TARGET_IDS } from "../providers/acp-target-catalog";
 import { reasoningCapability } from "../providers/reasoning-effort";
+import { isRbacEnabled } from "../rbac";
 import { ALL_CAPABILITIES, getEnabledCapabilities } from "../server";
 import { telemetry } from "../telemetry";
 import {
@@ -46,8 +69,12 @@ import {
   AgentCredStatusSchema,
   AgentLatestModelSchema,
   AgentSchema,
+  AgentSlackIconSchema,
   AgentStatusSchema,
   AgentWithTasksSchema,
+  DeliveryModeSchema,
+  type ProfileCheckResult,
+  ProfileCheckResultSchema,
   type ProfileSyncConflict,
   type ProviderName,
   ProviderNameSchema,
@@ -55,6 +82,7 @@ import {
   RuntimeInstanceSchema,
   VersionableFieldSchema,
 } from "../types";
+import { ensure } from "../utils/business-use";
 import {
   type ClaudeTransport,
   isClaudeBridgeEffective,
@@ -67,10 +95,15 @@ import {
   IDENTITY_FIELD_BUDGETS,
   IdentityFieldBudgetError,
 } from "../utils/identity-field-budget";
+import { isLeadChannelMonitoringEnabled } from "../utils/lead-monitor-channels";
 import { isMultiRuntimeEnabled } from "../utils/multi-runtime";
+import { getRequestAuth } from "../utils/request-auth-context";
+import { isRuntimePoolsEnabled } from "../utils/runtime-pools-flag";
 import { scrubSecrets } from "../utils/secret-scrubber";
+import { authUserId } from "./request-principal";
 import { route, runtimeInstanceHeader } from "./route-def";
-import { agentWithCapacity, json, jsonError } from "./utils";
+import { readableByFor, resolveSessionActor } from "./session-access";
+import { agentWithCapacity, json, jsonError, withCapacity } from "./utils";
 
 function singleHeaderValue(req: IncomingMessage, name: string): string | undefined {
   const raw = req.headers[name];
@@ -106,6 +139,8 @@ const AgentWithCapacityAndTasksSchema = AgentWithTasksSchema.extend({
 /** POST /api/agents response: the agent row plus the server's capability flags. */
 const RegisterAgentResponseSchema = AgentSchema.extend({
   enabledCapabilities: z.array(CapabilitySchema),
+  deliveryMode: DeliveryModeSchema,
+  pollRequired: z.boolean().optional(),
 });
 
 /** Shape shared by the single- and bulk- credential-status endpoints. */
@@ -130,7 +165,7 @@ const registerAgent = route({
     name: z.string().min(1),
     isLead: z.boolean().optional(),
     description: z.string().optional(),
-    role: z.string().optional(),
+    role: z.string().max(100).optional(),
     capabilities: z.array(z.string()).optional(),
     maxTasks: z.number().int().optional(),
     provider: ProviderNameSchema.optional(),
@@ -147,6 +182,14 @@ const registerAgent = route({
      * enforcing the mode-dependent requirement.
      */
     runtimeInstanceId: z.string().min(1).optional(),
+    /**
+     * The worker's parsed MODEL_TIER_* env overrides, {provider: {tier: model}}.
+     * Values only. Stored on the agent row for claim-time resolution; `{}`
+     * clears, omitted leaves the stored value unchanged.
+     */
+    modelTierOverrides: z.record(z.string(), z.record(z.string(), z.string())).optional(),
+    /** The worker's harness CLI version (`claude --version` / `codex --version`). */
+    harnessCliVersion: z.string().max(64).optional(),
   }),
   responses: {
     200: {
@@ -159,7 +202,11 @@ const registerAgent = route({
       schema: RegisterAgentResponseSchema,
     },
     400: { description: "Validation error" },
+    410: {
+      description: "An operator deleted this agent id (`agent_deleted`); the worker must stop",
+    },
   },
+  rbac: { ungated: "worker self-registration at boot; no user flow calls it" },
 });
 
 const setAgentHarnessProviderRoute = route({
@@ -179,9 +226,22 @@ const setAgentHarnessProviderRoute = route({
     400: { description: "Validation error (unknown provider)" },
     404: { description: "Agent not found" },
   },
+  rbac: { permission: "config.write.any" },
 });
 
-const LocalHarnessProviderSchema = z.enum(["claude", "codex", "pi", "opencode", "acp"]);
+const LocalHarnessProviderSchema = z.enum([
+  "claude",
+  "codex",
+  "pi",
+  "opencode",
+  "acp",
+  "dsh",
+  "amp",
+  "cursor",
+  "grok",
+  "fx",
+  "antigravity",
+]);
 const AcpRuntimeConfigSchema = z
   .object({
     target: z.enum(ACP_TARGET_IDS),
@@ -243,7 +303,7 @@ const updateAgentRuntimeRoute = route({
   pattern: ["api", "agents", null, "runtime"],
   summary: "Update an agent's runtime harness and default model",
   description:
-    "Updates `agents.harness_provider` and agent-scoped runtime config. The settings apply to future provider sessions. For `model`, `reasoning_effort`, and `claude.transport`: omit the field to leave it unchanged, send `null` to clear the corresponding override, or send a value to set it.",
+    "Updates `agents.harness_provider` and agent-scoped runtime config. The settings apply to future provider sessions. For `model`, `reasoning_effort`, and `claude.transport`: omit the field to leave it unchanged, send `null` to clear the corresponding override, or send a value to set it. A `model` the model catalog does not list is a 400 unless `allow_custom_model` is true. A `latest:` alias is not accepted here (aliases resolve for a task's model and for `MODEL_TIER_*` values); `reasoning_effort` must be one the harness and model support. `profile` sets the agent's default model profile (same tri-state): it must exist, run on `harness_provider` and pass the profile check (`GET /api/agents/{id}/profile-check`) against it, and it cannot be sent with `model`. A failing check is a 400 `{ error, check }`; a passing one returns the result as `profileCheck`. Sending `model`, or changing the model or effort override by any path, clears the default profile.",
   tags: ["Agents"],
   params: z.object({ id: z.string() }),
   query: z.object({ repoId: z.string().optional() }),
@@ -252,14 +312,20 @@ const updateAgentRuntimeRoute = route({
     model: z.string().trim().min(1).nullable().optional(),
     allow_custom_model: z.boolean().optional().default(false),
     reasoning_effort: ReasoningEffortSchema.nullable().optional(),
+    profile: z.string().trim().min(1).nullable().optional(),
     acp: AcpRuntimeConfigSchema.optional(),
     claude: ClaudeRuntimeConfigSchema.optional(),
   }),
   responses: {
-    200: { description: "Updated agent row", schema: AgentWithCapacitySchema },
-    400: { description: "Validation error" },
+    200: {
+      description:
+        "Updated agent row. `profileCheck` is set when the body set `profile`, so warnings show.",
+      schema: AgentWithCapacitySchema.extend({ profileCheck: ProfileCheckResultSchema.optional() }),
+    },
+    400: { description: "Validation error, or `{ error, check }` when the profile check fails" },
     404: { description: "Agent not found" },
   },
+  rbac: { permission: "config.write.any" },
 });
 
 class ClaudeTransportConflictError extends Error {}
@@ -331,7 +397,42 @@ async function resolveListClaudeTransports(
 /** List/detail rows carry the effective Claude transport so the dashboard can flag SDK agents. */
 const AgentListItemSchema = AgentWithCapacityAndTasksSchema.extend({
   claudeTransport: ClaudeTransportSchema.optional(),
+  /** Offline, but its runtime pool starts a runtime when a task is sent (`isAgentOnDemand`). */
+  onDemand: z.boolean().optional(),
 });
+
+/** The list/detail extras: effective Claude transport and the on-demand flag, when set. */
+function withListExtras<T extends Agent>(
+  agent: T,
+  claudeTransport: ClaudeTransport | undefined,
+  onDemand: boolean,
+): T & { claudeTransport?: ClaudeTransport; onDemand?: true } {
+  return {
+    ...agent,
+    ...(claudeTransport ? { claudeTransport } : {}),
+    ...(onDemand ? { onDemand: true as const } : {}),
+  };
+}
+
+/**
+ * The agents whose name, role or id contains `q` (case-insensitive), at most
+ * `limit` of them. A swarm has tens of agents, so filtering loaded rows is cheap.
+ */
+function searchAgents<T extends { id: string; name: string; role?: string | null }>(
+  agents: T[],
+  q: string | undefined,
+  limit: number | undefined,
+): T[] {
+  const needle = q?.toLowerCase();
+  const matching = needle
+    ? agents.filter((agent) =>
+        [agent.name, agent.role ?? "", agent.id].some((field) =>
+          field.toLowerCase().includes(needle),
+        ),
+      )
+    : agents;
+  return limit === undefined ? matching : matching.slice(0, limit);
+}
 
 const listAgents = route({
   method: "get",
@@ -339,10 +440,13 @@ const listAgents = route({
   pattern: ["api", "agents"],
   summary: "List all agents",
   description:
-    "Returns agents WITHOUT the six identity-markdown blobs (`claudeMd`/`soulMd`/`identityMd`/`toolsMd`/`heartbeatMd`/`setupScript`) by default — they bloat the list by ~16 KB/agent and the overview never renders them. Pass `fields=full` to restore them, or fetch a single agent via `GET /api/agents/{id}`.",
+    "Returns agents WITHOUT the six identity-markdown blobs (`claudeMd`/`soulMd`/`identityMd`/`toolsMd`/`heartbeatMd`/`setupScript`) by default — they bloat the list by ~16 KB/agent and the overview never renders them. Pass `fields=full` to restore them, or fetch a single agent via `GET /api/agents/{id}`. Extension identities (`ext:<name>`, role `extension`) are never listed; they are API principals, not workers.",
   tags: ["Agents"],
   query: z.object({
     include: z.enum(["tasks"]).optional(),
+    /** Matches the name, role or id anywhere, case-insensitive. */
+    q: z.string().trim().min(1).max(200).optional(),
+    limit: z.coerce.number().int().min(1).max(500).optional(),
     /** `full` restores the legacy shape (includes identity markdown); default is slim. */
     fields: z.enum(["full", "slim"]).optional(),
   }),
@@ -367,6 +471,7 @@ const updateAgentNameRoute = route({
     404: { description: "Agent not found" },
     409: { description: "Name conflict" },
   },
+  rbac: { permission: "agent.profile.update.any" },
 });
 
 const getAgentSetupScript = route({
@@ -388,6 +493,30 @@ const getAgentSetupScript = route({
   },
 });
 
+const getAgentPromptCacheTtl = route({
+  method: "get",
+  path: "/api/agents/{id}/prompt-cache-ttl",
+  pattern: ["api", "agents", null, "prompt-cache-ttl"],
+  summary: "Prompt cache TTL for a Claude session of this agent that starts now",
+  tags: ["Agents"],
+  params: z.object({ id: z.string() }),
+  query: z.object({
+    taskId: z.string().optional().describe("Task of the starting session; its own row is ignored"),
+  }),
+  responses: {
+    200: {
+      description:
+        "ttl is null when CLAUDE_PROMPT_CACHE_TTL_DYNAMIC is off for the agent or an explicit TTL row exists",
+      schema: z.object({
+        ttl: z.enum(["5m", "1h"]).nullable(),
+        reason: z.enum(PROMPT_CACHE_TTL_REASONS),
+      }),
+    },
+    404: { description: "Agent not found" },
+  },
+  rbac: { ungated: "worker runner reads the cache TTL for its own new session; no user flow" },
+});
+
 /** Operator view of a runtime instance: internal `metadata` omitted, server-derived `isLive` added. */
 const AgentRuntimeInstanceSchema = RuntimeInstanceSchema.omit({ metadata: true }).extend({
   isLive: z.boolean(),
@@ -399,7 +528,7 @@ const listAgentRuntimeInstances = route({
   pattern: ["api", "agents", null, "runtime-instances"],
   summary: "List runtime instances serving an agent",
   description:
-    "Read-only view of the worker processes currently registered for a logical agent. Rows exist only for multi-runtime registrations (MULTI_RUNTIME_ENABLED), so the list is empty in the default configuration. `isLive` combines `status` with `lastSeenAt` freshness against the server's staleness cutoff (`staleThresholdMinutes`); `reportedSlots` is each process's self-reported capacity, distinct from the agent's logical `maxTasks` policy.",
+    "Read-only view of the worker processes currently registered for a logical agent. Rows exist only for multi-runtime registrations (MULTI_RUNTIME_ENABLED), so the list is empty when the flag is disabled. `isLive` combines `status` with `lastSeenAt` freshness against the server's staleness cutoff (`staleThresholdMinutes`); `reportedSlots` is each process's self-reported capacity, distinct from the agent's logical `maxTasks` policy.",
   tags: ["Agents"],
   params: z.object({ id: z.string() }),
   responses: {
@@ -408,6 +537,27 @@ const listAgentRuntimeInstances = route({
       schema: z.object({
         runtimeInstances: z.array(AgentRuntimeInstanceSchema),
         staleThresholdMinutes: z.number().int(),
+      }),
+    },
+    404: { description: "Agent not found" },
+  },
+});
+
+const getAgentTaskActivity = route({
+  method: "get",
+  path: "/api/agents/{id}/task-activity",
+  pattern: ["api", "agents", null, "task-activity"],
+  summary: "Daily task counts for an agent",
+  description:
+    "Number of tasks created for the agent per UTC day over the last `days` days (default 365, max 730), oldest first. Days with no tasks are omitted. Backs the activity heatmap on the agent page.",
+  tags: ["Agents"],
+  params: z.object({ id: z.string() }),
+  query: z.object({ days: z.coerce.number().int().min(1).max(730).optional() }),
+  responses: {
+    200: {
+      description: "Daily task counts",
+      schema: z.object({
+        days: z.array(z.object({ date: z.string(), count: z.number().int() })),
       }),
     },
     404: { description: "Agent not found" },
@@ -444,6 +594,11 @@ const updateAgentProfileRoute = route({
     heartbeatMd: z.string().max(MAX_PROFILE_FILE_LENGTH).optional(),
     /** `null` resets to the deterministic fallback; omit the key to leave untouched. */
     avatar: AgentAvatarSchema.nullable().optional(),
+    // z.lazy keeps `| null` in the OpenAPI body: a named schema's $ref drops it.
+    slackIcon: z
+      .lazy(() => AgentSlackIconSchema)
+      .nullable()
+      .optional(),
     changeSource: z.string().optional(),
     changedByAgentId: z.string().optional(),
     changeReason: z.string().optional(),
@@ -463,8 +618,10 @@ const updateAgentProfileRoute = route({
         profileSyncRejection: ProfileSyncRejectionSchema.optional(),
       }),
     },
-    404: { description: "Agent not found" },
+    403: { description: "A person without 'agent.setup-script.write' changed the setup script" },
+    404: { description: "Agent not found, or changedByAgentId names no agent" },
   },
+  rbac: { permission: "agent.profile.update.any" },
 });
 
 const updateAgentActivityRoute = route({
@@ -477,6 +634,7 @@ const updateAgentActivityRoute = route({
   responses: {
     204: { description: "Activity updated" },
   },
+  rbac: { ungated: "worker telemetry ingest; no user flow writes it" },
 });
 
 const getAgent = route({
@@ -534,6 +692,7 @@ const updateAgentCredentialStatusRoute = route({
     400: { description: "Missing X-Runtime-Instance-ID in multi-runtime mode" },
     404: { description: "Agent not found" },
   },
+  rbac: { ungated: "worker telemetry ingest; no user flow writes it" },
 });
 
 const getAgentCredentialStatusRoute = route({
@@ -546,6 +705,22 @@ const getAgentCredentialStatusRoute = route({
   responses: {
     200: { description: "Credential status payload", schema: AgentCredentialStatusEntrySchema },
     404: { description: "Agent not found" },
+  },
+});
+
+const getAgentProfileCheckRoute = route({
+  method: "get",
+  path: "/api/agents/{id}/profile-check",
+  pattern: ["api", "agents", null, "profile-check"],
+  summary: "Check whether an agent can run a model profile",
+  description:
+    "Read-only. Judges the profile's harness, model, the agent's credential report and the profile's credential allowlist. Each row is pass, warn, fail or unverified; `ok` is false only when a row fails. Never returns a secret value.",
+  tags: ["Agents"],
+  params: z.object({ id: z.string() }),
+  query: z.object({ profile: z.string().trim().min(1) }),
+  responses: {
+    200: { description: "The check result", schema: ProfileCheckResultSchema },
+    404: { description: "Agent or profile not found" },
   },
 });
 
@@ -578,7 +753,24 @@ export async function handleAgentRegister(
     const parsed = await registerAgent.parse(req, res, pathSegments, new URLSearchParams());
     if (!parsed) return true;
 
+    // Extension identities are created only by the extension lifecycle.
+    if (parsed.body.role === EXTENSION_AGENT_ROLE) {
+      jsonError(res, `Role "${EXTENSION_AGENT_ROLE}" is reserved for extension identities.`, 400);
+      return true;
+    }
+
     const agentId = myAgentId || crypto.randomUUID();
+    const auth = getRequestAuth(req);
+    if (auth?.kind === "agent") {
+      parsed.body = {
+        ...parsed.body,
+        isLead: (await getAgentHeader(auth.agentId))?.isLead ?? false,
+      };
+      if (auth.runtimeId && parsed.body.runtimeInstanceId !== auth.runtimeId) {
+        jsonError(res, "runtimeInstanceId does not match token", 403);
+        return true;
+      }
+    }
     // Read once so one mode applies consistently even if a config reload
     // flips the flag mid-request.
     const multiRuntime = isMultiRuntimeEnabled();
@@ -599,7 +791,7 @@ export async function handleAgentRegister(
       return true;
     }
 
-    const result = await getDbClient().transaction(async () => {
+    const result = await getStorage().transaction(async () => {
       const existingAgent = await getAgentById(agentId);
       if (existingAgent) {
         if (existingAgent.status === "offline") {
@@ -629,6 +821,19 @@ export async function handleAgentRegister(
           parsed.body.harness_provider !== existingAgent.harnessProvider
         ) {
           await setAgentHarnessProvider(existingAgent.id, parsed.body.harness_provider);
+          // The agent-scope MODEL_OVERRIDE may still name the old harness family. The worker
+          // falls back to its adapter default at spawn; the row stays for a human to fix.
+          const harness = parsed.body.harness_provider;
+          const override = (
+            await getSwarmConfigs({ scope: "agent", scopeId: agentId, key: "MODEL_OVERRIDE" })
+          )[0]?.value;
+          if (override && (await harnessModelErrorFor(override, harness))) {
+            getStorage().afterCommit(() => {
+              console.warn(
+                `[agents] MODEL_OVERRIDE ${override} of agent ${agentId} does not run on its new ${harness} harness (was ${existingAgent.harnessProvider ?? "unset"}); update or clear it`,
+              );
+            });
+          }
         }
         await resetEmptyPollCount(existingAgent.id);
         if (multiRuntime && parsed.body.runtimeInstanceId) {
@@ -643,6 +848,10 @@ export async function handleAgentRegister(
         }
         return { agent: await getAgentById(agentId), created: false };
       }
+
+      // A deleted id is not re-created by a restarted worker; restore brings it back.
+      // Checked in this transaction so an operator delete cannot commit after the check.
+      if (await isAgentDeleted(agentId)) return null;
 
       const agent = await createAgent({
         id: agentId,
@@ -677,6 +886,21 @@ export async function handleAgentRegister(
 
       return { agent, created: true };
     });
+    if (!result) {
+      jsonError(res, "agent_deleted", 410);
+      return true;
+    }
+
+    if (parsed.body.harnessCliVersion !== undefined) {
+      await setAgentHarnessCliVersion(agentId, parsed.body.harnessCliVersion.trim() || null);
+    }
+
+    if (parsed.body.modelTierOverrides) {
+      await setAgentModelTierOverrides(
+        agentId,
+        sanitizeModelTierOverrides(parsed.body.modelTierOverrides),
+      );
+    }
 
     telemetry.agent("registered", {
       role: parsed.body.role,
@@ -723,9 +947,15 @@ export async function handleAgentRegister(
     // transaction right after confirming the row exists — it cannot actually
     // be null here. (Same value as before; this only affects the compile-time
     // type used to check the response schema.)
+    const pollRequired = result.agent!.isLead && isLeadChannelMonitoringEnabled();
     registerAgent.respond(res, result.created ? 201 : 200, {
       ...result.agent!,
       enabledCapabilities: getEnabledCapabilities(),
+      pollRequired,
+      deliveryMode:
+        !pollRequired && isRuntimePoolsEnabled()
+          ? resolvePoolDelivery((await getPoolForAgent(agentId)) ?? { delivery: null })
+          : "poll",
     });
     return true;
   }
@@ -738,7 +968,7 @@ export async function handleAgentsRest(
   res: ServerResponse,
   pathSegments: string[],
   queryParams: URLSearchParams,
-  _myAgentId: string | undefined,
+  myAgentId: string | undefined,
 ): Promise<boolean> {
   if (listAgents.match(req.method, pathSegments)) {
     const parsed = await listAgents.parse(req, res, pathSegments, queryParams);
@@ -746,18 +976,28 @@ export async function handleAgentsRest(
     const includeTasks = parsed.query.include === "tasks";
     // List responses default to slim (no identity markdown); `?fields=full` restores it.
     const slim = parsed.query.fields !== "full";
-    const agents = includeTasks
-      ? await getAllAgentsWithTasks({ slim })
+    const allAgents = includeTasks
+      ? await getAllAgentsWithTasks({
+          slim,
+          readableBy: readableByFor(await resolveSessionActor(req, myAgentId)),
+        })
       : await getAllAgents({ slim });
-    const [agentsWithCapacity, transports] = await Promise.all([
-      Promise.all(agents.map(agentWithCapacity)),
+    // Filtered before the per-agent capacity lookups.
+    const agents = searchAgents(allAgents, parsed.query.q, parsed.query.limit);
+    // One read each for capacity, transports and on-demand flags, not one per agent.
+    const [activeCounts, transports, onDemand] = await Promise.all([
+      getActiveTaskCounts(agents.map((agent) => agent.id)),
       resolveListClaudeTransports(agents),
+      listOnDemandAgentIds(agents),
     ]);
     listAgents.respond(res, 200, {
-      agents: agentsWithCapacity.map((agent) => {
-        const claudeTransport = transports.get(agent.id);
-        return claudeTransport ? { ...agent, claudeTransport } : agent;
-      }),
+      agents: agents.map((agent) =>
+        withListExtras(
+          withCapacity(agent, activeCounts.get(agent.id) ?? 0),
+          transports.get(agent.id),
+          onDemand.has(agent.id),
+        ),
+      ),
     });
     return true;
   }
@@ -796,10 +1036,26 @@ export async function handleAgentsRest(
     return true;
   }
 
+  if (getAgentPromptCacheTtl.match(req.method, pathSegments)) {
+    const parsed = await getAgentPromptCacheTtl.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+    const agent = await getAgentById(parsed.params.id);
+    if (!agent) {
+      jsonError(res, "Agent not found", 404);
+      return true;
+    }
+    getAgentPromptCacheTtl.respond(
+      res,
+      200,
+      await choosePromptCacheTtl(agent, parsed.query.taskId),
+    );
+    return true;
+  }
+
   if (listAgentRuntimeInstances.match(req.method, pathSegments)) {
     const parsed = await listAgentRuntimeInstances.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    if (!(await getAgentById(parsed.params.id))) {
+    if (!(await getAgentHeader(parsed.params.id))) {
       jsonError(res, "Agent not found", 404);
       return true;
     }
@@ -808,6 +1064,19 @@ export async function handleAgentsRest(
         ({ metadata: _metadata, ...instance }) => instance,
       ),
       staleThresholdMinutes: runtimeStaleThresholdMinutes(),
+    });
+    return true;
+  }
+
+  if (getAgentTaskActivity.match(req.method, pathSegments)) {
+    const parsed = await getAgentTaskActivity.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+    if (!(await getAgentHeader(parsed.params.id))) {
+      jsonError(res, "Agent not found", 404);
+      return true;
+    }
+    getAgentTaskActivity.respond(res, 200, {
+      days: await getAgentDailyTaskCounts(parsed.params.id, parsed.query.days ?? 365),
     });
     return true;
   }
@@ -828,13 +1097,38 @@ export async function handleAgentsRest(
       body.setupScript === undefined &&
       body.toolsMd === undefined &&
       body.heartbeatMd === undefined &&
-      body.avatar === undefined
+      body.avatar === undefined &&
+      body.slackIcon === undefined
     ) {
       jsonError(
         res,
-        "At least one field (role, description, capabilities, claudeMd, soulMd, identityMd, setupScript, toolsMd, heartbeatMd, or avatar) must be provided",
+        "At least one field (role, description, capabilities, claudeMd, soulMd, identityMd, setupScript, toolsMd, heartbeatMd, avatar, or slackIcon) must be provided",
         400,
       );
+      return true;
+    }
+
+    // A worker runs the setup script as bash at boot, with the swarm credentials. A person
+    // who may edit agent profiles may still not change it: that needs an admin-only verb.
+    // An unchanged value passes, so a client that resends the whole profile keeps working,
+    // but it is not written: the write must not undo an admin's edit made since the read.
+    let setupScript = body.setupScript;
+    const setupScriptWriter = authUserId(getRequestAuth(req));
+    if (setupScript !== undefined && setupScriptWriter && isRbacEnabled()) {
+      const grant = await getUserGrant(setupScriptWriter);
+      if (!grant.grantsAll && !grant.verbs.has("agent.setup-script.write")) {
+        const current = await getAgentById(parsed.params.id);
+        if (current && (current.setupScript ?? "") !== setupScript) {
+          jsonError(res, "Forbidden: writing a setup script needs 'agent.setup-script.write'", 403);
+          return true;
+        }
+        setupScript = undefined;
+      }
+    }
+
+    // context_versions.changed_by_agent_id is a foreign key: answer 404 instead of a bare 500.
+    if (body.changedByAgentId && !(await getAgentHeader(body.changedByAgentId))) {
+      jsonError(res, "changed_by_agent_not_found", 404);
       return true;
     }
 
@@ -863,12 +1157,13 @@ export async function handleAgentsRest(
           claudeMd: body.claudeMd,
           soulMd: body.soulMd,
           identityMd: body.identityMd,
-          setupScript: body.setupScript,
+          setupScript,
           toolsMd: body.toolsMd,
           heartbeatMd: body.heartbeatMd,
           // Only include the key when the client sent it, so `null` (reset)
           // is distinguishable from "not provided" (leave untouched).
           ...(body.avatar !== undefined ? { avatar: body.avatar } : {}),
+          ...(body.slackIcon !== undefined ? { slackIcon: body.slackIcon } : {}),
         },
         versionMeta,
         {
@@ -877,7 +1172,7 @@ export async function handleAgentsRest(
         },
       );
     } catch (error) {
-      if (error instanceof HeartbeatExpiryError) {
+      if (error instanceof HeartbeatExpiryError || error instanceof ReservedAgentRoleError) {
         jsonError(res, error.message, 400);
         return true;
       }
@@ -1003,7 +1298,7 @@ export async function handleAgentsRest(
   if (getAgentRuntimeRoute.match(req.method, pathSegments)) {
     const parsed = await getAgentRuntimeRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    if (!(await getAgentById(parsed.params.id))) {
+    if (!(await getAgentHeader(parsed.params.id))) {
       jsonError(res, "Agent not found", 404);
       return true;
     }
@@ -1016,8 +1311,38 @@ export async function handleAgentsRest(
   if (updateAgentRuntimeRoute.match(req.method, pathSegments)) {
     const parsed = await updateAgentRuntimeRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    const { harness_provider, model, allow_custom_model, reasoning_effort, acp, claude } =
+    const { harness_provider, model, allow_custom_model, reasoning_effort, profile, acp, claude } =
       parsed.body;
+
+    let profileCheck: ProfileCheckResult | null = null;
+    if (typeof profile === "string") {
+      if (model !== undefined) {
+        jsonError(res, "Send `profile` or `model`, not both", 400);
+        return true;
+      }
+      const picked = await getModelProfileByName(profile);
+      if (!picked) {
+        jsonError(res, `Unknown model profile "${profile}"`, 400);
+        return true;
+      }
+      if (picked.harness !== harness_provider) {
+        jsonError(
+          res,
+          `Model profile "${profile}" runs on the ${picked.harness} harness, not ${harness_provider}`,
+          400,
+        );
+        return true;
+      }
+      // Judged against the body's harness: a PATCH that also switches it is
+      // checked against the new one.
+      profileCheck = await checkProfileForAgent(parsed.params.id, profile, {
+        harness: harness_provider,
+      });
+      if (profileCheck && !profileCheck.ok) {
+        json(res, { error: formatProfileCheckFailures(profileCheck), check: profileCheck }, 400);
+        return true;
+      }
+    }
 
     if (acp && harness_provider !== "acp") {
       jsonError(res, "ACP configuration requires harness_provider=acp", 400);
@@ -1065,9 +1390,31 @@ export async function handleAgentsRest(
       }
     }
 
+    // An explicit model must be in the catalog unless the caller marks it custom
+    // (`allow_custom_model`). `null` clears the override and `undefined` leaves it.
+    if (typeof model === "string" && isAlias(model)) {
+      jsonError(
+        res,
+        `A latest: alias cannot be an agent's default model ("${model}"). Set the alias on a task, or as a MODEL_TIER_<PROVIDER>_<TIER> value.`,
+        400,
+      );
+      return true;
+    }
+    if (typeof model === "string") {
+      const modelError = await explicitModelError({
+        model,
+        allowCustomModel: allow_custom_model,
+        harnessProvider: harness_provider,
+      });
+      if (modelError) {
+        jsonError(res, modelError, 400);
+        return true;
+      }
+    }
+
     let agent: Agent | null;
     try {
-      agent = await getDbClient().transaction(async () => {
+      agent = await getStorage().transaction(async () => {
         const updated = await setAgentHarnessProvider(
           parsed.params.id,
           harness_provider as ProviderName,
@@ -1112,6 +1459,26 @@ export async function handleAgentsRest(
             key: "REASONING_EFFORT_OVERRIDE",
             value: reasoning_effort,
             description: "Set via PATCH /api/agents/{id}/runtime",
+          });
+        }
+
+        // Written after the overrides above: changing either of them clears
+        // MODEL_PROFILE, so a stale default never beats a fresh override.
+        if (model !== undefined || profile === null) {
+          await deleteSwarmConfigByKey("agent", parsed.params.id, MODEL_PROFILE_CONFIG_KEY);
+        } else if (profile !== undefined) {
+          // The profile beats MODEL_OVERRIDE at claim: drop the override so the two
+          // keys cannot name different models. Before the upsert, since deleting an
+          // override clears the profile.
+          await deleteSwarmConfigByKey("agent", parsed.params.id, "MODEL_OVERRIDE");
+          await upsertSwarmConfig({
+            scope: "agent",
+            scopeId: parsed.params.id,
+            key: MODEL_PROFILE_CONFIG_KEY,
+            value: profile,
+            description: "Default model profile, set via PATCH /api/agents/{id}/runtime",
+            // Read by the API at claim only; workers never need it in their env.
+            exportToEnv: false,
           });
         }
 
@@ -1206,6 +1573,11 @@ export async function handleAgentsRest(
         jsonError(res, error.message, 400);
         return true;
       }
+      // The profile was deleted between the check above and this write.
+      if (modelProfileRefError(error) === "missing") {
+        jsonError(res, `Unknown model profile "${profile}"`, 400);
+        return true;
+      }
       throw error;
     }
 
@@ -1213,7 +1585,10 @@ export async function handleAgentsRest(
       jsonError(res, "Agent not found", 404);
       return true;
     }
-    updateAgentRuntimeRoute.respond(res, 200, await agentWithCapacity(agent));
+    updateAgentRuntimeRoute.respond(res, 200, {
+      ...(await agentWithCapacity(agent)),
+      ...(profileCheck ? { profileCheck } : {}),
+    });
     return true;
   }
 
@@ -1316,6 +1691,7 @@ export async function handleAgentsRest(
         reportedAt: parsed.body.latest_model?.reportedAt ?? parsed.body.acp!.reportedAt,
         reportKind: "post_task" as const,
         bedrock: null,
+        opencodeGo: null,
         acp: null,
       };
       finalAgent =
@@ -1350,12 +1726,31 @@ export async function handleAgentsRest(
     return true;
   }
 
+  if (getAgentProfileCheckRoute.match(req.method, pathSegments)) {
+    const parsed = await getAgentProfileCheckRoute.parse(req, res, pathSegments, queryParams);
+    if (!parsed) return true;
+    if (!(await getAgentHeader(parsed.params.id))) {
+      jsonError(res, "Agent not found", 404);
+      return true;
+    }
+    const result = await checkProfileForAgent(parsed.params.id, parsed.query.profile);
+    if (!result) {
+      jsonError(res, `Model profile "${parsed.query.profile}" not found`, 404);
+      return true;
+    }
+    getAgentProfileCheckRoute.respond(res, 200, result);
+    return true;
+  }
+
   if (getAgent.match(req.method, pathSegments)) {
     const parsed = await getAgent.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
     const includeTasks = parsed.query.include === "tasks";
     const agent = includeTasks
-      ? await getAgentWithTasks(parsed.params.id)
+      ? await getAgentWithTasks(
+          parsed.params.id,
+          readableByFor(await resolveSessionActor(req, myAgentId)),
+        )
       : await getAgentById(parsed.params.id);
 
     if (!agent) {
@@ -1363,16 +1758,12 @@ export async function handleAgentsRest(
       return true;
     }
 
-    const [agentWithCap, transports] = await Promise.all([
+    const [agentWithCap, transports, onDemand] = await Promise.all([
       agentWithCapacity(agent),
       resolveListClaudeTransports([agent]),
+      isAgentOnDemand(agent),
     ]);
-    const claudeTransport = transports.get(agent.id);
-    getAgent.respond(
-      res,
-      200,
-      claudeTransport ? { ...agentWithCap, claudeTransport } : agentWithCap,
-    );
+    getAgent.respond(res, 200, withListExtras(agentWithCap, transports.get(agent.id), onDemand));
     return true;
   }
 

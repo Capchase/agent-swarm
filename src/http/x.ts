@@ -5,6 +5,7 @@ import { recordInlineScriptRun } from "../be/db";
 import {
   getScriptApiConnectionDescriptors,
   getScriptMcpConnectionDescriptors,
+  loadScriptConnectionCatalog,
 } from "../be/script-connections";
 import { buildScriptCredentialBindingsWithFailures } from "../be/script-credential-broker";
 import {
@@ -15,16 +16,25 @@ import {
   restoreScratchScriptLastUsedIfUnchanged,
   touchScratchScriptLastUsed,
 } from "../be/scripts/db";
+import { runScriptWithRunCredential } from "../be/scripts/run-credential";
+import { principalScriptRefusal } from "../extensions/principal";
 import {
   MAX_SCRIPT_WALL_CLOCK_MS,
   MIN_SCRIPT_WALL_CLOCK_MS,
 } from "../scripts-runtime/executors/types";
+import { HOST_VALIDATED_ARGS } from "../scripts-runtime/host-validated-args";
 import type { RunScriptOutput } from "../scripts-runtime/loader";
-import { runScript } from "../scripts-runtime/loader";
-import { scrubObject, scrubSecrets } from "../utils/secret-scrubber";
+import { scrubObjectWithSweep, scrubSecrets } from "../utils/secret-scrubber";
 import { validateJsonSchema } from "../workflows/json-schema-validator";
 import { route } from "./route-def";
-import { BODY_TOO_LARGE, enforceContentLengthCap, json, jsonError, parseBody } from "./utils";
+import {
+  BODY_TOO_LARGE,
+  enforceContentLengthCap,
+  json,
+  jsonError,
+  parseBody,
+  RequestBodyTooLargeError,
+} from "./utils";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // `/api/x/*` — externally-exposed swarm-created assets. v1 ships exactly one:
@@ -100,6 +110,10 @@ const scriptApiRoute = route({
       schema: z.object({ error: XScriptErrorSchema }),
     },
     501: { description: "workspace-rw scripts are not supported" },
+  },
+  rbac: {
+    ungated:
+      "external script endpoint: its per-endpoint bearer is the credential; script.api.* gates who exposes it",
   },
 });
 
@@ -189,8 +203,13 @@ export async function handleX(
   // The whole JSON body is the script's `args`.
   let args: unknown;
   try {
-    args = await parseBody(req);
-  } catch {
+    // The header check above misses a chunked body; this bounds the stream too.
+    args = await parseBody(req, MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof RequestBodyTooLargeError) {
+      jsonError(res, `Payload too large (max ${MAX_BODY_BYTES} bytes)`, 413);
+      return true;
+    }
     scriptApiRoute.respond(res, 200, {
       ok: false,
       result: null,
@@ -209,11 +228,23 @@ export async function handleX(
     jsonError(res, "workspace-rw scripts are not supported", 501);
     return true;
   }
+  // An external call runs as the endpoint's agent, never as the extension that owns the script.
+  const refusal = await principalScriptRefusal(script);
+  if (refusal) {
+    scriptApiRoute.respond(res, 200, {
+      ok: false,
+      result: null,
+      error: { type: "extension_script", message: refusal },
+      durationMs: 0,
+    });
+    return true;
+  }
 
   // Typed input validation against the stored args JSON schema (when present).
   // Scripts predating the schema column, or where extraction failed, have a
   // null schema — we skip and let the in-subprocess Zod check surface as a
   // runtime_error instead.
+  let hostValidatedArgs = false;
   if (script.argsJsonSchema) {
     try {
       const schema = JSON.parse(script.argsJsonSchema) as Record<string, unknown>;
@@ -227,6 +258,7 @@ export async function handleX(
         });
         return true;
       }
+      hostValidatedArgs = true;
     } catch {
       // Malformed stored schema — don't block execution on it.
     }
@@ -242,10 +274,13 @@ export async function handleX(
   const credentials = await buildScriptCredentialBindingsWithFailures({
     agentId: endpoint.agentId,
   });
-  const output = await runScript({
+  const connectionCatalog = await loadScriptConnectionCatalog();
+  const output = await runScriptWithRunCredential({
     source: script.source,
     args: args ?? null,
+    [HOST_VALIDATED_ARGS]: hostValidatedArgs,
     fsMode: "none",
+    executor: script.executor,
     agentId: endpoint.agentId,
     // timeoutMs only raises the wall-clock limit (network-bound scripts can use
     // the full window); the CPU ulimit (`ulimit -t`) is intentionally left at
@@ -255,8 +290,16 @@ export async function handleX(
     timeoutMs,
     egressSecrets: credentials.egressSecrets,
     failedBindings: credentials.failedBindings,
-    apiConnections: getScriptApiConnectionDescriptors({ agentId: endpoint.agentId }),
-    mcpConnections: getScriptMcpConnectionDescriptors({ agentId: endpoint.agentId }),
+    userConfig: credentials.userConfig,
+    agentFs: credentials.agentFs,
+    apiConnections: await getScriptApiConnectionDescriptors(
+      { agentId: endpoint.agentId },
+      connectionCatalog,
+    ),
+    mcpConnections: await getScriptMcpConnectionDescriptors(
+      { agentId: endpoint.agentId },
+      connectionCatalog,
+    ),
   });
 
   const ok = output.exitCode === 0 && !output.error && !output.runtimeError;
@@ -281,10 +324,10 @@ export async function handleX(
       id: crypto.randomUUID(),
       agentId: endpoint.agentId,
       source: script.source,
-      args: scrubObject(args ?? null),
+      args: scrubObjectWithSweep(args ?? null),
       scriptName: script.name,
       status: ok ? "completed" : "failed",
-      output: scrubObject(output.result),
+      output: scrubObjectWithSweep(output.result),
       error: ok ? undefined : scrubSecrets(error?.message ?? "Script failed"),
       startedAt,
       finishedAt: new Date().toISOString(),
@@ -298,7 +341,12 @@ export async function handleX(
   scriptApiRoute.respond(
     res,
     200,
-    scrubObject({ ok, result: ok ? output.result : null, error, durationMs: output.durationMs }),
+    scrubObjectWithSweep({
+      ok,
+      result: ok ? output.result : null,
+      error,
+      durationMs: output.durationMs,
+    }),
   );
   return true;
 }

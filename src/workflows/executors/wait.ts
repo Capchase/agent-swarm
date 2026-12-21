@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ExecutorMeta } from "../../types";
+import { resolveTestModeWaitDurationMs } from "../../utils/test-mode";
 import { subscribeWaitToBus } from "../resume";
 import { compileStringFilter } from "../wait-filter";
 import type { ExecutorResult } from "./base";
@@ -93,13 +94,14 @@ export class WaitExecutor extends BaseExecutor<typeof WaitConfigSchema, typeof W
         async: true,
         waitFor: "wait.fired",
         correlationId: existing.id,
-      } as unknown as ExecutorResult<WaitOutput>;
+      } as ExecutorResult<WaitOutput>;
     }
 
     // 2. Mode-specific creation.
     if (config.mode === "time") {
       const waitId = crypto.randomUUID();
-      const wakeUpAt = new Date(Date.now() + config.durationMs).toISOString();
+      const durationMs = resolveTestModeWaitDurationMs(config.durationMs);
+      const wakeUpAt = new Date(Date.now() + durationMs).toISOString();
       await db.createWaitState({
         id: waitId,
         workflowRunId: meta.runId,
@@ -113,7 +115,7 @@ export class WaitExecutor extends BaseExecutor<typeof WaitConfigSchema, typeof W
         async: true,
         waitFor: "wait.fired",
         correlationId: waitId,
-      } as unknown as ExecutorResult<WaitOutput>;
+      } as ExecutorResult<WaitOutput>;
     }
 
     // Event mode: validate the filter at executor-init time (so a bad workflow
@@ -122,7 +124,7 @@ export class WaitExecutor extends BaseExecutor<typeof WaitConfigSchema, typeof W
     if (typeof config.filter === "string") {
       // Throws on parse error — caught by BaseExecutor.run wrapper and surfaced
       // as a `failed` ExecutorResult.
-      compileStringFilter(config.filter);
+      await compileStringFilter(config.filter);
     }
 
     const waitId = crypto.randomUUID();
@@ -149,7 +151,7 @@ export class WaitExecutor extends BaseExecutor<typeof WaitConfigSchema, typeof W
       async: true,
       waitFor: "wait.fired",
       correlationId: waitId,
-    } as unknown as ExecutorResult<WaitOutput>;
+    } as ExecutorResult<WaitOutput>;
   }
 }
 

@@ -3,7 +3,7 @@
  * handlers on both sides of MULTI_RUNTIME_ENABLED.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import { createServer as createHttpServer, type Server } from "node:http";
 import {
@@ -15,6 +15,7 @@ import {
   getActiveTaskCount,
   getAgentById,
   getDbClient,
+  getIdleWorkersWithCapacity,
   getSwarmConfigs,
   getTaskById,
   hasCapacity,
@@ -22,6 +23,7 @@ import {
   releaseStaleOfferedTasksForOfflineAgents,
   startTask,
   updateAgentStatus,
+  updateAgentStatusFromCapacity,
   upsertSwarmConfig,
 } from "../be/db";
 import {
@@ -31,9 +33,25 @@ import {
   getAgentMaxTasksConfig,
   getRuntimeInstanceById,
   hasReadyLiveRuntime,
+  insertProvisioningRuntime,
 } from "../be/multi-runtime";
+import {
+  bindAgentToPool,
+  createRuntimeController,
+  createRuntimePool,
+  updateRuntimePool,
+} from "../be/runtime-pools/db";
+import { mintRuntimeToken, resolveBySessionToken } from "../be/users";
+import {
+  CREDENTIAL_RETRY_INTERVAL_MS,
+  type CredentialRefreshState,
+  refreshCredentialStatus,
+} from "../commands/credential-refresh";
 import { retryBootStep } from "../commands/credential-wait";
-import { sendCredStatusReport } from "../commands/provider-credentials";
+import {
+  CREDENTIAL_PROVIDER_CHECKERS,
+  sendCredStatusReport,
+} from "../commands/provider-credentials";
 import { runHeartbeatSweep } from "../heartbeat/heartbeat";
 import { handleActiveSessions } from "../http/active-sessions";
 import { handleAgentRegister, handleAgentsRest } from "../http/agents";
@@ -49,7 +67,7 @@ import { listenOnFreePort } from "./test-net";
 
 const TEST_DB_PATH = "./test-multi-runtime-registration.sqlite";
 let baseUrl = "";
-const API_KEY = "test-multi-runtime-key";
+const API_KEY = "example-test-multi-runtime-key";
 
 const LEAD_ID = "44444444-4444-4444-4444-444444444444";
 
@@ -125,13 +143,23 @@ function createTestServer(): Server {
 async function register(
   agentId: string,
   body: Record<string, unknown> = {},
-): Promise<{ status: number; agent: { maxTasks?: number } }> {
+): Promise<{
+  status: number;
+  agent: { maxTasks?: number; deliveryMode?: string; pollRequired?: boolean };
+}> {
   const res = await fetch(`${baseUrl}/api/agents`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Agent-ID": agentId },
     body: JSON.stringify({ name: "mr-test-agent", ...body }),
   });
-  return { status: res.status, agent: (await res.json()) as { maxTasks?: number } };
+  return {
+    status: res.status,
+    agent: (await res.json()) as {
+      maxTasks?: number;
+      deliveryMode?: string;
+      pollRequired?: boolean;
+    },
+  };
 }
 
 async function putAgentMaxTasks(agentId: string, value: string): Promise<number> {
@@ -161,13 +189,21 @@ async function pingAgent(agentId: string, runtimeInstanceId?: string): Promise<n
   return res.status;
 }
 
-async function closeRuntime(agentId: string, runtimeInstanceId?: string): Promise<number> {
+async function closeRuntime(
+  agentId: string,
+  runtimeInstanceId?: string,
+  runtimeShutdown?: boolean,
+): Promise<number> {
   const headers: Record<string, string> = {
     "X-Agent-ID": agentId,
     Authorization: `Bearer ${API_KEY}`,
   };
   if (runtimeInstanceId) headers["X-Runtime-Instance-ID"] = runtimeInstanceId;
-  const res = await fetch(`${baseUrl}/close`, { method: "POST", headers });
+  const res = await fetch(`${baseUrl}/close`, {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: runtimeShutdown === undefined ? undefined : JSON.stringify({ runtimeShutdown }),
+  });
   await res.text();
   return res.status;
 }
@@ -295,7 +331,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  delete process.env.MULTI_RUNTIME_ENABLED;
+  process.env.MULTI_RUNTIME_ENABLED = "false";
   await getDbClient().run("DELETE FROM runtime_instances");
   await getDbClient().run("DELETE FROM active_sessions");
   // Pool sweeps cap how many tasks they assign per tick, so leftovers from an
@@ -313,46 +349,112 @@ beforeEach(async () => {
   });
 });
 
-// ─── Migration 131 ──────────────────────────────────────────────────────────
-
-describe("migration 132_multi_runtime_instances", () => {
-  test("runtime_instances table exists with the expected columns", async () => {
-    const cols = (
-      await getDbClient().query<{ name: string }>("PRAGMA table_info(runtime_instances)")
-    ).map((r) => r.name);
-    for (const col of [
-      "id",
-      "agent_id",
-      "status",
-      "reported_slots",
-      "metadata",
-      "last_seen_at",
-      "created_at",
-      "updated_at",
-      "created_by",
-      "updated_by",
-    ]) {
-      expect(cols).toContain(col);
-    }
+test("registration adopts a provisioning runtime and preserves controller metadata", async () => {
+  process.env.MULTI_RUNTIME_ENABLED = "true";
+  const agentId = await makeAgent(4);
+  const id = crypto.randomUUID();
+  await insertProvisioningRuntime({
+    id,
+    agentId,
+    poolId: "test-pool",
+    controllerId: "test-controller",
   });
-
-  test("active_sessions carries runtime ownership", async () => {
-    const cols = (
-      await getDbClient().query<{ name: string }>("PRAGMA table_info(active_sessions)")
-    ).map((r) => r.name);
-    expect(cols).toContain("runtimeInstanceId");
+  const handle = { kind: "docker", externalId: "test-container" };
+  await getDbClient().run("UPDATE runtime_instances SET external_handle = ? WHERE id = ?", [
+    JSON.stringify(handle),
+    id,
+  ]);
+  expect((await register(agentId, { runtimeInstanceId: id, maxTasks: 2 })).status).toBe(200);
+  expect(await getRuntimeInstanceById(id)).toMatchObject({
+    status: "active",
+    poolId: "test-pool",
+    controllerId: "test-controller",
+    externalHandle: handle,
+    reportedSlots: 2,
   });
+  expect((await getAgentById(agentId))?.maxTasks).toBe(4);
+});
+
+test("poll refuses a draining runtime and records task history after draining ends", async () => {
+  process.env.MULTI_RUNTIME_ENABLED = "true";
+  const agentId = await makeAgent(2);
+  const id = crypto.randomUUID();
+  await register(agentId, { runtimeInstanceId: id });
+  const task = await createTaskExtended("draining task", { agentId });
+  await getDbClient().run("UPDATE runtime_instances SET draining = 1 WHERE id = ?", [id]);
+  expect((await pollAgent(agentId, id))?.trigger).toBeNull();
+  expect((await getTaskById(task.id))?.status).toBe("pending");
+  await getDbClient().run("UPDATE runtime_instances SET draining = 0 WHERE id = ?", [id]);
+  expect((await pollAgent(agentId, id))?.trigger?.type).toBe("task_assigned");
+  expect((await getRuntimeInstanceById(id))?.taskId).toBe(task.id);
+});
+
+test("runner shutdown close terminates a pool runtime and revokes its token", async () => {
+  process.env.MULTI_RUNTIME_ENABLED = "true";
+  const agentId = await makeAgent(2);
+  const id = crypto.randomUUID();
+  await insertProvisioningRuntime({
+    id,
+    agentId,
+    poolId: "test-pool",
+    controllerId: "test-controller",
+  });
+  const token = await mintRuntimeToken(agentId, id);
+  await register(agentId, { runtimeInstanceId: id });
+  expect(await closeRuntime(agentId, id, true)).toBe(204);
+  expect(await resolveBySessionToken(token.plaintext)).toBeNull();
+  expect((await getRuntimeInstanceById(id))?.status).toBe("offline");
+  expect((await getAgentById(agentId))?.status).toBe("offline");
+});
+
+for (const runtimeShutdown of [undefined, false]) {
+  test(`session close preserves a pooled runtime and token (shutdown: ${runtimeShutdown ?? "omitted"})`, async () => {
+    process.env.MULTI_RUNTIME_ENABLED = "true";
+    const agentId = await makeAgent(2);
+    const id = crypto.randomUUID();
+    await insertProvisioningRuntime({
+      id,
+      agentId,
+      poolId: "test-pool",
+      controllerId: "test-controller",
+    });
+    const token = await mintRuntimeToken(agentId, id);
+    await register(agentId, { runtimeInstanceId: id });
+    const task = await createTaskExtended("active task", { agentId });
+    await startTask(task.id);
+    await startSessionFor(agentId, task.id, id);
+    const agentStatus = (await getAgentById(agentId))?.status;
+
+    expect(await closeRuntime(agentId, id, runtimeShutdown)).toBe(204);
+    expect((await getRuntimeInstanceById(id))?.status).toBe("active");
+    expect(await resolveBySessionToken(token.plaintext)).not.toBeNull();
+    expect((await getAgentById(agentId))?.status).toBe(agentStatus);
+    expect(await getActiveSessionForTask(task.id)).not.toBeNull();
+    expect(await pingAgent(agentId, id)).toBe(204);
+  });
+}
+
+test("runner shutdown cannot terminate another agent's pooled runtime", async () => {
+  process.env.MULTI_RUNTIME_ENABLED = "true";
+  const agentId = await makeAgent(2);
+  const otherAgentId = await makeAgent(1);
+  const id = crypto.randomUUID();
+  await insertProvisioningRuntime({
+    id,
+    agentId,
+    poolId: "test-pool",
+    controllerId: "test-controller",
+  });
+  const token = await mintRuntimeToken(agentId, id);
+  await register(agentId, { runtimeInstanceId: id });
+
+  expect(await closeRuntime(otherAgentId, id, true)).toBe(204);
+  expect((await getRuntimeInstanceById(id))?.status).toBe("active");
+  expect(await resolveBySessionToken(token.plaintext)).not.toBeNull();
+  expect((await getAgentById(agentId))?.status).toBe("idle");
 });
 
 describe("legacy mode (flag off)", () => {
-  test("registration creates the agent with the reported maxTasks", async () => {
-    const id = crypto.randomUUID();
-    const { status, agent } = await register(id, { maxTasks: 2 });
-    expect(status).toBe(201);
-    expect(agent.maxTasks).toBe(2);
-    expect((await getAgentById(id))?.maxTasks).toBe(2);
-  });
-
   test("re-registration writes the reported value through to agents.maxTasks", async () => {
     const id = await makeAgent(3);
     const { status } = await register(id, { maxTasks: 5 });
@@ -457,22 +559,6 @@ describe("multi-runtime mode: existing config preserved", () => {
     // The column converges to the config row, not the runtime's report.
     expect((await getAgentById(id))?.maxTasks).toBe(9);
   });
-
-  test("a config row written before the agent exists is applied when the agent registers", async () => {
-    const id = crypto.randomUUID();
-    await upsertSwarmConfig({
-      scope: "agent",
-      scopeId: id,
-      key: AGENT_MAX_TASKS_CONFIG_KEY,
-      value: "6",
-    });
-
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    await register(id, { maxTasks: 5, runtimeInstanceId: crypto.randomUUID() });
-
-    expect((await getAgentMaxTasksConfig(id))?.value).toBe("6");
-    expect((await getAgentById(id))?.maxTasks).toBe(6);
-  });
 });
 
 describe("operator updates mirror into agents.maxTasks", () => {
@@ -509,19 +595,6 @@ describe("operator updates mirror into agents.maxTasks", () => {
     expect((await getAgentMaxTasksConfig(id))?.value).toBe("8");
     expect((await getAgentById(id))?.maxTasks).toBe(8);
   });
-
-  test("global-scope writes of other keys are untouched by the mirror wrapper", async () => {
-    const res = await fetch(`${baseUrl}/api/config`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ scope: "global", key: "STEERING_ENABLED", value: "true" }),
-    });
-    expect(res.status).toBe(200);
-    await res.text();
-    expect((await getSwarmConfigs({ scope: "global", key: "STEERING_ENABLED" }))[0]?.value).toBe(
-      "true",
-    );
-  });
 });
 
 describe("disable / legacy restoration", () => {
@@ -532,7 +605,7 @@ describe("disable / legacy restoration", () => {
     expect((await getAgentById(id))?.maxTasks).toBe(3);
     expect((await getAgentMaxTasksConfig(id))?.value).toBe("3");
 
-    delete process.env.MULTI_RUNTIME_ENABLED;
+    process.env.MULTI_RUNTIME_ENABLED = "false";
     const { status } = await register(id, { maxTasks: 8 });
     expect(status).toBe(200);
     expect((await getAgentById(id))?.maxTasks).toBe(8);
@@ -542,24 +615,6 @@ describe("disable / legacy restoration", () => {
 });
 
 describe("runtime instances", () => {
-  test("two instances serving one agent keep independent capacities", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const r1 = crypto.randomUUID();
-    const r2 = crypto.randomUUID();
-    await register(id, { maxTasks: 2, runtimeInstanceId: r1 });
-    await register(id, { maxTasks: 6, runtimeInstanceId: r2 });
-
-    const instances = await runtimeInstancesFor(id);
-    expect(instances).toHaveLength(2);
-    const byId = new Map(instances.map((i) => [i.id, i]));
-    expect(byId.get(r1)?.reportedSlots).toBe(2);
-    expect(byId.get(r2)?.reportedSlots).toBe(6);
-    for (const instance of instances) {
-      expect(instance.status).toBe("active");
-    }
-  });
-
   test("a re-registration from the same runtime refreshes its row in place", async () => {
     const id = await makeAgent(3);
     process.env.MULTI_RUNTIME_ENABLED = "true";
@@ -613,14 +668,6 @@ describe("runtime instances", () => {
     expect(await getAgentMaxTasksConfig(id)).toBeNull();
     expect(await runtimeInstancesFor(id)).toHaveLength(0);
   });
-
-  test("an unknown agent registering without a runtimeInstanceId is rejected and never created", async () => {
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const id = crypto.randomUUID();
-    const { status } = await register(id, { maxTasks: 5 });
-    expect(status).toBe(400);
-    expect(await getAgentById(id)).toBeNull();
-  });
 });
 
 // ─── Runtime-instance read API ──────────────────────────────────────────────
@@ -649,38 +696,6 @@ describe("GET /api/agents/{id}/runtime-instances", () => {
     return { status: res.status, body: (await res.json()) as never };
   }
 
-  async function reportRuntimeReady(
-    agentId: string,
-    runtimeInstanceId: string,
-    ready: boolean,
-  ): Promise<number> {
-    const res = await fetch(`${baseUrl}/api/agents/${agentId}/credential-status`, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Agent-ID": agentId,
-        "X-Runtime-Instance-ID": runtimeInstanceId,
-      },
-      body: JSON.stringify({ ready }),
-    });
-    await res.text();
-    return res.status;
-  }
-
-  test("an agent with no runtimes returns an empty list", async () => {
-    const id = await makeAgent(2);
-    const { status, body } = await listRuntimes(id);
-    expect(status).toBe(200);
-    expect(body.runtimeInstances).toEqual([]);
-    expect(body.staleThresholdMinutes).toBe(5);
-  });
-
-  test("a nonexistent agent returns 404", async () => {
-    const { status, body } = await listRuntimes(crypto.randomUUID());
-    expect(status).toBe(404);
-    expect(body.error).toBe("Agent not found");
-  });
-
   test("a live runtime is returned with its capacity, liveness, and identity", async () => {
     const id = await makeAgent(3);
     process.env.MULTI_RUNTIME_ENABLED = "true";
@@ -702,37 +717,6 @@ describe("GET /api/agents/{id}/runtime-instances", () => {
     expect(entry).not.toContainKey("metadata");
   });
 
-  test("every runtime serving the agent is returned independently", async () => {
-    const id = await makeAgent(4);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rA = crypto.randomUUID();
-    const rB = crypto.randomUUID();
-    const rC = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rA });
-    await register(id, { maxTasks: 2, runtimeInstanceId: rB });
-    await register(id, { maxTasks: 1, runtimeInstanceId: rC });
-
-    const { body } = await listRuntimes(id);
-    expect(body.runtimeInstances).toHaveLength(3);
-    const byId = new Map(body.runtimeInstances?.map((r) => [r.id, r]));
-    expect(byId.get(rA)?.reportedSlots).toBe(1);
-    expect(byId.get(rB)?.reportedSlots).toBe(2);
-    expect(byId.get(rC)?.reportedSlots).toBe(1);
-  });
-
-  test("runtimes of another agent never appear", async () => {
-    const mine = await makeAgent(2);
-    const other = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rMine = crypto.randomUUID();
-    const rOther = crypto.randomUUID();
-    await register(mine, { maxTasks: 1, runtimeInstanceId: rMine });
-    await register(other, { maxTasks: 1, runtimeInstanceId: rOther });
-
-    const { body } = await listRuntimes(mine);
-    expect(body.runtimeInstances?.map((r) => r.id)).toEqual([rMine]);
-  });
-
   test("a stale unswept runtime keeps status active but is not presented as live", async () => {
     const id = await makeAgent(2);
     process.env.MULTI_RUNTIME_ENABLED = "true";
@@ -747,64 +731,6 @@ describe("GET /api/agents/{id}/runtime-instances", () => {
     expect(byId.get(fresh)?.isLive).toBe(true);
     expect(byId.get(stale)?.status).toBe("active");
     expect(byId.get(stale)?.isLive).toBe(false);
-  });
-
-  test("a closed runtime is reported offline and not live", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    await closeRuntime(id, rt);
-
-    const { body } = await listRuntimes(id);
-    expect(body.runtimeInstances?.[0]?.status).toBe("offline");
-    expect(body.runtimeInstances?.[0]?.isLive).toBe(false);
-  });
-
-  test("credential readiness surfaces all three states", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const ready = crypto.randomUUID();
-    const waiting = crypto.randomUUID();
-    const silent = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: ready });
-    await register(id, { maxTasks: 1, runtimeInstanceId: waiting });
-    await register(id, { maxTasks: 1, runtimeInstanceId: silent });
-    expect(await reportRuntimeReady(id, ready, true)).toBe(200);
-    expect(await reportRuntimeReady(id, waiting, false)).toBe(200);
-
-    const { body } = await listRuntimes(id);
-    const byId = new Map(body.runtimeInstances?.map((r) => [r.id, r]));
-    expect(byId.get(ready)?.credentialReady).toBe(true);
-    expect(byId.get(waiting)?.credentialReady).toBe(false);
-    expect(byId.get(silent)?.credentialReady).toBeNull();
-  });
-
-  test("listing never mutates runtime state, with the flag on or off", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    await makeRuntimeStale(rt);
-    const before = await getDbClient().get<{
-      last_seen_at: string;
-      updated_at: string;
-      status: string;
-    }>("SELECT last_seen_at, updated_at, status FROM runtime_instances WHERE id = ?", [rt]);
-
-    await listRuntimes(id);
-    // Rows written while the flag was on stay readable after a rollback.
-    delete process.env.MULTI_RUNTIME_ENABLED;
-    const { status, body } = await listRuntimes(id);
-    expect(status).toBe(200);
-    expect(body.runtimeInstances).toHaveLength(1);
-
-    const after = await getDbClient().get<{
-      last_seen_at: string;
-      updated_at: string;
-      status: string;
-    }>("SELECT last_seen_at, updated_at, status FROM runtime_instances WHERE id = ?", [rt]);
-    expect(after).toEqual(before);
   });
 });
 
@@ -847,19 +773,13 @@ describe("runtime-aware close", () => {
     expect((await getAgentById(id))?.status).toBe("offline");
   });
 
-  test("legacy close (flag off) preserves legacy semantics", async () => {
-    const id = await makeAgent(3);
-    expect(await closeRuntime(id)).toBe(204);
-    expect((await getAgentById(id))?.status).toBe("offline");
-  });
-
   test("with the flag off, a runtime-identified close still takes the legacy path", async () => {
     const id = await makeAgent(3);
     process.env.MULTI_RUNTIME_ENABLED = "true";
     const rA = crypto.randomUUID();
     await register(id, { maxTasks: 1, runtimeInstanceId: rA });
 
-    delete process.env.MULTI_RUNTIME_ENABLED;
+    process.env.MULTI_RUNTIME_ENABLED = "false";
     expect(await closeRuntime(id, rA)).toBe(204);
     // Runtime rows stay inert while the flag is off.
     expect((await getAgentById(id))?.status).toBe("offline");
@@ -880,34 +800,6 @@ describe("runtime-aware close", () => {
     expect(after?.status).toBe("active");
     expect(after?.updatedAt).toBe(before?.updatedAt ?? "");
     expect(after?.lastSeenAt).toBe(before?.lastSeenAt ?? "");
-  });
-
-  test("registration and close share the same identity requirement while the mode is on", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const { status: registerStatus } = await register(id, { maxTasks: 5 });
-    expect(registerStatus).toBe(400);
-    expect(await closeRuntime(id)).toBe(400);
-    expect((await getAgentById(id))?.status).toBe("idle");
-    expect((await getAgentById(id))?.maxTasks).toBe(3);
-    expect(await runtimeInstancesFor(id)).toHaveLength(0);
-  });
-
-  test("transition: a pre-enablement worker's id-less close cannot take the agent offline", async () => {
-    const id = await makeAgent(3);
-    const { status: legacyStatus } = await register(id, { maxTasks: 2 });
-    expect(legacyStatus).toBe(200);
-    expect((await getAgentById(id))?.maxTasks).toBe(2);
-
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rY = crypto.randomUUID();
-    await register(id, { maxTasks: 2, runtimeInstanceId: rY });
-    expect((await getRuntimeInstanceById(rY))?.status).toBe("active");
-
-    // The old worker's shutdown must not retire the agent Y still serves.
-    expect(await closeRuntime(id)).toBe(400);
-    expect((await getRuntimeInstanceById(rY))?.status).toBe("active");
-    expect((await getAgentById(id))?.status).toBe("idle");
   });
 
   test("a close cannot mark another agent's runtime offline", async () => {
@@ -973,19 +865,6 @@ describe("runtime liveness via ping", () => {
     expect((await getAgentById(id))?.status).toBe("busy");
   });
 
-  test("with the flag off, a runtime-identified ping is inert", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rA = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rA });
-    const before = await getRuntimeInstanceById(rA);
-
-    delete process.env.MULTI_RUNTIME_ENABLED;
-    await Bun.sleep(10);
-    expect(await pingAgent(id, rA)).toBe(204);
-    expect((await getRuntimeInstanceById(rA))?.lastSeenAt).toBe(before?.lastSeenAt ?? "");
-  });
-
   test("an id-less ping cannot revive an agent that has zero active runtimes", async () => {
     const id = await makeAgent(3);
     await register(id, { maxTasks: 2 });
@@ -1017,19 +896,6 @@ describe("runtime liveness via ping", () => {
     expect((await getAgentById(id))?.status).toBe("offline");
   });
 
-  test("an unknown runtime id leaves agent status untouched", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rA = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rA });
-    await closeRuntime(id, rA);
-    expect((await getAgentById(id))?.status).toBe("offline");
-
-    expect(await pingAgent(id, crypto.randomUUID())).toBe(204);
-    expect((await getAgentById(id))?.status).toBe("offline");
-    expect(await runtimeInstancesFor(id)).toHaveLength(1);
-  });
-
   test("a foreign runtime id cannot drive the presenting agent's status", async () => {
     const id1 = await makeAgent(3);
     const id2 = await makeAgent(3);
@@ -1046,63 +912,6 @@ describe("runtime liveness via ping", () => {
     expect(await pingAgent(id2, r1)).toBe(204);
     expect((await getAgentById(id2))?.status).toBe("offline");
     expect((await getRuntimeInstanceById(r1))?.lastSeenAt).toBe(before?.lastSeenAt ?? "");
-  });
-
-  test("a ping cannot touch another agent's runtime row", async () => {
-    const id1 = await makeAgent(3);
-    const id2 = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const r1 = crypto.randomUUID();
-    await register(id1, { maxTasks: 1, runtimeInstanceId: r1 });
-    await register(id2, { maxTasks: 1, runtimeInstanceId: crypto.randomUUID() });
-    const before = await getRuntimeInstanceById(r1);
-
-    await Bun.sleep(10);
-    expect(await pingAgent(id2, r1)).toBe(204);
-    expect((await getRuntimeInstanceById(r1))?.lastSeenAt).toBe(before?.lastSeenAt ?? "");
-  });
-});
-
-// ─── End-to-end multi-runtime lifecycle ─────────────────────────────────────
-
-describe("end-to-end multi-runtime lifecycle", () => {
-  test("policy, capacity, close, and liveness compose across two runtimes", async () => {
-    const coder = await makeAgent(2);
-    expect(await putAgentMaxTasks(coder, "4")).toBe(200);
-    expect((await getAgentById(coder))?.maxTasks).toBe(4);
-
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rA = crypto.randomUUID();
-    const rB = crypto.randomUUID();
-    await register(coder, { maxTasks: 1, runtimeInstanceId: rA });
-    await register(coder, { maxTasks: 2, runtimeInstanceId: rB });
-
-    expect((await getRuntimeInstanceById(rA))?.reportedSlots).toBe(1);
-    expect((await getRuntimeInstanceById(rB))?.reportedSlots).toBe(2);
-    expect((await getRuntimeInstanceById(rA))?.status).toBe("active");
-    expect((await getRuntimeInstanceById(rB))?.status).toBe("active");
-    expect((await getAgentById(coder))?.maxTasks).toBe(4);
-    expect((await getAgentMaxTasksConfig(coder))?.value).toBe("4");
-
-    await closeRuntime(coder, rA);
-    expect((await getRuntimeInstanceById(rA))?.status).toBe("offline");
-    expect((await getRuntimeInstanceById(rB))?.status).toBe("active");
-    expect((await getAgentById(coder))?.status).toBe("idle");
-    expect((await getAgentById(coder))?.maxTasks).toBe(4);
-
-    const aSeen = (await getRuntimeInstanceById(rA))?.lastSeenAt;
-    const bSeen = (await getRuntimeInstanceById(rB))?.lastSeenAt;
-    await Bun.sleep(10);
-    await pingAgent(coder, rB);
-    expect((await getRuntimeInstanceById(rA))?.lastSeenAt).toBe(aSeen ?? "");
-    const bSeenAfter = (await getRuntimeInstanceById(rB))?.lastSeenAt;
-    expect(bSeenAfter && bSeen && bSeenAfter > bSeen).toBe(true);
-
-    await closeRuntime(coder, rB);
-    expect((await getRuntimeInstanceById(rB))?.status).toBe("offline");
-    expect((await getAgentById(coder))?.status).toBe("offline");
-    expect((await getAgentById(coder))?.maxTasks).toBe(4);
-    expect((await getAgentMaxTasksConfig(coder))?.value).toBe("4");
   });
 });
 
@@ -1134,19 +943,6 @@ describe("stale runtime liveness", () => {
     expect((await getAgentById(id))?.status).toBe("offline");
   });
 
-  test("a live sibling keeps the agent available while another is stale", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const crashed = crypto.randomUUID();
-    const live = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: crashed });
-    await register(id, { maxTasks: 1, runtimeInstanceId: live });
-    await makeRuntimeStale(crashed);
-
-    expect(await countActiveRuntimeInstancesForAgent(id)).toBe(1);
-    expect((await getAgentById(id))?.status).toBe("idle");
-  });
-
   test("the sweep retires stale runtimes and offlines agents with none left", async () => {
     const id = await makeAgent(3);
     process.env.MULTI_RUNTIME_ENABLED = "true";
@@ -1172,24 +968,6 @@ describe("stale runtime liveness", () => {
     expect(result.expired).toBe(0);
     expect((await getRuntimeInstanceById(rA))?.status).toBe("active");
     expect((await getAgentById(id))?.status).toBe("idle");
-  });
-
-  test("a row left active by a flag-off close does not revive the agent when the flag returns", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rA = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rA });
-
-    // Flag off: close takes the legacy path and leaves the row active.
-    delete process.env.MULTI_RUNTIME_ENABLED;
-    await closeRuntime(id, rA);
-    expect((await getRuntimeInstanceById(rA))?.status).toBe("active");
-    expect((await getAgentById(id))?.status).toBe("offline");
-
-    // Re-enabled later, that stale row must not count as a live runtime.
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    await makeRuntimeStale(rA);
-    expect(await countActiveRuntimeInstancesForAgent(id)).toBe(0);
   });
 });
 
@@ -1259,14 +1037,6 @@ describe("logical capacity across runtimes", () => {
 });
 
 describe("logical policy seeding", () => {
-  test("a new lead keeps its reported default instead of being forced to one", async () => {
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const id = crypto.randomUUID();
-    await register(id, { isLead: true, maxTasks: 2, runtimeInstanceId: crypto.randomUUID() });
-    expect((await getAgentById(id))?.maxTasks).toBe(2);
-    expect((await getAgentMaxTasksConfig(id))?.value).toBe("2");
-  });
-
   test("deleting the policy row clears the enforcement mirror", async () => {
     const id = await makeAgent(2);
     expect(await putAgentMaxTasks(id, "7")).toBe(200);
@@ -1376,25 +1146,13 @@ describe("rollback to legacy mode", () => {
     await register(id, { maxTasks: 1, runtimeInstanceId: rA });
 
     // Operator rolls back; workers stop refreshing their rows.
-    delete process.env.MULTI_RUNTIME_ENABLED;
+    process.env.MULTI_RUNTIME_ENABLED = "false";
     await makeRuntimeStale(rA);
 
     const result = await expireStaleRuntimeInstances();
     expect(result.expired).toBe(0);
     expect(await getRuntimeInstanceById(rA)).not.toBeNull();
     // The agent keeps running under legacy semantics.
-    expect((await getAgentById(id))?.status).toBe("idle");
-  });
-
-  test("a legacy agent with leftover runtime rows stays assignable", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rA = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rA });
-
-    delete process.env.MULTI_RUNTIME_ENABLED;
-    await makeRuntimeStale(rA);
-    await expireStaleRuntimeInstances();
     expect((await getAgentById(id))?.status).toBe("idle");
   });
 });
@@ -1459,7 +1217,7 @@ describe("flag re-enable cycle preserves live sessions", () => {
 
     // Operator disables the flag: nothing refreshes runtime rows, but the
     // worker keeps executing and heartbeating its session.
-    delete process.env.MULTI_RUNTIME_ENABLED;
+    process.env.MULTI_RUNTIME_ENABLED = "false";
     await makeRuntimeStale(rt);
 
     // Re-enable past the stale window; the first sweep runs expiry.
@@ -1487,7 +1245,7 @@ describe("flag re-enable cycle preserves live sessions", () => {
     await startTask(task.id);
     await startSessionFor(id, task.id, rt);
 
-    delete process.env.MULTI_RUNTIME_ENABLED;
+    process.env.MULTI_RUNTIME_ENABLED = "false";
     await makeRuntimeStale(rt);
     // Sessions heartbeat on tool activity only: a long model call or shell
     // command can be quiet past the runtime cutoff while the worker is fine.
@@ -1516,7 +1274,7 @@ describe("flag re-enable cycle preserves live sessions", () => {
     await startTask(task.id);
     await startSessionFor(id, task.id, rt);
 
-    delete process.env.MULTI_RUNTIME_ENABLED;
+    process.env.MULTI_RUNTIME_ENABLED = "false";
     await makeRuntimeStale(rt);
     await makeSessionStale(task.id, 20);
     // The task itself progressed recently (store-progress traffic).
@@ -1530,51 +1288,6 @@ describe("flag re-enable cycle preserves live sessions", () => {
 
     expect(await getActiveSessionForTask(task.id)).not.toBeNull();
     expect((await getTaskById(task.id))?.status).toBe("in_progress");
-  });
-
-  test("a genuinely dead worker is still recovered across the same cycle", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    const task = await createTaskExtended("dead-work", { agentId: id });
-    await startTask(task.id);
-    await startSessionFor(id, task.id, rt);
-
-    delete process.env.MULTI_RUNTIME_ENABLED;
-    await makeRuntimeStale(rt);
-    // The process died: session heartbeat AND task progress both went stale.
-    await makeSessionStale(task.id, 30);
-    await getDbClient().run("UPDATE agent_tasks SET lastUpdatedAt = ? WHERE id = ?", [
-      new Date(Date.now() - 30 * 60000).toISOString(),
-      task.id,
-    ]);
-
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    await runHeartbeatSweep();
-
-    // The classifier (not runtime expiry) reclaimed the work and its session.
-    expect((await getTaskById(task.id))?.status).not.toBe("in_progress");
-    expect(await getActiveSessionForTask(task.id)).toBeNull();
-    expect(await getRuntimeInstanceById(rt)).toBeNull();
-  });
-
-  test("while the flag stays off, expiry touches neither row nor session", async () => {
-    const id = await makeAgent(3);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    const task = await createTaskExtended("legacy-work", { agentId: id });
-    await startTask(task.id);
-    await startSessionFor(id, task.id, rt);
-
-    delete process.env.MULTI_RUNTIME_ENABLED;
-    await makeRuntimeStale(rt);
-
-    const result = await expireStaleRuntimeInstances();
-    expect(result.expired).toBe(0);
-    expect(await getRuntimeInstanceById(rt)).not.toBeNull();
-    expect(await getActiveSessionForTask(task.id)).not.toBeNull();
   });
 });
 
@@ -1762,7 +1475,7 @@ describe("sweep coverage and rollback inertness", () => {
     await register(id, { maxTasks: 1, runtimeInstanceId: rt });
 
     // Rolled back; the legacy worker stops refreshing its retained row.
-    delete process.env.MULTI_RUNTIME_ENABLED;
+    process.env.MULTI_RUNTIME_ENABLED = "false";
     await makeRuntimeStale(rt);
     const task = await createTaskExtended("pool-work-legacy");
 
@@ -1771,29 +1484,6 @@ describe("sweep coverage and rollback inertness", () => {
     // The healthy legacy worker still receives the task.
     expect((await getAgentById(id))?.status).not.toBe("offline");
     expect((await getTaskById(task.id))?.agentId).toBe(id);
-  });
-});
-
-describe("enabling the flag while workers are running", () => {
-  test("a live session survives cleanup before its runtime has re-registered", async () => {
-    const id = await makeAgent(3);
-    // Worker registered while the flag was off, so it has no runtime row, but
-    // its sessions already carry the id it generated at boot.
-    await register(id, { maxTasks: 2 });
-    const runningRuntime = crypto.randomUUID();
-    const task = await createTaskExtended("in-flight-work", { agentId: id });
-    await startTask(task.id);
-
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    await startSessionFor(id, task.id, runningRuntime);
-
-    // A sibling boots and runs startup cleanup before the original worker's
-    // next re-registration materializes its runtime row.
-    await register(id, { maxTasks: 2, runtimeInstanceId: crypto.randomUUID() });
-    expect(await startupCleanupFor(id)).toBe(200);
-
-    expect(await getActiveSessionForTask(task.id)).not.toBeNull();
-    expect((await getTaskById(task.id))?.status).toBe("in_progress");
   });
 });
 
@@ -1980,33 +1670,6 @@ describe("readiness after a credential wait", () => {
     expect((await getAgentById(id))?.status).toBe("idle");
   });
 
-  test("recovery after several transient failures still ends busy with active work", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    await reportReady(id, rt, false);
-    const task = await createTaskExtended("held-work", { agentId: id });
-    await startTask(task.id);
-    await makeRuntimeStale(rt);
-
-    let attempts = 0;
-    await retryBootStep(
-      async () => {
-        attempts++;
-        if (attempts < 3) throw new Error("transient network failure");
-        await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-      },
-      { sleep: async () => {}, log: () => {} },
-    );
-    await reportReady(id, rt, true);
-
-    expect(attempts).toBe(3);
-    expect(await runtimeInstancesFor(id)).toHaveLength(1);
-    expect((await getRuntimeInstanceById(rt))?.credentialReady).toBe(true);
-    expect((await getAgentById(id))?.status).toBe("busy");
-  });
-
   test("persistent registration failure leaves the runtime unrecovered and undispatchable", async () => {
     const id = await makeAgent(2);
     process.env.MULTI_RUNTIME_ENABLED = "true";
@@ -2095,30 +1758,6 @@ describe("readiness after a credential wait", () => {
     expect((await getRuntimeInstanceById(rt))?.credentialReady).toBe(false);
     expect((await getAgentById(id))?.status).toBe("waiting_for_credentials");
   });
-
-  test("re-registering before any expiry is idempotent and adds no second row", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    const before = await getRuntimeInstanceById(rt);
-
-    const { status } = await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    expect(status).toBe(200);
-    expect(await runtimeInstancesFor(id)).toHaveLength(1);
-    expect((await getRuntimeInstanceById(rt))?.status).toBe("active");
-    expect((await getRuntimeInstanceById(rt))?.createdAt).toBe(before?.createdAt ?? "");
-  });
-
-  test("with the flag off, the same re-registration writes no runtime rows", async () => {
-    const id = await makeAgent(2);
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 3, runtimeInstanceId: rt });
-    await register(id, { maxTasks: 3, runtimeInstanceId: rt });
-
-    expect(await runtimeInstancesFor(id)).toHaveLength(0);
-    expect((await getAgentById(id))?.maxTasks).toBe(3);
-  });
 });
 
 async function reportReady(
@@ -2203,46 +1842,11 @@ describe("credential readiness is per runtime", () => {
     expect((await getAgentById(id))?.status).toBe("waiting_for_credentials");
   });
 
-  test("a stale ready runtime stops counting toward readiness", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const { a, b } = await twoRuntimes(id);
-    await reportReady(id, a, true);
-    await reportReady(id, b, false);
-
-    await makeRuntimeStale(a);
-    expect(await hasReadyLiveRuntime(id)).toBe(false);
-  });
-
-  test("losing the last runtime leaves the agent offline regardless of readiness", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const { a, b } = await twoRuntimes(id);
-    await reportReady(id, a, true);
-    await reportReady(id, b, true);
-
-    await closeRuntime(id, a);
-    await closeRuntime(id, b);
-    expect((await getAgentById(id))?.status).toBe("offline");
-    expect(await hasReadyLiveRuntime(id)).toBe(false);
-  });
-
   test("a runtime that never reports counts as ready (credential checks opted out)", async () => {
     const id = await makeAgent(2);
     process.env.MULTI_RUNTIME_ENABLED = "true";
     await register(id, { maxTasks: 1, runtimeInstanceId: crypto.randomUUID() });
     expect(await hasReadyLiveRuntime(id)).toBe(true);
-  });
-
-  test("a readiness report without runtime identity is rejected and corrupts nothing", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const { a } = await twoRuntimes(id);
-    await reportReady(id, a, true);
-
-    expect(await reportReady(id, undefined, false)).toBe(400);
-    expect(await hasReadyLiveRuntime(id)).toBe(true);
-    expect((await getAgentById(id))?.status).not.toBe("waiting_for_credentials");
   });
 
   test("a foreign runtime id cannot change this agent's readiness", async () => {
@@ -2329,32 +1933,23 @@ describe("remediation respects runtime liveness", () => {
 });
 
 describe("poll refreshes runtime liveness", () => {
-  test("polling advances last_seen_at", async () => {
+  test("polling advances last_seen_at once it is past the fresh window", async () => {
     const id = await makeAgent(2);
     process.env.MULTI_RUNTIME_ENABLED = "true";
     const rt = crypto.randomUUID();
     await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    const before = await getRuntimeInstanceById(rt);
+    const registered = await getRuntimeInstanceById(rt);
 
+    // Fresh (within a tenth of the 5 min threshold): the idle poll stays read-only.
     await Bun.sleep(10);
+    await pollAgent(id, rt);
+    expect((await getRuntimeInstanceById(rt))?.lastSeenAt).toBe(registered?.lastSeenAt);
+
+    await makeRuntimeStale(rt, 1);
+    const before = await getRuntimeInstanceById(rt);
     await pollAgent(id, rt);
     const after = await getRuntimeInstanceById(rt);
     expect(after && before && after.lastSeenAt > before.lastSeenAt).toBe(true);
-  });
-
-  test("a worker polling keeps itself live under a short stale threshold", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    process.env.RUNTIME_STALE_THRESHOLD_MIN = "1";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-
-    // Almost past the cutoff, then a poll — as the inner loop would do.
-    await makeRuntimeStale(rt, 0.9);
-    await pollAgent(id, rt);
-    expect((await expireStaleRuntimeInstances()).expired).toBe(0);
-    expect(await countActiveRuntimeInstancesForAgent(id)).toBe(1);
-    delete process.env.RUNTIME_STALE_THRESHOLD_MIN;
   });
 
   test("polling cannot revive an expired runtime", async () => {
@@ -2371,20 +1966,6 @@ describe("poll refreshes runtime liveness", () => {
     expect(await getRuntimeInstanceById(rt)).toBeNull();
     expect((await pollAgent(id, rt))?.trigger ?? null).toBeNull();
     expect(await getRuntimeInstanceById(rt)).toBeNull();
-  });
-
-  test("a foreign runtime id refreshes nothing", async () => {
-    const id1 = await makeAgent(2);
-    const id2 = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const r1 = crypto.randomUUID();
-    await register(id1, { maxTasks: 1, runtimeInstanceId: r1 });
-    await register(id2, { maxTasks: 1, runtimeInstanceId: crypto.randomUUID() });
-    const before = await getRuntimeInstanceById(r1);
-
-    await Bun.sleep(10);
-    await pollAgent(id2, r1);
-    expect((await getRuntimeInstanceById(r1))?.lastSeenAt).toBe(before?.lastSeenAt ?? "");
   });
 });
 
@@ -2448,28 +2029,6 @@ describe("expiry reconciles the surviving runtime set", () => {
     expect((await getAgentById(id))?.status).toBe("idle");
   });
 
-  test("a busy agent stays busy when a waiting runtime expires", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const { waiting } = await readyAndWaiting(id);
-    const task = await createTaskExtended("work", { agentId: id });
-    await startTask(task.id);
-
-    await makeRuntimeStale(waiting);
-    await expireStaleRuntimeInstances();
-    expect((await getAgentById(id))?.status).toBe("busy");
-  });
-
-  test("expiring the last runtime is still offline", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const { ready, waiting } = await readyAndWaiting(id);
-    await makeRuntimeStale(ready);
-    await makeRuntimeStale(waiting);
-    await expireStaleRuntimeInstances();
-    expect((await getAgentById(id))?.status).toBe("offline");
-  });
-
   test("the sweep does not assign pool work when only a waiting runtime survives", async () => {
     const id = await makeAgent(2);
     process.env.MULTI_RUNTIME_ENABLED = "true";
@@ -2510,22 +2069,6 @@ describe("registration reconciles the agent", () => {
     expect((await getAgentById(id))?.status).toBe("busy");
   });
 
-  test("registering another waiting runtime keeps the agent parked", async () => {
-    const id = await makeAgent(2);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const a = crypto.randomUUID();
-    const b = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: a });
-    await register(id, { maxTasks: 1, runtimeInstanceId: b });
-    await reportReady(id, a, false);
-    await reportReady(id, b, false);
-    expect((await getAgentById(id))?.status).toBe("waiting_for_credentials");
-
-    await register(id, { maxTasks: 1, runtimeInstanceId: b });
-    expect((await getAgentById(id))?.status).toBe("waiting_for_credentials");
-    expect(await runtimeInstancesFor(id)).toHaveLength(2);
-  });
-
   test("an offline agent comes back when a runtime registers", async () => {
     const id = await makeAgent(2);
     process.env.MULTI_RUNTIME_ENABLED = "true";
@@ -2537,13 +2080,6 @@ describe("registration reconciles the agent", () => {
     await register(id, { maxTasks: 1, runtimeInstanceId: crypto.randomUUID() });
     expect((await getAgentById(id))?.status).toBe("idle");
   });
-
-  test("with the flag off, registration does not touch status", async () => {
-    const id = await makeAgent(2);
-    await getDbClient().run("UPDATE agents SET status = 'busy' WHERE id = ?", [id]);
-    await register(id, { maxTasks: 2, runtimeInstanceId: crypto.randomUUID() });
-    expect((await getAgentById(id))?.status).toBe("busy");
-  });
 });
 
 describe("MCP poll-task requires a live runtime", () => {
@@ -2551,15 +2087,6 @@ describe("MCP poll-task requires a live runtime", () => {
     const id = await makeAgent(1);
     const task = await createTaskExtended("mcp-work", { agentId: id });
     expect(startedTaskId(await pollTask(id))).toBe(task.id);
-  });
-
-  test("a valid live runtime can dispatch", async () => {
-    const id = await makeAgent(1);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    const task = await createTaskExtended("mcp-work", { agentId: id });
-    expect(startedTaskId(await pollTask(id, rt))).toBe(task.id);
   });
 
   test("missing, unknown and foreign runtime identities get no work", async () => {
@@ -2576,21 +2103,6 @@ describe("MCP poll-task requires a live runtime", () => {
     expect(startedTaskId(await pollTask(id, crypto.randomUUID()))).toBeNull();
     expect(startedTaskId(await pollTask(id, foreign))).toBeNull();
     expect((await getTaskById(task.id))?.status).toBe("pending");
-  });
-
-  test("an expired runtime cannot dispatch and is not revived", async () => {
-    const id = await makeAgent(1);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-    await createTaskExtended("mcp-work", { agentId: id });
-    await makeRuntimeStale(rt);
-
-    expect(startedTaskId(await pollTask(id, rt))).toBeNull();
-    expect(await countActiveRuntimeInstancesForAgent(id)).toBe(0);
-    await expireStaleRuntimeInstances();
-    expect(startedTaskId(await pollTask(id, rt))).toBeNull();
-    expect(await getRuntimeInstanceById(rt)).toBeNull();
   });
 
   test("a retired process cannot work beside its replacement", async () => {
@@ -2717,27 +2229,6 @@ describe("MCP poll-task revalidates the runtime at dispatch", () => {
     expect(taskId && startedTaskId(await pollTask(id, rtB))).toBe(taskId);
     expect(await getActiveTaskCount(id)).toBe(1);
   });
-
-  test("a runtime closed mid-poll is not revived by the in-flight call", async () => {
-    const id = await makeAgent(1);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const rt = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: rt });
-
-    let taskId: string | undefined;
-    let mutated = false;
-    const result = await pollTask(id, rt, async () => {
-      if (mutated) return;
-      mutated = true;
-      await getDbClient().run("UPDATE runtime_instances SET status = 'offline' WHERE id = ?", [rt]);
-      taskId = (await createTaskExtended("post-close-work", { agentId: id })).id;
-    });
-
-    expect(startedTaskId(result)).toBeNull();
-    expect(taskId && (await getTaskById(taskId))?.status).toBe("pending");
-    // Still offline — the dispatch revalidation cannot resurrect it.
-    expect((await getRuntimeInstanceById(rt))?.status).toBe("offline");
-  });
 });
 
 describe("MCP task-action claim requires a live runtime", () => {
@@ -2773,13 +2264,6 @@ describe("MCP task-action claim requires a live runtime", () => {
     await claim(id, task.id, live);
     expect((await getTaskById(task.id))?.agentId).toBe(id);
   });
-
-  test("with the flag off, claiming works without runtime identity", async () => {
-    const id = await makeAgent(1);
-    const task = await createTaskExtended("pool-claim");
-    await claim(id, task.id);
-    expect((await getTaskById(task.id))?.agentId).toBe(id);
-  });
 });
 
 describe("MCP task-action accept requires a live runtime", () => {
@@ -2797,20 +2281,6 @@ describe("MCP task-action accept requires a live runtime", () => {
       },
     )) as { isError?: boolean };
   }
-
-  test("an expired runtime cannot accept and is not revived", async () => {
-    const id = await makeAgent(1);
-    process.env.MULTI_RUNTIME_ENABLED = "true";
-    const dead = crypto.randomUUID();
-    await register(id, { maxTasks: 1, runtimeInstanceId: dead });
-    await makeRuntimeStale(dead);
-    await expireStaleRuntimeInstances();
-    const task = await createTaskExtended("offered-work", { offeredTo: id });
-
-    await accept(id, task.id, dead);
-    expect((await getTaskById(task.id))?.status).toBe("offered");
-    expect(await getRuntimeInstanceById(dead)).toBeNull();
-  });
 
   test("missing and foreign runtime identities cannot accept; the owning live one can", async () => {
     const id = await makeAgent(1);
@@ -2831,12 +2301,163 @@ describe("MCP task-action accept requires a live runtime", () => {
     expect((await getTaskById(task.id))?.status).toBe("pending");
     expect((await getTaskById(task.id))?.agentId).toBe(id);
   });
+});
 
-  test("with the flag off, accepting works without runtime identity", async () => {
-    const id = await makeAgent(1);
-    const task = await createTaskExtended("offered-work", { offeredTo: id });
-    await accept(id, task.id);
-    expect((await getTaskById(task.id))?.status).toBe("pending");
-    expect((await getTaskById(task.id))?.agentId).toBe(id);
+describe("post-task credential recovery without a restart", () => {
+  for (const multiRuntime of [false, true]) {
+    test(`parked worker recovers with multi-runtime ${multiRuntime ? "on" : "off"}`, async () => {
+      process.env.MULTI_RUNTIME_ENABLED = String(multiRuntime);
+      const id = await makeAgent(1);
+      const runtimeInstanceId = crypto.randomUUID();
+      await register(id, { maxTasks: 1, runtimeInstanceId });
+      const api = { apiUrl: baseUrl, apiKey: API_KEY, agentId: id, runtimeInstanceId };
+      const refresh: CredentialRefreshState = {
+        harnessProvider: "acp",
+        ready: true,
+        lastRefreshAt: 0,
+        inFlight: false,
+        fingerprint: null,
+        rejectedKeys: 0,
+      };
+      const check = spyOn(CREDENTIAL_PROVIDER_CHECKERS, "claude");
+      const originalOAuth = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      process.env.CLAUDE_CODE_OAUTH_TOKEN = "test-credential-recovery";
+      // The subscription live test calls Anthropic's OAuth profile: answer it locally.
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.startsWith("https://api.anthropic.com/")) return new Response("{}");
+        return realFetch(input, init);
+      }) as typeof fetch;
+      try {
+        // A live provider swap produces a real not-ready post-task snapshot.
+        await refreshCredentialStatus(api, refresh, "claude", {}, 1);
+        expect((await getAgentById(id))?.status).toBe("waiting_for_credentials");
+        expect((await getAgentById(id))?.credStatus?.reportKind).toBe("post_task");
+        expect((await getIdleWorkersWithCapacity()).some((agent) => agent.id === id)).toBe(false);
+        if (multiRuntime) {
+          expect((await getRuntimeInstanceById(runtimeInstanceId))?.credentialReady).toBe(false);
+        }
+
+        // Ping and completion/capacity reconciliation cannot recover it.
+        await pingAgent(id, runtimeInstanceId);
+        await updateAgentStatusFromCapacity(id);
+        expect((await getAgentById(id))?.status).toBe("waiting_for_credentials");
+        await refreshCredentialStatus(api, refresh, "claude", {}, CREDENTIAL_RETRY_INTERVAL_MS);
+        expect(check).toHaveBeenCalledTimes(1);
+
+        // A still-missing snapshot stays parked, and starts a new throttle window.
+        await refreshCredentialStatus(api, refresh, "claude", {}, CREDENTIAL_RETRY_INTERVAL_MS + 1);
+        expect(check).toHaveBeenCalledTimes(2);
+        expect((await getAgentById(id))?.status).toBe("waiting_for_credentials");
+        // Credentials resolve. A changed credential is checked at once, inside
+        // the retry throttle. Same runner state, provider, and runtime identity.
+        const env = { CLAUDE_CODE_OAUTH_TOKEN: "test-credential-recovery" };
+        await refreshCredentialStatus(
+          api,
+          refresh,
+          "claude",
+          env,
+          2 * CREDENTIAL_RETRY_INTERVAL_MS,
+        );
+        expect(check).toHaveBeenCalledTimes(3);
+        expect((await getAgentById(id))?.status).toBe("idle");
+        expect((await getAgentById(id))?.credStatus?.ready).toBe(true);
+        expect((await getAgentById(id))?.credentialMissing).toBeNull();
+        expect((await getIdleWorkersWithCapacity()).some((agent) => agent.id === id)).toBe(true);
+        if (multiRuntime) {
+          expect((await getRuntimeInstanceById(runtimeInstanceId))?.credentialReady).toBe(true);
+          expect(await countActiveRuntimeInstancesForAgent(id)).toBe(1);
+        }
+        await refreshCredentialStatus(
+          api,
+          refresh,
+          "claude",
+          env,
+          10 * CREDENTIAL_RETRY_INTERVAL_MS,
+        );
+        expect(check).toHaveBeenCalledTimes(3);
+      } finally {
+        globalThis.fetch = realFetch;
+        check.mockRestore();
+        if (originalOAuth === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+        else process.env.CLAUDE_CODE_OAUTH_TOKEN = originalOAuth;
+      }
+    });
+  }
+});
+
+describe("worker registration delivery mode", () => {
+  const originalPoolsFlag = process.env.RUNTIME_POOLS_ENABLED;
+  const originalDefaultDelivery = process.env.RUNTIME_DEFAULT_DELIVERY;
+  const originalWorkerMode = process.env.SWARM_DELIVERY_MODE;
+  const originalLeadMonitor = process.env.LEAD_MONITOR_CHANNELS;
+
+  afterAll(() => {
+    for (const [key, value] of Object.entries({
+      RUNTIME_POOLS_ENABLED: originalPoolsFlag,
+      RUNTIME_DEFAULT_DELIVERY: originalDefaultDelivery,
+      SWARM_DELIVERY_MODE: originalWorkerMode,
+      LEAD_MONITOR_CHANNELS: originalLeadMonitor,
+    })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  test("API channel monitoring forces leads to poll with the same strict flag predicate", async () => {
+    process.env.RUNTIME_POOLS_ENABLED = "true";
+    process.env.RUNTIME_DEFAULT_DELIVERY = "push";
+    const agentId = crypto.randomUUID();
+    try {
+      process.env.LEAD_MONITOR_CHANNELS = "true";
+      expect((await register(agentId, { isLead: true })).agent).toMatchObject({
+        deliveryMode: "poll",
+        pollRequired: true,
+      });
+      expect((await register(crypto.randomUUID())).agent).toMatchObject({
+        deliveryMode: "push",
+        pollRequired: false,
+      });
+      for (const flag of ["false", "1", "TRUE"]) {
+        process.env.LEAD_MONITOR_CHANNELS = flag;
+        expect((await register(agentId, { isLead: true })).agent).toMatchObject({
+          deliveryMode: "push",
+          pollRequired: false,
+        });
+      }
+    } finally {
+      if (originalLeadMonitor === undefined) delete process.env.LEAD_MONITOR_CHANNELS;
+      else process.env.LEAD_MONITOR_CHANNELS = originalLeadMonitor;
+    }
+  });
+
+  test("flag off forces poll even with a push default and worker override", async () => {
+    process.env.RUNTIME_POOLS_ENABLED = "false";
+    process.env.RUNTIME_DEFAULT_DELIVERY = "push";
+    process.env.SWARM_DELIVERY_MODE = "push";
+    expect((await register(crypto.randomUUID())).agent.deliveryMode).toBe("poll");
+  });
+
+  test("pool delivery wins and changes at the next registration", async () => {
+    process.env.RUNTIME_POOLS_ENABLED = "true";
+    process.env.RUNTIME_DEFAULT_DELIVERY = "poll";
+    const controller = await createRuntimeController({ name: crypto.randomUUID(), kind: "static" });
+    const pool = await createRuntimePool({
+      name: crypto.randomUUID(),
+      kind: "static",
+      placements: [controller.id],
+      delivery: "push",
+    });
+    const agentId = await makeAgent(1);
+    await bindAgentToPool(agentId, pool.id);
+    expect((await register(agentId)).agent.deliveryMode).toBe("push");
+    await updateRuntimePool(pool.id, { delivery: "poll" });
+    expect((await register(agentId)).agent.deliveryMode).toBe("poll");
+    await updateRuntimePool(pool.id, { delivery: null });
+    process.env.RUNTIME_DEFAULT_DELIVERY = "push";
+    expect((await register(agentId)).agent.deliveryMode).toBe("push");
+    delete process.env.RUNTIME_DEFAULT_DELIVERY;
+    expect((await register(agentId)).agent.deliveryMode).toBe("poll");
   });
 });

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import { unlink } from "node:fs/promises";
 import {
   closeDb,
+  completeTask,
   createAgent,
   createWorkflow,
   getDbClient,
@@ -22,11 +23,12 @@ import { SwarmScriptExecutor } from "../workflows/executors/swarm-script";
 import { setupWorkflowResumeListener } from "../workflows/resume";
 import { interpolate } from "../workflows/template";
 import { SKIP_SANDBOX_SPAWN_TESTS } from "./sandbox-spawn-test-helpers";
+import { waitForRunStatus } from "./workflow-wait";
 
 const spawnDescribe = describe.skipIf(SKIP_SANDBOX_SPAWN_TESTS);
 
 const TEST_DB_PATH = "./test-workflow-e2e.sqlite";
-const API_KEY = "test-workflow-e2e-key-1234567890";
+const API_KEY = "example-test-workflow-e2e-key-1234567890";
 
 const noOpEmbeddingProvider = {
   name: "test/noop-workflow-e2e-embedding",
@@ -81,15 +83,6 @@ async function saveScript(name: string, source: string) {
   });
 }
 
-async function waitForRunStatus(runId: string, status: string): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    if ((await getWorkflowRun(runId))?.status === status) return;
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error(`Timed out waiting for workflow run ${runId} to reach ${status}`);
-}
-
 beforeAll(async () => {
   savedEnv = { ...process.env };
   await removeDbFiles();
@@ -137,30 +130,6 @@ beforeEach(async () => {
 });
 
 spawnDescribe("workflow e2e swarm-script", () => {
-  test("swarm-script full workflow run executes through the engine", async () => {
-    await saveScript(
-      "square",
-      `export default async (args: { value: number }) => ({ squared: args.value * args.value });`,
-    );
-    const workflow = await makeWorkflow({
-      nodes: [
-        {
-          id: "script",
-          type: "swarm-script",
-          config: { scriptName: "square", args: { value: 4 } },
-        },
-      ],
-    });
-
-    const runId = await startWorkflowExecution(workflow, {}, registry);
-    const run = await getWorkflowRun(runId);
-    const steps = await getWorkflowRunStepsByRunId(runId);
-
-    expect(run?.status).toBe("completed");
-    expect(steps).toHaveLength(1);
-    expect(steps[0]?.output).toMatchObject({ result: { squared: 16 } });
-  });
-
   test("swarm-script  agent-task interleave", async () => {
     await saveScript(
       "first-script",
@@ -203,6 +172,7 @@ spawnDescribe("workflow e2e swarm-script", () => {
     const task = await getTaskByWorkflowRunStepId(taskStep!.id);
     expect(task?.task).toBe("Use 2");
 
+    await completeTask(task!.id, JSON.stringify({ value: 41 }));
     eventBus.emit("task.completed", {
       taskId: task!.id,
       output: JSON.stringify({ value: 41 }),

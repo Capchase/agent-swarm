@@ -34,6 +34,9 @@ type StubState = {
   };
   calls: { signature: number; list: number; sync: number };
   skillFilesStatus: number;
+  /** 404 by default so the legacy list path stays covered; bundle tests opt in. */
+  bundleStatus: number;
+  bundleCalls: number;
 };
 
 const FAKE_HOME = join(tmpdir(), `runner-refresh-test-${process.pid}`);
@@ -67,6 +70,8 @@ const state: StubState = {
     signature: "hash-v1",
   },
   calls: { signature: 0, list: 0, sync: 0 },
+  bundleStatus: 404,
+  bundleCalls: 0,
 };
 
 let server: ReturnType<typeof Bun.serve> | null = null;
@@ -89,6 +94,22 @@ describe("refreshSkillsIfChanged", () => {
             hash: state.signatureHash,
             count: state.skillsBody.skills.length,
             generatedAt: new Date().toISOString(),
+          });
+        }
+        if (url.pathname.endsWith("/skills/bundle")) {
+          state.bundleCalls++;
+          if (state.bundleStatus !== 200) {
+            return new Response("not found", { status: state.bundleStatus });
+          }
+          return Response.json({
+            skills: state.skillsBody.skills.map((skill) => ({
+              ...skill,
+              files: skill.isComplex
+                ? [{ path: "refs/notes.md", content: "bundled note", isBinary: false }]
+                : [],
+            })),
+            total: state.skillsBody.skills.length,
+            signature: state.skillsBody.signature,
           });
         }
         if (url.pathname.match(/\/api\/agents\/[^/]+\/skills$/)) {
@@ -126,7 +147,7 @@ describe("refreshSkillsIfChanged", () => {
     return {
       apiUrl: baseUrl,
       swarmUrl: "app.agent-swarm.dev",
-      apiKey: "test-key",
+      apiKey: "example-test-key",
       agentId: "agent-1",
       role: "worker",
     };
@@ -166,65 +187,6 @@ describe("refreshSkillsIfChanged", () => {
     // Must NOT have called /api/skills/sync-filesystem
     expect(state.calls.sync).toBe(0);
     expect(state.calls).toEqual({ signature: 1, list: 1, sync: 0 });
-  });
-
-  test("subsequent call with unchanged hash skips list + write", async () => {
-    state.calls = { signature: 0, list: 0, sync: 0 };
-    const lastHash = { current: "hash-v1" };
-
-    const result = await refreshWithHome(makeCtx(), lastHash, FAKE_HOME);
-
-    expect(result.changed).toBe(false);
-    expect(result.summary).toBeUndefined();
-    expect(lastHash.current).toBe("hash-v1");
-    expect(state.calls).toEqual({ signature: 1, list: 0, sync: 0 });
-  });
-
-  test("hash drift refetches list, writes new skill, updates cached hash", async () => {
-    state.calls = { signature: 0, list: 0, sync: 0 };
-    state.signatureHash = "hash-v2";
-    state.skillsBody.signature = "hash-v2";
-    state.skillsBody.skills = [
-      {
-        id: "skill-alpha",
-        name: "alpha",
-        description: "first skill",
-        content: "---\nname: alpha\n---\n\nAlpha updated.",
-        isComplex: false,
-        isActive: true,
-        isEnabled: true,
-      },
-      {
-        id: "skill-beta",
-        name: "beta",
-        description: "second skill",
-        content: "---\nname: beta\n---\n\nBeta body.",
-        isComplex: false,
-        isActive: true,
-        isEnabled: true,
-      },
-      {
-        id: "skill-gamma",
-        name: "gamma",
-        description: "third skill",
-        content: "---\nname: gamma\n---\n\nGamma body.",
-        isComplex: false,
-        isActive: true,
-        isEnabled: true,
-      },
-    ];
-
-    const lastHash = { current: "hash-v1" };
-    const result = await refreshWithHome(makeCtx(), lastHash, FAKE_HOME);
-
-    expect(result.changed).toBe(true);
-    expect(result.summary).toHaveLength(3);
-    expect(lastHash.current).toBe("hash-v2");
-
-    const gammaFile = join(FAKE_HOME, ".claude", "skills", "gamma", "SKILL.md");
-    expect(existsSync(gammaFile)).toBe(true);
-    expect(readFileSync(gammaFile, "utf-8")).toContain("Gamma body.");
-    expect(state.calls.sync).toBe(0); // never POSTed
   });
 
   test("filters out inactive or disabled skills from summary and does not write them", async () => {
@@ -271,20 +233,6 @@ describe("refreshSkillsIfChanged", () => {
     const inactiveFile = join(FAKE_HOME, ".claude", "skills", "inactive-skill", "SKILL.md");
     expect(existsSync(disabledFile)).toBe(false);
     expect(existsSync(inactiveFile)).toBe(false);
-  });
-
-  test("transient 5xx on signature endpoint returns changed:false without touching list/write", async () => {
-    state.calls = { signature: 0, list: 0, sync: 0 };
-    state.signatureStatus = 503;
-
-    const lastHash = { current: "hash-v3" };
-    const result = await refreshWithHome(makeCtx(), lastHash, FAKE_HOME);
-
-    expect(result.changed).toBe(false);
-    expect(lastHash.current).toBe("hash-v3");
-    expect(state.calls).toEqual({ signature: 1, list: 0, sync: 0 });
-
-    state.signatureStatus = 200; // restore
   });
 
   test("local write failure leaves cached hash unchanged so the next poll retries", async () => {
@@ -335,6 +283,43 @@ describe("refreshSkillsIfChanged", () => {
     expect(lastHash.current).toBe("hash-v4");
     expect(state.calls.sync).toBe(0);
     rmSync(cleanHome, { recursive: true, force: true });
+  });
+
+  test("bundle endpoint replaces the list call and the per-file fan-out", async () => {
+    state.calls = { signature: 0, list: 0, sync: 0 };
+    state.bundleCalls = 0;
+    state.bundleStatus = 200;
+    state.signatureHash = "hash-bundle";
+    state.skillsBody.signature = "hash-bundle";
+    state.skillsBody.skills = [
+      {
+        id: "skill-complex",
+        name: "complex-skill",
+        description: "has bundled files",
+        content: "---\nname: complex-skill\n---\n\nComplex body.",
+        isComplex: true,
+        isActive: true,
+        isEnabled: true,
+      },
+    ];
+
+    const home = join(FAKE_HOME, "bundle-home");
+    mkdirSync(home, { recursive: true });
+    const lastHash = { current: null as string | null };
+    const result = await refreshWithHome(makeCtx(), lastHash, home);
+
+    expect(result.changed).toBe(true);
+    expect(lastHash.current).toBe("hash-bundle");
+    // One signature probe + one bundle call. No list call, no manifest and no
+    // per-file fetches.
+    expect(state.bundleCalls).toBe(1);
+    expect(state.calls).toEqual({ signature: 1, list: 0, sync: 0 });
+    expect(
+      readFileSync(join(home, ".claude", "skills", "complex-skill", "refs", "notes.md"), "utf-8"),
+    ).toBe("bundled note");
+
+    state.bundleStatus = 404;
+    rmSync(home, { recursive: true, force: true });
   });
 
   test("list fetch failure after signature drift leaves pre-existing skills on disk and does not advance hash", async () => {

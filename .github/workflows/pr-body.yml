@@ -1,0 +1,172 @@
+name: PR Body
+
+on:
+  pull_request:
+    branches:
+      - main
+    # edited: re-check when the author fixes the description or the title
+    # (a fix: title requires more sections). No push needed.
+    # synchronize: attach the check to every new head SHA.
+    # labeled/unlabeled: honor the skip-pr-body-check label.
+    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+  # A required check must also report on merge-queue entries, or queued PRs
+  # stall. The job is skipped there, and a skipped job reports success.
+  merge_group:
+
+concurrency:
+  group: pr-body-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-body:
+    name: PR Body
+    # The body was already checked on the pull_request event before queueing.
+    # Dependabot and the release schedule (`release: vX.Y.Z ...` titles) write
+    # their own bodies. The label is the manual escape hatch.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      !startsWith(github.event.pull_request.title, 'release:') &&
+      !contains(github.event.pull_request.labels.*.name, 'skip-pr-body-check')
+    runs-on: ubuntu-latest
+    # Checkout only; GITHUB_TOKEN needs nothing else.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      urgency: ${{ steps.check.outputs.urgency }}
+      risk: ${{ steps.check.outputs.risk }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+
+      - name: Check PR body against the template
+        id: check
+        env:
+          # Pass title and body through env, never inline ${{ }} in the script.
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          # Bot-authored bodies also get the leak check and need Swarm provenance; contributors do not.
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          # A low-risk diff of 50 lines or fewer may skip the Change outline.
+          # Expressions have no arithmetic, so the shell adds them.
+          PR_ADDITIONS: ${{ github.event.pull_request.additions }}
+          PR_DELETIONS: ${{ github.event.pull_request.deletions }}
+        run: PR_CHANGED_LINES=$(( ${PR_ADDITIONS:-0} + ${PR_DELETIONS:-0} )) bun scripts/check-pr-body.ts
+
+  label:
+    name: Label by risk
+    needs: pr-body
+    # Keeps the risk:high label in sync with the body's **Risk:** line. Label
+    # only: review pings stay driven by urgency. Runs no PR code. Fork PRs get
+    # a read-only token, so they are skipped.
+    if: >-
+      needs.pr-body.result == 'success' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: write
+
+    steps:
+      - name: Add or remove risk:high
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          RISK: ${{ needs.pr-body.outputs.risk }}
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'risk:high') }}
+        run: |
+          set -euo pipefail
+          if [ "$RISK" = "high" ] && [ "$HAS_LABEL" != "true" ]; then
+            # 422 when the label exists already.
+            gh api "repos/$REPO/labels" -f name="risk:high" -f color=B60205 \
+              -f description="Risk: high in the PR body. Read every deep row." --silent 2>/dev/null || true
+            gh api -X POST "repos/$REPO/issues/$PR/labels" -f "labels[]=risk:high" --silent
+            echo "Added risk:high."
+          elif [ "$RISK" != "high" ] && [ "$HAS_LABEL" = "true" ]; then
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/risk%3Ahigh" --silent
+            echo "Removed risk:high."
+          else
+            echo "Label already matches risk=$RISK."
+          fi
+
+  route:
+    name: Route by urgency
+    needs: pr-body
+    # Runs only after the body passed. This job runs no PR code, so it can hold
+    # a write token. Fork PRs get a read-only token, so they are skipped.
+    if: >-
+      needs.pr-body.result == 'success' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["asap", "this week"]'), needs.pr-body.outputs.urgency)
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+
+    steps:
+      - name: Request a review, and flag asap PRs with a comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          URGENCY: ${{ needs.pr-body.outputs.urgency }}
+        run: |
+          set -euo pipefail
+          if [ "$URGENCY" = "asap" ]; then reviewer=tarasyarema; else reviewer=desplega-bot; fi
+
+          # Each step is a noop when it was already done, so edits can re-run this job.
+          requested=$(gh api "repos/$REPO/pulls/$PR/requested_reviewers" --jq "any(.users[]; .login == \"$reviewer\")")
+          reviewed=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews" --jq "any(.[]; .user.login == \"$reviewer\")")
+          if [ "$reviewer" = "$AUTHOR" ]; then
+            echo "Skip the review request: $reviewer is the PR author, and GitHub rejects self-review."
+          elif [ "$requested" = "true" ] || [[ "$reviewed" == *true* ]]; then
+            echo "Skip the review request: $reviewer is already requested or has already reviewed."
+          else
+            gh api -X POST "repos/$REPO/pulls/$PR/requested_reviewers" -f "reviewers[]=$reviewer" --silent
+            echo "Requested a review from $reviewer."
+          fi
+
+          if [ "$URGENCY" = "asap" ]; then
+            marker="<!-- pr-body:urgency-asap -->"
+            comments=$(gh api --paginate "repos/$REPO/issues/$PR/comments" --jq '.[].body')
+            if [[ "$comments" == *"$marker"* ]]; then
+              echo "Skip the comment: the asap comment already exists."
+            else
+              gh pr comment "$PR" --repo "$REPO" --body "$marker
+          **Urgency: asap.** The author asks for a review as soon as possible. cc @tarasyarema"
+              echo "Posted the asap comment."
+            fi
+          fi
+
+  sync-gate:
+    name: Sync Merge Gate
+    needs: pr-body
+    # Merge Gate embeds the PR Body result but does not run on a description
+    # edit. Re-run its gate job when the two disagree. Pushes and reopens start
+    # Merge Gate anyway. Fork PRs get a read-only token: re-run by hand there.
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      contains(fromJSON('["edited", "labeled", "unlabeled"]'), github.event.action) &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+
+    steps:
+      - name: Re-run Merge Gate's gate job when it disagrees with the PR body
+        uses: desplega-ai/.github/actions/rerun-gate@aa9436df8f0ef570f033e78dc68d1ef052add22c
+        with:
+          workflow: merge-gate.yml
+          job: Merge Gate
+          body-result: ${{ needs.pr-body.result }}

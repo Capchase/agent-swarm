@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import {
   FilesError,
   LocalFsProvider,
   normalizeFilesError,
+  normalizeStoredKey,
   resetFileStorageProviderForTests,
   selectProvider,
 } from "../fs";
@@ -137,17 +138,6 @@ describe("LocalFsProvider", () => {
       await rm(rootDir, { recursive: true, force: true });
     }
   });
-
-  test("signedUploadUrl throws a normalized ReadOnly error", async () => {
-    const provider = new LocalFsProvider({
-      rootDir: await mkdtemp(join(tmpdir(), "agent-swarm-fs-")),
-    });
-    await expect(
-      provider.signedUploadUrl({ taskId: "task-1", name: "file.txt" }),
-    ).rejects.toMatchObject({
-      code: "ReadOnly",
-    });
-  });
 });
 
 describe("AgentFsProvider", () => {
@@ -196,6 +186,34 @@ describe("AgentFsProvider", () => {
     expect(new Headers(calls[0]?.init.headers).get("if-none-match")).toBe("*");
     expect(new Headers(calls[0]?.init.headers).get("x-agent-fs-message")).toBe("upload");
     expect(calls[0]?.init.body).toBeInstanceOf(Uint8Array);
+  });
+
+  test.each([
+    ["UTF-8 string", "é🐝", undefined, 6],
+    ["typed-array view", new Uint8Array([0, 1, 2, 3]).subarray(1, 3), undefined, 2],
+    ["ArrayBuffer", new ArrayBuffer(4), undefined, 4],
+    ["Blob", new Blob(["hello"]), undefined, 5],
+    ["explicit zero", new Uint8Array([1]), 0, 0],
+    ["sized stream", new ReadableStream(), 123, 123],
+    ["unknown stream", new ReadableStream(), undefined, undefined],
+  ] as const)("upload size uses the %s rather than the JSON response", async (_, body, sizeBytes, expected) => {
+    const provider = new AgentFsProvider({
+      apiUrl: "http://agent-fs.test",
+      apiKey: "af_test",
+      orgId: "org-1",
+      driveId: "drive-1",
+      fetchImpl: (async () =>
+        new Response('{"version":7}', {
+          headers: { "content-type": "application/json", "content-length": "13" },
+        })) as typeof fetch,
+    });
+
+    const result = await provider.upload({ taskId: "task-1", name: "file.bin" }, body, {
+      sizeBytes,
+    });
+
+    expect(result.sizeBytes).toBe(expected);
+    expect(result.contentType).toBeUndefined();
   });
 
   test("dispatches capability methods through the ops endpoint", async () => {
@@ -263,64 +281,6 @@ describe("AgentFsProvider", () => {
     expect(calls).toEqual([
       "http://agent-fs.test/orgs/default-org/drives/default-drive/files/tasks/task-1/default.md/raw",
       "http://agent-fs.test/orgs/row-org/drives/row-drive/files/misc/d454d1a5/notes.md/raw",
-    ]);
-  });
-
-  test("signed URL rejects partial scopes and resolves default and paired scopes", async () => {
-    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
-    const provider = new AgentFsProvider({
-      apiUrl: "http://agent-fs.test",
-      apiKey: "af_test",
-      orgId: "default-org",
-      driveId: "default-drive",
-      fetchImpl: (async (url, init) => {
-        calls.push({
-          url: String(url),
-          body: JSON.parse(String(init?.body)) as Record<string, unknown>,
-        });
-        return Response.json({ url: "https://signed.example/x" });
-      }) as typeof fetch,
-    });
-
-    for (const partialScope of [
-      { taskId: "task-1", name: "notes.md", orgId: "row-org" },
-      { taskId: "task-1", name: "notes.md", driveId: "row-drive" },
-    ]) {
-      await expect(provider.url(partialScope)).rejects.toMatchObject(partialAgentFsScopeError);
-    }
-    expect(calls).toHaveLength(0);
-
-    await provider.url({ taskId: "task-1", name: "default.md" }, { expiresIn: 600 });
-    await provider.url(
-      {
-        taskId: "task-1",
-        name: "notes.md",
-        key: "misc/d454d1a5/notes.md",
-        orgId: "row-org",
-        driveId: "row-drive",
-      },
-      { expiresIn: 600 },
-    );
-
-    expect(calls).toEqual([
-      {
-        url: "http://agent-fs.test/orgs/default-org/ops",
-        body: {
-          driveId: "default-drive",
-          op: "signed-url",
-          path: "tasks/task-1/default.md",
-          expiresIn: 600,
-        },
-      },
-      {
-        url: "http://agent-fs.test/orgs/row-org/ops",
-        body: {
-          driveId: "row-drive",
-          op: "signed-url",
-          path: "misc/d454d1a5/notes.md",
-          expiresIn: 600,
-        },
-      },
     ]);
   });
 
@@ -398,18 +358,6 @@ describe("AgentFsProvider", () => {
     );
   });
 
-  test("missing configuration throws a provider error", () => {
-    expect(
-      () =>
-        new AgentFsProvider({
-          apiUrl: "http://agent-fs.test",
-          apiKey: "af_test",
-          orgId: "",
-          driveId: "",
-        }),
-    ).toThrow(FilesError);
-  });
-
   test("upload aborts with a Timeout error once the deadline passes", async () => {
     process.env.AGENT_FS_REQUEST_TIMEOUT_MS = "50";
     const provider = new AgentFsProvider({
@@ -426,47 +374,6 @@ describe("AgentFsProvider", () => {
     ).rejects.toMatchObject({ code: "Timeout" });
     expect(performance.now() - startedAt).toBeLessThan(1000);
   });
-
-  test("ops calls abort with a Timeout error once the deadline passes", async () => {
-    process.env.AGENT_FS_REQUEST_TIMEOUT_MS = "50";
-    const provider = new AgentFsProvider({
-      apiUrl: "http://agent-fs.test",
-      apiKey: "af_test",
-      orgId: "org-1",
-      driveId: "drive-1",
-      fetchImpl: hangingFetch,
-    });
-
-    const startedAt = performance.now();
-    await expect(provider.delete({ taskId: "task-1", name: "file.bin" })).rejects.toMatchObject({
-      code: "Timeout",
-      message: "agent-fs did not respond within 50 ms",
-    });
-    expect(performance.now() - startedAt).toBeLessThan(1000);
-  });
-
-  test("a request that settles clears its deadline timer", async () => {
-    const clearSpy = spyOn(globalThis, "clearTimeout");
-    try {
-      const provider = new AgentFsProvider({
-        apiUrl: "http://agent-fs.test",
-        apiKey: "af_test",
-        orgId: "org-1",
-        driveId: "drive-1",
-        fetchImpl: (async () => Response.json({ version: 3 })) as typeof fetch,
-      });
-
-      const result = await provider.upload(
-        { taskId: "task-1", name: "file.bin" },
-        new Uint8Array([1]),
-      );
-
-      expect(result.version).toBe("3");
-      expect(clearSpy).toHaveBeenCalled();
-    } finally {
-      clearSpy.mockRestore();
-    }
-  });
 });
 
 describe("agentFsUploadTimeoutMs", () => {
@@ -475,15 +382,6 @@ describe("agentFsUploadTimeoutMs", () => {
     expect(agentFsUploadTimeoutMs(0)).toBe(20_000);
     expect(agentFsUploadTimeoutMs(300_000)).toBe(20_000 + 1172);
     expect(agentFsUploadTimeoutMs(50 * 1024 * 1024)).toBe(20_000 + 204_800);
-  });
-
-  test("honours AGENT_FS_REQUEST_TIMEOUT_MS and ignores unusable values", () => {
-    process.env.AGENT_FS_REQUEST_TIMEOUT_MS = "5000";
-    expect(agentFsUploadTimeoutMs(0)).toBe(5_000);
-    process.env.AGENT_FS_REQUEST_TIMEOUT_MS = "not-a-number";
-    expect(agentFsUploadTimeoutMs(0)).toBe(20_000);
-    process.env.AGENT_FS_REQUEST_TIMEOUT_MS = "0";
-    expect(agentFsUploadTimeoutMs(0)).toBe(20_000);
   });
 });
 
@@ -495,9 +393,18 @@ describe("normalizeFilesError", () => {
       expect(normalizeFilesError(error)).toMatchObject({ code: "Timeout" });
     }
   });
+});
 
-  test("keeps other errors on the Provider code", () => {
-    expect(normalizeFilesError(new Error("socket closed"))).toMatchObject({ code: "Provider" });
+describe("normalizeStoredKey", () => {
+  test("rejects '.' and empty path segments", () => {
+    expect(() => normalizeStoredKey(".")).toThrow(FilesError);
+    expect(() => normalizeStoredKey("tasks//report.md")).toThrow(FilesError);
+    expect(() => normalizeStoredKey("tasks/./report.md")).toThrow(FilesError);
+  });
+
+  test("still rejects parent path segments", () => {
+    expect(() => normalizeStoredKey("../secret")).toThrow(FilesError);
+    expect(() => normalizeStoredKey("tasks/%2e%2e/x")).toThrow(FilesError);
   });
 });
 

@@ -1,0 +1,1995 @@
+{
+  "definitions": {
+    "trigger_surface": {
+      "type": "string",
+      "description": "Surface that started a chain of work: agent-swarm's AgentTaskSourceSchema values plus other.",
+      "enum": [
+        "slack",
+        "ui",
+        "api",
+        "mcp",
+        "github",
+        "gitlab",
+        "linear",
+        "jira",
+        "agentmail",
+        "schedule",
+        "workflow",
+        "system",
+        "other"
+      ]
+    },
+    "popup": {
+      "type": "string",
+      "description": "Dashboard pop-up that a popup.* event is about.",
+      "enum": [
+        "feedback",
+        "org_name",
+        "used_by"
+      ]
+    },
+    "team_size": {
+      "type": "string",
+      "description": "Size of the organization team.",
+      "enum": [
+        "1",
+        "2-10",
+        "11-50",
+        "51+"
+      ]
+    },
+    "use_case": {
+      "type": "string",
+      "description": "Primary use of the swarm.",
+      "enum": [
+        "features",
+        "bugs",
+        "review",
+        "ops",
+        "docs",
+        "data"
+      ]
+    },
+    "acquisition_source": {
+      "type": "string",
+      "description": "How the organization found Agent Swarm.",
+      "enum": [
+        "search",
+        "github",
+        "social",
+        "colleague",
+        "newsletter",
+        "event",
+        "ai_assistant",
+        "hacker_news",
+        "other"
+      ]
+    },
+    "user_function": {
+      "type": "string",
+      "description": "Job function of a user, separate from the RBAC user_role.",
+      "enum": [
+        "engineer",
+        "eng_lead",
+        "founder",
+        "product",
+        "ops",
+        "other"
+      ]
+    },
+    "notification_moment": {
+      "type": "string",
+      "description": "Moment that made the Slack Connect invite relevant.",
+      "enum": [
+        "task_failed",
+        "first_workflow",
+        "default"
+      ]
+    }
+  },
+  "common_properties": {
+    "agent-swarm": {
+      "swarmVersion": {
+        "type": "string",
+        "description": "agent-swarm version. Legacy key kept during the v1 window; v2 carries context.swarm_version."
+      },
+      "is_cloud": {
+        "type": "boolean",
+        "description": "Legacy key kept during the v1 window; v2 carries context.deployment."
+      },
+      "is_e2b": {
+        "type": "boolean",
+        "description": "Legacy key kept during the v1 window; v2 carries context.deployment."
+      },
+      "install_method": {
+        "type": "string",
+        "description": "Legacy key kept during the v1 window; v2 carries context.install_method."
+      },
+      "has_embedding_key": {
+        "type": "boolean",
+        "description": "An embedding API key is configured."
+      },
+      "has_slack_channel": {
+        "type": "boolean",
+        "description": "A Slack channel is configured."
+      },
+      "has_email_channel": {
+        "type": "boolean",
+        "description": "An email channel is configured."
+      },
+      "has_notification_channel": {
+        "type": "boolean",
+        "description": "A notification channel is configured."
+      },
+      "db_engine": {
+        "type": "string",
+        "description": "Storage engine of the API server. API-server events only.",
+        "enum": [
+          "sqlite",
+          "postgres"
+        ]
+      }
+    }
+  },
+  "events": [
+    {
+      "product": "agent-swarm",
+      "event": "task.created",
+      "description": "A task was created.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "Surface that started the whole chain of work: the source of the root task."
+        },
+        "task_source": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "agent_tasks.source of this task itself."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "harnessVariant": {
+          "type": "string"
+        },
+        "harnessVersion": {
+          "type": "string"
+        },
+        "hasParent": {
+          "type": "boolean",
+          "required": true
+        },
+        "has_repo": {
+          "type": "boolean",
+          "required": true
+        },
+        "priority": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "task.started",
+      "description": "A task started running.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "Surface that started the whole chain of work: the source of the root task."
+        },
+        "task_source": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "agent_tasks.source of this task itself."
+        },
+        "agentId": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "task.claimed",
+      "description": "An agent claimed a task.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "Surface that started the whole chain of work: the source of the root task."
+        },
+        "task_source": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "agent_tasks.source of this task itself."
+        },
+        "agentId": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "task.completed",
+      "description": "A task completed.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "Surface that started the whole chain of work: the source of the root task."
+        },
+        "task_source": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "agent_tasks.source of this task itself."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "harnessVariant": {
+          "type": "string"
+        },
+        "harnessVersion": {
+          "type": "string"
+        },
+        "agentId": {
+          "type": "string"
+        },
+        "durationMs": {
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "task.failed",
+      "description": "A task failed.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "Surface that started the whole chain of work: the source of the root task."
+        },
+        "task_source": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "agent_tasks.source of this task itself."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "harnessVariant": {
+          "type": "string"
+        },
+        "harnessVersion": {
+          "type": "string"
+        },
+        "agentId": {
+          "type": "string"
+        },
+        "durationMs": {
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "task.cancelled",
+      "description": "A task was cancelled.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "Surface that started the whole chain of work: the source of the root task."
+        },
+        "task_source": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "agent_tasks.source of this task itself."
+        },
+        "agentId": {
+          "type": "string"
+        },
+        "previousStatus": {
+          "type": "string",
+          "required": true
+        },
+        "durationMs": {
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "task.superseded",
+      "description": "A task was superseded by another task.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "Surface that started the whole chain of work: the source of the root task."
+        },
+        "task_source": {
+          "ref": "trigger_surface",
+          "required": true,
+          "description": "agent_tasks.source of this task itself."
+        },
+        "provider": {
+          "type": "string"
+        },
+        "harnessVariant": {
+          "type": "string"
+        },
+        "harnessVersion": {
+          "type": "string"
+        },
+        "agentId": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string",
+          "required": true
+        },
+        "durationMs": {
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "task.session_completed",
+      "description": "A worker session for a task finished.",
+      "since": "2026-09-30",
+      "source": "worker",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true,
+          "nullable": true,
+          "description": "Task the session ran, or null for a session with no task."
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "nullable": true,
+          "description": "Root surface of the task, or null for a session with no task."
+        },
+        "agentId": {
+          "type": "string",
+          "required": true
+        },
+        "provider": {
+          "type": "string",
+          "required": true
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "harnessVariant": {
+          "type": "string"
+        },
+        "harnessVersion": {
+          "type": "string"
+        },
+        "exitCode": {
+          "type": "integer",
+          "required": true
+        },
+        "isError": {
+          "type": "boolean",
+          "required": true
+        },
+        "durationMs": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "server.started",
+      "description": "The API server started.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "port": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "server.shutdown",
+      "description": "The API server shut down.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "signal": {
+          "type": "string",
+          "required": true
+        },
+        "uptimeMs": {
+          "type": "integer",
+          "required": true
+        },
+        "sessionsProcessed": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "session.started",
+      "description": "A worker or lead session started.",
+      "since": "2026-09-30",
+      "source": "worker",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true,
+          "nullable": true,
+          "description": "Task the session ran, or null for a session with no task."
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "nullable": true,
+          "description": "Root surface of the task, or null for a session with no task."
+        },
+        "agentId": {
+          "type": "string",
+          "required": true
+        },
+        "harnessProvider": {
+          "type": "string",
+          "required": true
+        },
+        "model": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "session.ended",
+      "description": "A worker or lead session ended.",
+      "since": "2026-09-30",
+      "source": "worker",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true,
+          "nullable": true,
+          "description": "Task the session ran, or null for a session with no task."
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "nullable": true,
+          "description": "Root surface of the task, or null for a session with no task."
+        },
+        "agentId": {
+          "type": "string",
+          "required": true
+        },
+        "durationMs": {
+          "type": "integer"
+        },
+        "tasksProcessed": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "session.cost",
+      "description": "Token usage and cost of one session.",
+      "since": "2026-09-30",
+      "source": "worker",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true,
+          "nullable": true,
+          "description": "Task the session ran, or null for a session with no task."
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "nullable": true,
+          "description": "Root surface of the task, or null for a session with no task."
+        },
+        "agentId": {
+          "type": "string",
+          "required": true
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "provider": {
+          "type": "string",
+          "required": true
+        },
+        "inputTokens": {
+          "type": "integer",
+          "required": true
+        },
+        "outputTokens": {
+          "type": "integer",
+          "required": true
+        },
+        "cacheReadTokens": {
+          "type": "integer"
+        },
+        "cacheWriteTokens": {
+          "type": "integer"
+        },
+        "reasoningOutputTokens": {
+          "type": "integer"
+        },
+        "thinkingTokens": {
+          "type": "integer"
+        },
+        "totalCostUsd": {
+          "type": "number",
+          "required": true
+        },
+        "durationMs": {
+          "type": "integer",
+          "required": true
+        },
+        "numTurns": {
+          "type": "integer",
+          "required": true,
+          "nullable": true
+        },
+        "isError": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "session.failure",
+      "description": "A session failed.",
+      "since": "2026-09-30",
+      "source": "worker",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true,
+          "nullable": true,
+          "description": "Task the session ran, or null for a session with no task."
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "nullable": true,
+          "description": "Root surface of the task, or null for a session with no task."
+        },
+        "agentId": {
+          "type": "string",
+          "required": true
+        },
+        "errorCategory": {
+          "type": "string",
+          "required": true
+        },
+        "provider": {
+          "type": "string",
+          "required": true
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "durationMs": {
+          "type": "integer",
+          "required": true
+        },
+        "wasRateLimited": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "session.cancelled",
+      "description": "A session was cancelled.",
+      "since": "2026-09-30",
+      "source": "worker",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "required": true,
+          "nullable": true,
+          "description": "Task the session ran, or null for a session with no task."
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "nullable": true,
+          "description": "Root surface of the task, or null for a session with no task."
+        },
+        "agentId": {
+          "type": "string",
+          "required": true
+        },
+        "errorCategory": {
+          "type": "string",
+          "required": true
+        },
+        "provider": {
+          "type": "string",
+          "required": true
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "durationMs": {
+          "type": "integer",
+          "required": true
+        },
+        "wasRateLimited": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "compaction.triggered",
+      "description": "The harness compacted a session context.",
+      "since": "2026-09-30",
+      "source": "worker",
+      "properties": {
+        "compactTrigger": {
+          "type": "string",
+          "required": true
+        },
+        "preCompactTokens": {
+          "type": "integer",
+          "required": true
+        },
+        "contextTotalTokens": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "schedule.executed",
+      "description": "A schedule fired.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "scheduleType": {
+          "type": "string",
+          "required": true
+        },
+        "triggeredWorkflows": {
+          "type": "boolean",
+          "required": true
+        },
+        "wasRecovered": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "schedule.error",
+      "description": "A schedule failed to fire.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "scheduleType": {
+          "type": "string",
+          "required": true
+        },
+        "triggeredWorkflows": {
+          "type": "boolean",
+          "required": true
+        },
+        "wasRecovered": {
+          "type": "boolean",
+          "required": true
+        },
+        "consecutiveErrors": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "workflow.created",
+      "description": "A workflow was created.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "workflowId": {
+          "type": "string",
+          "required": true
+        },
+        "nodeCount": {
+          "type": "integer",
+          "required": true
+        },
+        "via": {
+          "type": "string",
+          "enum": [
+            "api",
+            "mcp"
+          ],
+          "description": "Interface that created the workflow. Sent as the property source in v1."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "workflow.deleted",
+      "description": "A workflow was deleted.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "workflowId": {
+          "type": "string",
+          "required": true
+        },
+        "via": {
+          "type": "string",
+          "enum": [
+            "api",
+            "mcp"
+          ],
+          "description": "Interface that deleted the workflow. Sent as the property source in v1."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "workflow.started",
+      "description": "A workflow run started.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "workflowId": {
+          "type": "string",
+          "required": true
+        },
+        "nodeCount": {
+          "type": "integer",
+          "required": true
+        },
+        "triggerType": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "workflow.completed",
+      "description": "A workflow run completed.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "workflowId": {
+          "type": "string",
+          "required": true
+        },
+        "durationMs": {
+          "type": "integer"
+        },
+        "stepsCompleted": {
+          "type": "integer",
+          "required": true
+        },
+        "stepsFailed": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "workflow.failed",
+      "description": "A workflow run failed.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "workflowId": {
+          "type": "string",
+          "required": true
+        },
+        "durationMs": {
+          "type": "integer"
+        },
+        "stepsCompleted": {
+          "type": "integer",
+          "required": true
+        },
+        "stepsFailed": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "agent.registered",
+      "description": "An agent registered or reconnected.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "capabilities": {
+          "type": "array",
+          "required": true
+        },
+        "isReconnect": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "integration.connected",
+      "description": "An integration was connected.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "type": {
+          "type": "string",
+          "required": true
+        },
+        "provider": {
+          "type": "string"
+        },
+        "first_of_type": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "onboarding.started",
+      "description": "Onboarding started.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "seconds_since_start": {
+          "type": "integer",
+          "required": true
+        },
+        "seconds_since_install": {
+          "type": "integer"
+        },
+        "existing_install": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "onboarding.step_viewed",
+      "description": "An onboarding step was shown.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "seconds_since_start": {
+          "type": "integer",
+          "required": true
+        },
+        "seconds_since_install": {
+          "type": "integer"
+        },
+        "step": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "onboarding.step_completed",
+      "description": "An onboarding step was completed.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "seconds_since_start": {
+          "type": "integer",
+          "required": true
+        },
+        "seconds_since_install": {
+          "type": "integer"
+        },
+        "step": {
+          "type": "string",
+          "required": true
+        },
+        "method": {
+          "type": "string"
+        },
+        "derived": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "onboarding.step_skipped",
+      "description": "An onboarding step was skipped.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "seconds_since_start": {
+          "type": "integer",
+          "required": true
+        },
+        "seconds_since_install": {
+          "type": "integer"
+        },
+        "step": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "onboarding.step_failed",
+      "description": "An onboarding step failed.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "seconds_since_start": {
+          "type": "integer",
+          "required": true
+        },
+        "seconds_since_install": {
+          "type": "integer"
+        },
+        "step": {
+          "type": "string",
+          "required": true
+        },
+        "error_class": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "onboarding.dismissed",
+      "description": "Onboarding was dismissed.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "seconds_since_start": {
+          "type": "integer",
+          "required": true
+        },
+        "seconds_since_install": {
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "onboarding.completed",
+      "description": "Onboarding was completed.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "seconds_since_start": {
+          "type": "integer",
+          "required": true
+        },
+        "seconds_since_install": {
+          "type": "integer"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "onboarding.first_task_completed",
+      "description": "The first task after onboarding completed.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "seconds_since_start": {
+          "type": "integer",
+          "required": true
+        },
+        "seconds_since_install": {
+          "type": "integer"
+        },
+        "method": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "org.activity",
+      "description": "Hourly per-install counts of script runs, human-in-the-loop requests and workflow steps, by kind and status. Counts and durations only: no names, sources, arguments, content or IDs.",
+      "since": "2026-11-25",
+      "source": "api-server",
+      "properties": {
+        "window_minutes": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Minutes this rollup covers, ending at occurred_at. About 60; shorter for the window that ends at shutdown."
+        },
+        "script_runs": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions that finished in the window."
+        },
+        "script_runs_completed": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions that exited cleanly."
+        },
+        "script_runs_failed": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions that failed for a reason other than a timeout."
+        },
+        "script_runs_timeout": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions that hit their wall-clock limit."
+        },
+        "script_runs_task": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions an agent started from a task."
+        },
+        "script_runs_workflow_node": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions a workflow swarm-script node started."
+        },
+        "script_runs_schedule": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions a schedule started."
+        },
+        "script_runs_inline": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions started outside a task, workflow or schedule (API, MCP, dashboard)."
+        },
+        "script_runs_other": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions started by an app action, an API endpoint, a durable object or a task gate."
+        },
+        "script_runs_native": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions on the native executor."
+        },
+        "script_runs_quickjs": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Script executions on the quickjs executor."
+        },
+        "script_runs_duration_ms_total": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Summed wall-clock duration of the window's script executions."
+        },
+        "script_runs_duration_ms_max": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Longest script execution in the window."
+        },
+        "hitl_requests_created": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Human-in-the-loop requests (approvals and agent human-input requests) created."
+        },
+        "hitl_requests_from_workflow": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Created requests that belong to a workflow run."
+        },
+        "hitl_requests_from_task": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Created requests an agent raised from a task, outside a workflow."
+        },
+        "hitl_requests_approved": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Requests resolved as approved."
+        },
+        "hitl_requests_rejected": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Requests resolved as rejected."
+        },
+        "hitl_requests_timeout": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Requests that timed out."
+        },
+        "hitl_requests_cancelled": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Requests cancelled before a human answered."
+        },
+        "hitl_wait_ms_total": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Summed wait, created to resolved, of the requests settled in the window."
+        },
+        "hitl_wait_ms_max": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Longest wait of a request settled in the window."
+        },
+        "workflow_steps": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Workflow node runs (steps) started."
+        },
+        "workflow_steps_agent_task": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Steps of agent-task nodes."
+        },
+        "workflow_steps_hitl": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Steps of human-in-the-loop nodes."
+        },
+        "workflow_steps_script": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Steps of swarm-script and script nodes."
+        },
+        "workflow_steps_other": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Steps of every other node type (LLM, routing, notify, wait, VCS, sub-workflow, foreach)."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "org.snapshot",
+      "description": "Daily per-install user, agent, sheet and board counts. Counts only: no names, emails, IDs, file names or content.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "users_total": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Active users."
+        },
+        "users_suspended": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Suspended users."
+        },
+        "users_admin": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Active users with an admin grant."
+        },
+        "users_with_login": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Active users with an email or a live aswt_ token."
+        },
+        "users_linked_slack": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Active users with a linked Slack identity."
+        },
+        "users_linked_github": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Active users with a linked GitHub identity."
+        },
+        "users_linked_gitlab": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Active users with a linked GitLab identity."
+        },
+        "users_linked_linear": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Active users with a linked Linear identity."
+        },
+        "users_linked_jira": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Active users with a linked Jira identity."
+        },
+        "users_linked_other": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Active users with any other linked identity."
+        },
+        "users_active_7d": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Distinct requesting users on tasks created in the last 7 days."
+        },
+        "agents_total": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "Registered agents."
+        },
+        "sheets_total": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Live sheets. Optional: installs older than the sheets and boards counts omit it."
+        },
+        "sheets_created_7d": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Live sheets created in the last 7 days."
+        },
+        "sheets_edited_7d": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Live sheets created or changed in the last 7 days."
+        },
+        "boards_total": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Live boards."
+        },
+        "boards_created_7d": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Live boards created in the last 7 days."
+        },
+        "boards_edited_7d": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Live boards created or changed in the last 7 days."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "ui.session_started",
+      "description": "A dashboard session started.",
+      "since": "2026-09-30",
+      "source": "ui",
+      "properties": {}
+    },
+    {
+      "product": "agent-swarm",
+      "event": "page.viewed",
+      "description": "A dashboard page was viewed.",
+      "since": "2026-09-30",
+      "source": "ui",
+      "properties": {
+        "route_template": {
+          "type": "string",
+          "required": true,
+          "description": "Route pattern, never the concrete URL."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "notification.viewed",
+      "description": "A notification-centre item was shown.",
+      "since": "2026-09-30",
+      "source": "ui",
+      "properties": {
+        "key": {
+          "type": "string",
+          "required": true
+        },
+        "moment": {
+          "ref": "notification_moment"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "notification.dismissed",
+      "description": "A notification-centre item was dismissed.",
+      "since": "2026-09-30",
+      "source": "ui",
+      "properties": {
+        "key": {
+          "type": "string",
+          "required": true
+        },
+        "moment": {
+          "ref": "notification_moment"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "notification.submitted",
+      "description": "A notification-centre item was submitted.",
+      "since": "2026-09-30",
+      "source": "ui",
+      "properties": {
+        "key": {
+          "type": "string",
+          "required": true
+        },
+        "email_domain": {
+          "type": "string",
+          "description": "Domain of the email typed into the item, never the address."
+        },
+        "moment": {
+          "ref": "notification_moment"
+        },
+        "user_function": {
+          "ref": "user_function"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "feature.used",
+      "description": "A dashboard feature was used.",
+      "since": "2026-09-30",
+      "source": "ui",
+      "properties": {
+        "feature": {
+          "type": "string",
+          "required": true,
+          "description": "Feature identifier, including health_popover and kickoff_call_opened. Existing identifiers remain accepted."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "skill.invoked",
+      "description": "A skill was invoked in a session.",
+      "since": "2026-09-30",
+      "source": "worker",
+      "properties": {
+        "skill_name": {
+          "type": "string",
+          "required": true
+        },
+        "skill_source": {
+          "type": "string",
+          "required": true
+        },
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "nullable": true,
+          "description": "Root surface of the task, or null for a session with no task."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "session.steered",
+      "description": "A running session received a steering message.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "trigger_surface": {
+          "ref": "trigger_surface",
+          "required": true,
+          "nullable": true,
+          "description": "Root surface of the steered task, or null when unknown."
+        },
+        "by_kind": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "lead.captured",
+      "description": "A consented lead (Teams waitlist or private-beta sign-up). The email stays in feedback_submissions.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "channel": {
+          "type": "string",
+          "required": true,
+          "description": "Lead channel, including setup_help and fleet_report. Existing channels remain accepted."
+        },
+        "submission_id": {
+          "type": "string",
+          "required": true
+        },
+        "consent": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "popup.shown",
+      "description": "A dashboard pop-up was shown. Telemetry-gated: never sent while telemetry is off.",
+      "since": "2026-10-12",
+      "source": "ui",
+      "properties": {
+        "popup": {
+          "ref": "popup",
+          "required": true
+        },
+        "trigger": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "task_failed",
+            "tasks_completed",
+            "workflow_completed",
+            "quarterly",
+            "missing_org_name"
+          ],
+          "description": "Rule that made the pop-up eligible."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "popup.dismissed",
+      "description": "A dashboard pop-up was closed without submitting.",
+      "since": "2026-10-12",
+      "source": "ui",
+      "properties": {
+        "popup": {
+          "ref": "popup",
+          "required": true
+        },
+        "method": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "later",
+            "close",
+            "escape"
+          ]
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "popup.submitted",
+      "description": "A dashboard pop-up was submitted. Content stays out of telemetry: only flags for what was filled.",
+      "since": "2026-10-12",
+      "source": "ui",
+      "properties": {
+        "popup": {
+          "ref": "popup",
+          "required": true
+        },
+        "score": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Feedback pop-up only: the 0-10 score. /v1/feedback enforces the upper bound."
+        },
+        "has_message": {
+          "type": "boolean",
+          "required": true
+        },
+        "has_contact": {
+          "type": "boolean",
+          "required": true,
+          "description": "A name or email was left. The values go to /v1/feedback, never here."
+        },
+        "answered": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of profile follow-up questions answered, never their values."
+        },
+        "perks": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "used_by",
+              "slack_connect"
+            ]
+          },
+          "description": "Perks the admin explicitly selected."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "org.profile_updated",
+      "description": "An admin changed the org profile. Lists which fields changed, never their values.",
+      "since": "2026-10-12",
+      "source": "ui",
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "name",
+              "website",
+              "team_size",
+              "use_case",
+              "acquisition_source"
+            ]
+          },
+          "required": true,
+          "description": "Changed profile field names, never their values."
+        },
+        "surface": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "prompt",
+            "setup",
+            "settings",
+            "org_name_popup",
+            "feedback",
+            "fleet_benchmark",
+            "telemetry_banner",
+            "identity_modal",
+            "home_card"
+          ],
+          "description": "Where the change was made. Not trigger_surface: that key fills the raw_events.trigger_surface column."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "used_by.consent_changed",
+      "description": "An admin granted or revoked the \"used by\" logo consent. The request itself goes to /v1/used-by.",
+      "since": "2026-10-12",
+      "source": "ui",
+      "properties": {
+        "granted": {
+          "type": "boolean",
+          "required": true
+        },
+        "has_quote": {
+          "type": "boolean"
+        },
+        "has_function": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "telemetry.enabled",
+      "description": "Telemetry was turned on. Sent once, on the first boot or re-init after opting in.",
+      "since": "2026-10-12",
+      "source": "api-server",
+      "properties": {
+        "via": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "banner",
+            "settings",
+            "env",
+            "benchmark"
+          ]
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "fleet_benchmark.viewed",
+      "description": "The fleet benchmark card was shown.",
+      "since": "2026-10-12",
+      "source": "ui",
+      "properties": {
+        "has_org_name": {
+          "type": "boolean",
+          "required": true
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "basic",
+            "full"
+          ]
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "ranking.opted_in",
+      "description": "An admin opted the install into the public ranking, or the API rebuilt its listing after an org identity change.",
+      "since": "2026-10-18",
+      "source": "api-server",
+      "properties": {
+        "listing": {
+          "type": "string",
+          "required": true,
+          "description": "The stringified telemetry_ranking listing (contracts/telemetry/ranking/listing.v1.schema.json). The ingest also requires its name and domain to equal context.org_name and context.org_website."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "ranking.opted_out",
+      "description": "The install left the public ranking: the admin turned it off, or the org name or website was cleared or changed.",
+      "since": "2026-10-18",
+      "source": "api-server",
+      "properties": {
+        "domain": {
+          "type": "string",
+          "required": true,
+          "description": "The listing domain that leaves the ranking: a lowercase hostname."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "ranking.usage",
+      "description": "Token usage of one session on an install opted into the public ranking. Sent next to session.cost.",
+      "since": "2026-10-18",
+      "source": "worker",
+      "properties": {
+        "totalTokens": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0,
+          "description": "inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens. The ranking sums this."
+        },
+        "inputTokens": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0
+        },
+        "outputTokens": {
+          "type": "integer",
+          "required": true,
+          "minimum": 0
+        },
+        "cacheReadTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cacheWriteTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "model": {
+          "type": "string",
+          "description": "The session's model, the same value as session.cost.model. Usage without it, or with a value the ranking does not accept, is shown as the model unknown."
+        },
+        "provider": {
+          "type": "string",
+          "description": "The session's provider, the same value as session.cost.provider. Missing means unknown."
+        }
+      }
+    },
+    {
+      "product": "agent-fs",
+      "event": "server.started",
+      "description": "The agent-fs server started.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "users": {
+          "type": "integer"
+        },
+        "orgs": {
+          "type": "integer"
+        },
+        "drives": {
+          "type": "integer"
+        },
+        "files": {
+          "type": "integer"
+        },
+        "storage_provider": {
+          "type": "string"
+        },
+        "embedding_provider": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "arch": {
+          "type": "string"
+        },
+        "is_cloud": {
+          "type": "boolean",
+          "required": true
+        },
+        "version": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-fs",
+      "event": "server.heartbeat",
+      "description": "Daily agent-fs server heartbeat. v1 also sends one ops_<op> count per operation; list them before agent-fs moves to schema_version 2.",
+      "since": "2026-09-30",
+      "source": "api-server",
+      "properties": {
+        "users": {
+          "type": "integer"
+        },
+        "orgs": {
+          "type": "integer"
+        },
+        "drives": {
+          "type": "integer"
+        },
+        "files": {
+          "type": "integer"
+        },
+        "storage_provider": {
+          "type": "string"
+        },
+        "embedding_provider": {
+          "type": "string"
+        },
+        "os": {
+          "type": "string"
+        },
+        "arch": {
+          "type": "string"
+        },
+        "is_cloud": {
+          "type": "boolean",
+          "required": true
+        },
+        "version": {
+          "type": "string",
+          "required": true
+        },
+        "ops_total": {
+          "type": "integer",
+          "required": true
+        },
+        "shutdown": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "product": "agent-fs",
+      "event": "live.session_started",
+      "description": "An agent-fs live (browser) session started.",
+      "since": "2026-09-30",
+      "source": "live",
+      "properties": {
+        "is_cloud": {
+          "type": "boolean",
+          "required": true
+        },
+        "version": {
+          "type": "string",
+          "required": true
+        },
+        "entry_route": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "identity.lookup",
+      "description": "A dashboard identity lookup matched an existing user or found no match.",
+      "since": "2026-10-18",
+      "source": "ui",
+      "properties": {
+        "matched": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "identity.user_created",
+      "description": "A user created a dashboard identity. Email and personal names stay out of telemetry.",
+      "since": "2026-10-18",
+      "source": "ui",
+      "properties": {
+        "surface": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "identity_modal",
+            "setup"
+          ]
+        },
+        "email_kind": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "work",
+            "personal"
+          ]
+        },
+        "has_function": {
+          "type": "boolean",
+          "required": true
+        },
+        "has_company": {
+          "type": "boolean",
+          "required": true
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "fleet_benchmark.unlocked",
+      "description": "An admin supplied the company profile fields for the full benchmark.",
+      "since": "2026-10-18",
+      "source": "ui",
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "website",
+              "team_size",
+              "use_case"
+            ]
+          },
+          "required": true,
+          "description": "Profile fields supplied, never their values."
+        }
+      }
+    },
+    {
+      "product": "agent-swarm",
+      "event": "setup.worker_command_copied",
+      "description": "An admin copied a worker command from the setup health popover.",
+      "since": "2026-10-18",
+      "source": "ui",
+      "properties": {
+        "target": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "compose",
+            "docker",
+            "kubernetes"
+          ]
+        },
+        "harness": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "claude",
+            "codex",
+            "pi",
+            "devin",
+            "claude-managed",
+            "opencode",
+            "acp",
+            "dsh",
+            "amp",
+            "cursor",
+            "grok"
+          ]
+        }
+      }
+    }
+  ]
+}

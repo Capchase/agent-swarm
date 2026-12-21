@@ -1,5 +1,12 @@
-import { asString, isRecord, makeItem, resultBlockText } from "./helpers";
-import type { DecodedRecord, LogRole, NormalizedItem } from "./types";
+import {
+  addDshStepUsage,
+  type DshStepUsage,
+  normalizeDshStepUsage,
+} from "../../../../src/utils/dsh-usage";
+import { classifyClaudeThinking, extractReasoning } from "../../../../src/utils/reasoning-events";
+import { asString, isRecord, makeItem, resultBlockText, stringifyForDisplay } from "./helpers";
+import { resultImages } from "./result-images";
+import type { CallUsage, DecodedRecord, LogRole, NormalizedItem } from "./types";
 
 // Exact Codex CLI advisories only; unknown error items must remain errors.
 const CODEX_ADVISORIES = new Set([
@@ -8,6 +15,9 @@ const CODEX_ADVISORIES = new Set([
 
 export function normalizeAnthropic(ordered: DecodedRecord[]): NormalizedItem[] {
   const items: NormalizedItem[] = [];
+  // Claude logs one assistant line per content block. The lines of one API
+  // response share `message.id` and carry the same usage: count it once.
+  const seenMessageIds = new Set<string>();
 
   for (const d of ordered) {
     const ev = d.event;
@@ -32,12 +42,39 @@ export function normalizeAnthropic(ordered: DecodedRecord[]): NormalizedItem[] {
       continue;
     }
 
+    if (ev.type === "call_usage") {
+      const usage = piCallUsage(ev, d.rec.id);
+      items.push(
+        usage
+          ? makeItem(d, "call_usage", { role: "assistant", usage })
+          : makeItem(d, "unknown", { role: "system", raw: ev }),
+      );
+      continue;
+    }
+
     const message = isRecord(ev.message) ? ev.message : undefined;
     const rawContent = message?.content;
     const role = roleFromAnthropicEvent(ev, message);
+    // Set on the events a sub-agent emits: the id of the Agent/Task call
+    // that spawned it.
+    const parentToolUseId =
+      typeof ev.parent_tool_use_id === "string" && ev.parent_tool_use_id
+        ? ev.parent_tool_use_id
+        : undefined;
+
+    if (ev.type === "assistant" && message) {
+      const messageId = asString(message.id);
+      if (!messageId || !seenMessageIds.has(messageId)) {
+        const usage = anthropicCallUsage(message, messageId ?? d.rec.id, parentToolUseId);
+        if (usage) {
+          if (messageId) seenMessageIds.add(messageId);
+          items.push(makeItem(d, "call_usage", { role: "assistant", usage, parentToolUseId }));
+        }
+      }
+    }
 
     if (typeof rawContent === "string") {
-      items.push(makeItem(d, "text", { role, text: rawContent }));
+      items.push(makeItem(d, "text", { role, text: rawContent, parentToolUseId }));
       continue;
     }
 
@@ -51,6 +88,7 @@ export function normalizeAnthropic(ordered: DecodedRecord[]): NormalizedItem[] {
       continue;
     }
 
+    const firstBlockItem = items.length;
     for (const block of rawContent) {
       if (!isRecord(block)) {
         items.push(makeItem(d, "unknown", { role: "system", raw: block }));
@@ -104,9 +142,67 @@ export function normalizeAnthropic(ordered: DecodedRecord[]): NormalizedItem[] {
         }
       }
     }
+    if (parentToolUseId) {
+      for (let i = firstBlockItem; i < items.length; i++)
+        items[i].parentToolUseId = parentToolUseId;
+    }
   }
 
+  tagClaudeUpdates(ordered, items);
   return items;
+}
+
+/**
+ * Claude 5.1+ writes a short pre-tool update as the last of two or more
+ * thinking blocks before a `tool_use`. That block becomes a progress text
+ * item, not reasoning. Nothing is dropped.
+ *
+ * Mirrors the server's `reasoningKind` exactly (`classifyClaudeUpdate` in
+ * src/be/db/session-log-reasoning.ts): the run is the thinking lines of the
+ * tool's `message.id` at the consecutive lineNumbers directly before the
+ * tool_use line, read per line with the same `extractReasoning`. Any other
+ * line in between (another message, text, tool_progress, unparsable) or a
+ * missing lineNumber ends the run.
+ */
+function tagClaudeUpdates(ordered: DecodedRecord[], items: NormalizedItem[]): void {
+  const lineKey = (d: DecodedRecord, lineNumber: number) =>
+    `${d.rec.sessionId}\u0000${d.rec.iteration}\u0000${lineNumber}`;
+  // Thinking lines by position; null marks a duplicated lineNumber, which ends a run.
+  const thinkingAt = new Map<string, { recId: string; messageId: string } | null>();
+  const toolLines: Array<{ d: DecodedRecord; messageId: string }> = [];
+  for (const d of ordered) {
+    if (d.rec.cli !== "claude") continue;
+    const line = extractReasoning("claude", d.rec.content);
+    const messageId = line.reasoning?.messageId;
+    if (messageId) {
+      const key = lineKey(d, d.rec.lineNumber);
+      thinkingAt.set(key, thinkingAt.has(key) ? null : { recId: d.rec.id, messageId });
+    }
+    if (line.toolUseMessageId) toolLines.push({ d, messageId: line.toolUseMessageId });
+  }
+  if (toolLines.length === 0) return;
+
+  const lastThinkingItem = new Map<string, NormalizedItem>();
+  for (const item of items) if (item.kind === "reasoning") lastThinkingItem.set(item.recId, item);
+
+  for (const { d, messageId } of toolLines) {
+    const run: string[] = [];
+    for (let n = d.rec.lineNumber - 1; ; n--) {
+      const at = thinkingAt.get(lineKey(d, n));
+      if (!at || at.messageId !== messageId) break;
+      run.unshift(at.recId);
+    }
+    const kinds = classifyClaudeThinking([
+      ...run.map(() => ({ type: "thinking" })),
+      { type: "tool_use" },
+    ]);
+    kinds.forEach((kind, i) => {
+      const item = kind === "update" ? lastThinkingItem.get(run[i] as string) : undefined;
+      if (!item) return;
+      item.kind = "text";
+      item.progress = true;
+    });
+  }
 }
 
 export function normalizeAcp(ordered: DecodedRecord[]): NormalizedItem[] {
@@ -257,7 +353,7 @@ export function normalizeAcp(ordered: DecodedRecord[]): NormalizedItem[] {
       }
       case "progress": {
         // Only suppress the provider's generated duplicate for a known call.
-        const match = /^ACP tool (\S+) (?:pending|in_progress|completed|failed)$/.exec(
+        const match = /^ACP tool (\S+) (?:pending|in_progress|completed|failed|updated)$/.exec(
           String(ev.message ?? ""),
         );
         if (!match?.[1] || !toolCalls.has(match[1])) {
@@ -515,6 +611,15 @@ export function normalizeCodex(ordered: DecodedRecord[]): NormalizedItem[] {
         items.push(makeItem(d, "lifecycle", { role: "system", meta: ev }));
         break;
       }
+      case "context.updated": {
+        const usage = codexCallUsage(ev, d.rec.id);
+        items.push(
+          usage
+            ? makeItem(d, "call_usage", { role: "assistant", usage })
+            : makeItem(d, "lifecycle", { role: "system", meta: ev }),
+        );
+        break;
+      }
       case "thread.started":
       case "turn.started":
       case "turn.failed": {
@@ -628,13 +733,33 @@ export function normalizeOpencode(ordered: DecodedRecord[]): NormalizedItem[] {
   const partUpdateRecIds = new Map<string, string[]>();
   const toolPartByCallId = new Map<
     string,
-    { toolName: string; input: unknown; isError?: boolean; recIds: string[] }
+    {
+      toolName: string;
+      input: unknown;
+      isError?: boolean;
+      recIds: string[];
+      attachments?: unknown[];
+    }
   >();
   const items: NormalizedItem[] = [];
+  // OpenCode 2: text and reasoning arrive as `session.{text,reasoning}.ended`
+  // per part. The adapter also mirrors each text end as a cumulative `message`
+  // per assistant message, so the parts win and the mirror is a fallback.
+  const v2PartRecIds = new Map<string, string[]>();
+  const v2TextMessageIds = new Set<string>();
+  const lastMessageMirror = new Map<string, string>();
 
   for (const d of ordered) {
     const ev = d.event;
     if (!isRecord(ev)) continue;
+    const v2Part = opencodeV2PartKey(ev);
+    if (v2Part) {
+      v2PartRecIds.set(v2Part.key, [...(v2PartRecIds.get(v2Part.key) ?? []), d.rec.id]);
+      if (ev.type === "session.text.ended") v2TextMessageIds.add(v2Part.messageId);
+    }
+    if (ev.type === "message" && ev.messageId != null) {
+      lastMessageMirror.set(String(ev.messageId), d.rec.id);
+    }
     const props = isRecord(ev.properties) ? ev.properties : undefined;
     const part = props && isRecord(props.part) ? props.part : undefined;
     if (ev.type === "message.part.delta") {
@@ -664,6 +789,7 @@ export function normalizeOpencode(ordered: DecodedRecord[]): NormalizedItem[] {
           toolName,
           input,
           isError,
+          attachments: Array.isArray(state?.attachments) ? state.attachments : prev?.attachments,
           recIds: [...(prev?.recIds ?? []), d.rec.id],
         });
       }
@@ -673,6 +799,7 @@ export function normalizeOpencode(ordered: DecodedRecord[]): NormalizedItem[] {
   const acc = new Map<string, { chunks: string[]; first: DecodedRecord; recIds: string[] }>();
   const orderedOutput: Array<
     | { kind: "part"; partId: string }
+    | { kind: "item"; item: NormalizedItem }
     | { kind: "event"; d: DecodedRecord; event: Record<string, unknown> }
   > = [];
 
@@ -713,12 +840,42 @@ export function normalizeOpencode(ordered: DecodedRecord[]): NormalizedItem[] {
       if (partId && (streamedPartIds.has(partId) || part?.type === "tool")) continue;
     }
 
+    // OpenCode 2 raw tool events are covered by the adapter's tool_start /
+    // tool_end mirrors; text and reasoning deltas by their `.ended` part.
+    if (typeof ev.type === "string" && OPENCODE_V2_COVERED.test(ev.type)) continue;
+
+    if (ev.type === "message") {
+      const messageId = ev.messageId == null ? undefined : String(ev.messageId);
+      if (messageId && v2TextMessageIds.has(messageId)) continue;
+      if (messageId && lastMessageMirror.get(messageId) !== d.rec.id) continue;
+    }
+
+    if (ev.type === "session.text.ended" || ev.type === "session.reasoning.ended") {
+      const v2Part = opencodeV2PartKey(ev);
+      const text = asString((ev.data as Record<string, unknown>).text) ?? "";
+      if (!v2Part || !text.trim()) continue;
+      orderedOutput.push({
+        kind: "item",
+        item: makeItem(d, ev.type === "session.reasoning.ended" ? "reasoning" : "text", {
+          role: "assistant",
+          text,
+          meta: { assistantMessageID: v2Part.messageId, ordinal: v2Part.ordinal },
+          coveredRecIds: (v2PartRecIds.get(v2Part.key) ?? []).filter((id) => id !== d.rec.id),
+        }),
+      });
+      continue;
+    }
+
     // Part updates used for streamed text typing/tool enrichment are covered by
     // their aggregate item. Other part updates remain low-key lifecycle rows.
     orderedOutput.push({ kind: "event", d, event: ev });
   }
 
   for (const output of orderedOutput) {
+    if (output.kind === "item") {
+      items.push(output.item);
+      continue;
+    }
     if (output.kind === "part") {
       const stream = acc.get(output.partId);
       if (!stream) continue;
@@ -748,7 +905,13 @@ function emitOpencodeEvent(
   event: Record<string, unknown>,
   toolPartByCallId: Map<
     string,
-    { toolName: string; input: unknown; isError?: boolean; recIds: string[] }
+    {
+      toolName: string;
+      input: unknown;
+      isError?: boolean;
+      recIds: string[];
+      attachments?: unknown[];
+    }
   >,
 ) {
   switch (event.type) {
@@ -785,7 +948,10 @@ function emitOpencodeEvent(
           role: "user",
           result: {
             id: callId,
-            payload: event.result,
+            payload:
+              rich?.attachments && resultImages(rich.attachments).length > 0
+                ? { output: event.result, attachments: rich.attachments }
+                : event.result,
             isError: rich?.isError ?? event.isError === true,
           },
           coveredRecIds: rich?.recIds,
@@ -805,6 +971,23 @@ function emitOpencodeEvent(
       items.push(makeItem(d, "lifecycle", { role: "system", meta: event }));
       break;
     }
+    case "message": {
+      const text = asString(event.content) ?? "";
+      if (!text.trim()) break;
+      items.push(
+        makeItem(d, "text", {
+          role: event.role === "user" ? "user" : "assistant",
+          text,
+          meta: { messageId: event.messageId },
+        }),
+      );
+      break;
+    }
+    case "error": {
+      const msg = asString(event.message) ?? "session error";
+      items.push(makeItem(d, "text", { role: "system", text: `opencode error: ${msg}` }));
+      break;
+    }
     case "server.heartbeat":
     case "server.connected": {
       break;
@@ -812,6 +995,15 @@ function emitOpencodeEvent(
     case "file.edited":
     case "session.diff": {
       items.push(makeItem(d, "file_change", { role: "system", diff: event.properties ?? event }));
+      break;
+    }
+    case "session.step.ended": {
+      const usage = opencodeCallUsage(event, d.rec.id);
+      items.push(
+        usage
+          ? makeItem(d, "call_usage", { role: "assistant", usage })
+          : makeItem(d, "lifecycle", { role: "system", meta: event }),
+      );
       break;
     }
     case "session.error": {
@@ -832,6 +1024,7 @@ function emitOpencodeEvent(
         type === "reference.updated" ||
         type === "integration.updated" ||
         type === "todo.updated" ||
+        type.startsWith("permission.") ||
         type.startsWith("session.") ||
         type.startsWith("file.watcher.")
       ) {
@@ -846,12 +1039,428 @@ function emitOpencodeEvent(
   }
 }
 
+// dsh names its file tools in lowercase; map them to the names the viewer
+// renders as file tools (icon + path detail).
+const DSH_TOOL_NAMES: Record<string, string> = {
+  read: "Read",
+  write: "Write",
+  edit: "Edit",
+  glob: "Glob",
+  grep: "Grep",
+  ls: "LS",
+};
+
+/**
+ * dsh (`dsh --json`) prints one flat event per line: `session`, `status`
+ * (turn_start / step_start / step_end / turn_end), `text`, `tool_call`,
+ * `tool_result`, `final`, `error`. The runner stores each line verbatim.
+ */
+export function normalizeDsh(ordered: DecodedRecord[]): NormalizedItem[] {
+  const items: NormalizedItem[] = [];
+  let turnUsage: DshStepUsage | undefined;
+  let turnSteps = 0;
+  let lastAssistantText: string | undefined;
+
+  for (const d of ordered) {
+    const ev = d.event;
+    if (isParseError(ev)) {
+      items.push(makeItem(d, "parse_error", { role: "system", raw: ev.raw }));
+      continue;
+    }
+    if (!isRecord(ev)) {
+      items.push(makeItem(d, "unknown", { role: "system", raw: ev }));
+      continue;
+    }
+
+    if (emitStderr(items, d, ev)) continue;
+
+    switch (ev.type) {
+      case "session": {
+        items.push(
+          makeItem(d, "lifecycle", { role: "system", meta: { ...ev, type: "session.started" } }),
+        );
+        break;
+      }
+      case "thinking": {
+        // Emitted once a reasoning block is committed, when an effort is set.
+        const text = dshText(ev.text, ev.truncated);
+        if (text) items.push(makeItem(d, "reasoning", { role: "assistant", text }));
+        break;
+      }
+      case "model": {
+        // Written by the swarm adapter, not dsh: the model the patch selected.
+        const effort = asString(ev.reasoningEffort);
+        const subtype = `${asString(ev.provider) ?? "?"} · ${asString(ev.model) ?? "?"}${effort ? ` · effort ${effort}` : ""}`;
+        items.push(
+          makeItem(d, "lifecycle", {
+            role: "system",
+            meta: { ...ev, type: "model.selected", subtype },
+          }),
+        );
+        break;
+      }
+      case "text": {
+        const text = dshText(ev.text, ev.truncated);
+        lastAssistantText = text;
+        items.push(makeItem(d, "text", { role: "assistant", text }));
+        break;
+      }
+      case "tool_call": {
+        const tool = asString(ev.tool) ?? "tool";
+        items.push(
+          makeItem(d, "tool_call", {
+            role: "assistant",
+            tool: {
+              id: String(ev.callId ?? ""),
+              name: DSH_TOOL_NAMES[tool] ?? tool,
+              input: ev.input ?? {},
+            },
+          }),
+        );
+        break;
+      }
+      case "tool_result": {
+        items.push(
+          makeItem(d, "tool_result", {
+            role: "user",
+            result: {
+              id: String(ev.callId ?? ""),
+              payload: dshText(ev.result, ev.truncated),
+              isError: ev.status === "error",
+            },
+          }),
+        );
+        break;
+      }
+      case "status": {
+        switch (ev.phase) {
+          case "turn_start": {
+            turnUsage = undefined;
+            turnSteps = 0;
+            items.push(
+              makeItem(d, "lifecycle", { role: "system", meta: { ...ev, type: "turn.started" } }),
+            );
+            break;
+          }
+          case "step_start":
+            // Carries only turn/step counters; step_end holds the usage.
+            break;
+          case "step_end": {
+            turnSteps += 1;
+            const step = normalizeDshStepUsage(ev.usage);
+            if (step) turnUsage = addDshStepUsage(turnUsage, step);
+            break;
+          }
+          case "turn_end": {
+            const reason = isRecord(ev.reason) ? ev.reason : {};
+            if (reason.kind === "completed") {
+              items.push(
+                makeItem(d, "lifecycle", {
+                  role: "system",
+                  meta: {
+                    ...ev,
+                    type: "turn.completed",
+                    // dsh steps are model calls; the cost sidebar counts turns.
+                    steps: turnSteps,
+                    usage: turnUsage && {
+                      // Codex-style: input includes the cached share.
+                      input_tokens: turnUsage.input + turnUsage.cacheRead + turnUsage.cacheWrite,
+                      cached_input_tokens: turnUsage.cacheRead,
+                      output_tokens: turnUsage.output,
+                    },
+                  },
+                }),
+              );
+            } else {
+              const error = isRecord(reason.error) ? reason.error : undefined;
+              const kind = asString(reason.kind) ?? "unknown";
+              items.push(
+                makeItem(d, "result", {
+                  role: "system",
+                  meta: {
+                    ...ev,
+                    type: "dsh_turn_error",
+                    subtype: kind,
+                    isError: true,
+                    output: asString(error?.message) ?? `dsh turn ended: ${kind}`,
+                    usage: turnUsage && {
+                      input_tokens: turnUsage.input,
+                      cache_read_input_tokens: turnUsage.cacheRead,
+                      ...(turnUsage.cacheWrite > 0
+                        ? { cache_creation_input_tokens: turnUsage.cacheWrite }
+                        : {}),
+                      output_tokens: turnUsage.output,
+                    },
+                  },
+                }),
+              );
+            }
+            turnUsage = undefined;
+            turnSteps = 0;
+            break;
+          }
+          default: {
+            items.push(makeItem(d, "unknown", { role: "system", raw: ev }));
+          }
+        }
+        break;
+      }
+      case "final": {
+        const text = asString(ev.text) ?? "";
+        // An errored turn ends with an empty final (the error row already says
+        // why), and a normal one repeats the last assistant text. Only a final
+        // that adds something gets its own row.
+        if (!text || text === lastAssistantText) break;
+        items.push(
+          makeItem(d, "result", {
+            role: "system",
+            meta: { ...ev, type: "dsh_final", subtype: "success", output: text },
+          }),
+        );
+        break;
+      }
+      case "error": {
+        items.push(
+          makeItem(d, "result", {
+            role: "system",
+            meta: {
+              ...ev,
+              type: "dsh_error",
+              subtype: "error",
+              isError: true,
+              output: asString(ev.message) ?? "dsh error",
+            },
+          }),
+        );
+        break;
+      }
+      default: {
+        items.push(makeItem(d, "unknown", { role: "system", raw: ev }));
+      }
+    }
+  }
+
+  return items;
+}
+
+// Cursor's local tools, mapped to the names the viewer renders as file and
+// shell tools.
+const CURSOR_TOOL_NAMES: Record<string, string> = {
+  shell: "Bash",
+  read: "Read",
+  write: "Write",
+  edit: "Edit",
+  glob: "Glob",
+  grep: "Grep",
+  ls: "LS",
+};
+
+/** Cursor reports MCP calls as tool `mcp`; name them like claude's `mcp__<server>__<tool>`. */
+function cursorTool(name: string, args: unknown): { name: string; input: unknown } {
+  if (name === "mcp" && isRecord(args) && typeof args.toolName === "string") {
+    const server = asString(args.providerIdentifier) ?? "agent-swarm";
+    return { name: `mcp__${server}__${args.toolName}`, input: args.args ?? {} };
+  }
+  return { name: CURSOR_TOOL_NAMES[name] ?? name, input: args ?? {} };
+}
+
+/** A Cursor tool result: `{status, value}`, MCP values carry `content[].text.text`. */
+function cursorResultText(result: unknown): string {
+  const value = isRecord(result) && "value" in result ? result.value : result;
+  if (isRecord(value) && Array.isArray(value.content)) {
+    return value.content
+      .map((c) => {
+        if (!isRecord(c)) return stringifyForDisplay(c);
+        const text = isRecord(c.text) ? c.text.text : c.text;
+        return typeof text === "string" ? text : stringifyForDisplay(c);
+      })
+      .join("\n");
+  }
+  if (isRecord(value) && typeof value.stdout === "string") {
+    return [value.stdout, asString(value.stderr)].filter(Boolean).join("\n");
+  }
+  return resultBlockText(value);
+}
+
+/**
+ * The cursor adapter (`@cursor/sdk`) stores each `SDKMessage` verbatim:
+ * `status` (RUNNING / FINISHED / ERROR / CANCELLED), `assistant` text chunks,
+ * `tool_call` (running, then completed or error, same `call_id`), `thinking`,
+ * `usage` (once per run), plus the adapter's own `model` line.
+ */
+export function normalizeCursor(ordered: DecodedRecord[]): NormalizedItem[] {
+  const items: NormalizedItem[] = [];
+  let usage: Record<string, unknown> | undefined;
+  // Cursor streams assistant text in small chunks: one row per text run.
+  let text: NormalizedItem | undefined;
+
+  for (const d of ordered) {
+    const ev = d.event;
+    if (isParseError(ev)) {
+      items.push(makeItem(d, "parse_error", { role: "system", raw: ev.raw }));
+      text = undefined;
+      continue;
+    }
+    if (!isRecord(ev)) {
+      items.push(makeItem(d, "unknown", { role: "system", raw: ev }));
+      text = undefined;
+      continue;
+    }
+    if (emitStderr(items, d, ev)) {
+      text = undefined;
+      continue;
+    }
+
+    if (ev.type === "assistant") {
+      const message = isRecord(ev.message) ? ev.message : {};
+      const chunk = (Array.isArray(message.content) ? message.content : [])
+        .filter((b) => isRecord(b) && b.type === "text")
+        .map((b) => String((b as Record<string, unknown>).text ?? ""))
+        .join("");
+      if (!chunk) continue;
+      if (text) {
+        text.text = `${text.text ?? ""}${chunk}`;
+        text.coveredRecIds = [...(text.coveredRecIds ?? []), d.rec.id];
+      } else {
+        text = makeItem(d, "text", { role: "assistant", text: chunk });
+        items.push(text);
+      }
+      continue;
+    }
+    text = undefined;
+
+    switch (ev.type) {
+      case "model": {
+        // Written by the swarm adapter: the model selection it sent.
+        const model = isRecord(ev.model) ? ev.model : {};
+        const params = Array.isArray(model.params)
+          ? model.params
+              .filter(isRecord)
+              .map((p) => `${asString(p.id)}=${asString(p.value)}`)
+              .join(", ")
+          : "";
+        const subtype = `cursor · ${asString(model.id) ?? "?"}${params ? ` · ${params}` : ""}`;
+        items.push(
+          makeItem(d, "lifecycle", {
+            role: "system",
+            meta: { ...ev, type: "model.selected", subtype },
+          }),
+        );
+        break;
+      }
+      case "thinking": {
+        const thought = asString(ev.text);
+        if (thought) items.push(makeItem(d, "reasoning", { role: "assistant", text: thought }));
+        break;
+      }
+      case "user": {
+        const message = isRecord(ev.message) ? ev.message : {};
+        items.push(makeItem(d, "text", { role: "user", text: resultBlockText(message.content) }));
+        break;
+      }
+      case "tool_call": {
+        const id = String(ev.call_id ?? "");
+        if (ev.status === "running") {
+          const tool = cursorTool(asString(ev.name) ?? "tool", ev.args);
+          items.push(makeItem(d, "tool_call", { role: "assistant", tool: { id, ...tool } }));
+        } else {
+          items.push(
+            makeItem(d, "tool_result", {
+              role: "user",
+              result: {
+                id,
+                payload: cursorResultText(ev.result),
+                isError:
+                  ev.status === "error" || (isRecord(ev.result) && ev.result.status === "error"),
+              },
+            }),
+          );
+        }
+        break;
+      }
+      case "usage": {
+        usage = isRecord(ev.usage) ? ev.usage : undefined;
+        break;
+      }
+      case "status": {
+        if (ev.status === "RUNNING") {
+          usage = undefined;
+          items.push(
+            makeItem(d, "lifecycle", { role: "system", meta: { ...ev, type: "turn.started" } }),
+          );
+        } else if (ev.status === "FINISHED") {
+          items.push(
+            makeItem(d, "lifecycle", {
+              role: "system",
+              meta: {
+                ...ev,
+                type: "turn.completed",
+                usage: usage && {
+                  // Codex-style: Cursor's input already includes the cached share.
+                  input_tokens: usage.inputTokens,
+                  cached_input_tokens: usage.cacheReadTokens,
+                  output_tokens: usage.outputTokens,
+                },
+              },
+            }),
+          );
+        } else if (ev.status === "ERROR" || ev.status === "CANCELLED" || ev.status === "EXPIRED") {
+          const status = String(ev.status).toLowerCase();
+          items.push(
+            makeItem(d, "result", {
+              role: "system",
+              meta: {
+                ...ev,
+                type: "cursor_run_error",
+                subtype: status,
+                isError: true,
+                output: asString(ev.message) ?? `cursor run ${status}`,
+              },
+            }),
+          );
+        }
+        break;
+      }
+      case "request":
+      case "task":
+        items.push(makeItem(d, "lifecycle", { role: "system", meta: ev }));
+        break;
+      default:
+        items.push(makeItem(d, "unknown", { role: "system", raw: ev }));
+    }
+  }
+
+  return items;
+}
+
+function dshText(value: unknown, truncated: unknown): string {
+  const text = typeof value === "string" ? value : resultBlockText(value);
+  return truncated === true ? `${text}\n… [truncated by dsh]` : text;
+}
+
 function hasPresentInput(input: unknown): boolean {
   if (input === undefined || input === null) return false;
   if (typeof input === "string") return input.trim().length > 0;
   if (Array.isArray(input)) return input.length > 0;
   if (isRecord(input)) return Object.keys(input).length > 0;
   return true;
+}
+
+/** OpenCode 2 raw events that a mirror or an `.ended` part already renders. */
+const OPENCODE_V2_COVERED =
+  /^session\.(tool\.(input\.(started|delta|ended)|called|progress|success|failed)|(text|reasoning)\.(started|delta))$/;
+
+/** Identity of an OpenCode 2 text or reasoning part, shared by its deltas and end. */
+function opencodeV2PartKey(
+  ev: Record<string, unknown>,
+): { key: string; messageId: string; ordinal: number } | null {
+  const type = asString(ev.type);
+  const match = type?.match(/^session\.(text|reasoning)\.(started|delta|ended)$/);
+  if (!match || !isRecord(ev.data)) return null;
+  const messageId = asString(ev.data.assistantMessageID);
+  const ordinal = typeof ev.data.ordinal === "number" ? ev.data.ordinal : undefined;
+  if (!messageId || ordinal === undefined) return null;
+  return { key: `${match[1]}:${messageId}:${ordinal}`, messageId, ordinal };
 }
 
 function opencodeToolCallId(part: Record<string, unknown>): string | null {
@@ -977,6 +1586,99 @@ function upsertCodexUnknown(
   if (key) unknownById.set(key, normalized);
 }
 
+function tokenCount(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+// Claude `message.usage`: input_tokens excludes cache reads and writes.
+function anthropicCallUsage(
+  message: Record<string, unknown>,
+  callId: string,
+  parentToolUseId: string | undefined,
+): CallUsage | undefined {
+  const usage = isRecord(message.usage) ? message.usage : undefined;
+  if (typeof usage?.input_tokens !== "number") return undefined;
+  const uncached = tokenCount(usage.input_tokens);
+  const read = tokenCount(usage.cache_read_input_tokens);
+  const write = tokenCount(usage.cache_creation_input_tokens);
+  return {
+    callId,
+    promptTokens: uncached + read + write,
+    cacheReadTokens: read,
+    cacheWriteTokens: write,
+    uncachedInputTokens: uncached,
+    outputTokens: tokenCount(usage.output_tokens),
+    sidechain: parentToolUseId !== undefined,
+    harness: "claude",
+    reportedAt: "start",
+  };
+}
+
+// Codex `context.updated` carries the last request: input_tokens includes cached.
+function codexCallUsage(ev: Record<string, unknown>, callId: string): CallUsage | undefined {
+  const usage = isRecord(ev.usage) ? ev.usage : undefined;
+  if (typeof usage?.input_tokens !== "number") return undefined;
+  const prompt = tokenCount(usage.input_tokens);
+  const read = tokenCount(usage.cached_input_tokens);
+  const write = tokenCount(usage.cache_write_input_tokens);
+  return {
+    callId,
+    promptTokens: prompt,
+    cacheReadTokens: read,
+    cacheWriteTokens: write,
+    uncachedInputTokens: Math.max(0, prompt - read - write),
+    outputTokens: tokenCount(usage.output_tokens),
+    reasoningTokens: tokenCount(usage.reasoning_output_tokens),
+    sidechain: false,
+    harness: "codex",
+    reportedAt: "end",
+  };
+}
+
+// OpenCode `session.step.ended`: tokens.input excludes cache reads and writes.
+function opencodeCallUsage(ev: Record<string, unknown>, callId: string): CallUsage | undefined {
+  const data = isRecord(ev.data) ? ev.data : undefined;
+  const tokens = isRecord(data?.tokens) ? data.tokens : undefined;
+  if (typeof tokens?.input !== "number") return undefined;
+  const cache = isRecord(tokens.cache) ? tokens.cache : {};
+  const uncached = tokenCount(tokens.input);
+  const read = tokenCount(cache.read);
+  const write = tokenCount(cache.write);
+  return {
+    callId,
+    promptTokens: uncached + read + write,
+    cacheReadTokens: read,
+    cacheWriteTokens: write,
+    uncachedInputTokens: uncached,
+    outputTokens: tokenCount(tokens.output),
+    reasoningTokens: tokenCount(tokens.reasoning),
+    sidechain: false,
+    harness: "opencode",
+    reportedAt: "end",
+  };
+}
+
+// The pi adapter's `call_usage` line: input excludes cache reads and writes.
+function piCallUsage(ev: Record<string, unknown>, callId: string): CallUsage | undefined {
+  const usage = isRecord(ev.usage) ? ev.usage : undefined;
+  if (typeof usage?.input !== "number") return undefined;
+  const uncached = tokenCount(usage.input);
+  const read = tokenCount(usage.cacheRead);
+  const write = tokenCount(usage.cacheWrite);
+  return {
+    callId,
+    promptTokens: uncached + read + write,
+    cacheReadTokens: read,
+    cacheWriteTokens: write,
+    uncachedInputTokens: uncached,
+    outputTokens: tokenCount(usage.output),
+    reasoningTokens: tokenCount(usage.reasoning),
+    sidechain: false,
+    harness: "pi",
+    reportedAt: "start",
+  };
+}
+
 function emitStderr(
   items: NormalizedItem[],
   d: DecodedRecord,
@@ -1005,4 +1707,178 @@ function knownLifecycleType(type: string | undefined): boolean {
 
 function isParseError(value: unknown): value is { _parseError: true; raw: string } {
   return isRecord(value) && value._parseError === true;
+}
+
+/**
+ * Antigravity native CLI (`agy --output-format stream-json`) NDJSON events:
+ * `init`, `step_update` (`agent_response`, `tool`, `subagent`, `user_input`),
+ * and `result`.
+ */
+export function normalizeAntigravity(ordered: DecodedRecord[]): NormalizedItem[] {
+  const items: NormalizedItem[] = [];
+  const textByStep = new Map<number, string>();
+  const startedTools = new Set<string>();
+
+  for (const d of ordered) {
+    const ev = d.event;
+    if (isParseError(ev)) {
+      items.push(makeItem(d, "parse_error", { raw: { raw: ev.raw } }));
+      continue;
+    }
+    if (!isRecord(ev)) {
+      items.push(makeItem(d, "unknown", { raw: ev }));
+      continue;
+    }
+    if (emitStderr(items, d, ev)) continue;
+
+    if (ev.event === "init") {
+      const init = isRecord(ev.init) ? ev.init : undefined;
+      items.push(
+        makeItem(d, "lifecycle", {
+          role: "system",
+          meta: {
+            subtype: "init",
+            ...(init?.model ? { model: String(init.model) } : {}),
+            ...(ev.conversation_id ? { session_id: String(ev.conversation_id) } : {}),
+          },
+          raw: ev,
+        }),
+      );
+      continue;
+    }
+
+    if (ev.event === "step_update" && isRecord(ev.step_update)) {
+      const step = ev.step_update;
+      const stepIndex = typeof step.step_index === "number" ? step.step_index : 0;
+      const stepType = asString(step.step_type);
+      const state = asString(step.state);
+
+      if (stepType === "agent_response") {
+        const delta = asString(step.text_delta);
+        if (delta) {
+          textByStep.set(stepIndex, (textByStep.get(stepIndex) ?? "") + delta);
+        }
+        if (state === "DONE") {
+          const text = textByStep.get(stepIndex)?.trim();
+          textByStep.delete(stepIndex);
+          const usage = isRecord(step.usage) ? step.usage : undefined;
+          const callUsage: CallUsage | undefined =
+            usage && typeof usage.input_tokens === "number"
+              ? {
+                  callId: `agy-step-${stepIndex}`,
+                  promptTokens:
+                    tokenCount(usage.input_tokens) + tokenCount(usage.cache_read_tokens),
+                  cacheReadTokens: tokenCount(usage.cache_read_tokens),
+                  cacheWriteTokens: 0,
+                  uncachedInputTokens: tokenCount(usage.input_tokens),
+                  outputTokens: tokenCount(usage.output_tokens),
+                  reasoningTokens: tokenCount(usage.thinking_tokens),
+                  sidechain: false,
+                  harness: "antigravity",
+                  reportedAt: "end",
+                }
+              : undefined;
+          if (text) {
+            items.push(
+              makeItem(d, "text", {
+                role: "assistant",
+                text,
+              }),
+            );
+          }
+          if (callUsage) {
+            items.push(
+              makeItem(d, "call_usage", {
+                role: "assistant",
+                usage: callUsage,
+              }),
+            );
+          }
+        }
+        continue;
+      }
+
+      if (stepType === "tool") {
+        const toolCallId = `agy-step-${stepIndex}`;
+        const toolInfo = isRecord(step.tool_info) ? step.tool_info : undefined;
+        const input = isRecord(toolInfo?.parameters) ? toolInfo.parameters : {};
+        const rawToolName = asString(step.tool_name) ?? asString(toolInfo?.name) ?? "tool";
+        let toolName = rawToolName;
+        if (rawToolName === "call_mcp_tool") {
+          const server = asString(input.ServerName) ?? asString(input.server_name);
+          const name = asString(input.ToolName) ?? asString(input.tool_name);
+          if (server && name) toolName = `mcp__${server}__${name}`;
+        }
+
+        if (state === "ACTIVE") {
+          if (!startedTools.has(toolCallId)) {
+            startedTools.add(toolCallId);
+            items.push(
+              makeItem(d, "tool_call", {
+                role: "assistant",
+                tool: { id: toolCallId, name: toolName, input },
+              }),
+            );
+          }
+          continue;
+        }
+        if (state === "DONE") {
+          if (!startedTools.has(toolCallId)) {
+            startedTools.add(toolCallId);
+            items.push(
+              makeItem(d, "tool_call", {
+                role: "assistant",
+                tool: { id: toolCallId, name: toolName, input },
+              }),
+            );
+          }
+          const isError = Boolean(toolInfo?.error);
+          const resultPayload = isError ? toolInfo?.error : toolInfo?.output;
+          items.push(
+            makeItem(d, "tool_result", {
+              role: "user",
+              result: {
+                id: toolCallId,
+                payload: resultPayload ?? "",
+                isError,
+              },
+            }),
+          );
+        }
+        continue;
+      }
+
+      if (stepType === "user_input" || stepType === "checkpoint") {
+        continue;
+      }
+      continue;
+    }
+
+    if (ev.event === "result" && isRecord(ev.result)) {
+      const res = ev.result;
+      const status = asString(res.status) ?? "SUCCESS";
+      const errText = asString(res.error);
+      const isError = status !== "SUCCESS";
+      items.push(
+        makeItem(d, "result", {
+          role: "system",
+          meta: {
+            subtype: isError ? "error" : "success",
+            is_error: isError,
+            ...(typeof res.duration_seconds === "number"
+              ? { duration_ms: Math.round(res.duration_seconds * 1000) }
+              : {}),
+            ...(typeof res.num_turns === "number" ? { num_turns: res.num_turns } : {}),
+            ...(errText ? { error: errText } : {}),
+          },
+          raw: ev,
+        }),
+      );
+      continue;
+    }
+
+    items.push(makeItem(d, "unknown", { raw: ev }));
+  }
+
+  return items;
 }

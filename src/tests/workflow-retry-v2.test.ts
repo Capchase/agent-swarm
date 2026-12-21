@@ -9,7 +9,6 @@ import {
   createWorkflowRunStep,
   deleteWorkflow,
   getCompletedStepNodeIds,
-  getRetryableSteps,
   getWorkflowRun,
   getWorkflowRunStepsByRunId,
   initDb,
@@ -29,6 +28,7 @@ import { recoverIncompleteRuns } from "../workflows/recovery";
 import { retryFailedRun } from "../workflows/resume";
 import { calculateDelay, startRetryPoller, stopRetryPoller } from "../workflows/retry-poller";
 import { interpolate } from "../workflows/template";
+import { waitForRunStatus, waitUntil } from "./workflow-wait";
 
 const TEST_DB_PATH = "./test-workflow-retry-v2.sqlite";
 
@@ -36,6 +36,8 @@ const TEST_DB_PATH = "./test-workflow-retry-v2.sqlite";
 
 let failCounter = 0;
 const failExecutorMeta: ExecutorMeta[] = [];
+/** Runs inside the executor, so inside the poller tick that retries the step. */
+let onFailOnceExecute: ((meta: ExecutorMeta) => void) | undefined;
 
 class FailOnceExecutor extends BaseExecutor<
   typeof FailOnceExecutor.schema,
@@ -59,6 +61,7 @@ class FailOnceExecutor extends BaseExecutor<
   ): Promise<ExecutorResult<z.infer<typeof FailOnceExecutor.outSchema>>> {
     failExecutorMeta.push(meta);
     failCounter++;
+    onFailOnceExecute?.(meta);
     if (failCounter <= config.failUntilAttempt) {
       return { status: "failed", error: `Intentional failure #${failCounter}` };
     }
@@ -234,6 +237,107 @@ describe("Workflow Retry v2 (Phase 4)", () => {
   });
 
   describe("Retry Poller", () => {
+    test("rejects schema-invalid retry output without running successors", async () => {
+      const workflow = await makeWorkflow({
+        nodes: [
+          {
+            id: "n1",
+            type: "fail-once",
+            config: { failUntilAttempt: 1 },
+            outputSchema: {
+              type: "object",
+              properties: { attempt: { type: "string" } },
+              required: ["attempt"],
+            },
+            retry: { strategy: "static", maxRetries: 3, baseDelayMs: 1, maxDelayMs: 1 },
+            next: "successor",
+          },
+          {
+            id: "successor",
+            type: "notify",
+            config: { channel: "test", template: "must not run" },
+          },
+        ],
+      });
+
+      failCounter = 0;
+      notifyCounter = 0;
+      const runId = await startWorkflowExecution(workflow, {}, registry);
+      const [initialStep] = await getWorkflowRunStepsByRunId(runId);
+      expect(initialStep?.status).toBe("failed");
+      expect(initialStep?.error).toBe("Intentional failure #1");
+      expect(initialStep?.nextRetryAt).toBeTruthy();
+
+      try {
+        startRetryPoller(registry, 1);
+        await waitUntil(
+          async () => {
+            const [step] = await getWorkflowRunStepsByRunId(runId);
+            return failCounter >= 2 && step?.status !== "running";
+          },
+          () => "the retry did not settle",
+        );
+      } finally {
+        stopRetryPoller();
+      }
+
+      const run = (await getWorkflowRun(runId))!;
+      const steps = await getWorkflowRunStepsByRunId(runId);
+      expect(run.status).toBe("failed");
+      expect(run.error).toContain("Output schema validation failed");
+      expect(run.context).not.toHaveProperty("n1");
+      expect(steps).toHaveLength(1);
+      expect(steps[0]?.status).toBe("failed");
+      expect(steps[0]?.error).toContain("attempt");
+      expect(steps[0]?.output).toBeUndefined();
+      expect(steps[0]?.nextRetryAt).toBeUndefined();
+      expect(failCounter).toBe(2);
+      expect(notifyCounter).toBe(0);
+    });
+
+    test("checkpoints schema-valid retry output and runs successors", async () => {
+      const workflow = await makeWorkflow({
+        nodes: [
+          {
+            id: "n1",
+            type: "fail-once",
+            config: { failUntilAttempt: 1 },
+            outputSchema: {
+              type: "object",
+              properties: { attempt: { type: "number" } },
+              required: ["attempt"],
+            },
+            retry: { strategy: "static", maxRetries: 3, baseDelayMs: 1, maxDelayMs: 1 },
+            next: "successor",
+          },
+          {
+            id: "successor",
+            type: "notify",
+            config: { channel: "test", template: "run after valid output" },
+          },
+        ],
+      });
+
+      failCounter = 0;
+      notifyCounter = 0;
+      const runId = await startWorkflowExecution(workflow, {}, registry);
+      try {
+        startRetryPoller(registry, 1);
+        await waitForRunStatus(runId, "completed");
+      } finally {
+        stopRetryPoller();
+      }
+
+      const steps = await getWorkflowRunStepsByRunId(runId);
+      const retriedStep = steps.find((step) => step.nodeId === "n1")!;
+      expect(retriedStep.status).toBe("completed");
+      expect(retriedStep.output).toEqual({ attempt: 2 });
+      expect(retriedStep.nextRetryAt).toBeUndefined();
+      expect(steps.find((step) => step.nodeId === "successor")?.status).toBe("completed");
+      expect(failCounter).toBe(2);
+      expect(notifyCounter).toBe(1);
+    });
+
     test("rehydrates completed step outputs before interpolating retry inputs", async () => {
       const workflow = await makeWorkflow({
         nodes: [
@@ -275,9 +379,7 @@ describe("Workflow Retry v2 (Phase 4)", () => {
 
       try {
         startRetryPoller(registry, 5);
-        for (let i = 0; i < 100 && (await getWorkflowRun(runId))?.status !== "completed"; i++) {
-          await new Promise((resolve) => setTimeout(resolve, 5));
-        }
+        await waitForRunStatus(runId, "completed");
       } finally {
         stopRetryPoller();
       }
@@ -310,13 +412,10 @@ describe("Workflow Retry v2 (Phase 4)", () => {
       const runId = await startWorkflowExecution(workflow, {}, registry, {
         requestedByUserId: user.id,
       });
-      await new Promise((resolve) => setTimeout(resolve, 10));
 
       try {
         startRetryPoller(registry, 10);
-        for (let i = 0; i < 20 && (await getWorkflowRun(runId))?.status !== "completed"; i++) {
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        }
+        await waitForRunStatus(runId, "completed");
       } finally {
         stopRetryPoller();
       }
@@ -324,47 +423,6 @@ describe("Workflow Retry v2 (Phase 4)", () => {
       expect((await getWorkflowRun(runId))?.status).toBe("completed");
       expect(failExecutorMeta).toHaveLength(2);
       expect(failExecutorMeta[1]?.requestedByUserId).toBe(user.id);
-    });
-
-    test("poller picks up failed steps past nextRetryAt", async () => {
-      // Reset fail counter so the executor succeeds on the "retry" attempt
-      failCounter = 0;
-
-      const workflow = await makeWorkflow({
-        nodes: [
-          {
-            id: "n1",
-            type: "fail-once",
-            config: { failUntilAttempt: 1 },
-            retry: {
-              strategy: "static",
-              maxRetries: 3,
-              baseDelayMs: 10,
-              maxDelayMs: 10,
-            },
-          },
-        ],
-      });
-
-      // Execute — first attempt will fail, setting nextRetryAt
-      failCounter = 0;
-      const runId = await startWorkflowExecution(workflow, {}, registry);
-
-      // Check step is failed with a nextRetryAt
-      const steps = await getWorkflowRunStepsByRunId(runId);
-      const step = steps.find((s) => s.nodeId === "n1")!;
-      expect(step.status).toBe("failed");
-      expect(step.nextRetryAt).toBeTruthy();
-      expect(step.retryCount).toBe(1);
-
-      // Wait for nextRetryAt to pass
-      await new Promise((resolve) => setTimeout(resolve, 10));
-
-      // Verify getRetryableSteps finds it
-      const retryable = await getRetryableSteps();
-      expect(retryable.length).toBeGreaterThanOrEqual(1);
-      const ourStep = retryable.find((s) => s.runId === runId);
-      expect(ourStep).toBeTruthy();
     });
 
     test("retry limit respected (does not retry past maxRetries)", async () => {
@@ -387,33 +445,61 @@ describe("Workflow Retry v2 (Phase 4)", () => {
       failCounter = 0;
       const runId = await startWorkflowExecution(workflow, {}, registry);
 
-      // Step should be failed after first attempt (retryCount=1, maxRetries=1)
-      const run = await getWorkflowRun(runId);
-      // With maxRetries=1, the first failure increments to retryCount=1.
-      // Since retryCount(1) >= maxRetries(1), no more retries — run should be failed.
-      // Actually: checkpoint checks retryCount < maxRetries. After first failure, retryCount=1 and
-      // maxRetries=1, so 1 < 1 is false => no retry => run fails.
-      // Wait, let me re-check: the engine passes currentRetryCount (from existing step, which is 0
-      // on first attempt), and checkpoint does retryCount + 1 = 1, then checks 0 < 1 = true,
-      // so it DOES retry once.
-      const steps = await getWorkflowRunStepsByRunId(runId);
-      const step = steps.find((s) => s.nodeId === "n1")!;
+      const [initial] = await getWorkflowRunStepsByRunId(runId);
+      expect(initial?.status).toBe("failed");
+      expect(initial?.retryCount).toBe(1);
+      expect(initial?.nextRetryAt).toBeTruthy();
+      expect(failCounter).toBe(1);
 
-      if (step.status === "failed" && step.nextRetryAt) {
-        // Was given one retry chance — let it expire and start poller
-        await new Promise((resolve) => setTimeout(resolve, 10));
-
-        // Start poller with very short interval
-        startRetryPoller(registry, 10);
-        await new Promise((resolve) => setTimeout(resolve, 50));
+      startRetryPoller(registry, 10);
+      try {
+        await waitForRunStatus(runId, "failed");
+      } finally {
         stopRetryPoller();
+      }
 
-        // After retry, the second failure should be terminal (retryCount >= maxRetries)
-        const updatedRun = await getWorkflowRun(runId);
-        expect(updatedRun!.status).toBe("failed");
-      } else {
-        // Already terminal
-        expect(run!.status).toBe("failed");
+      const [exhausted] = await getWorkflowRunStepsByRunId(runId);
+      expect(exhausted?.status).toBe("failed");
+      expect(exhausted?.retryCount).toBe(1);
+      expect(exhausted?.nextRetryAt).toBeUndefined();
+      expect(failCounter).toBe(2);
+    });
+
+    test("a tick in flight when the poller stops does not schedule another", async () => {
+      const workflow = await makeWorkflow({
+        nodes: [
+          {
+            id: "n1",
+            type: "fail-once",
+            config: { failUntilAttempt: 999 }, // Always fails
+            retry: { strategy: "static", maxRetries: 5, baseDelayMs: 1, maxDelayMs: 1 },
+          },
+        ],
+      });
+      const runId = await startWorkflowExecution(workflow, {}, registry);
+      const attempts = () => failExecutorMeta.filter((m) => m.runId === runId).length;
+      expect(attempts()).toBe(1);
+
+      // Stop from inside the first retry: the tick that runs it is still in flight.
+      onFailOnceExecute = (meta) => {
+        if (meta.runId !== runId) return;
+        onFailOnceExecute = undefined;
+        stopRetryPoller();
+      };
+      try {
+        startRetryPoller(registry, 1);
+        await waitUntil(
+          () => attempts() >= 2,
+          () => "the poller never retried n1",
+        );
+        // Negative: a poller that survived the stop retries again within a few ms.
+        await Bun.sleep(100);
+        expect(attempts()).toBe(2);
+      } finally {
+        onFailOnceExecute = undefined;
+        stopRetryPoller();
+        // The step still has retries left: remove it so no later poller picks it up.
+        await deleteWorkflow(workflow.id);
       }
     });
   });

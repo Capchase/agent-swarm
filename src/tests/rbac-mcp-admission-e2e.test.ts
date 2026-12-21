@@ -12,12 +12,11 @@ import {
   countAuditRows,
   LEAD,
   makeScratchDir,
-  readAuditRows,
   registerAgent,
   removeScratchDir,
   type SwarmServer,
   spawnSwarmServer,
-  waitForAuditCount,
+  waitForAuditRows,
 } from "./rbac-e2e-helpers";
 
 setDefaultTimeout(120_000);
@@ -156,13 +155,6 @@ async function createPendingTask(base: string, token: string): Promise<string> {
   return res.body.id as string;
 }
 
-function taskIdFrom(result: ToolCallResult): string {
-  expect(result.isError).not.toBe(true);
-  const task = result.structuredContent?.task as { id?: unknown } | undefined;
-  expect(typeof task?.id).toBe("string");
-  return task.id as string;
-}
-
 function expectToolSuccess(result: ToolCallResult): void {
   expect(result.isError).not.toBe(true);
   expect(result.structuredContent?.success).toBe(true);
@@ -180,24 +172,11 @@ function expectSoftForbidden(result: ToolCallResult, verb: string): void {
   );
 }
 
-async function createUnassignedViaMcp(
-  base: string,
-  token: string,
-  sessionId: string,
-): Promise<string> {
-  const created = await mcpUserCall(base, token, sessionId, "send-task", {
-    task: `unassigned task ${crypto.randomUUID()}`,
-  });
-  expectToolSuccess(created);
-  return taskIdFrom(created);
-}
-
 async function exerciseAllowedUserTools(
   base: string,
   token: string,
   sessionId: string,
   pendingTaskId: string,
-  unassignedTaskId: string,
 ): Promise<void> {
   const created = await mcpUserCall(base, token, sessionId, "send-task", {
     task: `allowed send-task ${crypto.randomUUID()}`,
@@ -218,12 +197,6 @@ async function exerciseAllowedUserTools(
     reason: "rbac mcp-user e2e",
   });
   expectToolSuccess(cancelled);
-
-  const moved = await mcpUserCall(base, token, sessionId, "task-action", {
-    action: "to_backlog",
-    taskId: unassignedTaskId,
-  });
-  expectToolSuccess(moved);
 }
 
 describe("RBAC admission over /mcp-user", () => {
@@ -249,25 +222,13 @@ describe("RBAC admission over /mcp-user", () => {
     const admin = await createUserToken(server.base, "MCP Admin");
     const adminSid = await mcpUserInit(server.base, admin.token);
     const adminPendingTaskId = await createPendingTask(server.base, admin.token);
-    const adminUnassignedTaskId = await createUnassignedViaMcp(server.base, admin.token, adminSid);
 
-    await exerciseAllowedUserTools(
-      server.base,
-      admin.token,
-      adminSid,
-      adminPendingTaskId,
-      adminUnassignedTaskId,
-    );
+    await exerciseAllowedUserTools(server.base, admin.token, adminSid, adminPendingTaskId);
     expect(countAuditRows(enabledDbPath)).toBe(0);
 
     const requester = await createUserToken(server.base, "MCP Requester");
     const requesterSid = await mcpUserInit(server.base, requester.token);
     const requesterPendingTaskId = await createPendingTask(server.base, requester.token);
-    const requesterUnassignedTaskId = await createUnassignedViaMcp(
-      server.base,
-      requester.token,
-      requesterSid,
-    );
     rewriteUserRoles(enabledDbPath, requester.userId, [REQUESTER_ROLE_ID]);
 
     await exerciseAllowedUserTools(
@@ -275,13 +236,11 @@ describe("RBAC admission over /mcp-user", () => {
       requester.token,
       requesterSid,
       requesterPendingTaskId,
-      requesterUnassignedTaskId,
     );
 
     const empty = await createUserToken(server.base, "MCP Empty Grant");
     const emptySid = await mcpUserInit(server.base, empty.token);
     const emptyPendingTaskId = await createPendingTask(server.base, empty.token);
-    const emptyUnassignedTaskId = await createUnassignedViaMcp(server.base, empty.token, emptySid);
     rewriteUserRoles(enabledDbPath, empty.userId, []);
 
     expectSoftForbidden(
@@ -296,24 +255,44 @@ describe("RBAC admission over /mcp-user", () => {
       }),
       "task.cancel.own",
     );
-    expectSoftForbidden(
-      await mcpUserCall(server.base, empty.token, emptySid, "task-action", {
-        action: "to_backlog",
-        taskId: emptyUnassignedTaskId,
-      }),
-      "task.action.own",
-    );
     expectReadableToolResult(
       await mcpUserCall(server.base, empty.token, emptySid, "get-tasks", { limit: 10 }),
     );
-    expectToolSuccess(
-      await mcpUserCall(server.base, empty.token, emptySid, "get-task-details", {
+    const detailsDenied = await mcpUserCall(
+      server.base,
+      empty.token,
+      emptySid,
+      "get-task-details",
+      {
         taskId: emptyPendingTaskId,
-      }),
+      },
+    );
+    expect(detailsDenied.isError).toBe(true);
+    expect(JSON.stringify(detailsDenied.content ?? [])).toContain(
+      "Forbidden: missing permission 'task.read.own'",
     );
 
-    expect(await waitForAuditCount(enabledDbPath, 10)).toBeGreaterThanOrEqual(10);
-    const mcpRows = readAuditRows(enabledDbPath).filter((row) => row.source === "mcp");
+    const mcpRows = (
+      await waitForAuditRows(enabledDbPath, (rows) => {
+        const auditRows = rows.filter((row) => row.source === "mcp");
+        return (
+          auditRows.some(
+            (row) =>
+              row.principalId === requester.userId &&
+              row.resourceType === "mcp-tool" &&
+              row.resourceId === "send-task" &&
+              row.verb === "task.create.own" &&
+              row.decision === "allow",
+          ) &&
+          ["task.create.own", "task.cancel.own", "task.read.own"].every((verb) =>
+            auditRows.some(
+              (row) =>
+                row.principalId === empty.userId && row.decision === "deny" && row.verb === verb,
+            ),
+          )
+        );
+      })
+    ).filter((row) => row.source === "mcp");
     expect(
       mcpRows.some(
         (row) =>
@@ -328,7 +307,7 @@ describe("RBAC admission over /mcp-user", () => {
       mcpRows
         .filter((row) => row.principalId === empty.userId && row.decision === "deny")
         .map((row) => row.verb),
-    ).toEqual(["task.create.own", "task.cancel.own", "task.action.own"]);
+    ).toEqual(["task.create.own", "task.cancel.own", "task.read.own"]);
 
     await server.stop();
     server = undefined;
@@ -344,19 +323,8 @@ describe("RBAC admission over /mcp-user", () => {
     const flagOffSid = await mcpUserInit(server.base, flagOff.token);
     rewriteUserRoles(disabledDbPath, flagOff.userId, []);
     const flagOffPendingTaskId = await createPendingTask(server.base, flagOff.token);
-    const flagOffUnassignedTaskId = await createUnassignedViaMcp(
-      server.base,
-      flagOff.token,
-      flagOffSid,
-    );
 
-    await exerciseAllowedUserTools(
-      server.base,
-      flagOff.token,
-      flagOffSid,
-      flagOffPendingTaskId,
-      flagOffUnassignedTaskId,
-    );
+    await exerciseAllowedUserTools(server.base, flagOff.token, flagOffSid, flagOffPendingTaskId);
     expect(countAuditRows(disabledDbPath)).toBe(0);
   });
 });

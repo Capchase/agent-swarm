@@ -21,7 +21,13 @@
 
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { type BasePromptArgs, getBasePrompt } from "../src/prompts/base-prompt";
+import {
+  type BasePromptArgs,
+  getBasePrompt,
+  getTaskContextPrompt,
+  type RepoContext,
+  type TaskContextPromptArgs,
+} from "../src/prompts/base-prompt";
 import { getAllTemplateDefinitions } from "../src/prompts/registry";
 import { resolveTemplateAsync } from "../src/prompts/resolver";
 import type { ProviderTraits } from "../src/providers/types";
@@ -37,6 +43,7 @@ import "../src/jira/templates";
 import "../src/agentmail/templates";
 import "../src/heartbeat/templates";
 import "../src/tools/templates";
+import "../src/comb/templates";
 
 // ─── Provider trait fixtures (mirrors src/providers/*-adapter.ts) ────────────
 
@@ -99,7 +106,7 @@ const SKILLS = [
 
 const MCP_SERVERS = ["linear"];
 
-const REPO_CONTEXT: NonNullable<BasePromptArgs["repoContext"]> = {
+const REPO_CONTEXT: RepoContext = {
   clonePath: "/workspace/personal/repos/example-repo",
   claudeMd: "# Example Repo\n\nUse bun. Run `bun test` before pushing.\n",
   autoStashes: [{ ref: "stash@{0}", message: "WIP: half-done refactor" }],
@@ -124,11 +131,14 @@ const IDENTITY = {
 
 type Env = Record<string, string | undefined>;
 
+/** Agent-level args plus the per-task context that rides in the task prompt. */
+type VariantArgs = BasePromptArgs & Pick<TaskContextPromptArgs, "repoContext" | "slackContext">;
+
 interface Variant {
   id: string;
   title: string;
   env: Env;
-  args: BasePromptArgs;
+  args: VariantArgs;
   notes: string;
 }
 
@@ -149,7 +159,7 @@ function v(
   title: string,
   provider: keyof typeof TRAITS,
   role: "lead" | "worker",
-  extra: Partial<BasePromptArgs>,
+  extra: Partial<VariantArgs>,
   env: Env,
   notes: string,
 ): Variant {
@@ -168,7 +178,7 @@ function v(
   };
 }
 
-const kitchenSinkArgs: Partial<BasePromptArgs> = {
+const kitchenSinkArgs: Partial<VariantArgs> = {
   serverCapabilities: FULL_SERVER_CAPS,
   capabilities: ["artifacts", "pages", "services"],
   ...IDENTITY,
@@ -332,7 +342,7 @@ function describeBranches(variant: Variant, rendered: string): string[] {
     `tools and skills: ${has("## Tools and skills")} (${has("skills installed.") ? "count+pointer" : has("Installed skills.") ? "enumerated" : "no skills"})`,
     `MCP servers: ${has("Connected MCP servers:")}`,
     `repository: ${has("## Repository\n")}`,
-    `repo guidelines (MANDATORY): ${has("### Repository Guidelines (MANDATORY)")}`,
+    `repo guidelines: ${has("### Repository Guidelines\n")}`,
     `repo CLAUDE.md inlined: ${has("The repository's CLAUDE.md")}`,
     `agent CLAUDE.md: ${has("## Your notes (CLAUDE.md)")}`,
   ];
@@ -372,7 +382,7 @@ async function renderTaskPrompts(): Promise<string> {
   out.push(
     "These are what the harness receives as the *user turn* when a trigger fires. Built by `buildPromptForTrigger` / `buildResumePrompt` in `src/commands/runner.ts`.",
     "",
-    "Final turn prompt = `[context preamble] + trigger prompt + [memories] + [working-directory note]`, with an optional profile-sync-rejection banner prepended.",
+    "Final turn prompt = `[context preamble] + trigger prompt + [memories] + [working-directory note] + [task context: repository, scripts-only Slack, requester profile, cwd warning]`, with an optional profile-sync-rejection banner prepended.",
     "",
   );
 
@@ -514,6 +524,20 @@ async function renderTaskPrompts(): Promise<string> {
         input_json: '{"incidentId":"inc_7"}',
       },
     },
+    {
+      title: "Page feedback task (task description, created by src/http/pages.ts)",
+      eventType: "task.page.feedback",
+      vars: {
+        page_id: "951aea93862f45aaa0405e8130394479",
+        page_title: "Quarterly report",
+        page_slug: "quarterly-report",
+        page_agent_id: "6a5c1ded-e51d-4122-ba80-c44965e5567f",
+        page_url: "https://api.example.com/p/951aea93862f45aaa0405e8130394479",
+        note_section: "\nOverall note from the viewer:\nTighten the copy overall.\n",
+        comments:
+          '1. Element: `body > main > p` (<p>)\n   Excerpt: "Revenue grew 12% this quarter."\n   Comment: Say whether this is year over year.',
+      },
+    },
   ];
 
   for (const s of samples) {
@@ -570,7 +594,13 @@ async function main() {
 
   for (const variant of VARIANTS) {
     applyEnv(variant.env);
-    const rendered = await getBasePrompt(variant.args);
+    // The system prompt, then the per-task context the runner appends to the
+    // task prompt (repository, scripts-only Slack), so one file shows both.
+    const system = await getBasePrompt(variant.args);
+    const taskContext = await getTaskContextPrompt(variant.args);
+    const rendered = taskContext
+      ? `${system}\n\n<!-- task prompt context (not in the system prompt) -->\n\n${taskContext}\n`
+      : system;
     const file = `system/${variant.id}.md`;
     await Bun.write(join(outDir, file), rendered);
     index.push(

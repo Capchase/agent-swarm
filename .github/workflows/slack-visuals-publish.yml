@@ -1,5 +1,5 @@
-# Companion to slack-visuals.yml, split out so the write side (push to `ci-visuals`, upsert the
-# PR comment) runs with a trusted token on EVERY PR, fork-authored included.
+# Companion to slack-visuals.yml, split out so the write side (upload the images to agent-fs,
+# upsert the PR comment) runs with trusted credentials on EVERY PR, fork-authored included.
 #
 # `workflow_run` jobs always run against the base branch's default token — GitHub does not
 # downgrade it the way it downgrades a `pull_request` job's token for a fork head — so this is
@@ -14,9 +14,9 @@
 # the producing job (slack-visuals.yml) runs with the PR-branch copy of that workflow file for
 # a `pull_request` trigger, so for a fork PR the artifact's CONTENTS — including
 # visuals/pr-context.json — are attacker-controlled, even though this workflow's own token is
-# not. `workflow_run.head_sha` is the one piece of trusted event metadata we get for free, so
-# every other value is treated as a hint that must be corroborated against it and against the
-# GitHub API before it is allowed to drive a privileged action.
+# not. `workflow_run.head_sha` (with its `head_repository`) is the trusted event metadata we get
+# for free, so every other value is treated as a hint that must be corroborated against it and
+# against the GitHub API before it is allowed to drive a privileged action.
 #
 # Privilege separation (why this is two jobs, not one): CodeQL's artifact-poisoning query flags
 # any `actions/download-artifact` step keyed off `workflow_run.id` that runs in a job holding
@@ -52,6 +52,7 @@ jobs:
       contents: read
     outputs:
       found: ${{ steps.pr.outputs.found }}
+      has_files: ${{ steps.staged.outputs.has_files }}
       pr_number: ${{ steps.pr.outputs.pr_number }}
       head_sha: ${{ steps.pr.outputs.head_sha }}
 
@@ -66,7 +67,7 @@ jobs:
       - name: Download Slack visuals artifact
         id: download
         continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: slack-visuals
           run-id: ${{ github.event.workflow_run.id }}
@@ -76,10 +77,10 @@ jobs:
       - name: Read PR context
         id: pr
         if: steps.download.outcome == 'success'
-        env:
-          TRUSTED_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
+          # Read trusted run metadata from GitHub's event file, separate from the artifact.
+          TRUSTED_HEAD_SHA=$(jq -r '.workflow_run.head_sha' "$GITHUB_EVENT_PATH")
           if [ ! -f visuals/pr-context.json ]; then
             echo "No visuals/pr-context.json in the artifact (non-pull_request run, or the" >&2
             echo "producing workflow failed before writing it). Nothing to publish." >&2
@@ -126,33 +127,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ steps.pr.outputs.pr_number }}
           TRUSTED_HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          TRUSTED_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           set -euo pipefail
           # Derive the PR identity from the commit itself rather than trusting the artifact's
-          # prNumber outright — a commit's associated-PRs lookup is scoped to this repository, so
-          # every PR it returns already belongs here regardless of what the artifact claimed.
-          # (Using pulls/$PR directly would instead compare against the PR's CURRENT head, which
-          # can have legitimately moved on by the time this job runs — a false rejection, not a
-          # security property.)
-          associated=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TRUSTED_HEAD_SHA/pulls")
-          match_count=$(printf '%s' "$associated" | jq --argjson pr "$PR" '[.[] | select(.number == $pr)] | length')
-          if [ "$match_count" -ne 1 ]; then
-            echo "Commit $TRUSTED_HEAD_SHA is not associated with exactly one PR numbered $PR in this repository (found $match_count)." >&2
-            exit 1
-          fi
-          base_repo=$(printf '%s' "$associated" | jq -r --argjson pr "$PR" '.[] | select(.number == $pr) | .base.repo.full_name')
-          if [ "$base_repo" != "$GITHUB_REPOSITORY" ]; then
-            echo "PR #$PR's base repo ($base_repo) is not this repository ($GITHUB_REPOSITORY)." >&2
-            exit 1
-          fi
+          # prNumber outright: the PR must be one GitHub links to the trusted head sha, with
+          # base repo == this repository. A fork-only commit has no PRs in this repository's
+          # lookup, so the script falls back to the trusted head repository's lookup and still
+          # requires base repo == this repository. (Using pulls/$PR directly would instead
+          # compare against the PR's CURRENT head, which can have legitimately moved on by the
+          # time this job runs — a false rejection, not a security property.)
+          bash scripts/e2e/visuals-verify-pr.sh "$PR" "$TRUSTED_HEAD_SHA" "$TRUSTED_HEAD_REPO"
 
       - name: Stage allowlisted visuals
         if: steps.pr.outputs.found == 'true'
         run: bash scripts/e2e/visuals-stage.sh visuals staged
 
-      - name: Upload staged visuals
+      - name: Check staged visuals
+        id: staged
         if: steps.pr.outputs.found == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        run: |
+          set -euo pipefail
+          if [ -n "$(find staged -type f -print -quit)" ]; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload staged visuals
+        if: steps.pr.outputs.found == 'true' && steps.staged.outputs.has_files == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slack-visuals-staged
           path: staged
@@ -160,11 +164,11 @@ jobs:
 
   publish:
     needs: validate
-    if: needs.validate.outputs.found == 'true'
+    if: needs.validate.outputs.found == 'true' && needs.validate.outputs.has_files == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
 
     steps:
@@ -181,16 +185,28 @@ jobs:
       # `validate`'s own trusted script, never the raw fork artifact. That is the whole point of
       # the split: this job's only download-artifact call is same-run and not attacker-reachable.
       - name: Download staged visuals
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: slack-visuals-staged
           path: staged
 
+      # Own step with no secrets in env: a global install has no lockfile, so a transitive
+      # dependency's install script must not see the agent-fs key.
+      - name: Install agent-fs CLI
+        run: |
+          npm i -g @desplega.ai/agent-fs@0.18.56
+
+      # The images go to agent-fs as a public, non-expiring share site, not to a git branch, so
+      # they never grow the repository. Same agent-fs secrets as the UI E2E report.
       - name: Publish Slack visuals
         id: publish
         env:
           PR: ${{ needs.validate.outputs.pr_number }}
           HEAD_SHA: ${{ needs.validate.outputs.head_sha }}
+          AGENT_FS_API_URL: ${{ secrets.E2E_AGENT_FS_API_URL }}
+          AGENT_FS_API_KEY: ${{ secrets.E2E_AGENT_FS_API_KEY }}
+          AGENT_FS_DEFAULT_ORG_ID: ${{ secrets.E2E_AGENT_FS_ORG_ID }}
+          AGENT_FS_DEFAULT_DRIVE_ID: ${{ secrets.E2E_AGENT_FS_DRIVE_ID }}
         run: |
           set -euo pipefail
           publish_output=$(bash scripts/e2e/visuals-publish.sh staged "$PR" "$HEAD_SHA")

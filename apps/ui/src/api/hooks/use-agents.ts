@@ -4,25 +4,45 @@ import { api } from "../client";
 import type {
   AcpRuntimeConfig,
   AgentAvatar,
+  AgentSlackIcon,
   AgentWithTasks,
   ClaudeRuntimeConfig,
+  ProviderName,
   ReasoningEffortLevel,
 } from "../types";
+import { LIVE_POLL_MS } from "./live-poll";
 
 export function useAgents(includeTasks = false) {
   return useQuery({
     queryKey: ["agents", includeTasks],
     queryFn: () => api.fetchAgents(includeTasks),
     select: (data) => data.agents as AgentWithTasks[],
+    staleTime: LIVE_POLL_MS,
+    refetchInterval: LIVE_POLL_MS,
   });
 }
 
-export function useAgent(id: string) {
+/** The full agent row (identity markdown included), polled: the agent page. */
+export function useAgent(id: string, options?: { enabled?: boolean; poll?: boolean }) {
   return useQuery({
     queryKey: ["agent", id],
     queryFn: () => api.fetchAgent(id, false),
-    enabled: !!id,
+    enabled: !!id && (options?.enabled ?? true),
+    refetchInterval: options?.poll === false ? false : LIVE_POLL_MS,
   });
+}
+
+/**
+ * An agent's list row (name, avatar, role, lead flag) for avatars, links and
+ * cards: one shared `/api/agents` read, not one `/api/agents/:id` per agent
+ * on screen. An agent the list leaves out (an extension identity) is read
+ * once by id, unpolled.
+ */
+export function useAgentSummary(id: string): AgentWithTasks | undefined {
+  const list = useAgents();
+  const listed = id ? list.data?.find((agent) => agent.id === id) : undefined;
+  const single = useAgent(id, { enabled: !list.isPending && !listed, poll: false });
+  return listed ?? single.data;
 }
 
 export function useAgentRuntimeInstances(id: string, enabled = true) {
@@ -31,6 +51,15 @@ export function useAgentRuntimeInstances(id: string, enabled = true) {
     queryFn: () => api.fetchAgentRuntimeInstances(id),
     enabled: !!id && enabled,
     refetchInterval: 5000,
+  });
+}
+
+export function useAgentTaskActivity(id: string, days = 365) {
+  return useQuery({
+    queryKey: ["agent-task-activity", id, days],
+    queryFn: () => api.fetchAgentTaskActivity(id, days),
+    enabled: !!id,
+    staleTime: 5 * 60_000,
   });
 }
 
@@ -99,11 +128,27 @@ export function useUpdateAgentProfile() {
         heartbeatMd?: string;
         /** `null` resets to the deterministic fallback; omit to leave untouched. */
         avatar?: AgentAvatar | null;
+        slackIcon?: AgentSlackIcon | null;
       };
     }) => api.updateAgentProfile(id, profile),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["agents"] });
       queryClient.invalidateQueries({ queryKey: ["agent"] });
+    },
+  });
+}
+
+/** Switches only the harness (PATCH /harness-provider); for harnesses the runtime editor cannot configure. */
+export function useSetAgentHarnessProvider() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (data: { id: string; harnessProvider: ProviderName }) =>
+      api.setAgentHarnessProvider(data.id, data.harnessProvider),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["agents"] });
+      queryClient.invalidateQueries({ queryKey: ["agent"] });
+      queryClient.invalidateQueries({ queryKey: ["configs"] });
     },
   });
 }
@@ -115,10 +160,22 @@ export function useUpdateAgentRuntime() {
     mutationFn: (data: {
       id: string;
       repoId?: string;
-      harnessProvider: "claude" | "codex" | "pi" | "opencode" | "acp";
-      model: string | null;
+      harnessProvider:
+        | "claude"
+        | "codex"
+        | "pi"
+        | "opencode"
+        | "acp"
+        | "dsh"
+        | "cursor"
+        | "amp"
+        | "grok"
+        | "fx"
+        | "antigravity";
+      model?: string | null;
       allowCustomModel?: boolean;
       reasoningEffort?: ReasoningEffortLevel | null;
+      profile?: string;
       acp?: AcpRuntimeConfig;
       claude?: ClaudeRuntimeConfig;
     }) => api.updateAgentRuntime(data),
@@ -127,6 +184,7 @@ export function useUpdateAgentRuntime() {
       queryClient.invalidateQueries({ queryKey: ["agent"] });
       queryClient.invalidateQueries({ queryKey: ["configs"] });
       queryClient.invalidateQueries({ queryKey: ["agent-runtime"] });
+      queryClient.invalidateQueries({ queryKey: ["model-profiles"] });
     },
   });
 }

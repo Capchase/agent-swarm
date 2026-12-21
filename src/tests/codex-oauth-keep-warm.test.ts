@@ -10,7 +10,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { closeDb, initDb, upsertKv } from "../be/db";
-import { handleCodexOAuthKeepWarm } from "../http/codex-oauth-keep-warm";
+import { handleCodexOAuthKeepWarm, keepWarmMaxAgeMs } from "../http/codex-oauth-keep-warm";
 import { handleOAuthLocks } from "../http/oauth-locks";
 import { resetFetchForTesting, setFetchForTesting } from "../providers/codex-oauth/flow.js";
 import type { CodexOAuthCredentials } from "../providers/codex-oauth/types.js";
@@ -24,7 +24,7 @@ const originalApiKey = process.env.AGENT_SWARM_API_KEY;
 
 beforeAll(async () => {
   initDb(TEST_DB_PATH);
-  process.env.AGENT_SWARM_API_KEY = "test-api-key";
+  process.env.AGENT_SWARM_API_KEY = "example-test-api-key";
 
   lockServer = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://internal");
@@ -100,11 +100,13 @@ function installMockTransport(slots: Map<number, CodexOAuthCredentials>): void {
       }));
       return new Response(JSON.stringify({ configs }), { status: 200 });
     }
-    if (method === "PUT" && urlStr.includes("/api/config")) {
-      const body = JSON.parse((init?.body as string) ?? "{}") as { key: string; value: string };
-      const match = /^codex_oauth_(\d+)$/.exec(body.key);
-      if (match) slots.set(Number(match[1]), JSON.parse(body.value) as CodexOAuthCredentials);
-      return new Response(JSON.stringify({ id: body.key }), { status: 200 });
+    const slotWrite = /\/api\/codex-oauth\/slots\/(\d+)\/credentials$/.exec(urlStr);
+    if (method === "PUT" && slotWrite) {
+      const body = JSON.parse((init?.body as string) ?? "{}") as {
+        credentials: CodexOAuthCredentials;
+      };
+      slots.set(Number(slotWrite[1]), body.credentials);
+      return new Response(JSON.stringify({ slot: Number(slotWrite[1]) }), { status: 200 });
     }
     throw new Error(`Unexpected fetch in test: ${method} ${urlStr}`);
   };
@@ -159,8 +161,8 @@ describe("POST /api/oauth/keep-warm/codex", () => {
     setFetchForTesting(async () => {
       return new Response(
         JSON.stringify({
-          access_token: "at_keepwarm",
-          refresh_token: "rt_keepwarm",
+          access_token: "example-at_keepwarm",
+          refresh_token: "example-rt_keepwarm",
           expires_in: 864000,
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
@@ -173,11 +175,44 @@ describe("POST /api/oauth/keep-warm/codex", () => {
     const body = JSON.parse(captured.body) as { results: Array<Record<string, unknown>> };
     expect(body.results).toHaveLength(1);
     expect(body.results[0]).toMatchObject({ slot: 1, outcome: "refreshed" });
-    expect(slots.get(1)?.access).toBe("at_keepwarm");
+    expect(slots.get(1)?.access).toBe("example-at_keepwarm");
+  });
+
+  it("refreshes a 6-day-old slot by default, before the ~6d20h point where OpenAI ended a session", async () => {
+    const slots = new Map<number, CodexOAuthCredentials>([
+      [
+        0,
+        {
+          access: "at_six_days",
+          refresh: "rt_six_days",
+          expires: Date.now() + 4 * 24 * 60 * 60 * 1000, // issued ~6 days ago (10d TTL)
+          accountId: "acc-six",
+        },
+      ],
+    ]);
+    installMockTransport(slots);
+    setFetchForTesting(
+      async () =>
+        new Response(
+          JSON.stringify({
+            access_token: "example-at_six_days_new",
+            refresh_token: "example-rt_six_days_new",
+            expires_in: 864000,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    );
+
+    const { req, res, captured } = fakeReqRes();
+    await handleCodexOAuthKeepWarm(req, res, ["api", "oauth", "keep-warm", "codex"]);
+
+    const body = JSON.parse(captured.body) as { results: Array<Record<string, unknown>> };
+    expect(body.results[0]).toMatchObject({ slot: 0, outcome: "refreshed" });
+    expect(slots.get(0)?.refresh).toBe("example-rt_six_days_new");
   });
 
   it("skips a slot with an active codex-auth-watch bench marker", async () => {
-    const keySuffix = "c-old"; // last 5 of accountId (no chatgpt_user_id in this fixture's access token)
+    const keySuffix = "c-old-2"; // accountId tail (no chatgpt_user_id in this token) plus slot 2
     await upsertKv({
       namespace: "codex-auth-watch",
       key: `bench:${keySuffix}`,
@@ -192,7 +227,7 @@ describe("POST /api/oauth/keep-warm/codex", () => {
           access: "at_benched",
           refresh: "rt_benched",
           expires: Date.now() + 1 * 24 * 60 * 60 * 1000,
-          accountId: "acc-old", // suffix "cc-old" matches the bench marker above
+          accountId: "acc-old", // suffix "c-old-2" matches the bench marker above
         },
       ],
     ]);
@@ -246,23 +281,42 @@ describe("POST /api/oauth/keep-warm/codex", () => {
     expect(slot1?.outcome).toBe("warm");
   });
 
-  it("returns an empty result set when no slots are configured", async () => {
+  it("loads slots through MCP_BASE_URL, not the public base URL", async () => {
+    const savedMcp = process.env.MCP_BASE_URL;
+    const savedPublic = process.env.PUBLIC_MCP_BASE_URL;
+    process.env.MCP_BASE_URL = "http://swarm-internal.example.test:3013";
+    process.env.PUBLIC_MCP_BASE_URL = "https://swarm-public.example.test";
     installMockTransport(new Map());
-    const { req, res, captured } = fakeReqRes();
-    await handleCodexOAuthKeepWarm(req, res, ["api", "oauth", "keep-warm", "codex"]);
+    const transport = globalThis.fetch;
+    const requested: string[] = [];
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      requested.push(typeof url === "string" ? url : url.toString());
+      return transport(url, init);
+    }) as typeof fetch;
 
-    const body = JSON.parse(captured.body) as { results: unknown[] };
-    expect(body.results).toEqual([]);
+    try {
+      const { req, res, captured } = fakeReqRes();
+      await handleCodexOAuthKeepWarm(req, res, ["api", "oauth", "keep-warm", "codex"]);
+
+      expect(captured.status).toBe(200);
+      const configLoad = requested.find((u) => u.includes("/api/config/resolved"));
+      expect(configLoad).toBeDefined();
+      expect(new URL(configLoad as string).origin).toBe("http://swarm-internal.example.test:3013");
+    } finally {
+      if (savedMcp === undefined) delete process.env.MCP_BASE_URL;
+      else process.env.MCP_BASE_URL = savedMcp;
+      if (savedPublic === undefined) delete process.env.PUBLIC_MCP_BASE_URL;
+      else process.env.PUBLIC_MCP_BASE_URL = savedPublic;
+    }
   });
 
-  it("does not match unrelated paths", async () => {
-    const { req, res } = fakeReqRes();
-    const handled = await handleCodexOAuthKeepWarm(req, res, [
-      "api",
-      "oauth",
-      "refresh-locks",
-      "x",
-    ]);
-    expect(handled).toBe(false);
+  it("keepWarmMaxAgeMs defaults to 120h and ignores invalid or out-of-range values", () => {
+    const hour = 60 * 60 * 1000;
+    expect(keepWarmMaxAgeMs({})).toBe(120 * hour);
+    expect(keepWarmMaxAgeMs({ CODEX_OAUTH_KEEP_WARM_MAX_AGE_HOURS: " 72 " })).toBe(72 * hour);
+    expect(keepWarmMaxAgeMs({ CODEX_OAUTH_KEEP_WARM_MAX_AGE_HOURS: "216" })).toBe(216 * hour);
+    for (const bad of ["0", "217", "1.5", "-3", "abc", ""]) {
+      expect(keepWarmMaxAgeMs({ CODEX_OAUTH_KEEP_WARM_MAX_AGE_HOURS: bad })).toBe(120 * hour);
+    }
   });
 });

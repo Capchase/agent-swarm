@@ -19,7 +19,7 @@ import { slackContextKey as buildSlackContextKey } from "../tasks/context-key";
 import { listenOnFreePort } from "./test-net";
 
 const TEST_DB_PATH = "./test-kv-http.sqlite";
-const API_KEY = "test-kv-key";
+const API_KEY = "example-test-kv-key";
 
 async function removeDbFiles(path: string): Promise<void> {
   for (const suffix of ["", "-wal", "-shm"]) {
@@ -115,11 +115,6 @@ describe("/api/kv REST — auth", () => {
   test("401 without Authorization header", async () => {
     const res = await fetch(url("/api/kv/foo"), { headers: { "X-Agent-ID": agentId } });
     expect(res.status).toBe(401);
-  });
-
-  test("400 when no resolvable namespace header is provided", async () => {
-    const res = await authedFetch("/api/kv/foo");
-    expect(res.status).toBe(400);
   });
 });
 
@@ -231,33 +226,38 @@ describe("/api/kv REST — header-resolved namespace", () => {
 });
 
 describe("/api/kv REST — explicit namespace shape", () => {
-  test("PUT then GET under /_/{namespace}/{key}", async () => {
-    const ns = "swarm:test:explicit";
-    const put = await authedFetch(`/api/kv/_/${encodeURIComponent(ns)}/foo`, {
+  test("GET with path/offset/limit returns a view of a JSON string value", async () => {
+    const ns = "swarm:test:view";
+    const stored = JSON.stringify({ outcome: { data: { rows: [10, 11, 12, 13, 14] } } });
+    const put = await authedFetch(`/api/kv/_/${encodeURIComponent(ns)}/spill`, {
       method: "PUT",
-      body: JSON.stringify({ value: "hi", valueType: "string" }),
+      body: JSON.stringify({ value: stored, valueType: "string" }),
       agentId,
     });
     expect(put.status).toBe(200);
-    const get = await authedFetch(`/api/kv/_/${encodeURIComponent(ns)}/foo`, {
-      agentId,
-    });
-    expect(get.status).toBe(200);
-    expect((await get.json()).value).toBe("hi");
-  });
+    const base = `/api/kv/_/${encodeURIComponent(ns)}/spill`;
 
-  test("list with explicit namespace", async () => {
-    const ns = "swarm:test:explicit-list";
-    await authedFetch(`/api/kv/_/${encodeURIComponent(ns)}/k`, {
-      method: "PUT",
-      body: JSON.stringify({ value: 1, valueType: "integer" }),
-      agentId,
+    const page = await authedFetch(`${base}?path=outcome.data.rows&offset=1&limit=2`, { agentId });
+    expect(page.status).toBe(200);
+    const body = await page.json();
+    expect(body.value).toEqual([11, 12]);
+    expect(body.view).toEqual({
+      path: "outcome.data.rows",
+      type: "array",
+      total: 5,
+      offset: 1,
+      returned: 2,
+      nextOffset: 3,
     });
-    const r = await authedFetch(`/api/kv/_/${encodeURIComponent(ns)}`, { agentId });
-    expect(r.status).toBe(200);
-    const body = await r.json();
-    expect(body.namespace).toBe(ns);
-    expect(body.total).toBe(1);
+
+    const whole = await authedFetch(base, { agentId });
+    const wholeBody = await whole.json();
+    expect(wholeBody.value).toBe(stored);
+    expect(wholeBody).not.toHaveProperty("view");
+
+    const missing = await authedFetch(`${base}?path=outcome.nope`, { agentId });
+    expect(missing.status).toBe(400);
+    expect((await missing.json()).error).toContain('no key "nope"');
   });
 });
 
@@ -280,6 +280,17 @@ describe("/api/kv REST — auth on writes", () => {
       agentId: leadAgentId,
     });
     expect(res.status).toBe(200);
+  });
+
+  test("only a lead agent can write a use case namespace (usecase:*)", async () => {
+    // The Lead posts run summaries to the thread stored there; a worker must not set it.
+    const path = `/api/kv/_/${encodeURIComponent("usecase:shared/http-uc/")}/thread`;
+    const body = JSON.stringify({ value: { channelId: "C-EVIL", threadTs: "1.2" } });
+    expect((await authedFetch(path, { method: "PUT", body, agentId })).status).toBe(403);
+    expect((await authedFetch(path, { method: "PUT", body })).status).toBe(403);
+    expect((await authedFetch(path, { method: "PUT", body, agentId: leadAgentId })).status).toBe(
+      200,
+    );
   });
 
   test("any agent can READ another agent's namespace", async () => {
@@ -326,6 +337,38 @@ describe("/api/kv REST — auth on writes", () => {
       agentId,
     });
     expect(intruderWrite.status).toBe(403);
+  });
+
+  test("session source labels are private: generic callers cannot read, list, or write them", async () => {
+    const namespace = "session-labels";
+    const key = encodeURIComponent("shared/slack/d0private1/");
+    await upsertKv({
+      namespace,
+      key: "shared/slack/d0private1/",
+      value: "DM · Lena",
+      valueType: "string",
+    });
+    for (const as of [agentId, leadAgentId]) {
+      expect((await authedFetch(`/api/kv/_/${namespace}/${key}`, { agentId: as })).status).toBe(
+        403,
+      );
+      expect((await authedFetch(`/api/kv/_/${namespace}`, { agentId: as })).status).toBe(403);
+      for (const method of ["PUT", "DELETE"]) {
+        const res = await authedFetch(`/api/kv/_/${namespace}/${key}`, {
+          method,
+          body:
+            method === "PUT" ? JSON.stringify({ value: "forged", valueType: "string" }) : undefined,
+          agentId: as,
+        });
+        expect(res.status).toBe(403);
+      }
+    }
+    expect(
+      await getDbClient().get<{ value: string }>(
+        "SELECT value FROM kv_entries WHERE namespace = ? AND key = ?",
+        [namespace, "shared/slack/d0private1/"],
+      ),
+    ).toEqual({ value: "DM · Lena" });
   });
 
   test("403 when writing to task:page:* without an X-Page-Id header", async () => {

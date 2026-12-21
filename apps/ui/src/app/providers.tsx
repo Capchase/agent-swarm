@@ -2,18 +2,24 @@ import { createSyncStoragePersister } from "@tanstack/query-sync-storage-persist
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PersistQueryClientProvider } from "@tanstack/react-query-persist-client";
 import { MotionConfig } from "motion/react";
-import type { ReactNode } from "react";
-import { useFeatureGate } from "@/api/hooks/use-feature-gate";
-import { IdentityModal } from "@/components/identity/identity-modal";
+import { type ReactNode, useEffect } from "react";
+import { invalidateFavoriteQueries } from "@/api/hooks/use-favorites";
+import { useWhoamiRefetchOnRefusal } from "@/components/layout/use-access-check";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { CurrentUserProvider, useCurrentUser } from "@/contexts/current-user-context";
+import { CurrentUserProvider } from "@/contexts/current-user-context";
 import { ConfigContext, useConfigProvider } from "@/hooks/use-config";
 import { ThemeProvider } from "@/hooks/use-theme";
+import { bindAllUsersScopeCache } from "@/lib/all-users-scope";
+import {
+  PERSIST_THROTTLE_MS,
+  restorePersistedCache,
+  shouldPersistQuery,
+} from "./query-persistence";
 
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      refetchInterval: 10000,
+      // No app-wide poll: a query that shows live state opts in with `LIVE_POLL_MS`.
       staleTime: 2000,
       gcTime: 1000 * 60 * 60 * 24,
       retry: 2,
@@ -27,32 +33,28 @@ const localStoragePersister =
     : createSyncStoragePersister({
         key: "agent-swarm-query-cache-v1",
         storage: window.localStorage,
+        // Each write serializes the whole persisted cache on the main thread.
+        throttleTime: PERSIST_THROTTLE_MS,
+        deserialize: restorePersistedCache,
       });
+
+/** Follows a role change on any route, Setup included (`useWhoamiRefetchOnRefusal`). */
+function WhoamiRefetchOnRefusal() {
+  useWhoamiRefetchOnRefusal();
+  return null;
+}
 
 function ConfigProvider({ children }: { children: ReactNode }) {
   const value = useConfigProvider();
   return <ConfigContext.Provider value={value}>{children}</ConfigContext.Provider>;
 }
 
-/**
- * Phase 3: auto-pop the identity modal whenever:
- *   - `CurrentUserContext` is in `needs-pick` (no userId for this apiUrl, OR
- *     stored userId no longer matches a row in `useUsers()`), AND
- *   - the API server is ≥1.76.0 (soft-degrade against older servers — they
- *     return 404 from `/api/users` and would render an empty modal).
- */
-function IdentityGate() {
-  const { state, locked } = useCurrentUser();
-  const { supported } = useFeatureGate("1.76.0");
-  if (!supported) return null;
-  // Token-bound identity (DES-771) never needs picking — belt-and-braces on
-  // top of the provider never entering `needs-pick` while locked.
-  if (locked) return null;
-  if (state !== "needs-pick") return null;
-  return <IdentityModal />;
-}
-
+// `IdentityGate` lives in `RootLayout` (the configured app shell), so the
+// identity modal never pops over the `/setup` onboarding flow.
 export function Providers({ children }: { children: ReactNode }) {
+  // The "All users" scope changes what every list and page returns. A change
+  // in this tab or another drops this tab's cached results.
+  useEffect(() => bindAllUsersScopeCache(queryClient), []);
   const content = (
     // `reducedMotion="user"`: every motion/react animation (animated icons
     // included) drops transform/movement for prefers-reduced-motion users
@@ -60,11 +62,9 @@ export function Providers({ children }: { children: ReactNode }) {
     <MotionConfig reducedMotion="user">
       <ThemeProvider>
         <ConfigProvider>
+          <WhoamiRefetchOnRefusal />
           <CurrentUserProvider>
-            <TooltipProvider>
-              {children}
-              <IdentityGate />
-            </TooltipProvider>
+            <TooltipProvider>{children}</TooltipProvider>
           </CurrentUserProvider>
         </ConfigProvider>
       </ThemeProvider>
@@ -78,10 +78,13 @@ export function Providers({ children }: { children: ReactNode }) {
   return (
     <PersistQueryClientProvider
       client={queryClient}
+      // A fast reload can restore entity lists written before the last star toggle.
+      onSuccess={() => invalidateFavoriteQueries(queryClient)}
       persistOptions={{
         buster: `ui-${__APP_VERSION__}`,
         maxAge: 1000 * 60 * 60 * 6,
         persister: localStoragePersister,
+        dehydrateOptions: { shouldDehydrateQuery: shouldPersistQuery },
       }}
     >
       {content}

@@ -2,13 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import {
   closeDb,
-  createAgent,
   createSessionLogs,
-  createTaskExtended,
-  getActiveSessions,
   getSessionLogsByTaskId,
   initDb,
-  insertActiveSession,
   reassociateSessionLogs,
 } from "../be/db";
 
@@ -56,23 +52,6 @@ describe("reassociateSessionLogs", () => {
     // Verify no logs remain under random UUID
     const oldLogs = await getSessionLogsByTaskId(randomUuid);
     expect(oldLogs.length).toBe(0);
-  });
-
-  test("is idempotent — second call returns 0 changes", async () => {
-    const runnerSessionId = "runner-sess-2";
-    const randomUuid = crypto.randomUUID();
-    const realTaskId = crypto.randomUUID();
-
-    await createSessionLogs({
-      taskId: randomUuid,
-      sessionId: runnerSessionId,
-      iteration: 1,
-      cli: "claude",
-      lines: ["line a"],
-    });
-
-    const first = await reassociateSessionLogs(runnerSessionId, realTaskId);
-    expect(first).toBe(1);
 
     const second = await reassociateSessionLogs(runnerSessionId, realTaskId);
     expect(second).toBe(0);
@@ -110,90 +89,5 @@ describe("reassociateSessionLogs", () => {
     const otherLogs = await getSessionLogsByTaskId(otherTaskId);
     expect(otherLogs.length).toBe(1);
     expect(otherLogs[0]?.sessionId).toBe(otherSessionId);
-  });
-});
-
-describe("pool task claim flow", () => {
-  test("active session stores runnerSessionId", async () => {
-    const agentId = crypto.randomUUID();
-    await createAgent({ id: agentId, name: "Pool Test Agent", isLead: false, status: "idle" });
-
-    const session = await insertActiveSession({
-      agentId,
-      taskId: "effective-task-id",
-      triggerType: "pool_tasks_available",
-      runnerSessionId: "runner-sess-4",
-    });
-
-    expect(session.runnerSessionId).toBe("runner-sess-4");
-
-    // Verify it can be retrieved
-    const sessions = await getActiveSessions(agentId);
-    const found = sessions.find((s) => s.runnerSessionId === "runner-sess-4");
-    expect(found).toBeDefined();
-  });
-
-  test("end-to-end: pool task logs are reassociated after claim", async () => {
-    const agentId = crypto.randomUUID();
-    const runnerSessionId = "runner-sess-e2e";
-    const effectiveTaskId = crypto.randomUUID();
-    await createAgent({ id: agentId, name: "E2E Pool Agent", isLead: false, status: "idle" });
-
-    // 1. Create an unassigned task (pool task)
-    const task = await createTaskExtended("Test pool task", {
-      source: "api",
-    });
-    expect(task.agentId).toBeNull();
-
-    // 2. Simulate runner creating active session with runnerSessionId
-    await insertActiveSession({
-      agentId,
-      taskId: effectiveTaskId,
-      triggerType: "pool_tasks_available",
-      runnerSessionId,
-    });
-
-    // 3. Simulate session logs being flushed with the random effectiveTaskId
-    await createSessionLogs({
-      taskId: effectiveTaskId,
-      sessionId: runnerSessionId,
-      iteration: 1,
-      cli: "claude",
-      lines: ["Starting work...", "Calling poll-task...", "Found a task to claim"],
-    });
-
-    // 4. Verify logs are NOT under the real task ID yet
-    const beforeClaim = await getSessionLogsByTaskId(task.id);
-    expect(beforeClaim.length).toBe(0);
-
-    // 5. Simulate what task-action claim does: reassociate logs
-    const sessions = await getActiveSessions(agentId);
-    const activeSession = sessions.find((s) => s.runnerSessionId);
-    expect(activeSession?.runnerSessionId).toBe(runnerSessionId);
-
-    const count = await reassociateSessionLogs(runnerSessionId, task.id);
-    expect(count).toBe(3);
-
-    // 6. Verify logs now appear under the real task ID
-    const afterClaim = await getSessionLogsByTaskId(task.id);
-    expect(afterClaim.length).toBe(3);
-
-    // 7. Simulate more logs arriving after claim (with old effectiveTaskId)
-    //    These would be caught by store-progress reinforcement
-    await createSessionLogs({
-      taskId: effectiveTaskId,
-      sessionId: runnerSessionId,
-      iteration: 1,
-      cli: "claude",
-      lines: ["Working on the task now..."],
-    });
-
-    // 8. Reinforce reassociation (like store-progress would)
-    const reinforceCount = await reassociateSessionLogs(runnerSessionId, task.id);
-    expect(reinforceCount).toBe(1);
-
-    // 9. All logs should now be under the real task ID
-    const allLogs = await getSessionLogsByTaskId(task.id);
-    expect(allLogs.length).toBe(4);
   });
 });

@@ -1,0 +1,109 @@
+import { describe, expect, test } from "bun:test";
+import type { SwarmConfig } from "../api/types";
+import {
+  effortAfterChange,
+  effortLevelsFor,
+  type LiveModelsCatalog,
+  modelGroupsForHarness,
+} from "./agent-runtime-models";
+import { loadModelsSnapshot } from "./models-snapshot";
+
+// The UI loads the models.dev snapshot lazily; these assertions read it.
+await loadModelsSnapshot();
+
+describe("Pi worker model picker", () => {
+  test("shows only OpenRouter models reported by the selected worker", () => {
+    const catalog: LiveModelsCatalog = {
+      openrouter: {
+        id: "openrouter",
+        name: "OpenRouter",
+        models: {
+          "acme/available": { id: "acme/available", name: "Available" },
+          "acme/missing": { id: "acme/missing", name: "Missing" },
+        },
+      },
+    };
+    const models = modelGroupsForHarness(
+      "pi",
+      undefined,
+      { OPENROUTER_API_KEY: true },
+      null,
+      catalog,
+      null,
+      ["openrouter/acme/available"],
+    ).find((group) => group.provider === "OpenRouter")?.models;
+    expect(models?.map((model) => model.id)).toEqual(["openrouter/acme/available"]);
+  });
+});
+
+describe("Codex picker credentials", () => {
+  test.each([
+    [{ CODEX_GATEWAY_BASE_URL: true, CODEX_GATEWAY_API_KEY: true }, true],
+    [{ CODEX_GATEWAY_BASE_URL: true }, false],
+    [{ CODEX_GATEWAY_API_KEY: true }, false],
+    [{ OPENAI_API_KEY: true }, true],
+    [{ CODEX_OAUTH: true }, true],
+    [{}, false],
+  ] as const)("presence %j enables models: %s", (presence, expected) => {
+    const [group] = modelGroupsForHarness("codex", [], presence);
+    expect(group.enabled).toBe(expected);
+    expect(group.models.some((model) => model.id === "gpt-5.6-sol")).toBe(true);
+  });
+
+  test("stored API keys and OAuth pool slots keep enabling models", () => {
+    for (const key of ["OPENAI_API_KEY", "CODEX_OAUTH", "codex_oauth", "codex_oauth_0"]) {
+      const configs = [{ key, value: "********" }] as SwarmConfig[];
+      expect(modelGroupsForHarness("codex", configs, {})[0].enabled).toBe(true);
+    }
+  });
+});
+
+describe("effortLevelsFor: what a harness and model accept", () => {
+  test("Claude: an adaptive model has no off; a budget-token model gains it", () => {
+    // Opus 5.5 lists effort levels; claude does not pass `max` through, so it drops it.
+    expect(effortLevelsFor("claude", "claude-opus-5-5")).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+    // Haiku 4.5 has a thinking budget and no effort levels: off plus the shared subset.
+    expect(effortLevelsFor("claude", "claude-haiku-4-5")).toEqual(["off", "low", "medium", "high"]);
+  });
+
+  test("Codex: a GPT-5.6 model takes max", () => {
+    expect(effortLevelsFor("codex", "gpt-5.6-sol")).toEqual([
+      "off",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+  });
+
+  test("a custom or unlisted model takes no effort: the API rejects one", () => {
+    expect(effortLevelsFor("claude", "my-custom-model")).toEqual([]);
+    expect(effortLevelsFor("codex", "gpt-nope")).toEqual([]);
+    expect(effortLevelsFor("pi", "openrouter/nope/nothing")).toEqual([]);
+    expect(effortLevelsFor("pi", "nosuchprovider/x")).toEqual([]);
+    expect(effortLevelsFor("claude", "")).toEqual([]);
+    expect(effortLevelsFor("claude", null)).toEqual([]);
+    // A prototype member is not a provider.
+    expect(effortLevelsFor("pi", "constructor/toString")).toEqual([]);
+  });
+});
+
+describe("effortAfterChange: switching harness or model", () => {
+  test("keeps an effort the new pair takes, resets one it cannot to Auto", () => {
+    expect(effortAfterChange("xhigh", "claude", "claude-opus-5-5")).toBe("xhigh");
+    // Haiku 4.5 has no xhigh.
+    expect(effortAfterChange("xhigh", "claude", "claude-haiku-4-5")).toBe("");
+    // Codex takes max, Claude does not.
+    expect(effortAfterChange("max", "codex", "gpt-5.6-sol")).toBe("max");
+    expect(effortAfterChange("max", "claude", "claude-opus-5-5")).toBe("");
+    // Off is a Haiku level, not an Opus 5.5 one.
+    expect(effortAfterChange("off", "claude", "claude-haiku-4-5")).toBe("off");
+    expect(effortAfterChange("off", "claude", "opus")).toBe("");
+  });
+});

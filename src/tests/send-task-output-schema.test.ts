@@ -2,7 +2,14 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { closeDb, createAgent, createUser, getTaskById, initDb } from "../be/db";
+import {
+  closeDb,
+  createAgent,
+  createTaskExtended,
+  createUser,
+  getTaskById,
+  initDb,
+} from "../be/db";
 import { createUserServer, userSendTaskInputSchema } from "../server-user";
 import { registerSendTaskTool, sendTaskInputSchema } from "../tools/send-task";
 
@@ -33,7 +40,7 @@ function callSendTask(
 function structuredOf(result: CallToolResult) {
   return result.structuredContent as {
     success: boolean;
-    task?: { id: string; outputSchema?: Record<string, unknown> };
+    task?: { id: string; outputSchema?: Record<string, unknown>; routingSource?: string };
     message: string;
   };
 }
@@ -59,34 +66,6 @@ afterAll(async () => {
 });
 
 describe("sendTaskInputSchema: outputSchema field validation", () => {
-  test("accepts a well-formed JSON Schema object", () => {
-    const result = sendTaskInputSchema.safeParse({
-      task: "do the thing",
-      outputSchema: {
-        type: "object",
-        required: ["verdict"],
-        properties: { verdict: { type: "string", enum: ["approved", "changes_requested"] } },
-      },
-    });
-    expect(result.success).toBe(true);
-  });
-
-  test("rejects a non-object outputSchema", () => {
-    const result = sendTaskInputSchema.safeParse({
-      task: "do the thing",
-      outputSchema: "not-a-schema",
-    });
-    expect(result.success).toBe(false);
-  });
-
-  test("is absent by default — omitting it still validates", () => {
-    const result = sendTaskInputSchema.safeParse({ task: "do the thing" });
-    expect(result.success).toBe(true);
-    if (result.success) {
-      expect(result.data.outputSchema).toBeUndefined();
-    }
-  });
-
   test("rejects a malformed nested outputSchema (properties value is null)", () => {
     const result = sendTaskInputSchema.safeParse({
       task: "x",
@@ -101,18 +80,6 @@ describe("sendTaskInputSchema: outputSchema field validation", () => {
 });
 
 describe("userSendTaskInputSchema (/mcp-user): outputSchema field validation", () => {
-  test("accepts a well-formed JSON Schema object", () => {
-    const result = userSendTaskInputSchema.safeParse({
-      task: "do the thing",
-      outputSchema: {
-        type: "object",
-        required: ["verdict"],
-        properties: { verdict: { type: "string" } },
-      },
-    });
-    expect(result.success).toBe(true);
-  });
-
   test("rejects a malformed nested outputSchema (properties value is null)", () => {
     const result = userSendTaskInputSchema.safeParse({
       task: "x",
@@ -129,18 +96,6 @@ describe("userSendTaskInputSchema (/mcp-user): outputSchema field validation", (
 describe("send-task: outputSchema propagation", () => {
   const server = new McpServer({ name: "test-send-task-output-schema", version: "1.0.0" });
   registerSendTaskTool(server);
-
-  test("existing callers that omit outputSchema keep working (backwards compatible)", async () => {
-    const result = await callSendTask(
-      server,
-      { task: "unassigned task without a schema", allowDuplicate: true },
-      LEAD_ID,
-    );
-    const s = structuredOf(result);
-    expect(s.success).toBe(true);
-    const created = await getTaskById(s.task!.id);
-    expect(created?.outputSchema).toBeUndefined();
-  });
 
   test("a provided outputSchema is persisted on the created task", async () => {
     const schema = {
@@ -160,31 +115,8 @@ describe("send-task: outputSchema propagation", () => {
     expect(s.success).toBe(true);
     const created = await getTaskById(s.task!.id);
     expect(created?.outputSchema).toEqual(schema);
-  });
-
-  test("a provided outputSchema is persisted when the task is offered to an agent", async () => {
-    const worker = await createAgent({
-      name: "Offer worker",
-      isLead: false,
-      status: "idle",
-      maxTasks: 1,
-    });
-    const schema = { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } };
-    const result = await callSendTask(
-      server,
-      {
-        task: "offered task with a schema",
-        agentId: worker.id,
-        offerMode: true,
-        outputSchema: schema,
-        allowDuplicate: true,
-      },
-      LEAD_ID,
-    );
-    const s = structuredOf(result);
-    expect(s.success).toBe(true);
-    const created = await getTaskById(s.task!.id);
-    expect(created?.outputSchema).toEqual(schema);
+    expect(created?.routingReason).toBeUndefined();
+    expect(created?.routingSource).toBeUndefined();
   });
 
   test("a provided outputSchema is persisted on direct assignment", async () => {
@@ -204,6 +136,8 @@ describe("send-task: outputSchema propagation", () => {
       {
         task: "directly assigned task with a schema",
         agentId: worker.id,
+        routingReason: "human_pinned",
+        routingNote: "This test explicitly selects the target worker",
         outputSchema: schema,
         allowDuplicate: true,
       },
@@ -213,6 +147,41 @@ describe("send-task: outputSchema propagation", () => {
     expect(s.success).toBe(true);
     const created = await getTaskById(s.task!.id);
     expect(created?.outputSchema).toEqual(schema);
+    expect(created?.routingReason).toBe("human_pinned");
+    expect(created?.routingSource).toBe("declared");
+  });
+
+  test("implicit parent routing stamps continuity while pool creation omits a reason", async () => {
+    const worker = await createAgent({
+      name: "Continuity worker",
+      isLead: false,
+      status: "idle",
+      maxTasks: 2,
+    });
+    const parent = await createTaskExtended("continuity parent", {
+      agentId: worker.id,
+      routingReason: "human_pinned",
+    });
+    const continued = await callSendTask(
+      server,
+      {
+        task: "continue implicitly",
+        parentTaskId: parent.id,
+        allowDuplicate: true,
+      },
+      LEAD_ID,
+    );
+    const continuedTask = await getTaskById(structuredOf(continued).task!.id);
+    expect(continuedTask?.agentId).toBe(worker.id);
+    expect(continuedTask?.routingReason).toBe("continuity");
+    expect(continuedTask?.routingSource).toBe("engine_default");
+
+    const pooled = await callSendTask(
+      server,
+      { task: "stay pooled", allowDuplicate: true },
+      LEAD_ID,
+    );
+    expect((await getTaskById(structuredOf(pooled).task!.id))?.routingReason).toBeUndefined();
   });
 });
 

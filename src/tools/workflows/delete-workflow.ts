@@ -1,7 +1,15 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { deleteWorkflow } from "@/be/db";
-import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
+import { deleteWorkflowFor } from "@/be/resources/workflows";
+import { writePrincipal } from "@/http/request-principal";
+import {
+  createToolRegistrar,
+  resourceErrorToToolErr,
+  swarmToolOutputSchema,
+  toolErr,
+  toolOk,
+} from "@/tools/utils";
+import { getCurrentRequestAuth } from "@/utils/request-auth-context";
 
 export const registerDeleteWorkflowTool = (server: McpServer) => {
   createToolRegistrar(server)(
@@ -15,14 +23,18 @@ export const registerDeleteWorkflowTool = (server: McpServer) => {
       }),
       outputSchema: swarmToolOutputSchema(),
     },
-    async ({ id }) => {
+    async ({ id }, requestInfo) => {
+      const principal = await writePrincipal(
+        getCurrentRequestAuth(),
+        requestInfo.agentId,
+        "anonymous-agent",
+      );
       try {
-        const deleted = await deleteWorkflow(id, "mcp");
-        if (!deleted) {
-          return toolErr(`Workflow not found: ${id}`);
-        }
+        await deleteWorkflowFor(principal, id, { source: "mcp" });
         return toolOk(`Deleted workflow ${id}.`);
       } catch (err) {
+        const refused = resourceErrorToToolErr(err, { yourAgentId: requestInfo.agentId });
+        if (refused) return refused;
         return toolErr(String(err));
       }
     },

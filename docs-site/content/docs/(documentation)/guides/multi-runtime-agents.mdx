@@ -7,6 +7,9 @@ Multi-runtime mode lets several worker processes serve one logical agent. Each
 process gets its own runtime identity and liveness record, while the workers
 still share the agent's task policy and queue identity.
 
+Use [runtime pools](/docs/guides/runtime-pools) when the API should start and stop these processes on demand.
+Pool workers retain the same runtime identity, liveness, and capacity rules.
+
 ## When to use it
 
 Use multi-runtime mode when you want to scale one logical agent horizontally.
@@ -20,7 +23,10 @@ agent its own `AGENT_ID`. Multi-runtime mode does not synchronize arbitrary
 files between containers and does not turn separate workers into isolated
 agents.
 
-## Enable it in this order
+## Upgrade existing deployments
+
+Multi-runtime is enabled by default for fresh deployments. Set
+`MULTI_RUNTIME_ENABLED=false` explicitly while upgrading older workers.
 
 Update every worker that will serve the agent before enabling the flag on the
 API server:
@@ -28,7 +34,7 @@ API server:
 1. Deploy a worker version that sends its runtime identity during registration,
    polling, and shutdown. The runner generates a random UUID once per process
    boot. You do not configure a runtime ID, and a restarted process receives a
-   new one.
+   new one. Supervisor-provisioned workers preserve the runtime ID that the API injects.
 2. Keep `MULTI_RUNTIME_ENABLED` off while rolling the workers. Confirm that
    the updated workers have started and can register normally.
 3. Enable `MULTI_RUNTIME_ENABLED` on the API server, then reload or restart
@@ -96,18 +102,26 @@ replicas use one `AGENT_ID` and one named volume at `/workspace/personal`. The
 runtime identity is generated inside each worker at boot, so there is no
 per-container runtime setting in the file.
 
+It is a deliberately reduced example that isolates one multi-runtime agent, not
+an install template. For a real deployment, start from the reference
+deployment,
+[`docker-compose.example.yml`](https://github.com/desplega-ai/agent-swarm/blob/main/docker-compose.example.yml),
+and deploy its full roster (1 lead and 11 workers) by default. Then add
+replicas that share an `AGENT_ID` to the agents that need more capacity.
+
 Create a `.env` beside the file first:
 
 ```dotenv title=".env"
 API_KEY=replace-with-a-secret
 AGENT_ID=replace-with-one-stable-uuid
 CLAUDE_CODE_OAUTH_TOKEN=replace-with-your-token
+AGENT_SWARM_VERSION=replace-with-a-pinned-release-tag
 ```
 
 ```yaml title="docker-compose.yml"
 services:
   api:
-    image: ghcr.io/desplega-ai/agent-swarm:latest
+    image: ghcr.io/desplega-ai/agent-swarm:${AGENT_SWARM_VERSION:-latest}
     pull_policy: always
     environment:
       API_KEY: ${API_KEY:?Set API_KEY in .env}
@@ -115,7 +129,7 @@ services:
     ports:
       - "3013:3013"
     volumes:
-      - swarm_api:/app
+      - swarm_api_data:/app/data
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:3013/health || exit 1"]
       interval: 10s
@@ -125,7 +139,7 @@ services:
     restart: unless-stopped
 
   worker:
-    image: ghcr.io/desplega-ai/agent-swarm-worker:latest
+    image: ghcr.io/desplega-ai/agent-swarm-worker:${AGENT_SWARM_VERSION:-latest}
     pull_policy: always
     depends_on:
       api:
@@ -140,7 +154,6 @@ services:
       CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:?Set CLAUDE_CODE_OAUTH_TOKEN in .env}
       MCP_BASE_URL: http://api:3013
       TEMPLATE_ID: official/coder
-      YOLO: "true"
     volumes:
       - swarm_logs:/logs
       - shared_agent_workspace:/workspace/personal
@@ -148,7 +161,7 @@ services:
 
 volumes:
   shared_agent_workspace:
-  swarm_api:
+  swarm_api_data:
   swarm_logs:
 ```
 
@@ -158,6 +171,10 @@ Start it with:
 docker compose up -d
 docker compose ps
 ```
+
+Pin `AGENT_SWARM_VERSION` to a release instead of tracking `latest`, and see
+[`upgrade.md`](https://github.com/desplega-ai/agent-swarm/blob/main/skills/agent-swarm/references/upgrade.md)
+before upgrading an existing install.
 
 For a deployment that already has an API, keep the `worker` service and point
 `MCP_BASE_URL` at that API instead. Do not give replicas separate workspace

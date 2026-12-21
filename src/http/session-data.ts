@@ -1,9 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import {
-  createSessionCost,
   createSessionLogs,
   getActivePricingRow,
+  getActiveSessionForTask,
   getAllSessionCosts,
   getAttributionByPerson,
   getDashboardCostSummary,
@@ -13,13 +13,27 @@ import {
   getSessionCostsFiltered,
   getSessionLogsByTaskId,
   getTaskById,
+  insertSessionCost,
+  refreshActiveSessionOnActivity,
+  SessionCostConflictError,
 } from "../be/db";
+import { isScriptRunToken } from "../be/users";
 import { recordSessionCost } from "../otel";
 import { incrementServerSessionsProcessed } from "../server-runtime-counters";
 import type { SessionCost } from "../types";
-import { SessionCostModelBreakdownSchema, SessionCostSchema, SessionLogSchema } from "../types";
-import { route } from "./route-def";
+import {
+  PricingProviderSchema,
+  ProviderNameSchema,
+  SessionCostModelBreakdownSchema,
+  SessionCostSchema,
+  SessionLogSchema,
+} from "../types";
+import { getRequestAuth } from "../utils/request-auth-context";
+import { scrubSecrets } from "../utils/secret-scrubber";
+import { bodyTask, route } from "./route-def";
+import { canReadSession, SESSION_READ_DENIED } from "./session-access";
 import { recomputeSessionCost } from "./session-cost-recompute";
+import { cachedUsageReport } from "./usage-cache";
 import { jsonError } from "./utils";
 
 // ─── Response Schemas ────────────────────────────────────────────────────────
@@ -38,6 +52,9 @@ const SessionCostSummaryTotalsSchema = z.object({
   attributableCostUsd: z.number(),
   excludedCostUsd: z.number(),
   excludedTaskCount: z.number().int(),
+  subscriptionCostUsd: z.number(),
+  credentialUnattributedCostUsd: z.number(),
+  credentialUnattributedSessions: z.number().int(),
 });
 
 /** Mirrors `SessionCostDailyRow` in src/be/db.ts. */
@@ -47,6 +64,9 @@ const SessionCostDailyRowSchema = z.object({
   inputTokens: z.number().int(),
   outputTokens: z.number().int(),
   sessions: z.number().int(),
+  subscriptionCostUsd: z.number(),
+  credentialUnattributedCostUsd: z.number(),
+  credentialUnattributedSessions: z.number().int(),
 });
 
 /** Mirrors `SessionCostByAgentRow` in src/be/db.ts. */
@@ -69,12 +89,30 @@ const SessionCostByUserRowSchema = z.object({
   durationMs: z.number().int(),
 });
 
+/** Mirrors `SessionCostByCredentialRow` in src/be/db.ts. */
+const SessionCostByCredentialRowSchema = z.object({
+  keyType: z.string().nullable(),
+  keySuffix: z.string().nullable(),
+  name: z.string().nullable(),
+  subscription: z.boolean(),
+  plan: z.string().nullable(),
+  planSource: z.enum(["manual", "detected", "estimated"]).nullable(),
+  costUsd: z.number(),
+  inputTokens: z.number().int(),
+  outputTokens: z.number().int(),
+  sessions: z.number().int(),
+  firstSessionAt: z.string(),
+  lastSessionAt: z.string(),
+});
+
 /** Mirrors the return type of `getSessionCostSummary` in src/be/db.ts. */
 const SessionCostSummarySchema = z.object({
   totals: SessionCostSummaryTotalsSchema,
   daily: z.array(SessionCostDailyRowSchema),
   byAgent: z.array(SessionCostByAgentRowSchema),
   byUser: z.array(SessionCostByUserRowSchema),
+  /** Filled for `groupBy=both` only. */
+  byCredential: z.array(SessionCostByCredentialRowSchema),
 });
 
 /** Mirrors `DashboardCostSummary` in src/be/db.ts. */
@@ -100,6 +138,7 @@ const createSessionLogsRoute = route({
   method: "post",
   path: "/api/session-logs",
   pattern: ["api", "session-logs"],
+  session: bodyTask("taskId"),
   summary: "Store session logs",
   tags: ["Session Data"],
   body: z.object({
@@ -115,13 +154,16 @@ const createSessionLogsRoute = route({
       schema: z.object({ success: z.literal(true), count: z.number().int().nonnegative() }),
     },
     400: { description: "Validation error" },
+    403: { description: "The task's active session belongs to another agent" },
   },
+  rbac: { ungated: "worker telemetry ingest; no user flow writes it" },
 });
 
 const getSessionLogsByTask = route({
   method: "get",
   path: "/api/tasks/{taskId}/session-logs",
   pattern: ["api", "tasks", null, "session-logs"],
+  session: { taskParam: "taskId" },
   summary: "Get session logs for a task",
   tags: ["Session Data"],
   params: z.object({ taskId: z.string() }),
@@ -145,18 +187,34 @@ const createSessionCostRoute = route({
   method: "post",
   path: "/api/session-costs",
   pattern: ["api", "session-costs"],
+  session: bodyTask("taskId"),
   summary: "Store session cost record",
   tags: ["Session Data"],
   body: z.object({
+    id: z.string().uuid().optional(),
     sessionId: z.string().min(1),
     agentId: z.string().min(1),
-    totalCostUsd: z.number(),
+    credentialKeyType: z
+      .string()
+      .regex(/^[A-Z][A-Z0-9_]{0,79}$/)
+      .nullable()
+      .optional(),
+    credentialKeySuffix: z.string().min(1).max(10).nullable().optional(),
+    harness: ProviderNameSchema.nullable().optional(),
+    // Non-negative: the harness-trusted and unpriced paths store this figure as
+    // the row total, and budget admission sums it into the daily spend.
+    totalCostUsd: z.number().nonnegative(),
+    // The adapter's totalCostUsd is the provider's bill (e.g. OpenRouter's
+    // `usage.cost`), so it wins over the pricing table.
+    harnessCostBilled: z.boolean().optional(),
+    // Token counts summed from per-message usage; the priced row is tagged `estimated`.
+    estimated: z.boolean().optional(),
     taskId: z.string().optional(),
     // Phase 3: non-negative — the recompute no longer clamps, so negative
     // token counts must be rejected at the wire instead of pricing below $0.
     inputTokens: z.number().int().nonnegative().optional(),
     outputTokens: z.number().int().nonnegative().optional(),
-    cacheReadTokens: z.number().int().nonnegative().optional(),
+    cacheReadTokens: z.number().int().nonnegative().nullable().optional(),
     // Migration 063: nullable — adapters that can't honestly report cache writes
     // (e.g. Codex SDK) prefer null over a faked 0.
     cacheWriteTokens: z.number().int().nonnegative().nullable().optional(),
@@ -183,9 +241,9 @@ const createSessionCostRoute = route({
     // its own billing and the adapter reports `totalCostUsd: 0`, so the row
     // lands as `costSource: 'unpriced'`. It still has to be accepted here or
     // every ACP session's cost POST 400s and the row is silently dropped.
-    provider: z
-      .enum(["claude", "claude-managed", "codex", "pi", "opencode", "devin", "gemini", "acp"])
-      .optional(),
+    // Reuses PricingProviderSchema so this list can't drift from it again
+    // (#1636: it previously forgot `dsh`).
+    provider: PricingProviderSchema.optional(),
     /**
      * Phase 6: epoch-ms timestamp used as the "active price at time T" lookup
      * basis. Defaults to `Date.now()` when omitted. Including it lets
@@ -199,7 +257,10 @@ const createSessionCostRoute = route({
       schema: z.object({ success: z.literal(true), cost: SessionCostSchema }),
     },
     400: { description: "Validation error" },
+    403: { description: "Untrusted session attribution" },
+    409: { description: "Session identity conflict" },
   },
+  rbac: { ungated: "worker telemetry ingest; no user flow writes it" },
 });
 
 const getSessionCostSummaryRoute = route({
@@ -279,11 +340,21 @@ export async function handleSessionData(
   res: ServerResponse,
   pathSegments: string[],
   queryParams: URLSearchParams,
-  _myAgentId: string | undefined,
+  myAgentId: string | undefined,
 ): Promise<boolean> {
   if (createSessionLogsRoute.match(req.method, pathSegments)) {
     const parsed = await createSessionLogsRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
+    // An agent token streams logs only into a task whose active session it owns.
+    const auth = getRequestAuth(req);
+    const caller = auth?.kind === "agent" ? auth.agentId : undefined;
+    if (caller && parsed.body.taskId) {
+      const session = await getActiveSessionForTask(parsed.body.taskId);
+      if (session && session.agentId !== caller) {
+        jsonError(res, "Agent tokens can only write logs for their own agent's session", 403);
+        return true;
+      }
+    }
 
     try {
       await createSessionLogs({
@@ -293,6 +364,16 @@ export async function handleSessionData(
         cli: parsed.body.cli || "claude",
         lines: parsed.body.lines,
       });
+      // Every harness streams its output through this endpoint, so a task that
+      // is producing output keeps its session alive here instead of per
+      // provider. Best-effort: a liveness write must never fail log storage.
+      if (parsed.body.taskId) {
+        try {
+          await refreshActiveSessionOnActivity(parsed.body.taskId, undefined, caller);
+        } catch (error) {
+          console.warn("[HTTP] Failed to refresh session liveness from session logs:", error);
+        }
+      }
       createSessionLogsRoute.respond(res, 201, {
         success: true,
         count: parsed.body.lines.length,
@@ -312,6 +393,10 @@ export async function handleSessionData(
       jsonError(res, "Task not found", 404);
       return true;
     }
+    if (!(await canReadSession(req, myAgentId, task.id))) {
+      jsonError(res, SESSION_READ_DENIED, 403);
+      return true;
+    }
     const logs = await getSessionLogsByTaskId(parsed.params.taskId, parsed.query?.limit);
     getSessionLogsByTask.respond(res, 200, { logs });
     return true;
@@ -321,6 +406,30 @@ export async function handleSessionData(
     const parsed = await createSessionCostRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
 
+    const auth = getRequestAuth(req);
+    const trustedWorker =
+      !auth?.page &&
+      (auth?.kind === "operator" ||
+        (auth?.kind === "agent" &&
+          (auth.tokenKind === "runtime" ||
+            (auth.tokenKind === "agent" && !(await isScriptRunToken(auth.tokenId)))) &&
+          auth.agentId === parsed.body.agentId));
+    const hasAttribution =
+      parsed.body.credentialKeyType != null ||
+      parsed.body.credentialKeySuffix != null ||
+      parsed.body.harness != null;
+    if (hasAttribution && !trustedWorker) {
+      jsonError(res, "Session attribution requires a worker or operator credential.", 403);
+      return true;
+    }
+    if (auth?.kind === "agent" && auth.agentId !== parsed.body.agentId) {
+      jsonError(res, "Session cost agent does not match the authenticated agent.", 403);
+      return true;
+    }
+    if ((parsed.body.credentialKeyType != null) !== (parsed.body.credentialKeySuffix != null)) {
+      jsonError(res, "Session credential type and suffix must be supplied together.", 400);
+      return true;
+    }
     try {
       const inputTokens = parsed.body.inputTokens ?? 0;
       const cachedInputTokens = parsed.body.cacheReadTokens ?? 0;
@@ -344,19 +453,23 @@ export async function handleSessionData(
         : outputTokens;
       const rowCacheReadTokens = bodyModels
         ? bodyModels.reduce((sum, m) => sum + m.cacheReadTokens, 0)
-        : cachedInputTokens;
+        : (parsed.body.cacheReadTokens ?? null);
       const rowCacheWriteTokens = bodyModels
         ? bodyModels.reduce((sum, m) => sum + m.cacheWriteTokens, 0)
-        : (parsed.body.cacheWriteTokens ?? 0);
+        : (parsed.body.cacheWriteTokens ?? null);
 
       // Keep the adapter's report even when the pricing-table branch replaces
-      // totalCostUsd with the server's canonical recomputation.
-      const harnessCostUsd = parsed.body.totalCostUsd;
+      // totalCostUsd with the server's canonical recomputation. Harnesses that
+      // report tokens but no money (dsh, acp) post 0; storing that as their
+      // cost would make every recomputed row read as a 100% drift.
+      const harnessCostUsd = parsed.body.totalCostUsd > 0 ? parsed.body.totalCostUsd : null;
       const recomputed = await recomputeSessionCost(
         {
           provider: parsed.body.provider,
           model,
-          harnessCostUsd,
+          harnessCostUsd: parsed.body.totalCostUsd,
+          harnessCostBilled: parsed.body.harnessCostBilled,
+          estimated: parsed.body.estimated,
           inputTokens,
           outputTokens,
           cacheReadTokens: cachedInputTokens,
@@ -373,7 +486,11 @@ export async function handleSessionData(
       );
       const { totalCostUsd, costSource } = recomputed;
 
-      const cost = await createSessionCost({
+      const { cost, created } = await insertSessionCost({
+        credentialKeyType: parsed.body.credentialKeyType,
+        credentialKeySuffix: parsed.body.credentialKeySuffix,
+        harness: parsed.body.harness,
+        id: parsed.body.id,
         sessionId: parsed.body.sessionId,
         taskId: parsed.body.taskId || undefined,
         agentId: parsed.body.agentId,
@@ -395,26 +512,32 @@ export async function handleSessionData(
         cacheWrite1hTokens: parsed.body.cacheWrite1hTokens,
         modelBreakdown: recomputed.modelBreakdown,
       });
-      recordSessionCost({
-        totalCostUsd,
-        harnessCostUsd,
-        harness: parsed.body.provider ?? "unknown",
-        model,
-        costSource,
-        isError: parsed.body.isError ?? false,
-        tokens: {
-          input: rowInputTokens,
-          output: rowOutputTokens,
-          cacheRead: rowCacheReadTokens,
-          cacheWrite: rowCacheWriteTokens,
-          reasoning: parsed.body.reasoningOutputTokens ?? 0,
-          thinking: parsed.body.thinkingTokens ?? 0,
-        },
-      });
-      incrementServerSessionsProcessed();
+      if (created) {
+        recordSessionCost({
+          totalCostUsd,
+          harnessCostUsd: harnessCostUsd ?? undefined,
+          harness: parsed.body.provider ?? "unknown",
+          model,
+          costSource,
+          isError: parsed.body.isError ?? false,
+          tokens: {
+            input: rowInputTokens,
+            output: rowOutputTokens,
+            cacheRead: rowCacheReadTokens ?? 0,
+            cacheWrite: rowCacheWriteTokens ?? 0,
+            reasoning: parsed.body.reasoningOutputTokens ?? 0,
+            thinking: parsed.body.thinkingTokens ?? 0,
+          },
+        });
+        incrementServerSessionsProcessed();
+      }
       createSessionCostRoute.respond(res, 201, { success: true, cost });
     } catch (error) {
-      console.error("[HTTP] Failed to create session cost:", error);
+      if (error instanceof SessionCostConflictError) {
+        jsonError(res, error.message, 409);
+        return true;
+      }
+      console.error("[HTTP] Failed to create session cost:", scrubSecrets(String(error)));
       jsonError(res, "Failed to store session cost", 500);
     }
     return true;
@@ -423,13 +546,16 @@ export async function handleSessionData(
   if (getSessionCostSummaryRoute.match(req.method, pathSegments)) {
     const parsed = await getSessionCostSummaryRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    const summary = await getSessionCostSummary({
+    const opts = {
       startDate: parsed.query.startDate || undefined,
       endDate: parsed.query.endDate || undefined,
       agentId: parsed.query.agentId || undefined,
       userId: parsed.query.userId || undefined,
       groupBy: parsed.query.groupBy || "both",
-    });
+    } as const;
+    const summary = await cachedUsageReport(`summary:${JSON.stringify(opts)}`, () =>
+      getSessionCostSummary(opts),
+    );
     getSessionCostSummaryRoute.respond(res, 200, summary);
     return true;
   }
@@ -443,10 +569,13 @@ export async function handleSessionData(
   if (getAttributionByPersonRoute.match(req.method, pathSegments)) {
     const parsed = await getAttributionByPersonRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    const rows = await getAttributionByPerson({
+    const opts = {
       startDate: parsed.query.startDate || undefined,
       endDate: parsed.query.endDate || undefined,
-    });
+    };
+    const rows = await cachedUsageReport(`attribution:${JSON.stringify(opts)}`, () =>
+      getAttributionByPerson(opts),
+    );
     getAttributionByPersonRoute.respond(res, 200, { rows });
     return true;
   }

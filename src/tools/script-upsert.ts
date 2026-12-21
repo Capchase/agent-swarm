@@ -3,6 +3,7 @@ import * as z from "zod";
 import { createToolRegistrar } from "@/tools/utils";
 import {
   proxyScriptsApi,
+  scriptExecutorSchema,
   scriptFsModeSchema,
   scriptNameSchema,
   scriptScopeSchema,
@@ -25,7 +26,7 @@ export const registerScriptUpsertTool = (server: McpServer) => {
           .string()
           .min(1)
           .describe(
-            'TypeScript source, typechecked before saving. Must `export default async function (args, ctx)` — args FIRST, ctx second. Import `ScriptContext` from "swarm-sdk" to type `ctx`.',
+            'TypeScript source, typechecked before saving. Must `export default async function (args, ctx)` — args FIRST, ctx second. Import `ScriptContext` from "swarm-sdk" to type `ctx`. Schemas can import "zod" or "zod/mini"; Mini uses functional forms such as z.optional(z.string()). A global script can instead `export default class X extends DurableObject<State>` (import `DurableObject` from "swarm-sdk").',
           ),
         description: z.string().default("").describe("Human-readable script description."),
         intent: z.string().default("").describe("Why this script exists."),
@@ -33,6 +34,12 @@ export const registerScriptUpsertTool = (server: McpServer) => {
         fsMode: scriptFsModeSchema
           .default("none")
           .describe("Filesystem mode. v1 supports none only."),
+        executor: scriptExecutorSchema
+          .nullable()
+          .optional()
+          .describe(
+            'Optional per-script executor override ("native" or "quickjs"). Null or omitted inherits SCRIPT_EXECUTOR.',
+          ),
       }),
       outputSchema: scriptToolOutputSchema,
     },
@@ -47,11 +54,14 @@ export const registerScriptUpsertTool = (server: McpServer) => {
             name?: unknown;
             version?: unknown;
             contentDeduped?: unknown;
+            warnings?: unknown;
           };
           const name = typeof body.name === "string" ? body.name : args.name;
           const version = typeof body.version === "number" ? ` v${body.version}` : "";
           const deduped = body.contentDeduped ? " (content unchanged — deduped)" : "";
-          return `Script \`${name}\`${version} saved.${deduped}`;
+          const warnings = Array.isArray(body.warnings) ? body.warnings.map(String) : [];
+          const note = warnings.length > 0 ? `\n${warnings.join("\n")}` : "";
+          return `Script \`${name}\`${version} saved.${deduped}${note}`;
         },
       }),
   );

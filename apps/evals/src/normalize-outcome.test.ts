@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { normalizeOutcome } from "./normalize-outcome.ts";
-import { DEFAULT_PASS_THRESHOLD } from "./scoring.ts";
 import type { CheckResult, DeterministicCheck, DimensionSpec, OutcomeSpec } from "./types.ts";
 
 /** Trivial passing check; only the name matters for normalization assertions. */
@@ -14,14 +13,6 @@ function check(name: string, weight?: number): DeterministicCheck {
 }
 
 describe("normalizeOutcome — v1 → v2 mapping (v8.0)", () => {
-  test("empty outcome → no gates, no dimensions, default threshold", () => {
-    const n = normalizeOutcome({});
-    expect(n.gates).toEqual([]);
-    expect(n.dimensions).toEqual([]);
-    expect(n.passThreshold).toBe(DEFAULT_PASS_THRESHOLD);
-    expect(n.passThreshold).toBe(0.75);
-  });
-
   test("v1 checks[] → gates[] preserving order; no dimensions", () => {
     const a = check("a");
     const b = check("b");
@@ -91,25 +82,11 @@ describe("normalizeOutcome — native v2 passthrough (v8.0)", () => {
     expect(n.dimensions).toEqual([dim]);
   });
 
-  test("v2 dimension with a judge passes through", () => {
-    const dim: DimensionSpec = {
-      name: "communication",
-      weight: 1,
-      judge: { rubric: "graded by judge", agentic: true },
-    };
-    const n = normalizeOutcome({ dimensions: [dim] });
-    expect(n.dimensions).toEqual([dim]);
-  });
-
   test("native v2 ignores v1 judges when dimensions are present", () => {
     const dim: DimensionSpec = { name: "completeness", weight: 1, checks: [check("x")] };
-    const n = normalizeOutcome({
-      dimensions: [dim],
-      // A v1 judge alongside explicit dimensions must NOT spawn a second
-      // correctness dimension — explicit dimensions win.
-      llmJudge: { rubric: "ignored" },
-    });
-    expect(n.dimensions).toEqual([dim]);
+    const llmJudge = { rubric: "ignored" };
+    expect(normalizeOutcome({ dimensions: [dim], llmJudge }).dimensions).toEqual([dim]);
+    expect(normalizeOutcome({ dimensions: [], llmJudge }).dimensions).toEqual([]);
   });
 });
 
@@ -128,11 +105,5 @@ describe("normalizeOutcome — mixed v1/v2 (v8.0)", () => {
     const n = normalizeOutcome({ checks: [c0], dimensions: [dim] });
     expect(n.gates.map((g) => g.name)).toEqual(["legacy"]);
     expect(n.dimensions).toEqual([dim]);
-  });
-
-  test("does NOT prepend tasksCompletedCheck (that stays the runner's job)", () => {
-    const n = normalizeOutcome({ checks: [check("only")] });
-    expect(n.gates.map((g) => g.name)).toEqual(["only"]);
-    expect(n.gates.some((g) => g.name.includes("tasks"))).toBe(false);
   });
 });

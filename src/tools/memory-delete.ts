@@ -2,6 +2,15 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
 import { getAgentById } from "@/be/db";
 import { getMemoryStore } from "@/be/memory";
+import { MemoryWriteConflictError } from "@/be/memory/write-conflict";
+import {
+  gateMemoryWrite,
+  isMemoryWriteGated,
+  judgedRow,
+  memoryDocumentTarget,
+  memoryWriteBlockedMessage,
+  toolWriter,
+} from "@/be/memory/write-gate";
 import { can } from "@/rbac";
 import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
 
@@ -11,7 +20,7 @@ export const registerMemoryDeleteTool = (server: McpServer) => {
     {
       title: "Delete a memory",
       description:
-        "Delete a specific memory by its ID. Agents can delete their own memories; lead agents can also delete swarm-scoped memories.",
+        "Delete a specific memory by its ID. Agents can delete their own agent-scoped memories; only the lead can delete swarm-scoped memories.",
       annotations: { destructiveHint: true },
 
       inputSchema: z.object({
@@ -35,26 +44,54 @@ export const registerMemoryDeleteTool = (server: McpServer) => {
         });
       }
 
-      // Permission check: own memories or lead can delete swarm-scoped
+      // Permission check: own agent-scoped memories, or the lead for swarm-scoped ones
       const agent = await getAgentById(requestInfo.agentId);
+      const principal = {
+        kind: "agent" as const,
+        agentId: requestInfo.agentId,
+        isLead: agent?.isLead ?? false,
+      };
       const decision = can({
-        principal: {
-          kind: "agent",
-          agentId: requestInfo.agentId,
-          isLead: agent?.isLead ?? false,
-        },
+        principal,
         verb: "memory.delete.any",
         resource: { kind: "owned", ownerAgentId: memory.agentId, scope: memory.scope },
         source: "mcp",
       });
       if (!decision.allow) {
         return toolErr(
-          "Permission denied. You can only delete your own memories, or swarm memories if you are the lead.",
+          "Permission denied. You can only delete your own agent-scoped memories; only the lead can delete swarm memories.",
           { data: { yourAgentId: requestInfo.agentId } },
         );
       }
 
-      const deleted = await store.delete(memoryId);
+      const gated = isMemoryWriteGated();
+      if (gated) {
+        const veto = await gateMemoryWrite({
+          operation: "delete",
+          writer: toolWriter(requestInfo, principal),
+          target: await memoryDocumentTarget(memory),
+        });
+        if (veto) {
+          return toolErr(memoryWriteBlockedMessage("delete", veto), {
+            data: { yourAgentId: requestInfo.agentId },
+          });
+        }
+      }
+
+      let deleted: boolean;
+      try {
+        // A judged delete commits only if the row is still the version the hook saw.
+        deleted = await store.delete(
+          memoryId,
+          requestInfo.agentId,
+          gated ? judgedRow(memory) : undefined,
+        );
+      } catch (err) {
+        if (!(err instanceof MemoryWriteConflictError)) throw err;
+        return toolErr(`Memory delete failed: ${err.message}`, {
+          data: { yourAgentId: requestInfo.agentId },
+        });
+      }
 
       const message = deleted
         ? `Memory "${memoryId}" deleted.`

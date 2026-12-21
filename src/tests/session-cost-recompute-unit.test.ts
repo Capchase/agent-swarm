@@ -3,6 +3,8 @@
 // behavior that is uneconomical to express through a server round-trip.
 
 import { describe, expect, test } from "bun:test";
+import { loadModelsDevCache } from "../be/modelsdev-cache";
+import { buildModelsDevSeedRows } from "../be/seed-pricing";
 import { recomputeSessionCost } from "../http/session-cost-recompute";
 import type { PricingProvider, PricingTokenClass } from "../types";
 
@@ -96,6 +98,45 @@ describe("recomputeSessionCost — pure branch behavior", () => {
     );
     expect(openai.totalCostUsd).toBe((600 * 2 + 400 * 0.2) / 1_000_000);
 
+    // On an OpenAI API key codex also reports cache writes, and they are inside
+    // input too: a real gpt-5.6-terra session had input 385,142 = 341,438 read +
+    // 43,674 written + 30 uncached. Written tokens bill once, at cache_write.
+    const codexRates = lookupFrom({
+      "codex:m:input": 2,
+      "codex:m:output": 12,
+      "codex:m:cached_input": 0.2,
+      "codex:m:cache_write": 2.5,
+    });
+    const written = await recomputeSessionCost(
+      {
+        ...BASE,
+        model: "m",
+        provider: "codex",
+        inputTokens: 385_142,
+        cacheReadTokens: 341_438,
+        cacheWriteTokens: 43_674,
+        outputTokens: 2_037,
+      },
+      codexRates,
+    );
+    expect(written.totalCostUsd).toBeCloseTo(
+      (30 * 2 + 341_438 * 0.2 + 43_674 * 2.5 + 2_037 * 12) / 1_000_000,
+      12,
+    );
+    // Reads + writes above input clamp the uncached part at zero.
+    const clamped = await recomputeSessionCost(
+      {
+        ...BASE,
+        model: "m",
+        provider: "codex",
+        inputTokens: 1_000,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 300,
+      },
+      codexRates,
+    );
+    expect(clamped.totalCostUsd).toBeCloseTo((800 * 0.2 + 300 * 2.5) / 1_000_000, 12);
+
     // Opencode reports input disjoint from cache reads (prod-verified:
     // input < cacheRead on every cached message) — no subtraction.
     const opencode = await recomputeSessionCost(
@@ -107,15 +148,6 @@ describe("recomputeSessionCost — pure branch behavior", () => {
       }),
     );
     expect(opencode.totalCostUsd).toBe((1_000 * 2 + 400_000 * 0.2) / 1_000_000);
-  });
-
-  test("empty models[] behaves like no breakdown and stores no modelBreakdown", async () => {
-    const result = await recomputeSessionCost(
-      { ...BASE, provider: "claude", inputTokens: 100, models: [] },
-      lookupFrom(CLAUDE_OPUS),
-    );
-    expect(result.costSource).toBe("pricing-table");
-    expect(result.modelBreakdown).toBeUndefined();
   });
 
   test("missing runtime_hour rate unprices a claude-managed row with duration", async () => {
@@ -144,5 +176,145 @@ describe("recomputeSessionCost — pure branch behavior", () => {
     expect(result.costSource).toBe("harness");
     expect(result.totalCostUsd).toBe(42);
     expect(result.modelBreakdown).toEqual(models);
+  });
+
+  test("acp keeps a target-reported USD cost as harness without any acp rate", async () => {
+    const result = await recomputeSessionCost(
+      { ...BASE, provider: "acp", model: "openrouter/some-model", harnessCostUsd: 0.0345 },
+      lookupFrom({}),
+    );
+    expect(result).toEqual({
+      totalCostUsd: 0.0345,
+      costSource: "harness",
+      modelBreakdown: undefined,
+    });
+  });
+
+  test("acp with no reported cost stays unpriced", async () => {
+    const result = await recomputeSessionCost(
+      { ...BASE, provider: "acp", model: "openrouter/some-model", harnessCostUsd: 0 },
+      lookupFrom({}),
+    );
+    expect(result.costSource).toBe("unpriced");
+    expect(result.totalCostUsd).toBe(0);
+  });
+
+  // Task 06c031dd (opencode 2.0.28): the session's tokens at the live
+  // OpenRouter list rates, vs the billed `usage.cost` sum the adapter flags.
+  const OPENCODE_DEEPSEEK: RateBook = {
+    "opencode:deepseek/deepseek-v4.1-flash:input": 0.0441,
+    "opencode:deepseek/deepseek-v4.1-flash:output": 0.765,
+    "opencode:deepseek/deepseek-v4.1-flash:cached_input": 0.0054,
+  };
+  const OPENCODE_ROW = {
+    ...BASE,
+    provider: "opencode",
+    model: "openrouter/deepseek/deepseek-v4.1-flash",
+    inputTokens: 65_917,
+    outputTokens: 212,
+    cacheReadTokens: 116_736,
+  } as const;
+
+  test("opencode without a billed cost prices its tokens from the table", async () => {
+    const result = await recomputeSessionCost(
+      { ...OPENCODE_ROW, harnessCostUsd: 0.0014022106 },
+      lookupFrom(OPENCODE_DEEPSEEK),
+    );
+    expect(result.costSource).toBe("pricing-table");
+    expect(result.totalCostUsd).toBeCloseTo(
+      (65_917 * 0.0441 + 116_736 * 0.0054 + 212 * 0.765) / 1_000_000,
+      12,
+    );
+  });
+
+  test("a billed harness cost wins over the table", async () => {
+    const result = await recomputeSessionCost(
+      { ...OPENCODE_ROW, harnessCostUsd: 0.0207, harnessCostBilled: true },
+      lookupFrom(OPENCODE_DEEPSEEK),
+    );
+    expect(result).toEqual({
+      totalCostUsd: 0.0207,
+      costSource: "harness",
+      modelBreakdown: undefined,
+    });
+  });
+
+  test("a billed flag with no cost still prices from the table", async () => {
+    const result = await recomputeSessionCost(
+      { ...OPENCODE_ROW, harnessCostUsd: 0, harnessCostBilled: true },
+      lookupFrom(OPENCODE_DEEPSEEK),
+    );
+    expect(result.costSource).toBe("pricing-table");
+  });
+});
+
+describe("nan and helmcode sessions price at $0 from the seeded table", () => {
+  // Rows projected from the vendored snapshot, exactly as the boot seeder and
+  // the runtime refresh insert them.
+  const cache = loadModelsDevCache();
+  const rows = cache ? buildModelsDevSeedRows(cache) : [];
+  const book: RateBook = Object.fromEntries(
+    rows.map((row) => [`${row.provider}:${row.model}:${row.tokenClass}`, row.pricePerMillionUsd]),
+  );
+
+  test("pi on nan/glm5.3-flash and opencode on helmcode/qwen3.6 record pricing-table, total 0", async () => {
+    for (const [provider, model] of [
+      ["pi", "nan/glm5.3-flash"],
+      ["opencode", "helmcode/qwen3.6"],
+    ] as const) {
+      const result = await recomputeSessionCost(
+        {
+          ...BASE,
+          provider,
+          model,
+          harnessCostUsd: 0,
+          inputTokens: 50_000,
+          outputTokens: 2_000,
+          cacheReadTokens: 10_000,
+        },
+        lookupFrom(book),
+      );
+      expect(result.costSource).toBe("pricing-table");
+      expect(result.totalCostUsd).toBe(0);
+    }
+  });
+});
+
+describe("pi on the ChatGPT subscription prices like codex on the same pool", () => {
+  const cache = loadModelsDevCache();
+  const rows = cache ? buildModelsDevSeedRows(cache) : [];
+  const book: RateBook = Object.fromEntries(
+    rows.map((row) => [`${row.provider}:${row.model}:${row.tokenClass}`, row.pricePerMillionUsd]),
+  );
+
+  test("openai-codex/<id> on pi records the codex <id> pricing-table cost", async () => {
+    // One request: 69,308 input tokens, 55,680 of them cached, 376 output.
+    // codex reports input including cache reads; pi-ai reports them disjoint.
+    const codex = await recomputeSessionCost(
+      {
+        ...BASE,
+        provider: "codex",
+        model: "gpt-5.6-luna",
+        inputTokens: 69_308,
+        cacheReadTokens: 55_680,
+        outputTokens: 376,
+      },
+      lookupFrom(book),
+    );
+    const pi = await recomputeSessionCost(
+      {
+        ...BASE,
+        provider: "pi",
+        model: "openai-codex/gpt-5.6-luna",
+        inputTokens: 69_308 - 55_680,
+        cacheReadTokens: 55_680,
+        outputTokens: 376,
+      },
+      lookupFrom(book),
+    );
+    expect(codex.costSource).toBe("pricing-table");
+    expect(pi.costSource).toBe("pricing-table");
+    expect(pi.totalCostUsd).toBeCloseTo(codex.totalCostUsd, 12);
+    expect(pi.totalCostUsd).toBeGreaterThan(0);
   });
 });

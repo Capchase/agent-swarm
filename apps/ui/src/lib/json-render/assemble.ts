@@ -11,12 +11,15 @@
  *
  *   - **node ids** — prefixed `ref:<instanceKey>:` so two instances of one
  *     element never collide in the flat `elements` map;
- *   - **interaction ids** (`props.id` of `Form` / `SearchInput` / `Select` /
- *     `Tabs`, and every `/forms/<id>` + `/ui/<id>` path pointing at them) —
+ *   - **interaction ids** (`props.id` of `Form` and of every `UI_STATE_COMPONENTS`
+ *     entry, and every `/forms/<id>` + `/ui/<id>` path pointing at them) —
  *     rewritten to `instances/<instanceKey>/<origId>`, so instance 1's input
  *     and instance 2's input hold independent state. No `pages/<p>` segment:
  *     the same instanceKey on two pages of one app shares interaction state,
  *     deliberately consistent with the cross-page-warm global store;
+ *   - **focus ids** — an `Input`'s `props.id` and every `ui.focus` `id` aimed
+ *     at it get the same `instances/<instanceKey>/<origId>` form, so focus
+ *     never jumps to another instance's Input;
  *   - **element props** — `{"$state": "/props/<p>"}` is substituted with the
  *     consumer-supplied value (a literal, or the consumer's own binding, or
  *     the declared default);
@@ -70,11 +73,36 @@ export const ELEMENT_KEYS = [
 /** Matches `MAX_ELEMENT_REF_DEPTH` in `src/apps/page-validator.ts`. */
 export const MAX_ELEMENT_REF_DEPTH = 5;
 
-/** Components whose `props.id` roots `/ui/<id>/…` interaction state. */
-const UI_STATE_COMPONENTS = new Set(["SearchInput", "Select", "Tabs"]);
+/**
+ * Components whose `props.id` roots `/ui/<id>/…` interaction state. Exactly
+ * the server's `UI_STATE_COMPONENTS` (a root test compares the two): a
+ * component missing here keeps its raw id inside an instance, so two
+ * instances of one element would share (and clobber) one state slot.
+ */
+export const UI_STATE_COMPONENTS: ReadonlySet<string> = new Set([
+  "PageFrame",
+  "SearchInput",
+  "Select",
+  "NumberInput",
+  "Tabs",
+  "Chips",
+  "Tree",
+  "SchemaForm",
+  "SessionThread",
+  "Table",
+  "Accordion",
+  "DateRange",
+]);
 
 /** Components whose `props.id` roots `/forms/<id>/…` interaction state. */
 const FORM_COMPONENTS = new Set(["Form"]);
+
+/**
+ * Components whose `props.id` is a `ui.focus` target. No store state, but the
+ * surface's focus registry is keyed by it, so two instances of one element
+ * must not register the same id (the later one would take every focus).
+ */
+const FOCUS_COMPONENTS = new Set(["Input"]);
 
 /** Condition keys `evaluateVisibility` understands (`@json-render/core`). */
 const COMPARISON_KEYS = ["eq", "neq", "gt", "gte", "lt", "lte"] as const;
@@ -96,6 +124,15 @@ const APP_SCOPED_ACTIONS = new Set(["app.mutate", "app.refresh", "app.action"]);
  * occurrence it did not put there.
  */
 export const DEFINING_APP_PARAM = "$app";
+
+/**
+ * Reserved `app.mutate` param: a state path the handler reports its result to
+ * (`{ status: "ok" }` or `{ status: "error", error }`). The handlers swallow
+ * their own failures, so a runner that must know whether a mutate worked
+ * (Table bulk actions) asks for the outcome here. Runtime-owned like `$app`:
+ * the assembler strips any occurrence app JSON authored.
+ */
+export const OUTCOME_PARAM = "$outcome";
 
 // ─── Input shapes ───────────────────────────────────────────────────────────
 // Structural, deliberately loose: `AppDetail` / `AppDefinition` from
@@ -162,6 +199,13 @@ export interface AssemblyIssue {
 export interface AssembledPage {
   /** `null` when the page does not exist in the definition. */
   spec: AssembledSpec | null;
+  /**
+   * The page's `headerActions` element, emitted into `spec.elements` as a
+   * second root for the sidebar layout's sticky header. `null` when unset.
+   */
+  headerRoot: string | null;
+  /** The page's `sidebarFooter` element, a third root for the sidebar's bottom. `null` when unset. */
+  footerRoot: string | null;
   instances: AssembledInstance[];
   /**
    * Foreign query slots actually referenced by the expanded page:
@@ -203,7 +247,7 @@ export const REWRITE_COVERAGE: RewriteRule[] = [
   {
     field: "props",
     rewrites: ["state-paths", "interaction-ids", "prop-substitution", "action-app-binding"],
-    note: "deep walk: every $state/$bindState/$cond binding, absolute-path interpolations inside a $template string, `statePath`/`clearStatePath` strings, action chains nested in props (Form.onSubmit, Table.rowActions[].actions) — including their `formId` (an interaction id, namespaced like `props.id`) and their `$app` routing marker — and the interaction `props.id` of Form/SearchInput/Select/Tabs",
+    note: "deep walk: every $state/$bindState/$cond binding, absolute-path interpolations inside a $template string, `statePath`/`clearStatePath` strings, action chains nested in props (Form.onSubmit, Table.rowActions[].actions, Table.bulkActions[].actions) — including their `formId` (an interaction id, namespaced like `props.id`) and their `$app` routing marker — the interaction `props.id` of Form and every UI_STATE_COMPONENTS entry (SearchInput/Select/NumberInput/Tabs/Chips/Tree/SchemaForm/SessionThread/Table), and the `props.id` of every Input together with the `ui.focus` `id` aimed at it (Input chains are props: onInput/onPaste/onKeyDown:*)",
   },
   {
     field: "children",
@@ -213,7 +257,7 @@ export const REWRITE_COVERAGE: RewriteRule[] = [
   {
     field: "on",
     rewrites: ["state-paths", "prop-substitution", "action-app-binding"],
-    note: "event → action chain; params deep-rewritten, app-scoped steps tagged with $app",
+    note: "event → action chain; params deep-rewritten, app-scoped steps tagged with $app, `ui.focus` ids namespaced like the Input ids they target",
   },
   {
     field: "visible",
@@ -269,6 +313,8 @@ interface Scope {
   uiIds: Set<string>;
   /** `props.id`s declared inside this element that root `/forms/<id>`. */
   formIds: Set<string>;
+  /** `props.id`s of the `ui.focus` targets declared inside this element. */
+  focusIds: Set<string>;
   /** Already-emitted consumer child ids spliced at this element's slot. */
   slotChildren: string[];
   depth: number;
@@ -519,12 +565,72 @@ function rewriteActionStep(step: Record<string, unknown>, scope: Scope): void {
     delete params[DEFINING_APP_PARAM];
     step.params = params;
   }
+  // `$outcome` is the runtime's private channel too (a Table bulk runner asks
+  // `app.mutate` to report where it can read the result): app JSON cannot aim
+  // a handler at a state path of its choosing.
+  const authored = isPlainObject(step.params) ? step.params : undefined;
+  if (authored && OUTCOME_PARAM in authored) {
+    const { [OUTCOME_PARAM]: _dropped, ...rest } = authored;
+    step.params = rest;
+  }
+
+  // `ui.focus` aims at an Input id, which an instance namespaces like a form id.
+  if (action === "ui.focus" && scope.instanceKey) {
+    const current = isPlainObject(step.params) ? step.params : undefined;
+    const id = current?.id;
+    if (typeof id === "string") {
+      if (scope.focusIds.has(id)) {
+        step.params = { ...current, id: instanceId(scope.instanceKey, id) };
+      }
+    } else if (id !== undefined && scope.focusIds.size > 0) {
+      // An expression id resolves at run time; a focus step may only target
+      // an Input of its own tree, so the instance prefix applies to it too.
+      step.params = { ...current, id: { $join: [[instanceId(scope.instanceKey, ""), id], ""] } };
+    }
+    return;
+  }
 
   if (action !== "app.mutate" || !scope.instanceKey) return;
   const current = isPlainObject(step.params) ? step.params : undefined;
   const formId = current?.formId;
   if (typeof formId !== "string" || !scope.formIds.has(formId)) return;
   step.params = { ...current, formId: instanceId(scope.instanceKey, formId) };
+}
+
+/**
+ * Reserved PageFrame prop: the state path each `expose` entry is READ from,
+ * index-aligned with `expose` (which stays the authored key the page sees).
+ * Assembler-owned like `$app`; emitted only when a path was rewritten.
+ */
+export const EXPOSE_READ_PARAM = "$exposeRead";
+
+/**
+ * A PageFrame's `window.appContext` is the element's `app.action` /
+ * state reads by another route, so it takes the same rewrite:
+ * - `$app` names the app whose `actions` allowlist the validator checked (the
+ *   DEFINING app of a borrowed element), so `appContext.action` runs that
+ *   app's action, never a same-named one of the consuming app. Deleted
+ *   everywhere else, like an authored `$app` on an action step.
+ * - each `expose` path is read where the element's other bindings read it
+ *   (`/refs/<definingAppId>/queries/…`, instance-namespaced `/ui/…`); the page
+ *   still sees the authored path as the key.
+ */
+function rewritePageFrameBridge(
+  props: Record<string, unknown>,
+  rawProps: Record<string, unknown>,
+  scope: Scope,
+  state: AssemblyState,
+): void {
+  delete props[DEFINING_APP_PARAM];
+  delete props[EXPOSE_READ_PARAM];
+  if (scope.foreign) props[DEFINING_APP_PARAM] = scope.definingAppId;
+  if (!Array.isArray(rawProps.expose)) return;
+  const read = rawProps.expose.map((path) =>
+    typeof path === "string" ? rewriteStatePath(path, scope, state) : path,
+  );
+  if (read.some((path, index) => path !== (rawProps.expose as unknown[])[index])) {
+    props[EXPOSE_READ_PARAM] = read;
+  }
 }
 
 function rewriteStateNode(
@@ -571,9 +677,11 @@ function card(tone: "error" | "info", title: string, message: string): Record<st
 function collectInteractionIds(elements: Record<string, unknown>): {
   uiIds: Set<string>;
   formIds: Set<string>;
+  focusIds: Set<string>;
 } {
   const uiIds = new Set<string>();
   const formIds = new Set<string>();
+  const focusIds = new Set<string>();
   for (const node of Object.values(elements)) {
     if (!isPlainObject(node) || typeof node.type !== "string") continue;
     const props = isPlainObject(node.props) ? node.props : undefined;
@@ -581,8 +689,9 @@ function collectInteractionIds(elements: Record<string, unknown>): {
     if (!id) continue;
     if (UI_STATE_COMPONENTS.has(node.type)) uiIds.add(id);
     else if (FORM_COMPONENTS.has(node.type)) formIds.add(id);
+    else if (FOCUS_COMPONENTS.has(node.type)) focusIds.add(id);
   }
-  return { uiIds, formIds };
+  return { uiIds, formIds, focusIds };
 }
 
 interface EmitContext {
@@ -618,11 +727,14 @@ function emitNode(sourceId: string, ctx: EmitContext, state: AssemblyState): str
   if (
     ctx.scope.instanceKey &&
     typeof raw.type === "string" &&
-    (UI_STATE_COMPONENTS.has(raw.type) || FORM_COMPONENTS.has(raw.type)) &&
+    (UI_STATE_COMPONENTS.has(raw.type) ||
+      FORM_COMPONENTS.has(raw.type) ||
+      FOCUS_COMPONENTS.has(raw.type)) &&
     typeof rawProps.id === "string"
   ) {
     props.id = instanceId(ctx.scope.instanceKey, rawProps.id);
   }
+  if (raw.type === "PageFrame") rewritePageFrameBridge(props, rawProps, ctx.scope, state);
   node.props = props;
 
   if (Array.isArray(raw.children)) {
@@ -758,7 +870,7 @@ function expandRef(
     if (!Object.hasOwn(propValues, name)) propValues[name] = rewriteValue(value, ctx.scope, state);
   }
 
-  const { uiIds, formIds } = collectInteractionIds(target.elements);
+  const { uiIds, formIds, focusIds } = collectInteractionIds(target.elements);
   const mode: "pure" | "bound" = target.mode === "pure" ? "pure" : "bound";
   const scope: Scope = {
     idPrefix: `ref:${instanceKey}:`,
@@ -769,6 +881,7 @@ function expandRef(
     propValues,
     uiIds,
     formIds,
+    focusIds,
     slotChildren,
     depth: ctx.scope.depth + 1,
     stack: [...ctx.scope.stack, stackKey],
@@ -838,8 +951,14 @@ export function assemblePageSpec(
     issues: [],
   };
 
-  const result = (spec: AssembledSpec | null): AssembledPage => ({
+  const result = (
+    spec: AssembledSpec | null,
+    headerRoot: string | null = null,
+    footerRoot: string | null = null,
+  ): AssembledPage => ({
     spec,
+    headerRoot,
+    footerRoot,
     instances: state.instances,
     boundQueries: Object.fromEntries(
       [...state.boundQueries].map(([appId, names]) => [appId, [...names]]),
@@ -860,13 +979,22 @@ export function assemblePageSpec(
     propValues: {},
     uiIds: new Set(),
     formIds: new Set(),
+    focusIds: new Set(),
     slotChildren: [],
     depth: 0,
     stack: [],
   };
   const root = emitNode(page.root, { elements: page.elements, scope, visiting: new Set() }, state);
   if (!root) return result(null);
-  return result({ root, elements: state.out });
+  // Extra roots the sidebar layout renders outside the page body.
+  const extraRoot = (key: unknown) =>
+    typeof key === "string" && Object.hasOwn(page.elements, key)
+      ? emitNode(key, { elements: page.elements, scope, visiting: new Set() }, state)
+      : null;
+  const extras = page as { headerActions?: unknown; sidebarFooter?: unknown };
+  const headerRoot = extraRoot(extras.headerActions);
+  const footerRoot = extraRoot(extras.sidebarFooter);
+  return result({ root, elements: state.out }, headerRoot, footerRoot);
 }
 
 /**

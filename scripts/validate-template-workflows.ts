@@ -20,6 +20,8 @@ const KNOWN_EXECUTOR_TYPES = new Set([
   "script",
   "swarm-script",
   "raw-llm",
+  "system-one-decision",
+  "system-one-extraction",
   "validate",
   "property-match",
   "code-match",

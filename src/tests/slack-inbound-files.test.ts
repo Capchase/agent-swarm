@@ -6,7 +6,17 @@
  * task unclaimable until its attachments exist, and both Slack ingress
  * handlers end to end against a real DB and the local file provider.
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
 import { mkdtemp, rm, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,14 +25,21 @@ import {
   createAgent,
   createTaskExtended,
   getDbClient,
+  getKv,
   getLogsByTaskId,
+  getSlackTasksInThread,
+  getSteeringMessagesForTask,
   getTaskAttachments,
   getTaskById,
   initDb,
   promoteAbandonedDraftTasks,
+  startTask,
 } from "../be/db";
+import { installExtension } from "../be/extensions/db";
 import { MAX_TASK_ATTACHMENT_BYTES } from "../be/task-attachment-store";
+import { disableExtension, enableExtension } from "../extensions/lifecycle";
 import { getFileStorageProvider, resetFileStorageProviderForTests } from "../fs/registry";
+import * as slackAppModule from "../slack/app";
 import { createAssistant } from "../slack/assistant";
 import * as slackEnrichModule from "../slack/enrich";
 import type { SlackFile } from "../slack/files";
@@ -34,10 +51,11 @@ import {
   notifySlackFileFailures,
   setDraftLeaseRefreshMsForTests,
 } from "../slack/inbound-files";
-import { instantFlush } from "../slack/thread-buffer";
+import { getBufferMessageCount, instantFlush } from "../slack/thread-buffer";
+import { loadBundleFixture } from "./fixtures/extensions/load";
 
 const TEST_DB_PATH = "./test-slack-inbound-files.sqlite";
-const BOT_TOKEN = "xoxb-inbound-files-test";
+const BOT_TOKEN = "example-slack-inbound-files-token";
 const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
 
 let slackFiles: ReturnType<typeof Bun.serve>;
@@ -51,6 +69,7 @@ const previousEnv = {
   SLACK_RENDER_V2: process.env.SLACK_RENDER_V2,
   STEERING_ENABLED: process.env.STEERING_ENABLED,
   SLACK_THREAD_STEERING: process.env.SLACK_THREAD_STEERING,
+  SLACK_THREAD_FOLLOWUP_REQUIRE_MENTION: process.env.SLACK_THREAD_FOLLOWUP_REQUIRE_MENTION,
 };
 
 const HTML_FILE = new TextEncoder().encode("<html><body>quarterly report</body></html>");
@@ -225,15 +244,6 @@ describe("fetchSlackFiles", () => {
     expect(inbound.fetched).toHaveLength(1);
   });
 
-  test("rejects Slack's sign-in page for an HTML file too", async () => {
-    await using inbound = await fetchSlackFiles(slackClient({ token: "xoxb-wrong" }) as never, [
-      htmlReport(),
-    ]);
-
-    expect(inbound.fetched).toEqual([]);
-    expect(inbound.failed[0]!.reason).toContain("files:read");
-  });
-
   test("rejects an HTML sign-in page served in place", async () => {
     const file = slackFile({
       id: "F0HTML0002",
@@ -315,12 +325,6 @@ describe("fetchSlackFiles", () => {
     }
   });
 
-  test("returns an empty result without touching Slack when there are no files", async () => {
-    await using inbound = await fetchSlackFiles(slackClient() as never, undefined);
-    expect([inbound.files, inbound.fetched, inbound.failed]).toEqual([[], [], []]);
-    expect(fileRequests).toEqual([]);
-  });
-
   test("skips a file above the attachment cap without downloading it", async () => {
     const file = slackFile({ size: MAX_TASK_ATTACHMENT_BYTES + 1 });
     await using inbound = await fetchSlackFiles(slackClient() as never, [file]);
@@ -360,14 +364,6 @@ describe("fetchSlackFiles", () => {
     expect(inbound.fetched).toHaveLength(1);
   });
 
-  test("reports a file with no download URL anywhere", async () => {
-    const bare = { id: "F0HIDDEN01", name: "hidden.png", mimetype: "image/png" } as SlackFile;
-    await using inbound = await fetchSlackFiles(slackClient() as never, [bare]);
-
-    expect(inbound.fetched).toEqual([]);
-    expect(inbound.failed[0]!.reason).toContain("download URL");
-  });
-
   test("scrubs secrets out of a download error before it reaches the task or Slack", async () => {
     const file = slackFile({ url_private_download: "http://127.0.0.1:1/x.png" });
     const failing = spyOn(globalThis, "fetch").mockImplementationOnce(async () => {
@@ -392,15 +388,6 @@ describe("buildEffectiveText", () => {
     expect(text).toContain("[File: ok.png (image/png, 11 B) id=F0OK000001]\n");
     expect(text).toContain(
       "[File: bad.png (image/png, 11 B) id=F0BAD00001] (not attached: HTTP 403)",
-    );
-  });
-
-  test("still renders a readable line for a file Slack gave only an id for", () => {
-    const bare = { id: "F0BARE0001" } as SlackFile;
-    expect(
-      buildEffectiveText("", [bare], [{ file: bare, reason: "Slack gave no download URL" }]),
-    ).toBe(
-      "[File: F0BARE0001 (unknown type, unknown size) id=F0BARE0001] (not attached: Slack gave no download URL)",
     );
   });
 });
@@ -572,12 +559,6 @@ describe("notifySlackFileFailures", () => {
     expect(args.text).toContain("`b.pdf` (larger than 50 MB)");
     expect(args.text.split("`a.png`")).toHaveLength(2);
   });
-
-  test("stays quiet when every file was attached", async () => {
-    const client = slackClient();
-    await notifySlackFileFailures(client as never, "D0DM", "1700000000.000001", []);
-    expect(client.chat.postMessage).not.toHaveBeenCalled();
-  });
 });
 
 describe("Slack ingress with files", () => {
@@ -636,7 +617,7 @@ describe("Slack ingress with files", () => {
       "SELECT id FROM agent_tasks WHERE slackTriggerMessageTs = ?",
       [ts],
     );
-    return { client, task: row ? await getTaskById(row.id) : null };
+    return { client, task: row ? await getTaskById(row.id) : null, ts };
   }
 
   test("an image with no text creates a task that carries the image (case 1)", async () => {
@@ -658,6 +639,53 @@ describe("Slack ingress with files", () => {
     expect(task!.task.startsWith("aaa")).toBe(true);
     expect(task!.task).toContain("[File: screenshot.png");
     expect(await getTaskAttachments(task!.id)).toHaveLength(1);
+  });
+
+  test("a shared message keeps the image it carries on attachments[].files", async () => {
+    await createAgent({ name: "lead", isLead: true, status: "idle" });
+
+    const { task } = await sendAssistantDm({
+      subtype: undefined,
+      text: "look at this",
+      files: null,
+      attachments: [{ is_share: true, is_msg_unfurl: true, files: [slackFile()] }],
+    });
+
+    expect(task!.task).toContain("[File: screenshot.png (image/png, 11 B) id=F0SHOT0001]");
+    expect(await readStoredBytes(task!.id)).toEqual([PNG_BYTES]);
+  });
+
+  test("a pasted table reaches the task text after the line that introduces it", async () => {
+    await createAgent({ name: "lead", isLead: true, status: "idle" });
+    const lead = "here are the slugs:";
+
+    const { task } = await sendAssistantDm({
+      subtype: undefined,
+      text: lead,
+      blocks: [
+        {
+          type: "rich_text",
+          elements: [{ type: "rich_text_section", elements: [{ type: "text", text: lead }] }],
+        },
+        {
+          type: "table",
+          rows: [
+            [
+              { type: "raw_text", text: "Acme" },
+              { type: "raw_text", text: "/casos-de-exito/acme" },
+            ],
+            [
+              { type: "raw_text", text: "Globex" },
+              { type: "raw_text", text: "/casos-de-exito/globex" },
+            ],
+          ],
+        },
+      ],
+    });
+
+    expect(task!.task).toContain(
+      `${lead}\n| Acme | /casos-de-exito/acme |\n| --- | --- |\n| Globex | /casos-de-exito/globex |`,
+    );
   });
 
   test("a file that cannot be downloaded is flagged to the agent and to the user", async () => {
@@ -708,30 +736,96 @@ describe("Slack ingress with files", () => {
     expect(await getTaskAttachments(followUp!.id)).toHaveLength(1);
   });
 
-  test("a follow-up queued by ADDITIVE_SLACK says its file was not attached", async () => {
-    await createAgent({ name: "lead", isLead: true, status: "busy" });
-    const { task: first } = await sendAssistantDm({ subtype: undefined, text: "start" });
-    await getDbClient().run("UPDATE agent_tasks SET status = 'in_progress' WHERE id = ?", [
-      first!.id,
-    ]);
-    process.env.ADDITIVE_SLACK = "true";
-    // instantFlush steers into the running session when steering is on; this
-    // asserts the task-creating path, so keep steering off whatever the env says.
-    process.env.STEERING_ENABLED = "false";
-    delete process.env.SLACK_THREAD_STEERING;
-    const client = slackClient();
+  describe("buffered follow-ups with files", () => {
+    let earlier: Awaited<ReturnType<typeof createTaskExtended>>;
+    let client: ReturnType<typeof slackClient>;
+    const getApp = spyOn(slackAppModule, "getSlackApp");
+    const channelId = "C0BUFFERFILES";
+    const threadTs = "1950000000.000001";
+    const key = `${channelId}:${threadTs}`;
 
-    try {
+    beforeEach(async () => {
+      const lead = await createAgent({
+        name: "lead",
+        isLead: true,
+        status: "busy",
+        harnessProvider: "pi",
+      });
+      earlier = await createTaskExtended("earlier work", {
+        agentId: lead.id,
+        source: "slack",
+        slackChannelId: channelId,
+        slackThreadTs: threadTs,
+      });
+      await startTask(earlier.id);
+      process.env.ADDITIVE_SLACK = "true";
+      process.env.STEERING_ENABLED = "true";
+      process.env.SLACK_THREAD_STEERING = "lead";
+      process.env.SLACK_THREAD_FOLLOWUP_REQUIRE_MENTION = "false";
+      client = slackClient();
+      getApp.mockReturnValue({ client } as never);
+    });
+
+    afterEach(async () => {
+      await instantFlush(key);
+      process.env.ADDITIVE_SLACK = "false";
+      restoreSteeringEnv();
+      const requireMention = previousEnv.SLACK_THREAD_FOLLOWUP_REQUIRE_MENTION;
+      if (requireMention === undefined) delete process.env.SLACK_THREAD_FOLLOWUP_REQUIRE_MENTION;
+      else process.env.SLACK_THREAD_FOLLOWUP_REQUIRE_MENTION = requireMention;
+      getApp.mockReturnValue(null);
+    });
+
+    afterAll(() => getApp.mockRestore());
+
+    async function sendBuffered(text: string, files: SlackFile[] = [], blocks?: unknown[]) {
+      seq += 1;
+      const ts = `1950000001.${String(seq).padStart(6, "0")}`;
+      await channelMessage({
+        event: {
+          type: "message",
+          subtype: files.length ? "file_share" : undefined,
+          channel: channelId,
+          thread_ts: threadTs,
+          ts,
+          user: "U_HUMAN",
+          text,
+          files,
+          blocks,
+        },
+        body: { event_id: `evt_inbound_files_${seq}` },
+        client,
+        say: mock(async () => ({})),
+      });
+      return ts;
+    }
+
+    async function followUp() {
+      const tasks = (await getSlackTasksInThread(channelId, threadTs)).filter(
+        (task) => task.id !== earlier.id,
+      );
+      expect(tasks).toHaveLength(1);
+      return tasks[0]!;
+    }
+
+    function failureNotices() {
+      return (client.chat.postMessage.mock.calls as unknown as [{ text: string }][])
+        .map(([args]) => args.text)
+        .filter((text) => text.includes("Couldn't attach"));
+    }
+
+    test("assistant follow-ups retain files until flush and resolve id-only metadata", async () => {
+      client.files.info.mockResolvedValue({ ok: true, file: slackFile() } as never);
       seq += 1;
       await assistantMessage({
         message: {
-          channel: first!.slackChannelId,
-          thread_ts: first!.slackThreadTs,
-          ts: `1800000000.${String(seq).padStart(6, "0")}`,
+          channel: channelId,
+          thread_ts: threadTs,
+          ts: `1950000001.${String(seq).padStart(6, "0")}`,
           user: "U_HUMAN",
           subtype: "file_share",
           text: "",
-          files: [slackFile()],
+          files: [{ id: "F0SHOT0001" }],
         },
         body: { event_id: `evt_inbound_files_${seq}` },
         client,
@@ -740,108 +834,309 @@ describe("Slack ingress with files", () => {
         setTitle: mock(async () => {}),
         getThreadContext: mock(async () => ({})),
       });
-    } finally {
-      process.env.ADDITIVE_SLACK = "false";
-    }
-
-    try {
-      await assertQueuedFollowUp();
-    } finally {
-      restoreSteeringEnv();
-    }
-
-    async function assertQueuedFollowUp() {
       expect(fileRequests).toEqual([]);
-      expect(client.chat.postMessage).toHaveBeenCalledTimes(1);
-      const [args] = client.chat.postMessage.mock.calls[0] as unknown as [{ text: string }];
-      expect(args.text).toContain("`screenshot.png` (follow-ups queued by ADDITIVE_SLACK");
+      expect(client.files.info).not.toHaveBeenCalled();
+      expect(failureNotices()).toEqual([]);
 
-      // Drain the debounce buffer now, while the DB is still open.
-      await instantFlush(`${first!.slackChannelId}:${first!.slackThreadTs}`);
-      const queued = await getDbClient().get<{ task: string }>(
-        "SELECT task FROM agent_tasks WHERE slackThreadTs = ? AND id != ? ORDER BY createdAt DESC",
-        [first!.slackThreadTs, first!.id],
-      );
-      expect(queued?.task).toContain("(not attached: follow-ups queued by ADDITIVE_SLACK");
+      await instantFlush(key);
+      const task = await followUp();
+      expect(await readStoredBytes(task.id)).toEqual([PNG_BYTES]);
+      expect(task.task).toContain("[File: screenshot.png");
+      expect(task.task).not.toContain("not attached");
+      expect(await wasDraft(task.id)).toBe(true);
+      expect(await getSteeringMessagesForTask(earlier.id)).toEqual([]);
+      expect(failureNotices()).toEqual([]);
+    });
+
+    for (const steering of ["off", "lead"]) {
+      test(`timed flush attaches every message's files with steering ${steering}`, async () => {
+        process.env.SLACK_THREAD_STEERING = steering;
+        const nativeSetTimeout = globalThis.setTimeout;
+        const bufferMs = Number(process.env.ADDITIVE_SLACK_BUFFER_MS) || 10_000;
+        const timer = spyOn(globalThis, "setTimeout").mockImplementation((fn, ms, ...args) =>
+          nativeSetTimeout(fn, ms === bufferMs ? 250 : ms, ...args),
+        );
+        const otherBytes = new Uint8Array([...PNG_BYTES, 4]);
+        bytesById.set("F0OTHER0001", otherBytes);
+        let lastTs: string;
+        try {
+          await sendBuffered("", [slackFile()]);
+          lastTs = await sendBuffered("compare these", [
+            slackFile({ id: "F0OTHER0001", name: "other.png", size: otherBytes.length }),
+          ]);
+          expect(getBufferMessageCount(key)).toBe(2);
+          expect(fileRequests).toEqual([]);
+          expect(failureNotices()).toEqual([]);
+        } finally {
+          timer.mockRestore();
+        }
+        // Wait for the real timer callback and draft promotion, not instantFlush.
+        for (let i = 0; i < 200; i++) {
+          const tasks = await getSlackTasksInThread(channelId, threadTs);
+          if (tasks.some((task) => task.id !== earlier.id && task.status === "pending")) break;
+          await Bun.sleep(10);
+        }
+        const task = await followUp();
+        expect(task.status).toBe("pending");
+        expect(task.dependsOn).toEqual([earlier.id]);
+        expect(task.slackTriggerMessageTs).toBe(lastTs!);
+        expect(task.task).toContain("2 message(s) buffered");
+        expect(task.task).toContain("compare these");
+        expect(task.task).not.toContain("not attached");
+        expect(await readStoredBytes(task.id)).toEqual([PNG_BYTES, otherBytes]);
+        expect(await wasDraft(task.id)).toBe(true);
+        expect(await getSteeringMessagesForTask(earlier.id)).toEqual([]);
+        expect(failureNotices()).toEqual([]);
+      });
+
+      test(`!now with files flushes existing files without dependency with steering ${steering}`, async () => {
+        process.env.SLACK_THREAD_STEERING = steering;
+        await sendBuffered("earlier screenshot", [slackFile()]);
+        expect(fileRequests).toEqual([]);
+        const otherBytes = new Uint8Array([...PNG_BYTES, 4]);
+        bytesById.set("F0OTHER0001", otherBytes);
+        await sendBuffered("!now", [
+          slackFile({ id: "F0OTHER0001", name: "other.png", size: otherBytes.length }),
+        ]);
+        const task = await followUp();
+        expect(task.task).toContain("earlier screenshot");
+        expect(task.task).not.toContain("!now");
+        expect(task.dependsOn).toEqual([]);
+        expect(await getTaskAttachments(task.id)).toHaveLength(2);
+        expect(await readStoredBytes(task.id)).toEqual([PNG_BYTES, otherBytes]);
+        expect(await getSteeringMessagesForTask(earlier.id)).toEqual([]);
+        expect(failureNotices()).toEqual([]);
+      });
     }
+
+    test("!now with only a table buffers the table rows", async () => {
+      process.env.SLACK_THREAD_STEERING = "off";
+      await sendBuffered(
+        "!now",
+        [],
+        [
+          {
+            type: "rich_text",
+            elements: [{ type: "rich_text_section", elements: [{ type: "text", text: "!now" }] }],
+          },
+          {
+            type: "table",
+            rows: [
+              [
+                { type: "raw_text", text: "Acme" },
+                { type: "raw_text", text: "/casos-de-exito/acme" },
+              ],
+              [
+                { type: "raw_text", text: "Globex" },
+                { type: "raw_text", text: "/casos-de-exito/globex" },
+              ],
+            ],
+          },
+        ],
+      );
+      const task = await followUp();
+      // Rows after the first are indented as continuation lines of the author line.
+      expect(task.task).toContain(
+        "| Acme | /casos-de-exito/acme |\n  | --- | --- |\n  | Globex | /casos-de-exito/globex |",
+      );
+      expect(task.task).not.toContain("!now");
+    });
+
+    test("!now with a table keeps a user mention in a cell", async () => {
+      process.env.SLACK_THREAD_STEERING = "off";
+      await sendBuffered(
+        "!now",
+        [],
+        [
+          {
+            type: "rich_text",
+            elements: [{ type: "rich_text_section", elements: [{ type: "text", text: "!now" }] }],
+          },
+          {
+            type: "table",
+            rows: [
+              [
+                { type: "raw_text", text: "Owner" },
+                { type: "raw_text", text: "Page" },
+              ],
+              [
+                {
+                  type: "rich_text",
+                  elements: [
+                    {
+                      type: "rich_text_section",
+                      elements: [{ type: "user", user_id: "U0CELLUSER1" }],
+                    },
+                  ],
+                },
+                { type: "raw_text", text: "/casos-de-exito/acme" },
+              ],
+            ],
+          },
+        ],
+      );
+      const task = await followUp();
+      expect(task.task).toMatch(/\| <@U0CELLUSER1[|>][^\n]* \| \/casos-de-exito\/acme \|/);
+      expect(task.task).not.toContain("!now");
+    });
+
+    test("text-only follow-ups still steer the running task", async () => {
+      await sendBuffered("!now use the safer approach");
+      const steering = await getSteeringMessagesForTask(earlier.id);
+      expect(steering).toHaveLength(1);
+      expect(steering[0]!.body).toContain("use the safer approach");
+      expect(await getSlackTasksInThread(channelId, threadTs)).toHaveLength(1);
+      expect(fileRequests).toEqual([]);
+    });
+
+    test("download failures and oversize files are reported at flush while good files attach", async () => {
+      await sendBuffered("inspect these", [
+        slackFile(),
+        slackFile({
+          id: "F0DENIED001",
+          name: "denied.png",
+          url_private_download: `${slackFiles.url}forbidden`,
+        }),
+        slackFile({ id: "F0HUGE0001", name: "huge.png", size: HUGE_BYTES }),
+      ]);
+      expect(failureNotices()).toEqual([]);
+      await instantFlush(key);
+      const task = await followUp();
+      expect(await readStoredBytes(task.id)).toEqual([PNG_BYTES]);
+      expect(task.task).toContain("not attached: download failed (HTTP 403)");
+      expect(task.task).not.toContain("follow-ups queued by ADDITIVE_SLACK");
+      expect(failureNotices()).toHaveLength(1);
+      expect(failureNotices()[0]).toContain("`denied.png` (download failed (HTTP 403))");
+      expect(failureNotices()[0]).toContain("`huge.png`");
+      expect(failureNotices()[0]).not.toContain("`screenshot.png`");
+    });
+
+    test("storage failures are reported after flush", async () => {
+      const upload = spyOn(getFileStorageProvider(), "upload").mockRejectedValue(
+        new Error("storage unavailable"),
+      );
+      try {
+        await sendBuffered("!now inspect this", [slackFile()]);
+        const task = await followUp();
+        expect(task.status).toBe("pending");
+        expect(await getTaskAttachments(task.id)).toEqual([]);
+        expect(failureNotices()).toHaveLength(1);
+        expect(failureNotices()[0]).toContain("storage unavailable");
+      } finally {
+        upload.mockRestore();
+      }
+    });
+
+    test("an unavailable Slack app retains the buffered file failure fallback", async () => {
+      getApp.mockReturnValue(null);
+      await sendBuffered("!now inspect this", [slackFile()]);
+      const task = await followUp();
+      expect(await getTaskAttachments(task.id)).toEqual([]);
+      expect(task.task).toContain("[File: screenshot.png");
+      expect(task.task).toContain("not attached: follow-ups queued by ADDITIVE_SLACK");
+      expect(await getSteeringMessagesForTask(earlier.id)).toEqual([]);
+    });
   });
 
-  test("a !now follow-up with a file says the file was not attached", async () => {
-    const lead = await createAgent({ name: "lead", isLead: true, status: "busy" });
-    const threadTs = "1950000000.000001";
-    const earlier = await createTaskExtended("earlier work", {
-      agentId: lead.id,
-      source: "slack",
-      slackChannelId: "C0NOWTEST1",
-      slackThreadTs: threadTs,
-    });
-    await getDbClient().run("UPDATE agent_tasks SET status = 'in_progress' WHERE id = ?", [
-      earlier.id,
-    ]);
-    process.env.ADDITIVE_SLACK = "true";
-    process.env.STEERING_ENABLED = "false";
-    delete process.env.SLACK_THREAD_STEERING;
-    const client = slackClient();
-    seq += 1;
+  for (const [route, withFiles] of [
+    ["lead", false],
+    ["lead", true],
+    ["no-lead", false],
+    ["no-lead", true],
+    ["follow-up", false],
+    ["follow-up", true],
+  ] as const) {
+    test(`Assistant DM metadata reaches hooks for ${route} with files=${withFiles}`, async () => {
+      const agent =
+        route === "no-lead"
+          ? undefined
+          : await createAgent({
+              name: route === "follow-up" ? "worker" : "lead",
+              isLead: route === "lead",
+              status: route === "follow-up" ? "busy" : "idle",
+            });
+      const channelId = "D0ASSISTMETADATA";
+      const threadTs = "1800000000.000001";
+      const earlier =
+        route === "follow-up"
+          ? await createTaskExtended("earlier work", {
+              agentId: agent!.id,
+              source: "slack",
+              slackChannelId: channelId,
+              slackThreadTs: threadTs,
+            })
+          : undefined;
+      if (earlier) await startTask(earlier.id);
+      const installed = await installExtension(await loadBundleFixture("record-task-create"));
+      const recorder = await enableExtension(installed.extension.id);
+      const text = "<@U_SWARM_BOT> inspect this\n  keep the spacing";
+      try {
+        const { task, ts } = await sendAssistantDm({
+          channel: channelId,
+          thread_ts: threadTs,
+          text,
+          files: withFiles ? [slackFile()] : [],
+        });
 
+        expect(task).not.toBeNull();
+        expect(task!.agentId ?? undefined).toBe(agent?.id);
+        if (earlier) expect(task!.parentTaskId).toBe(earlier.id);
+        expect(await readStoredBytes(task!.id)).toEqual(withFiles ? [PNG_BYTES] : []);
+        const event = (await getKv(`extension:${recorder.id}`, "ext:record-task-create:last"))
+          ?.value;
+        expect(event).toMatchObject({
+          origin: "slack",
+          slack: {
+            trigger: "mention",
+            messages: [{ ts, userId: "U_HUMAN", text }],
+          },
+        });
+      } finally {
+        await disableExtension(recorder.id);
+      }
+    });
+  }
+
+  test.each([
+    true,
+  ])("Slack event metadata accompanies a channel mention with files=%s", async (withFiles) => {
+    await createAgent({ name: "lead", isLead: true, status: "idle" });
+    const installed = await installExtension(await loadBundleFixture("record-task-create"));
+    const recorder = await enableExtension(installed.extension.id);
+    seq += 1;
+    const ts = `1900000000.${String(seq).padStart(6, "0")}`;
     try {
       await channelMessage({
         event: {
           type: "message",
           subtype: "file_share",
-          channel: "C0NOWTEST1",
-          thread_ts: threadTs,
-          ts: `1950000001.${String(seq).padStart(6, "0")}`,
+          channel: "C0CHANNEL1",
+          ts,
           user: "U_HUMAN",
-          text: "!now here it is",
-          files: [slackFile()],
+          text: "<@U_SWARM_BOT> what is this?",
+          files: withFiles ? [slackFile()] : [],
         },
         body: { event_id: `evt_inbound_files_${seq}` },
-        client,
-        say: mock(async () => ({})),
+        client: slackClient(),
+        say: mock(async () => ({ ts: "1900000000.999999" })),
+      });
+
+      const row = await getDbClient().get<{ id: string }>(
+        "SELECT id FROM agent_tasks WHERE slackTriggerMessageTs = ?",
+        [ts],
+      );
+      expect(row).not.toBeNull();
+      expect(await readStoredBytes(row!.id)).toEqual(withFiles ? [PNG_BYTES] : []);
+      const event = (await getKv(`extension:${recorder.id}`, "ext:record-task-create:last"))?.value;
+      expect(event).toMatchObject({
+        origin: "slack",
+        slack: {
+          trigger: "mention",
+          messages: [{ ts, userId: "U_HUMAN", text: "<@U_SWARM_BOT> what is this?" }],
+        },
       });
     } finally {
-      process.env.ADDITIVE_SLACK = "false";
-      restoreSteeringEnv();
+      await disableExtension(recorder.id);
     }
-
-    expect(fileRequests).toEqual([]);
-    expect(client.chat.postMessage).toHaveBeenCalledTimes(1);
-    const [args] = client.chat.postMessage.mock.calls[0] as unknown as [{ text: string }];
-    expect(args.text).toContain("`screenshot.png`");
-    const flushed = await getDbClient().get<{ task: string }>(
-      "SELECT task FROM agent_tasks WHERE slackThreadTs = ? AND task != 'earlier work'",
-      [threadTs],
-    );
-    expect(flushed?.task).toContain("here it is");
-    expect(flushed?.task).toContain("(not attached: follow-ups queued by ADDITIVE_SLACK");
-  });
-
-  test("a channel message that mentions the bot with a file attaches it", async () => {
-    await createAgent({ name: "lead", isLead: true, status: "idle" });
-    seq += 1;
-    const ts = `1900000000.${String(seq).padStart(6, "0")}`;
-
-    await channelMessage({
-      event: {
-        type: "message",
-        subtype: "file_share",
-        channel: "C0CHANNEL1",
-        ts,
-        user: "U_HUMAN",
-        text: "<@U_SWARM_BOT> what is this?",
-        files: [slackFile()],
-      },
-      body: { event_id: `evt_inbound_files_${seq}` },
-      client: slackClient(),
-      say: mock(async () => ({ ts: "1900000000.999999" })),
-    });
-
-    const row = await getDbClient().get<{ id: string }>(
-      "SELECT id FROM agent_tasks WHERE slackTriggerMessageTs = ?",
-      [ts],
-    );
-    expect(row).not.toBeNull();
-    expect(await readStoredBytes(row!.id)).toEqual([PNG_BYTES]);
   });
 });

@@ -2,9 +2,19 @@
 // OpenAPI components (`.openapi("AgentTask")`) so route response schemas that
 // reference them emit `$ref`s and SDK generators produce named types.
 
+import {
+  AgentProfilePayloadSchema,
+  type ExtensionIntegrationIdSchema,
+  ExtensionManifestSchema,
+  type ExtensionModelTierSchema,
+  ExtensionNameSchema,
+  ExtensionPlaceholderNameSchema,
+} from "@desplega/extensions/schemas";
 import { normalizeAssetKey } from "./assets/key";
+import { THEME_IMPORT_FORMATS } from "./themes/import";
 import { MAX_PROFILE_FILE_LENGTH } from "./utils/constants";
 import { z } from "./utils/zod-openapi";
+
 // ─── Asset namespaces ──────────────────────────────────────────────────────
 
 export const AssetKeySchema = z
@@ -123,34 +133,83 @@ export const DEFAULT_MODEL_TIER_MAP: Record<ProviderName, Record<ModelTier, stri
     ultra: "fable",
   },
   "claude-managed": {
-    smol: "claude-haiku-4-5",
-    regular: "claude-sonnet-5",
-    smart: "claude-opus-4-8",
-    ultra: "claude-fable-5",
+    smol: "claude-haiku-5-5",
+    regular: "claude-sonnet-5-5",
+    smart: "claude-opus-5-5",
+    ultra: "claude-fable-5-2",
   },
+  // The newest model of each GPT family (luna, terra, sol, astra) in the
+  // catalog; apps/ui/src/lib/model-catalog-drift.test.ts fails when one ages.
   codex: {
-    smol: "gpt-5.6-luna",
-    regular: "gpt-5.6-terra",
-    smart: "gpt-5.6-sol",
-    ultra: "gpt-5.6-sol",
+    smol: "gpt-6-luna",
+    regular: "gpt-6.1-terra",
+    smart: "gpt-6.2-sol",
+    ultra: "gpt-6.3-astra",
   },
   pi: {
-    smol: "openrouter/deepseek/deepseek-v4-flash",
-    regular: "openrouter/deepseek/deepseek-v4-flash",
-    smart: "openrouter/deepseek/deepseek-v4-pro",
-    ultra: "openrouter/anthropic/claude-opus-4.8",
+    smol: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    regular: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    smart: "openrouter/moonshotai/kimi-k3.1-pro",
+    ultra: "openrouter/anthropic/claude-opus-5.5",
   },
   opencode: {
-    smol: "openrouter/deepseek/deepseek-v4-flash",
-    regular: "openrouter/deepseek/deepseek-v4-flash",
-    smart: "openrouter/deepseek/deepseek-v4-pro",
-    ultra: "openrouter/anthropic/claude-opus-4.8",
+    smol: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    regular: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    smart: "openrouter/moonshotai/kimi-k3.1-pro",
+    ultra: "openrouter/anthropic/claude-opus-5.5",
+  },
+  dsh: {
+    smol: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    regular: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    smart: "openrouter/moonshotai/kimi-k3.1-pro",
+    ultra: "openrouter/anthropic/claude-opus-5.5",
+  },
+  // Bare Cursor model ids (`Cursor.models.list()`); reasoning effort rides in
+  // the model's own params (see src/providers/cursor-adapter.ts).
+  cursor: {
+    smol: "gpt-5.6-luna",
+    regular: "claude-sonnet-5-5",
+    smart: "claude-opus-5-5",
+    ultra: "claude-fable-5-1",
   },
   devin: {
     smol: "devin",
     regular: "devin",
     smart: "devin",
     ultra: "devin",
+  },
+  // Amp picks the model server-side per mode, so the tiers map onto its four
+  // built-in modes. `low` is the cheapest (GLM-5.3 Flash when verified live).
+  amp: {
+    smol: "low",
+    regular: "medium",
+    smart: "high",
+    ultra: "ultra",
+  },
+  // xAI's text models as `grok models` lists them for an API key, cheapest
+  // first: grok-build-0.1 ($1/$2 per 1M), grok-4.3 ($1.25/$2.50), then the
+  // grok-4.6/4.7 frontier pair ($2/$6).
+  grok: {
+    smol: "grok-build-0.1",
+    regular: "grok-4.3",
+    smart: "grok-4.6",
+    ultra: "grok-4.7",
+  },
+  // fx runs these on its `openrouter` custom connection (OPENROUTER_API_KEY),
+  // pi's OpenRouter set. The 2026-10-29 fx 0.0.15 probe ran the earlier
+  // deepseek-v4.1-flash / v4-pro pair, not kimi-k3.1-pro or the -1017 flash.
+  fx: {
+    smol: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    regular: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    smart: "openrouter/moonshotai/kimi-k3.1-pro",
+    ultra: "openrouter/anthropic/claude-opus-5.5",
+  },
+  // Google Antigravity CLI (`agy models`). Effort rides on `--effort`.
+  antigravity: {
+    smol: "gemini-4-hydrogen",
+    regular: "gemini-4-carbon",
+    smart: "gemini-4-neon",
+    ultra: "claude-opus-5-5",
   },
   // ACP has no portable tier-to-model mapping. Operators may set an explicit
   // MODEL_OVERRIDE, which the adapter applies through an advertised `model`
@@ -224,6 +283,25 @@ export function resolveModelTier(opts: {
   return DEFAULT_MODEL_TIER_MAP[opts.harnessProvider]?.[tier];
 }
 
+export type ModelTierOverrides = Partial<Record<string, Partial<Record<ModelTier, string>>>>;
+
+/**
+ * The worker's own MODEL_TIER_<TIER> / MODEL_TIER_MAP overrides, keyed by its
+ * harness provider, in the shape the worker sends on register and poll so the
+ * server can apply them at claim time. Values only (model ids), never secrets.
+ */
+export function parseWorkerModelTierOverrides(
+  env: Record<string, string | undefined>,
+  harnessProvider: ProviderName,
+): ModelTierOverrides {
+  const tiers: Partial<Record<ModelTier, string>> = { ...parseTierMapJson(env.MODEL_TIER_MAP) };
+  for (const tier of MODEL_TIERS) {
+    const direct = env[`MODEL_TIER_${tier.toUpperCase()}`]?.trim();
+    if (direct) tiers[tier] = direct;
+  }
+  return Object.keys(tiers).length > 0 ? { [harnessProvider]: tiers } : {};
+}
+
 export function resolveTaskModelSelection(opts: {
   model?: string | null;
   modelTier?: string | null;
@@ -258,6 +336,7 @@ export const AgentTaskStatusSchema = z.enum([
   "failed",
   "cancelled", // Task was cancelled by lead or creator
   "superseded", // Original terminated, replaced by a follow-up "resume" task
+  "skipped", // Agent declined: the work was not its to handle (e.g. a Slack thread message addressed to someone else)
 ]);
 
 /**
@@ -276,12 +355,102 @@ export const AgentTaskStatusSchema = z.enum([
  *   - `status = CASE WHEN status IN ('completed'` — setProgress guard
  * and update every site.
  */
-export const TERMINAL_TASK_STATUSES = ["completed", "failed", "cancelled", "superseded"] as const;
+export const TERMINAL_TASK_STATUSES = [
+  "completed",
+  "failed",
+  "cancelled",
+  "superseded",
+  "skipped",
+] as const;
 export type TerminalTaskStatus = (typeof TERMINAL_TASK_STATUSES)[number];
 
 export function isTerminalTaskStatus(status: string): status is TerminalTaskStatus {
   return (TERMINAL_TASK_STATUSES as readonly string[]).includes(status);
 }
+
+/**
+ * Why a task reached its terminal status, stored in `agent_tasks.statusKind`.
+ * It refines `status` and never replaces it: every reader of `status` keeps
+ * working, and a NULL kind (rows written before the column existed) means
+ * unknown. The values are validated here, not by a DB CHECK, so a new kind
+ * is one entry in this registry and needs no migration.
+ *
+ * - `agent`: the agent decided (store-progress, the cancel-task tool).
+ * - `error`: the system gave up on the run (runner exit, crash, provider
+ *   error, stall, provisioning, reboot) without the agent deciding.
+ * - `cascade`: a task it depends on ended without completing.
+ * - `external`: a tracker or VCS event ended it (PR merged, issue deleted).
+ * - `runner`: the runner wrapper finished it after the session ended.
+ * - `deferred`: defer-task completed it and a wake-up task continues it.
+ * - `user`: a person ended it from the dashboard, Slack, chat or a tracker.
+ * - `workflow`: the workflow engine ended it (run or step cancelled).
+ * - `system`: the heartbeat ended it as housekeeping.
+ * - superseded kinds mirror `ResumeReasonSchema`, plus `workflow_retry` for a
+ *   workflow step the engine queued a retry for.
+ */
+export const TASK_STATUS_KINDS = {
+  completed: ["agent", "runner", "deferred"],
+  failed: ["agent", "error", "cascade", "external"],
+  cancelled: ["user", "agent", "workflow", "external", "system"],
+  skipped: ["agent", "runner"],
+  superseded: [
+    "graceful_shutdown",
+    "context_limits",
+    "manual_supersede",
+    "crash_recovery",
+    "provider_fallback",
+    "workflow_retry",
+  ],
+} as const satisfies Record<TerminalTaskStatus, readonly string[]>;
+
+/** The kinds valid for one terminal status, e.g. `TaskStatusKindFor<"failed">`. */
+export type TaskStatusKindFor<S extends TerminalTaskStatus> = (typeof TASK_STATUS_KINDS)[S][number];
+export type TaskStatusKind = TaskStatusKindFor<TerminalTaskStatus>;
+
+// Literal list so scripts/generate-mcp-docs.ts can render the values; the
+// assertion below fails tsc when it drifts from TASK_STATUS_KINDS.
+export const TaskStatusKindSchema = z.enum([
+  "agent",
+  "runner",
+  "deferred",
+  "error",
+  "cascade",
+  "external",
+  "user",
+  "workflow",
+  "system",
+  "graceful_shutdown",
+  "context_limits",
+  "manual_supersede",
+  "crash_recovery",
+  "provider_fallback",
+  "workflow_retry",
+]);
+type TaskStatusKindSchemaMatchesRegistry = [TaskStatusKind] extends [
+  z.infer<typeof TaskStatusKindSchema>,
+]
+  ? [z.infer<typeof TaskStatusKindSchema>] extends [TaskStatusKind]
+    ? true
+    : false
+  : false;
+true satisfies TaskStatusKindSchemaMatchesRegistry;
+
+export function isTaskStatusKindFor<S extends TerminalTaskStatus>(
+  status: S,
+  kind: string | null | undefined,
+): kind is TaskStatusKindFor<S> {
+  return (TASK_STATUS_KINDS[status] as readonly string[]).includes(kind ?? "");
+}
+
+/**
+ * Every status that is not terminal, derived so a new status lands here unless
+ * it is added to `TERMINAL_TASK_STATUSES`. Open tasks are a handful of rows,
+ * so hot queries filter `status IN (open)` (an index seek) rather than
+ * `status NOT IN (terminal)` (a scan of every finished task).
+ */
+export const OPEN_TASK_STATUSES = AgentTaskStatusSchema.options.filter(
+  (status) => !isTerminalTaskStatus(status),
+) as Exclude<AgentTaskStatus, TerminalTaskStatus>[];
 
 // ============================================================================
 // Lead Inbox Types
@@ -331,14 +500,31 @@ export const AgentTaskSourceSchema = z.enum([
   "ui",
   "github",
   "gitlab",
+  "azure-devops",
+  "bitbucket",
   "agentmail",
   "system",
   "schedule",
   "workflow",
   "linear",
   "jira",
+  "comb",
+  "chat",
+  "alert",
 ]);
 export type AgentTaskSource = z.infer<typeof AgentTaskSourceSchema>;
+
+export const RoutingReasonSchema = z.enum([
+  "skill",
+  "continuity",
+  "overflow",
+  "human_pinned",
+  "reroute_fault",
+]);
+export type RoutingReason = z.infer<typeof RoutingReasonSchema>;
+
+export const RoutingSourceSchema = z.enum(["declared", "engine_default"]);
+export type RoutingSource = z.infer<typeof RoutingSourceSchema>;
 
 // ---------------------------------------------------------------------------
 // Harness Provider
@@ -354,8 +540,223 @@ export const ProviderNameSchema = z.enum([
   "claude-managed",
   "opencode",
   "acp",
+  "dsh",
+  "amp",
+  "cursor",
+  "grok",
+  "fx",
+  "antigravity",
 ]);
 export type ProviderName = z.infer<typeof ProviderNameSchema>;
+
+// ============================================================================
+// Model Profiles (runbooks/model-tiers.md § Model profiles)
+// ============================================================================
+
+/** Lowercase, starts with a letter or digit; dots, dashes and underscores allowed. */
+export const ModelProfileNameSchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9][a-z0-9._-]{0,99}$/, "lowercase letters, digits, '.', '_' or '-', max 100");
+
+/**
+ * The pooled keys a profile may use, per credential var: the last 5
+ * characters of each allowed key. A var with no entry keeps its whole pool.
+ */
+export const ModelProfileCredentialsSchema = z.record(
+  z.string(),
+  z.array(z.string().length(5)).min(1),
+);
+export type ModelProfileCredentials = z.infer<typeof ModelProfileCredentialsSchema>;
+
+/** The columns a `<harness>-<tier>` seed writes; a PATCH with them resets the profile. */
+export const ModelProfileSeedDefaultsSchema = z.object({
+  model: z.string(),
+  effort: z.null(),
+  allowCustomModel: z.boolean(),
+  description: z.string(),
+  fallbacks: z.array(z.string()),
+  credentials: z.null(),
+});
+export type ModelProfileSeedDefaults = z.infer<typeof ModelProfileSeedDefaultsSchema>;
+
+/**
+ * `default`: every column is the seed's. `refresh-pending`: only the model
+ * differs and it is one the tier once shipped, so the next boot moves it.
+ * `edited`: anything else; the boot refresh leaves it alone.
+ */
+export const ModelProfileSeedStateSchema = z.enum(["default", "refresh-pending", "edited"]);
+export type ModelProfileSeedState = z.infer<typeof ModelProfileSeedStateSchema>;
+
+export const ModelProfileSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  harness: ProviderNameSchema,
+  model: z.string(),
+  effort: ReasoningEffortSchema.nullable(),
+  allowCustomModel: z.boolean(),
+  description: z.string().nullable(),
+  /** `tier:<tier>` (boot seed), `agent-config` (made from an agent's MODEL_OVERRIDE), or null. */
+  seededFrom: z.string().nullable(),
+  /** Pooled-key allowlist (column `credentialAllowlist`); null uses the whole pool. */
+  credentials: ModelProfileCredentialsSchema.nullable(),
+  /**
+   * Profiles on the same harness to hop to, in order, when a provider error
+   * (rate limit, seat, overload, auth, empty pool) ends a task running on
+   * this one. Empty: the task fails as before.
+   */
+  fallbacks: z.array(z.string()),
+  createdAt: z.string(),
+  lastUpdatedAt: z.string(),
+  /**
+   * Seed status, on every REST response: null for a custom profile,
+   * `{ source: "agent-config" }` for migration 220's rows, and for a tier
+   * seed its tier, state and the seed's own column values.
+   */
+  seed: z
+    .object({
+      source: z.enum(["tier", "agent-config"]),
+      tier: ModelTierSchema.optional(),
+      state: ModelProfileSeedStateSchema.optional(),
+      defaults: ModelProfileSeedDefaultsSchema.optional(),
+    })
+    .nullable()
+    .optional(),
+});
+export type ModelProfile = z.infer<typeof ModelProfileSchema>;
+
+/**
+ * A model group: a named, ordered list of profiles that may span harnesses
+ * (runbooks/model-tiers.md § Model groups). Groups and profiles share one name
+ * space.
+ */
+export const ModelGroupSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().nullable(),
+  /** `tier:<tier>` for a boot seed, null otherwise. */
+  seededFrom: z.string().nullable(),
+  /** Profile names, first preferred. */
+  members: z.array(z.string()),
+  createdAt: z.string(),
+  lastUpdatedAt: z.string(),
+  /**
+   * Seed status, on every REST response: null for a custom group. A tier seed's
+   * state is `default` while its description and member order match what the
+   * boot seed would write today, else `edited` (also when a new harness seed
+   * appeared after the group was seeded). PUT `defaults.members` and PATCH
+   * `defaults.description` reset it.
+   */
+  seed: z
+    .object({
+      source: z.literal("tier"),
+      tier: ModelTierSchema,
+      state: z.enum(["default", "edited"]),
+      defaults: z.object({ description: z.string(), members: z.array(z.string()) }),
+    })
+    .nullable()
+    .optional(),
+});
+export type ModelGroup = z.infer<typeof ModelGroupSchema>;
+
+/**
+ * Why a provider session ended in a way another profile may survive. Set by
+ * the worker's classifier (`src/commands/provider-error-class.ts`); never a
+ * task failure, tool error, context overflow, cancellation or budget refusal.
+ */
+export const ProviderErrorClassSchema = z.enum([
+  "rate_limit",
+  "model_window",
+  "seat",
+  "credits",
+  "overloaded",
+  "server_error",
+  "auth",
+  "pool_empty",
+]);
+export type ProviderErrorClass = z.infer<typeof ProviderErrorClassSchema>;
+
+/**
+ * One fallback hop: the task left `from` on `errorClass` and its resume runs
+ * `profile`. `skipped` lists the fallbacks passed over because they failed
+ * the profile check. `crossHarness` marks a model group hop to a member on
+ * another harness, whose resume went to the pool instead of the same agent.
+ */
+export const FallbackHopSchema = z.object({
+  from: z.string(),
+  profile: z.string(),
+  errorClass: ProviderErrorClassSchema,
+  at: z.string(),
+  skipped: z.array(z.object({ profile: z.string(), reason: z.string() })).optional(),
+  crossHarness: z.literal(true).optional(),
+});
+export type FallbackHop = z.infer<typeof FallbackHopSchema>;
+
+/** One check's verdict: only `fail` blocks; `unverified` means nothing to judge yet. */
+export const ProfileCheckStateSchema = z.enum(["pass", "warn", "fail", "unverified"]);
+export type ProfileCheckState = z.infer<typeof ProfileCheckStateSchema>;
+
+export const ProfileCheckRowSchema = z.object({
+  check: z.enum(["harness", "model", "harness-credentials", "credential-allowlist"]),
+  state: ProfileCheckStateSchema,
+  /** Why, in words. Names vars and key suffixes, never a secret value. */
+  detail: z.string().optional(),
+});
+export type ProfileCheckRow = z.infer<typeof ProfileCheckRowSchema>;
+
+/**
+ * Whether an agent can run a profile. `profiles[0]` is the primary; `ok` is
+ * true when it has no `fail` row.
+ */
+export const ProfileCheckResultSchema = z
+  .object({
+    agentId: z.string(),
+    ok: z.boolean(),
+    profiles: z.array(
+      z.object({
+        name: z.string(),
+        ok: z.boolean(),
+        checks: z.array(ProfileCheckRowSchema),
+      }),
+    ),
+  })
+  .openapi("ProfileCheckResult");
+export type ProfileCheckResult = z.infer<typeof ProfileCheckResultSchema>;
+
+// ============================================================================
+// Session sharing
+// ============================================================================
+//
+// `SessionShareAccessSchema` MUST stay in sync with the SQL CHECK constraint
+// on session_shares.access (migration 230).
+
+export const SessionShareAccessSchema = z.enum(["read", "write"]);
+export type SessionShareAccess = z.infer<typeof SessionShareAccessSchema>;
+
+/** The caller's access to a session. `none` is never returned; it is a 403. */
+export const SessionAccessSchema = z.enum(["owner", "write", "read"]);
+
+export const SessionOwnerSchema = z
+  .object({ id: z.string(), name: z.string() })
+  .openapi("SessionOwner");
+
+export const SessionSharesSchema = z
+  .object({
+    /** What every user may do. `none` = private (owner and named users only). */
+    everyone: z.enum(["none", "read", "write"]),
+    users: z.array(
+      z.object({ userId: z.string(), access: SessionShareAccessSchema, createdAt: z.string() }),
+    ),
+  })
+  .openapi("SessionShares");
+export type SessionShares = z.infer<typeof SessionSharesSchema>;
+
+export const SessionSharesUpdateSchema = z.object({
+  everyone: z.enum(["none", "read", "write"]),
+  users: z
+    .array(z.object({ userId: z.string().min(1), access: SessionShareAccessSchema }))
+    .max(500),
+});
 
 // ============================================================================
 // Task Steering Messages
@@ -376,8 +777,37 @@ export const SteeringStatusSchema = z.enum([
 ]);
 export type SteeringStatus = z.infer<typeof SteeringStatusSchema>;
 
-export const SteeringSourceSchema = z.enum(["ui", "mcp", "script", "slack", "api"]);
+/** `app-page`: a steer sent from a json-render app page (the `SessionThread` component). */
+export const SteeringSourceSchema = z.enum([
+  "ui",
+  "mcp",
+  "script",
+  "slack",
+  "api",
+  "chat",
+  "app-page",
+]);
 export type SteeringSource = z.infer<typeof SteeringSourceSchema>;
+
+/**
+ * A file a steering message points at: a snapshot of one task attachment taken
+ * when the message was sent. `taskId` is the task the file lives on, which
+ * stays the same when the message is carried to a successor task.
+ */
+export const SteeringAttachmentSchema = z
+  .object({
+    id: z.string(),
+    taskId: z.string(),
+    name: z.string(),
+    mimeType: z.string().optional(),
+    sizeBytes: z.number().int().min(0).optional(),
+  })
+  .openapi("SteeringAttachment");
+export type SteeringAttachment = z.infer<typeof SteeringAttachmentSchema>;
+export const SteeringAttachmentsSchema = z.array(SteeringAttachmentSchema);
+
+/** At most this many files on one steering message. */
+export const MAX_STEERING_ATTACHMENTS = 20;
 
 export const SteeringMessageSchema = z
   .object({
@@ -388,6 +818,8 @@ export const SteeringMessageSchema = z
     status: SteeringStatusSchema,
     deliveredMode: SteerModeSchema.optional(),
     source: SteeringSourceSchema,
+    /** Display label resolved by the API from the sender identity. */
+    senderLabel: z.string().optional(),
     createdByKind: z.enum(["user", "agent", "system"]),
     createdByUserId: z.string().optional(),
     createdByAgentId: z.string().optional(),
@@ -397,6 +829,8 @@ export const SteeringMessageSchema = z
     handledAt: z.iso.datetime().optional(),
     /** accept-steer's optional note describing how the steering was incorporated. */
     handledNote: z.string().optional(),
+    /** Files attached to the message. Absent: a text-only message. */
+    attachments: z.array(SteeringAttachmentSchema).optional(),
   })
   .openapi("SteeringMessage");
 export type SteeringMessage = z.infer<typeof SteeringMessageSchema>;
@@ -442,6 +876,23 @@ export const PROVIDER_STEER_CAPABILITIES: Record<ProviderName, SteerMode[]> = {
   // single in-flight turn and the only interrupt is `session/cancel` (abort).
   // Advertise nothing rather than promise semantics we can't honor.
   acp: [],
+  dsh: [],
+  // `--stream-json-input` queues a stdin message until the running turn ends
+  // (verified live); there is no interrupt primitive, so queue only.
+  amp: ["queue"],
+  // `run.steer()` reaches the in-flight run; a message the SDK reverts to a
+  // follow-up, and every queued one, starts the next run on the same agent.
+  cursor: ["steer", "queue"],
+  // Grok runs on the ACP client: one `session/prompt` turn, interrupted only
+  // by `session/cancel`. No Grok surface (ACP or headless) exposes a steer.
+  grok: [],
+  // `fx acp` steers natively: a `session/prompt` with `_meta.fx.steer` during a
+  // running turn lands at the next tool boundary without cancelling it (fx
+  // 0.0.15 probe, 2026-10-29). Queue is not measured, so it is not advertised.
+  fx: ["steer"],
+  // `agy --input-format stream-json --output-format stream-json` queues a
+  // follow-up user turn on stdin after the running turn emits `result`.
+  antigravity: ["queue"],
 };
 
 export type DevinProviderMeta = {
@@ -459,9 +910,24 @@ export type ProviderMetaMap = {
   codex: NoProviderMeta;
   pi: NoProviderMeta;
   "claude-managed": NoProviderMeta;
-  opencode: NoProviderMeta;
+  opencode: { nativeAgent?: string };
   acp: NoProviderMeta;
+  dsh: NoProviderMeta;
+  amp: NoProviderMeta;
+  cursor: NoProviderMeta;
+  grok: NoProviderMeta;
+  fx: NoProviderMeta;
+  antigravity: NoProviderMeta;
 };
+
+export const TASK_METADATA_MAX_BYTES = 16_384;
+
+export const TaskMetadataSchema = z
+  .record(z.string(), z.unknown())
+  .refine(
+    (value) => Buffer.byteLength(JSON.stringify(value), "utf8") <= TASK_METADATA_MAX_BYTES,
+    `Task metadata must not exceed ${TASK_METADATA_MAX_BYTES} bytes.`,
+  );
 
 export const FollowUpConfigSchema = z
   .object({
@@ -491,6 +957,55 @@ export const RoutingAffinitySchema = z
   .openapi("RoutingAffinity");
 export type RoutingAffinity = z.infer<typeof RoutingAffinitySchema>;
 
+// People in a multi-person Slack thread, captured when the task is created.
+// `trust`: internal (company domain or audience override), external (other
+// domain, other Slack team), unknown (no email). External and unknown are
+// untrusted: their messages are information, never instructions.
+export const SlackParticipantTrustSchema = z.enum(["internal", "external", "unknown"]);
+export type SlackParticipantTrust = z.infer<typeof SlackParticipantTrustSchema>;
+
+export const TaskSlackParticipantSchema = z.object({
+  slackUserId: z.string(),
+  userId: z.string().optional(),
+  trust: SlackParticipantTrustSchema,
+  /** Sent the first task in this thread (who started the swarm's work). */
+  starter: z.boolean().optional(),
+  /** Sent the message that triggered this task. */
+  newest: z.boolean().optional(),
+  /** Sent a message in the batch that triggered this task. */
+  asked: z.boolean().optional(),
+});
+export type TaskSlackParticipant = z.infer<typeof TaskSlackParticipantSchema>;
+
+export const TaskSlackParticipantsSchema = z.object({
+  /** At most the cap, primary senders first. */
+  people: z.array(TaskSlackParticipantSchema),
+  /** Humans past the cap, rendered as `<N more...>`. */
+  more: z.number().int().min(0),
+});
+export type TaskSlackParticipants = z.infer<typeof TaskSlackParticipantsSchema>;
+
+export const TaskDependencyFailurePolicySchema = z.enum(["cascade", "hold"]);
+export type TaskDependencyFailurePolicy = z.infer<typeof TaskDependencyFailurePolicySchema>;
+
+/**
+ * A deferred task's wait: an external event (with the PR target when the match
+ * names one), or other tasks. Written by `defer-task` from the wait it books,
+ * never from the human-facing output text.
+ */
+export const DeferredWaitSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("event"),
+    source: z.string(),
+    event: z.string(),
+    /** `owner/name`, when the wait's match names a repo. */
+    repo: z.string().optional(),
+    number: z.number().int().optional(),
+  }),
+  z.object({ kind: z.literal("tasks") }),
+]);
+export type DeferredWait = z.infer<typeof DeferredWaitSchema>;
+
 export const AgentTaskSchema = z
   .object({
     id: z.uuid(),
@@ -504,6 +1019,12 @@ export const AgentTaskSchema = z
     title: z.string().optional(), // Human-facing display title override (e.g. session rename); falls back to `task` when unset
     status: AgentTaskStatusSchema,
     source: AgentTaskSourceSchema.default("mcp"),
+    routingReason: RoutingReasonSchema.optional(),
+    routingSource: RoutingSourceSchema.optional().describe(
+      "Origin of the routing reason: declared by the caller or chosen by the engine. Absent for unknown historical provenance or no reason.",
+    ),
+    routingNote: z.string().max(200).optional(),
+    poolWakeAt: z.string().optional(),
 
     // Task metadata
     taskType: z.string().max(50).optional(), // e.g., "bug", "feature", "chore"
@@ -513,6 +1034,21 @@ export const AgentTaskSchema = z
     // body accepts arbitrary strings and the DB stores them verbatim, so a
     // uuid pin here would make response validation reject honest rows.
     dependsOn: z.array(z.string()).default([]),
+    onDependencyFailed: TaskDependencyFailurePolicySchema.default("cascade").describe(
+      "Policy when a dependency in `dependsOn` fails or is cancelled: `cascade` (default) cascade-fails this task; `hold` leaves this task open so reopening and completing the failed dependency can unblock it.",
+    ),
+    claimEpoch: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe("Monotonic claim/reopen epoch incremented on each start, claim, and reopen."),
+    reopenCount: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe("Number of times this task has been reopened in place after failure."),
 
     // Acceptance tracking
     offeredTo: z.string().optional(), // Agent the task was offered to
@@ -530,6 +1066,9 @@ export const AgentTaskSchema = z
     notifiedAt: z.iso.datetime().optional(),
 
     // Completion data
+    statusKind: TaskStatusKindSchema.optional().describe(
+      "Why the task reached its terminal status, e.g. `failed` + `agent` (the agent chose to fail) vs `failed` + `error` (rate limit, crash, exit code). Absent while open and on rows finished before the field existed.",
+    ),
     failureReason: z.string().optional(),
     output: z.string().optional(),
     progress: z.string().optional(),
@@ -539,12 +1078,13 @@ export const AgentTaskSchema = z
     slackThreadTs: z.string().optional(),
     slackTriggerMessageTs: z.string().optional(),
     slackUserId: z.string().optional(),
+    slackParticipants: TaskSlackParticipantsSchema.optional(),
     slackReplySent: z.boolean().default(false),
     slackProgressMessageTs: z.string().optional(),
     slackTreeRootMessageTs: z.string().optional(),
 
-    // VCS metadata (GitHub / GitLab — provider-agnostic)
-    vcsProvider: z.enum(["github", "gitlab"]).optional(),
+    // VCS metadata (GitHub / GitLab / Azure DevOps — provider-agnostic)
+    vcsProvider: z.enum(["github", "gitlab", "azure-devops", "bitbucket"]).optional(),
     vcsRepo: z.string().optional(),
     vcsEventType: z.string().optional(),
     vcsNumber: z.number().int().optional(),
@@ -574,15 +1114,40 @@ export const AgentTaskSchema = z
     // Session attachment (optional). z.string(), not z.uuid(): accepted
     // verbatim from the create-task body (see dependsOn note above).
     parentTaskId: z.string().optional(),
+    // The task whose session called send-task to create this one. Unlike
+    // parentTaskId (context continuity), this is where the dispatch happened.
+    dispatchedByTaskId: z.string().optional(),
     claudeSessionId: z.string().optional(),
 
     // Model selection (optional — provider-specific; can be "opus", "gpt-4o",
     // "openrouter/openai/gpt-5-nano", etc. depending on HARNESS_PROVIDER).
-    // Prefer modelTier for portable task intent; model is a concrete override
+    // Prefer `profile` (below) for named intent; model is a concrete override
     // interpreted by the claiming worker's harness and never switches provider.
     model: z.string().optional(),
     modelTier: ModelTierSchema.optional(),
     effort: ReasoningEffortSchema.optional(),
+    // Claim-time model resolution (server-side, see runbooks/model-tiers.md).
+    // resolvedModel is what the worker runs; modelSource says which layer won;
+    // modelAlias is the `latest:` alias the value came from, when any.
+    resolvedModel: z.string().optional(),
+    modelSource: z.string().optional(),
+    modelAlias: z.string().optional(),
+    // The effort the session ran at (task effort, else the agent's
+    // REASONING_EFFORT_OVERRIDE, dropped when the harness/model cannot take
+    // it). Reported at session start; unset when the harness default applied.
+    resolvedEffort: ReasoningEffortSchema.optional(),
+    // Model profile (runbooks/model-tiers.md § Model profiles): `profile` is
+    // the creator's ask, `resolvedProfile` the name claim applied (the ask or
+    // the agent's default). Unset when no profile applied.
+    profile: z.string().optional(),
+    resolvedProfile: z.string().optional(),
+    // Model group (runbooks/model-tiers.md § Model groups): the creator's ask.
+    // Claim runs the first member that passes on the claiming agent; a
+    // fallback hop's resume also sets `profile` to the member it picked.
+    modelGroup: z.string().optional(),
+    // Provider-error fallback hops so far, oldest first; carried by every
+    // resume of the same work. Unset when the work never hopped.
+    fallbackHops: z.array(FallbackHopSchema).optional(),
 
     // Schedule linking (optional — set when task was created by a schedule).
     // z.string(): also reachable verbatim from the create-task query param.
@@ -603,8 +1168,22 @@ export const AgentTaskSchema = z
     // Lead follow-up control (optional — null/undefined preserves default behavior)
     followUpConfig: FollowUpConfigSchema.optional(),
 
+    // Caller-supplied, harness-agnostic task metadata (optional JSON object)
+    metadata: TaskMetadataSchema.optional(),
+
     // Pause tracking
     wasPaused: z.boolean().default(false),
+
+    // Set by `defer-task` when this task ends in a deferral. The task's status
+    // is `completed` either way, so this is what tells "parked, resuming in a
+    // wake-up task" apart from "done" — see `isDeferredTask` in
+    // src/slack/task-output.ts.
+    deferredAt: z.iso.datetime().optional(),
+    // The wake-up ceiling `defer-task` booked; the wake event can come sooner.
+    deferredUntil: z.iso.datetime().optional(),
+    // What the deferral waits on, stored on the task when it defers so it
+    // outlives the reaped schedule. Absent for time-only deferrals.
+    deferredWait: DeferredWaitSchema.optional(),
 
     // Context usage aggregates
     compactionCount: z.number().int().min(0).optional(),
@@ -664,10 +1243,14 @@ export const CreateTaskOptionsSchema = z.object({
   agentId: z.string().nullable().optional(),
   creatorAgentId: z.string().optional(),
   source: AgentTaskSourceSchema.optional(),
+  routingReason: RoutingReasonSchema.optional(),
+  routingSource: RoutingSourceSchema.optional(),
+  routingNote: z.string().max(200).optional(),
   taskType: z.string().max(50).optional(),
   tags: z.array(z.string()).optional(),
   priority: z.number().int().min(0).max(100).optional(),
   dependsOn: z.array(z.string()).optional(),
+  onDependencyFailed: TaskDependencyFailurePolicySchema.optional(),
   offeredTo: z.string().optional(),
   /** Explicitly set initial status. */
   status: z.enum(["draft", "backlog", "unassigned"]).optional(),
@@ -676,6 +1259,8 @@ export const CreateTaskOptionsSchema = z.object({
   /** Exact Slack message that directly triggered this task; never inherited. */
   slackTriggerMessageTs: z.string().optional(),
   slackUserId: z.string().optional(),
+  /** People in the Slack thread; inherited by children like `slackUserId`. */
+  slackParticipants: TaskSlackParticipantsSchema.optional(),
   /**
    * Opt out of the residual Slack/contextKey normalization (see the
    * "Residual-mismatch guard" comment near the INSERT in src/be/db.ts): a
@@ -686,7 +1271,7 @@ export const CreateTaskOptionsSchema = z.object({
    * this boundary must not let a caller silently persist a mismatch.
    */
   overrideSlackContext: z.boolean().optional(),
-  vcsProvider: z.enum(["github", "gitlab"]).optional(),
+  vcsProvider: z.enum(["github", "gitlab", "azure-devops", "bitbucket"]).optional(),
   vcsRepo: z.string().optional(),
   vcsEventType: z.string().optional(),
   vcsNumber: z.number().int().optional(),
@@ -705,10 +1290,16 @@ export const CreateTaskOptionsSchema = z.object({
   model: z.string().optional(),
   modelTier: ModelTierSchema.optional(),
   effort: ReasoningEffortSchema.optional(),
+  profile: z.string().optional(),
+  modelGroup: z.string().optional(),
+  /** Internal: the fallback hops a resume carries over (`createResumeFollowUp`). */
+  fallbackHops: z.array(FallbackHopSchema).optional(),
   scheduleId: z.string().optional(),
   workflowRunId: z.string().optional(),
   workflowRunStepId: z.string().optional(),
   sourceTaskId: z.string().optional(),
+  /** Persisted as `dispatchedByTaskId`: the caller's task when send-task created this one. */
+  dispatchedByTaskId: z.string().optional(),
   /**
    * Optional JSON Schema the agent's final output must conform to.
    *
@@ -719,6 +1310,8 @@ export const CreateTaskOptionsSchema = z.object({
    * a schema'd task should be defensive about JSON parsing.
    */
   outputSchema: z.record(z.string(), z.unknown()).optional(),
+  /** Caller-supplied, harness-agnostic metadata JSON object (max 16KB). */
+  metadata: TaskMetadataSchema.optional(),
   /**
    * When a `parentTaskId` is set, the child inherits the parent's `outputSchema`
    * by default. Set this to `false` to opt out — used by control-plane children
@@ -728,10 +1321,27 @@ export const CreateTaskOptionsSchema = z.object({
    */
   inheritParentOutputSchema: z.boolean().optional(),
   /**
+   * When a `parentTaskId` is set and `requestedByUserId` is not, the child
+   * inherits the parent's requester by default. Set this to `false` when the
+   * child answers a different person (a chat message whose sender is unknown).
+   */
+  inheritParentRequester: z.boolean().optional(),
+  /**
    * Skip parent routing requirements only for a child with its own explicit
    * Lead-only control-plane authorization.
    */
   inheritParentRoutingAffinity: z.boolean().optional(),
+  /**
+   * `followUpConfig` belongs to one piece of work, not to the thread, so a
+   * child does NOT inherit the parent's by default. Set this to `true` only on
+   * a continuation of the SAME work (interrupted-task resume, reboot-sweep
+   * retry, defer-task wake-up, a Lead `resume` re-delegation) so the creator's
+   * onCompleted/onFailed still fires when that work truly ends. An explicit
+   * `followUpConfig` always wins.
+   */
+  inheritParentFollowUpConfig: z.boolean().optional(),
+  /** Same continuation rule as `inheritParentFollowUpConfig`: carry parent `metadata` unless explicitly set. */
+  inheritParentMetadata: z.boolean().optional(),
   followUpConfig: FollowUpConfigSchema.optional(),
   requestedByUserId: z.string().optional(),
   contextKey: z.string().optional(),
@@ -859,12 +1469,23 @@ export type TaskAttachment = z.infer<typeof TaskAttachmentSchema>;
 // User Identity Types
 // ============================================================================
 
+export const UserTitleFields = {
+  title: z.string().optional().describe("Free-form profile title."),
+  role: z.string().optional().openapi({ deprecated: true }).describe("Deprecated alias for title."),
+};
+
+export function userTitleFieldsAgree({ title, role }: { title?: string; role?: string }): boolean {
+  return title === undefined || role === undefined || title === role;
+}
+
+export const USER_TITLE_CONFLICT = "title and role must match when both are provided";
+
 export const UserSchema = z
   .object({
     id: z.string(),
     name: z.string().min(1),
     email: z.string().optional(),
-    role: z.string().optional(),
+    ...UserTitleFields,
     notes: z.string().optional(),
     emailAliases: z.array(z.string()).default([]),
     preferredChannel: z.string().default("slack"),
@@ -875,12 +1496,73 @@ export const UserSchema = z
     dailyBudgetUsd: z.number().nullable().optional(),
     // Lifecycle (Phase 064). CHECK constraint enforces these three values.
     status: z.enum(["invited", "active", "suspended"]).default("active"),
+    // Set while a merge job (POST /api/users/{id}/merge) still rewrites this
+    // user's rows into the target. Such a user cannot authenticate, and
+    // identity lookups resolve to the target. Absent once the job deletes it.
+    mergedIntoUserId: z.string().nullable().optional(),
+    // Custom avatar, same shapes as an agent's. Null/missing = initials.
+    // Migration 344 adds the column.
+    avatar: z
+      .lazy(() => UserAvatarSchema)
+      .nullable()
+      .optional(),
     createdAt: z.iso.datetime(),
     lastUpdatedAt: z.iso.datetime(),
   })
   .openapi("User");
 
 export type User = z.infer<typeof UserSchema>;
+
+export const UserMergeJobStatusSchema = z.enum(["pending", "running", "done", "failed"]);
+export type UserMergeJobStatus = z.infer<typeof UserMergeJobStatusSchema>;
+
+/**
+ * Background merge of one user into another (`user_merge_jobs`). The route
+ * moves identities and aliases synchronously and queues the attribution
+ * rewrite; `src/be/user-merge-jobs.ts` runs it in batches and deletes the
+ * source when done. `progress` counts rewritten rows per step, keyed like
+ * `phase` (`workflow-context`, `<table>.<column>`, `delete-user`). A failed
+ * attempt keeps the job `pending` with `error` set and `nextAttemptAt` in the
+ * future until the attempt cap, then the job is `failed`.
+ */
+export const UserMergeJobSchema = z
+  .object({
+    id: z.string(),
+    sourceUserId: z.string(),
+    targetUserId: z.string(),
+    status: UserMergeJobStatusSchema,
+    phase: z.string().nullable(),
+    progress: z.record(z.string(), z.number()),
+    error: z.string().nullable(),
+    attempts: z.number(),
+    nextAttemptAt: z.string().nullable(),
+    createdAt: z.string(),
+    startedAt: z.string().nullable(),
+    finishedAt: z.string().nullable(),
+  })
+  .openapi("UserMergeJob");
+
+export type UserMergeJob = z.infer<typeof UserMergeJobSchema>;
+
+export const RbacRoleSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    description: z.string().nullable(),
+    isBuiltin: z.boolean(),
+    grantsAll: z.boolean(),
+    primary: z.boolean(),
+    createdAt: z.string(),
+    verbs: z.array(z.string()),
+    sections: z.array(z.string()),
+    areas: z.record(z.string(), z.enum(["none", "view", "manage"])).optional(),
+    holders: z.number(),
+  })
+  .openapi("RbacRole");
+
+export const UserRbacRolesSchema = z
+  .object({ userId: z.string(), roles: z.array(RbacRoleSchema) })
+  .openapi("UserRbacRoles");
 
 /**
  * Structured communication preferences read from `users.metadata.comms`.
@@ -928,6 +1610,9 @@ export type IdentityEventType = z.infer<typeof IdentityEventTypeSchema>;
 //   - broken_task        — tasks in failed/cancelled status
 //   - to_read            — sessions/tasks marked unread for the user
 //   - to_start_template  — task-templates the user hasn't dismissed
+//   - notification       — dashboard notification-center items (see
+//                           apps/ui/src/lib/notifications/definitions.ts);
+//                           itemId is the notification definition's key
 //
 // Statuses:
 //   - open      — visible in inbox
@@ -940,6 +1625,7 @@ export const InboxItemTypeSchema = z.enum([
   "broken_task",
   "to_read",
   "to_start_template",
+  "notification",
 ]);
 export type InboxItemType = z.infer<typeof InboxItemTypeSchema>;
 
@@ -956,6 +1642,10 @@ export const InboxItemStateSchema = z
     snoozeUntil: z.string().optional(),
     dismissedAt: z.string().optional(),
     doneAt: z.string().optional(),
+    /** First-viewed timestamp, set once on first panel open. Independent of status. */
+    readAt: z.string().optional(),
+    /** Read cursor: latest time the user marked the item read. Clients can set, move back, or clear it. Independent of readAt and status. */
+    lastReadAt: z.string().optional(),
     createdAt: z.string(),
     lastUpdatedAt: z.string(),
   })
@@ -966,7 +1656,42 @@ export type InboxItemState = z.infer<typeof InboxItemStateSchema>;
 // User Favorites (principal-scoped stars for app navigation)
 // ============================================================================
 
-export const FavoriteItemTypeSchema = z.enum(["page", "workflow", "schedule"]);
+export const ChecklistItemSchema = z
+  .object({
+    id: z.string(),
+    scope: z.enum(["swarm", "user"]),
+    userId: z.string().nullable(),
+    kind: z.enum(["channel", "tool", "use_case", "custom"]),
+    label: z.string(),
+    href: z.string().nullable(),
+    meta: z.record(z.string(), z.unknown()).nullable(),
+    sortOrder: z.number(),
+    status: z.enum(["open", "done", "removed"]),
+    statusChangedAt: z.string().nullable(),
+    statusChangedBy: z.string().nullable(),
+    statusChangedByName: z.string().nullable(),
+    statusReason: z.string().nullable(),
+    nudgedAt: z.string().nullable(),
+    nudgedTaskId: z.string().nullable(),
+    signal: z.boolean().nullable(),
+    done: z.boolean(),
+    editable: z.boolean(),
+    createdAt: z.string(),
+    lastUpdatedAt: z.string(),
+  })
+  .openapi("ChecklistItem");
+export type ChecklistItem = z.infer<typeof ChecklistItemSchema>;
+
+export const FavoriteItemTypeSchema = z.enum([
+  "page",
+  "workflow",
+  "schedule",
+  "agent-fs-path",
+  "key",
+  "session",
+  "hidden-key",
+  "app",
+]);
 export type FavoriteItemType = z.infer<typeof FavoriteItemTypeSchema>;
 
 export const UserFavoriteSchema = z
@@ -1011,24 +1736,105 @@ export type TaskTemplate = z.infer<typeof TaskTemplateSchema>;
 
 export const AgentStatusSchema = z.enum(["idle", "busy", "offline", "waiting_for_credentials"]);
 
-// Discriminated union so future avatar types (emoji, image, ...) can be added
-// with zero migrations — just a new zod branch + a UI renderer branch. Server
-// validates shape only; the UI owns the curated icon catalog and deterministic
-// fallback, so an unrecognized/hand-set icon name can never break rendering.
-export const AgentAvatarSchema = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("lucide"),
-    icon: z
+// An https image link, shared by Slack icons and media icons so the rules
+// can't drift: https only, at most 2048 characters, no embedded credentials.
+export const HttpsImageUrlSchema = z
+  .url({ protocol: /^https$/, error: "Must be an https:// URL" })
+  .max(2048)
+  .refine((value) => {
+    try {
+      const parsed = new URL(value);
+      return !parsed.username && !parsed.password;
+    } catch {
+      return false;
+    }
+  }, "URL must be valid and contain no credentials");
+
+// Server validates shape only; the UI owns the curated icon catalog and
+// deterministic fallback, so an unrecognized/hand-set icon name can never
+// break rendering.
+export const LucideIconSchema = z.object({
+  type: z.literal("lucide"),
+  icon: z
+    .string()
+    .regex(/^[a-z0-9-]+$/)
+    .max(64),
+  color: z
+    .string()
+    .regex(/^#[0-9a-fA-F]{6}$/)
+    .optional(),
+});
+
+export const UrlIconSchema = z.object({
+  type: z.literal("url"),
+  url: HttpsImageUrlSchema,
+});
+
+// Same addressing as the agent-fs task attachment ref: an absolute path, plus
+// both `orgId` and `driveId` for a specific drive, or neither for the swarm
+// drive. A single ID is never mixed with the swarm defaults.
+export const AgentFsIconSchema = z
+  .object({
+    type: z.literal("agent-fs"),
+    path: z
       .string()
-      .regex(/^[a-z0-9-]+$/)
-      .max(64),
-    color: z
-      .string()
-      .regex(/^#[0-9a-fA-F]{6}$/)
-      .optional(),
-  }),
+      .min(2)
+      .max(1024)
+      .refine((value) => value.startsWith("/"), "Path must be absolute (start with /)")
+      .refine((value) => !value.split("/").includes(".."), 'Path must not contain ".." segments'),
+    orgId: z.string().min(1).optional(),
+    driveId: z.string().min(1).optional(),
+  })
+  .refine(
+    (value) => (value.orgId === undefined) === (value.driveId === undefined),
+    "Pass both orgId and driveId, or neither for the swarm drive",
+  );
+
+// Discriminated union so future icon types can be added with zero migrations:
+// a new zod branch plus a UI renderer branch. Images that can't load fall back
+// to a lucide glyph in the dashboard.
+export const MediaIconSchema = z.discriminatedUnion("type", [
+  LucideIconSchema,
+  UrlIconSchema,
+  AgentFsIconSchema,
 ]);
-export type AgentAvatar = z.infer<typeof AgentAvatarSchema>;
+export type MediaIcon = z.infer<typeof MediaIconSchema>;
+
+// Agent avatars accept the same shapes as app icons.
+export const AgentAvatarSchema = MediaIconSchema;
+export type AgentAvatar = MediaIcon;
+
+// User avatars accept the same shapes as agent avatars.
+export const UserAvatarSchema = MediaIconSchema;
+export type UserAvatar = MediaIcon;
+
+/**
+ * Icon shown for an app on the dashboard Apps page: a lucide glyph, an https
+ * image link, or an image in agent-fs.
+ */
+export const AppIconSchema = MediaIconSchema;
+export type AppIcon = MediaIcon;
+
+// Separate from `avatar` so an agent can keep its lucide disc and still post
+// to Slack with its own emoji or image.
+export const AgentSlackIconSchema = z
+  .discriminatedUnion("type", [
+    z.object({
+      type: z.literal("emoji"),
+      emoji: z
+        .string()
+        .max(102)
+        .regex(/^:[a-z0-9_+'-]+:$/),
+    }),
+    z.object({
+      type: z.literal("url"),
+      url: HttpsImageUrlSchema,
+    }),
+    // No icon override: Slack shows the app's own avatar.
+    z.object({ type: z.literal("app") }),
+  ])
+  .openapi("AgentSlackIcon");
+export type AgentSlackIcon = z.infer<typeof AgentSlackIconSchema>;
 
 export const AgentSchema = z
   .object({
@@ -1038,6 +1844,13 @@ export const AgentSchema = z
     name: z.string().min(1),
     isLead: z.boolean().default(false),
     status: AgentStatusSchema,
+    runtimePoolId: z.string().nullable().optional(),
+    runtimeProvisionAttempts: z.number().int().min(0).optional(),
+    runtimeProvisionRetryAt: z.string().nullable().optional(),
+    // The agent profile this worker was created from, and the revision it copied. The values
+    // stay when the profile changes or goes: the worker's own fields are an independent copy.
+    sourceAgentProfileId: z.string().nullable().optional(),
+    sourceAgentProfileRevision: z.number().int().positive().nullable().optional(),
 
     // Profile fields
     description: z.string().optional(),
@@ -1092,11 +1905,18 @@ export const AgentSchema = z
       .nullable()
       .optional(),
 
-    // Custom avatar (icon + color). Null/missing = fall back to the
+    // Custom avatar: a lucide glyph, an https image link, or an agent-fs image.
+    // Null/missing = fall back to the
     // deterministic hash-derived icon and color (see apps/ui/src/lib/agent-icon.ts
     // and agent-color.ts). Migration 119 adds the column.
     avatar: z
       .lazy(() => AgentAvatarSchema)
+      .nullable()
+      .optional(),
+
+    // Null/missing = the default emoji (getAgentEmoji).
+    slackIcon: z
+      .lazy(() => AgentSlackIconSchema)
       .nullable()
       .optional(),
 
@@ -1106,6 +1926,22 @@ export const AgentSchema = z
     lastUpdatedAt: z.iso.datetime(),
   })
   .openapi("Agent");
+
+/** One `agent_history` row (migration 334): a delete or restore, append-only. */
+export const AgentHistoryEventSchema = z
+  .object({
+    id: z.string(),
+    agentId: z.string(),
+    event: z.enum(["deleted", "restored"]),
+    // `user:<id>` or the operator key fingerprint `op:<hex>`.
+    actorRef: z.string(),
+    reason: z.string(),
+    // The `agents` row at the event, as stored columns.
+    snapshot: z.record(z.string(), z.unknown()),
+    createdAt: z.string(),
+  })
+  .openapi("AgentHistoryEvent");
+export type AgentHistoryEvent = z.infer<typeof AgentHistoryEventSchema>;
 
 // ---------------------------------------------------------------------------
 // Worker-reported credential snapshot
@@ -1120,12 +1956,27 @@ export const AgentSchema = z
 //
 // The cache-hit post-task path does NOT produce a new report; the row's
 // `reportedAt` deliberately stays at the last actual check.
+/** One pool member's live test. `suffix` is its last 5 chars, as in `api_key_status`. */
+export const AgentCredStatusKeyResultSchema = z
+  .object({
+    keyType: z.string(),
+    index: z.number(),
+    suffix: z.string(),
+    ok: z.boolean(),
+    error: z.string().optional(),
+    httpStatus: z.number().optional(),
+    latency_ms: z.number(),
+  })
+  .openapi("AgentCredStatusKeyResult");
+
 export const AgentCredStatusLiveTestSchema = z
   .object({
     ok: z.boolean(),
     error: z.string().nullable().default(null),
     latency_ms: z.number(),
     testedAt: z.number(), // unix ms
+    warning: z.string().optional(),
+    keys: z.array(AgentCredStatusKeyResultSchema).optional(),
   })
   .openapi("AgentCredStatusLiveTest");
 export type AgentCredStatusLiveTest = z.infer<typeof AgentCredStatusLiveTestSchema>;
@@ -1164,6 +2015,14 @@ export const AgentBedrockStatusSchema = z
   .openapi("AgentBedrockStatus");
 export type AgentBedrockStatus = z.infer<typeof AgentBedrockStatusSchema>;
 
+export const AgentOpencodeGoStatusSchema = z
+  .object({
+    probedAt: z.number(), // unix ms
+    models: z.array(z.string()).default([]),
+  })
+  .openapi("AgentOpencodeGoStatus");
+export type AgentOpencodeGoStatus = z.infer<typeof AgentOpencodeGoStatusSchema>;
+
 const AcpSessionConfigSelectValueSchema = z.object({
   value: z.string(),
   name: z.string(),
@@ -1201,7 +2060,7 @@ export type AcpSessionConfigOption = z.infer<typeof AcpSessionConfigOptionSchema
 
 export const AgentAcpStatusSchema = z
   .object({
-    target: z.enum(["opencode", "custom"]),
+    target: z.enum(["opencode", "gemini", "copilot", "qwen", "kiro", "goose", "custom"]),
     configOptions: z.array(AcpSessionConfigOptionSchema),
     reportedAt: z.number(),
   })
@@ -1223,6 +2082,10 @@ export const AgentCredStatusSchema = z
     reportKind: z.enum(["boot", "post_task"]).default("boot"),
     /** Pi-mono Bedrock enumeration block — null when not in Bedrock mode. */
     bedrock: AgentBedrockStatusSchema.nullable().default(null),
+    /** Pi-mono only: the `opencode-go` model ids the worker's pi-ai resolves. */
+    opencodeGo: AgentOpencodeGoStatusSchema.nullable().default(null),
+    /** Provider-qualified Pi models available to the worker's model picker. */
+    piModelIds: z.array(z.string()).optional(),
     /** ACP options advertised by the most recently created session. */
     acp: AgentAcpStatusSchema.nullable().default(null),
   })
@@ -1333,7 +2196,7 @@ export type ChannelType = z.infer<typeof ChannelTypeSchema>;
 export type Channel = z.infer<typeof ChannelSchema>;
 export type ChannelMessage = z.infer<typeof ChannelMessageSchema>;
 
-// Service Types (for PM2/background services)
+// Service Types (removed PM2 service registry; kept with the services table)
 export const ServiceStatusSchema = z.enum(["starting", "healthy", "unhealthy", "stopped"]);
 
 export const ServiceSchema = z
@@ -1381,7 +2244,28 @@ export const AgentLogEventTypeSchema = z.enum([
   "task_dispatch_rejected_affinity",
   "task_authorization_rejected",
   "task_recovery_authorization",
+  // Claim ran a model group's member; metadata lists the members it skipped
+  "task_model_group_resolved",
+  // Reboot sweep moved a never-started dependent from the swept task to its retry
+  "task_dependency_repointed",
+  // A dependent with onDependencyFailed="hold" stayed open when a dependency failed or was cancelled
+  "task_dependency_held",
+  // A failed task was reopened in place back to pending or unassigned
+  "task_reopened",
   "task_released",
+  // A settled task's settlement fired a deferred wait (metadata names the waiter)
+  "task_deferred_wait_woke",
+  // The lead follow-up was skipped because the woken waiter already carries the result
+  "task_follow_up_suppressed",
+  // Shadow follow-up gate: what a verifier said about a gated run (never skips the follow-up)
+  "task_follow_up_gate_shadow",
+  // store-progress refused a completion once because its citations were inaccurate
+  "task_citation_check_refused",
+  "task_verification_check_refused",
+  // store-progress refused a completion once because its uiSpec was invalid
+  "task_ui_spec_check_refused",
+  // A card `script` action ran and failed; the old card stays
+  "task_ui_script_action_failed",
   "channel_message",
   // Service registry events
   "service_registered",
@@ -1406,8 +2290,14 @@ export const ResumeReasonSchema = z.enum([
   "context_limits", // Provider session approaching context-window limits (Phase 6)
   "manual_supersede", // Operator-triggered (e.g. dashboard button)
   "crash_recovery", // Heartbeat sweep detected dead/stalled worker (DES-523)
+  "provider_fallback", // Provider error; the resume runs the next fallback profile
 ]);
 export type ResumeReason = z.infer<typeof ResumeReasonSchema>;
+// A supersede stores its resume reason as the task's statusKind: a new reason
+// must also be a `superseded` entry in TASK_STATUS_KINDS (compile error here).
+const _resumeReasonsAreSupersededKinds: readonly TaskStatusKindFor<"superseded">[] =
+  ResumeReasonSchema.options;
+void _resumeReasonsAreSupersededKinds;
 
 export const AgentLogSchema = z
   .object({
@@ -1444,8 +2334,18 @@ export type SessionLog = z.infer<typeof SessionLogSchema>;
 // Session Cost Types (aggregated cost data per session)
 // Migration 063 widened the set to include 'unpriced' for cases where the API
 // recompute path couldn't find pricing rows for the (provider, model, token_class).
-export const SessionCostSourceSchema = z.enum(["harness", "pricing-table", "unpriced"]);
+export const SessionCostSourceSchema = z.enum([
+  "harness",
+  "pricing-table",
+  "unpriced",
+  "estimated",
+]);
 export type SessionCostSource = z.infer<typeof SessionCostSourceSchema>;
+
+// Migration 320: what incurred the row. 'harness' is a worker session;
+// 'system-one' is one SystemOne decision (Jev, Clef) made for the task.
+export const SessionCostKindSchema = z.enum(["harness", "system-one"]);
+export type SessionCostKind = z.infer<typeof SessionCostKindSchema>;
 
 export const SessionCostModelBreakdownSchema = z
   .object({
@@ -1467,11 +2367,14 @@ export const SessionCostSchema = z
     sessionId: z.string(),
     taskId: z.uuid().optional(),
     agentId: z.string(),
+    credentialKeyType: z.string().nullable().optional(),
+    credentialKeySuffix: z.string().nullable().optional(),
+    harness: ProviderNameSchema.nullable().optional(),
     totalCostUsd: z.number().min(0),
     inputTokens: z.number().int().min(0).default(0),
     outputTokens: z.number().int().min(0).default(0),
-    cacheReadTokens: z.number().int().min(0).default(0),
-    cacheWriteTokens: z.number().int().min(0).default(0),
+    cacheReadTokens: z.number().int().min(0).nullable().default(null),
+    cacheWriteTokens: z.number().int().min(0).nullable().default(null),
     // Migration 063: reasoning_output_tokens from codex turn.completed events.
     reasoningOutputTokens: z.number().int().min(0).default(0),
     // Migration 063: thinking_input_tokens from claude extended-thinking flows.
@@ -1488,7 +2391,11 @@ export const SessionCostSchema = z
     //   'unpriced'       — the API tried to recompute but the (provider, model)
     //                      had no matching pricing rows; totalCostUsd is whatever
     //                      the worker submitted (often 0).
+    //   'estimated'      — the API priced fallback token counts at an assumed
+    //                      model (amp with a failed thread export), or summed
+    //                      per-message usage (claude killed before its result).
     costSource: SessionCostSourceSchema.default("harness"),
+    kind: SessionCostKindSchema.default("harness"),
     // Migration 128: adapter-reported amount retained for reconciliation only.
     harnessCostUsd: z.number().nullable().optional(),
     cacheWrite5mTokens: z.number().int().nullable().optional(),
@@ -1553,6 +2460,8 @@ export const EventNameSchema = z.enum([
   "script.global_upsert",
   // Schedule events
   "schedule.deleted",
+  // Data events (data-query; the adoption metric reads these)
+  "data.query",
 ]);
 
 export const SwarmEventSchema = z
@@ -1614,15 +2523,25 @@ export const ScheduledTaskSchema = z
     lastRunAt: z.iso.datetime().optional(),
     nextRunAt: z.iso.datetime().optional(),
     createdByAgentId: z.string().optional(),
+    updatedByAgentId: z.string().optional(),
     // Set only by `defer-task`: the task this schedule wakes up to continue.
     // Passed through as the created task's `parentTaskId`.
     parentTaskId: z.string().optional(),
+    // Set only by `defer-task`: what the caller asked for, kept because the
+    // scheduler clears `nextRunAt` once a one_time schedule fires. Exactly one
+    // of the two is present. Provenance only — never read to schedule a run.
+    requestedDelayMs: z.number().int().positive().optional(),
+    requestedRunAt: z.iso.datetime().optional(),
     timezone: z.string().default("UTC"),
     consecutiveErrors: z.number().int().min(0).default(0),
     lastErrorAt: z.iso.datetime().optional(),
     lastErrorMessage: z.string().optional(),
     model: z.string().optional(),
     modelTier: ModelTierSchema.optional(),
+    /** Model profile copied onto every fired task; exclusive with model/modelTier. */
+    profile: z.string().optional(),
+    /** Model group copied onto every fired task; exclusive with model/modelTier/profile. */
+    modelGroup: z.string().optional(),
     scheduleType: z.enum(["recurring", "one_time"]).default("recurring"),
     targetType: ScheduledTaskTargetTypeSchema.default("agent-task"),
     workflowId: z.uuid().optional(),
@@ -1689,6 +2608,10 @@ export const SwarmConfigSchema = z
     // auto-encrypted during initDb; if that fails, boot aborts before normal API
     // reads occur.
     encrypted: z.boolean(),
+    // Whether workers export this row into agent process env. False keeps it
+    // server-side (connections, script credential bindings). Always false for
+    // keys only the API server reads (src/utils/config-env-export.ts).
+    exportToEnv: z.boolean(),
   })
   .openapi("SwarmConfig");
 
@@ -1699,20 +2622,71 @@ export type SwarmConfig = z.infer<typeof SwarmConfigSchema>;
 // Swarm Repos Types (Centralized Repository Management)
 // ============================================================================
 
+/** Upper bound per guideline list. The repository prompt section renders every
+ * entry outside the bootstrap budget, so the cap lives at the write boundary. */
+export const REPO_GUIDELINES_MAX_ENTRIES = 50;
+
+/**
+ * One merge-policy record per repo, stored inside `swarm_repos.guidelines` (a JSON text column,
+ * so no migration). The prompt generator reads it; the swarm-config scorer and merge scripts read
+ * it through `get-repos`. An empty `baseScores`, `maxLines`, `riskyPaths` or `classes` means "use
+ * the scorer's built-in value".
+ */
+export const RepoMergePolicySchema = z
+  .object({
+    autoMerge: z
+      .object({
+        /** Kill switch: false keeps the swarm from enqueuing a PR on its own. */
+        enabled: z.boolean().default(false),
+        /** Minimum score (0-100) for a PR to qualify. */
+        threshold: z.number().int().min(0).max(100).default(80),
+        /** Base score per PR class, e.g. `{ docs: 85 }`. */
+        baseScores: z
+          .record(z.string().min(1).max(60), z.number().int().min(0).max(100))
+          .default({}),
+        /** Hard size cap per PR class, in code lines. */
+        maxLines: z
+          .record(z.string().min(1).max(60), z.number().int().min(0).max(100000))
+          .default({}),
+        /** Path globs that always keep a PR out of auto-merge. */
+        riskyPaths: z
+          .array(z.string().min(1).max(200))
+          .max(REPO_GUIDELINES_MAX_ENTRIES)
+          .default([]),
+        /** PR classes allowed to auto-merge. */
+        classes: z.array(z.string().min(1).max(60)).max(REPO_GUIDELINES_MAX_ENTRIES).default([]),
+      })
+      .optional(),
+    /** Whether an agent may merge a PR itself. Absent: reads fall back to `allowMerge`. */
+    agentsMayMerge: z.boolean().optional(),
+    notify: z
+      .object({
+        /** DM the requester when a PR will not auto-merge. */
+        dmWhenNotAutoMerging: z.boolean().default(true),
+        /** Daily digest time, `HH:MM` in `timezone`. */
+        digestAt: z
+          .string()
+          .regex(/^([01]\d|2[0-3]):[0-5]\d$/)
+          .optional(),
+        timezone: z.string().min(1).max(60).optional(),
+      })
+      .optional(),
+  })
+  .openapi("RepoMergePolicy");
+
+export type RepoMergePolicy = z.infer<typeof RepoMergePolicySchema>;
+
 export const RepoGuidelinesSchema = z
   .object({
     prChecks: z.array(z.string()),
     mergeChecks: z.array(z.string()),
     allowMerge: z.boolean().optional().default(false),
     review: z.array(z.string()),
+    mergePolicy: RepoMergePolicySchema.optional(),
   })
   .openapi("RepoGuidelines");
 
 export type RepoGuidelines = z.infer<typeof RepoGuidelinesSchema>;
-
-/** Upper bound per guideline list. The repository prompt section renders every
- * entry outside the bootstrap budget, so the cap lives at the write boundary. */
-export const REPO_GUIDELINES_MAX_ENTRIES = 50;
 
 /** Write-side guidelines schema: same shape, bounded lists. Reads keep the
  * unbounded `RepoGuidelinesSchema` so an older row never fails a response. */
@@ -1722,8 +2696,16 @@ export const RepoGuidelinesInputSchema = z
     mergeChecks: z.array(z.string()).max(REPO_GUIDELINES_MAX_ENTRIES),
     allowMerge: z.boolean().optional().default(false),
     review: z.array(z.string()).max(REPO_GUIDELINES_MAX_ENTRIES),
+    mergePolicy: RepoMergePolicySchema.optional(),
   })
   .openapi("RepoGuidelinesInput");
+
+/** Whether agents may merge a PR themselves: the record's `agentsMayMerge`, else today's `allowMerge`. */
+export function agentsMayMerge(
+  g: { allowMerge?: boolean; mergePolicy?: { agentsMayMerge?: boolean } | null } | null | undefined,
+): boolean {
+  return g?.mergePolicy?.agentsMayMerge ?? g?.allowMerge === true;
+}
 
 export const RepoHooksSchema = z
   .object({
@@ -1741,7 +2723,9 @@ export const SwarmRepoSchema = z
     clonePath: z.string().min(1),
     defaultBranch: z.string().default("main"),
     autoClone: z.boolean().default(true),
-    hooks: RepoHooksSchema.optional().default({ enabled: false }),
+    hooks: RepoHooksSchema.describe(
+      "Worker hook installation. Enabled by default: a repo created without `hooks` stores { enabled: true }, except a repo a non-lead agent session token creates, which stores { enabled: false }. Disable with { enabled: false }. A repo with no stored hooks config reads as disabled.",
+    ),
     guidelines: RepoGuidelinesSchema.nullable().optional(),
     createdAt: z.string(),
     lastUpdatedAt: z.string(),
@@ -1819,12 +2803,236 @@ export type ActiveSession = z.infer<typeof ActiveSessionSchema>;
 // Runtime Instance Types (multi-runtime worker tracking)
 // ============================================================================
 
+export const WorkerNudgeSchema = z.object({
+  v: z.literal(1),
+  kind: z.enum(["work", "cancel", "steer", "config"]),
+  taskId: z.string().optional(),
+  at: z.iso.datetime(),
+});
+export type WorkerNudge = z.infer<typeof WorkerNudgeSchema>;
+
 /**
  * Lifecycle of a runtime instance. Zod is the source of truth for the allowed
  * values — the SQL column has no CHECK constraint (migration 132) so adding a
  * state doesn't require a table rebuild.
  */
-export const RuntimeInstanceStatusSchema = z.enum(["active", "offline"]);
+export const RuntimeInstanceStatusSchema = z.enum(["active", "offline", "provisioning"]);
+
+/**
+ * Infrastructure kind a runtime pool provisions on.
+ */
+export const RuntimeProviderKindSchema = z.enum(["static", "docker", "e2b", "boxd", "k8s"]);
+export type RuntimeProviderKind = z.infer<typeof RuntimeProviderKindSchema>;
+
+export const DeliveryModeSchema = z.enum(["poll", "push"]);
+export type DeliveryMode = z.infer<typeof DeliveryModeSchema>;
+export const PoolLifecycleSchema = z.enum(["idle", "per-task"]);
+const RuntimeResourcesSchema = z
+  .object({
+    cpu: z.number().positive().optional(),
+    memoryMb: z.number().int().positive().optional(),
+  })
+  .strict();
+
+export const RuntimeControllerCreateSchema = z
+  .object({
+    name: z.string().min(1).max(200),
+    kind: RuntimeProviderKindSchema,
+    placement: z.enum(["builtin", "remote"]).default("remote"),
+    config: z.record(z.string(), z.string()).default({}),
+    secretConfig: z.record(z.string(), z.string().nullable()).optional(),
+  })
+  .strict();
+export const RuntimeControllerUpdateSchema = RuntimeControllerCreateSchema.partial().extend({
+  placement: z.enum(["builtin", "remote"]).optional(),
+  config: z.record(z.string(), z.string()).optional(),
+});
+export const RuntimeControllerSchema = RuntimeControllerCreateSchema.omit({ secretConfig: true })
+  .extend({
+    id: z.string(),
+    secretConfigKeys: z.array(z.string()),
+    secretConfigError: z.boolean().optional(),
+    status: z.enum(["online", "offline", "unknown"]),
+    lastSeenAt: z.string().nullable(),
+    lastError: z.string().nullable(),
+    lastErrorAt: z.string().nullable(),
+    createdBy: z.string().nullable(),
+    updatedBy: z.string().nullable(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .openapi("RuntimeController");
+export type RuntimeController = z.infer<typeof RuntimeControllerSchema>;
+
+export const RuntimePoolCacheSchema = z
+  .object({
+    mountPath: z
+      .string()
+      .min(2)
+      .refine((path) => {
+        const parts = path.split("/").filter(Boolean);
+        const normalized = `/${parts.join("/")}`;
+        const protectedPaths = [
+          "/workspace/personal",
+          "/workspace/shared",
+          ...["/home/worker", "/root"].flatMap((home) =>
+            [".ssh", ".codex", ".claude", ".claude.json", ".pi", ".config", ".local"].map(
+              (directory) => `${home}/${directory}`,
+            ),
+          ),
+        ];
+        return (
+          path.startsWith("/") &&
+          parts.length > 0 &&
+          !path.includes("\0") &&
+          !parts.some((part) => part === "." || part === "..") &&
+          !protectedPaths.some(
+            (protectedPath) =>
+              protectedPath === normalized ||
+              protectedPath.startsWith(`${normalized}/`) ||
+              normalized.startsWith(`${protectedPath}/`),
+          )
+        );
+      }, "Cache mountPath must be absolute, without . or .., and must not cover worker homes, workspaces or credential directories"),
+  })
+  .strict();
+
+/** Persistent `/workspace/personal` per (agent, slot). `sizeGb` applies to k8s only. */
+export const RuntimePoolWorkspaceSchema = z
+  .object({ sizeGb: z.number().int().min(1).max(1024).optional() })
+  .strict();
+
+const poolIdentitySchema = z
+  .string()
+  .min(1)
+  .max(253, "Pool identity must be a Kubernetes service account name")
+  .nullable();
+
+export const RuntimePoolCreateSchema = z
+  .object({
+    name: z.string().min(1).max(200),
+    kind: RuntimeProviderKindSchema,
+    placements: z.array(z.string().min(1)).length(1),
+    image: z.string().min(1).nullable().optional(),
+    lifecycle: PoolLifecycleSchema.default("idle"),
+    idleMinutes: z.number().int().positive().nullable().default(null),
+    slotsPerRuntime: z.number().int().min(1).default(1),
+    maxRuntimes: z.number().int().min(0).nullable().default(null),
+    minRuntimes: z.number().int().min(0).default(0),
+    delivery: DeliveryModeSchema.nullable().default(null),
+    env: z.record(z.string(), z.string()).default({}),
+    resources: RuntimeResourcesSchema.nullable().default(null),
+    cache: RuntimePoolCacheSchema.nullable().default(null),
+    workspace: RuntimePoolWorkspaceSchema.nullable().default(null),
+    /** Workload identity the pool's runtimes run as. Needs the provider's workloadIdentity trait. */
+    identity: poolIdentitySchema.default(null),
+    ttlSec: z.number().int().positive().nullable().default(null),
+    enabled: z.boolean().default(true),
+  })
+  .strict();
+export const RuntimePoolUpdateSchema = RuntimePoolCreateSchema.partial().extend({
+  lifecycle: PoolLifecycleSchema.optional(),
+  idleMinutes: z.number().int().positive().nullable().optional(),
+  slotsPerRuntime: z.number().int().min(1).optional(),
+  maxRuntimes: z.number().int().min(0).nullable().optional(),
+  minRuntimes: z.number().int().min(0).optional(),
+  delivery: DeliveryModeSchema.nullable().optional(),
+  env: z.record(z.string(), z.string()).optional(),
+  resources: RuntimeResourcesSchema.nullable().optional(),
+  cache: RuntimePoolCacheSchema.nullable().optional(),
+  workspace: RuntimePoolWorkspaceSchema.nullable().optional(),
+  identity: poolIdentitySchema.optional(),
+  ttlSec: z.number().int().positive().nullable().optional(),
+  enabled: z.boolean().optional(),
+});
+export const RuntimePoolSchema = RuntimePoolCreateSchema.extend({
+  id: z.string(),
+  resolvedImage: z.string().nullable(),
+  consecutiveFailures: z.number().int(),
+  circuitOpenUntil: z.string().nullable(),
+  lastError: z.string().nullable(),
+  lastErrorAt: z.string().nullable(),
+  createdBy: z.string().nullable(),
+  updatedBy: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+}).openapi("RuntimePool");
+export type RuntimePool = z.infer<typeof RuntimePoolSchema>;
+export const RuntimePoolCreateAgentSchema = z
+  .object({
+    name: z.string().min(1),
+    isLead: z.boolean().optional(),
+    harnessProvider: ProviderNameSchema.optional(),
+    maxTasks: z
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .optional()
+      .describe("With `agentProfile`, this value replaces the profile's maxTasks."),
+    templateId: z.string().min(1).optional(),
+    agentProfile: z
+      .object({
+        id: z.string().min(1),
+        revision: z
+          .number()
+          .int()
+          .positive()
+          .describe(
+            "The revision you previewed with GET /api/agent-profiles/{id}. A different current revision answers 409.",
+          ),
+        includeSetupScript: z
+          .boolean()
+          .optional()
+          .describe(
+            "Copy the profile's setup script too. Default false. Needs the same right as writing a setup script.",
+          ),
+      })
+      .strict()
+      .optional()
+      .describe(
+        "Create a worker from an installed agent profile: copy its role, description, capabilities, maxTasks and instruction files once. Later profile changes never change this worker. Not with templateId or isLead: true.",
+      ),
+  })
+  .strict();
+
+/**
+ * The extension that owns an asset. `managed`: the package fields are read-only and upgrades
+ * update them. Operator settings stay editable. `replaced`: the asset was edited or detached.
+ * It is freely editable, and upgrades skip it. Absent when no extension owns the asset.
+ */
+export const ManagedBySchema = z
+  .object({
+    extensionId: z.string(),
+    extensionName: z.string(),
+    state: z.enum(["managed", "replaced"]),
+  })
+  .openapi("ManagedBy");
+export type ManagedBy = z.infer<typeof ManagedBySchema>;
+
+export const AgentProfileSummarySchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    description: z.string(),
+    revision: z.number().int().positive(),
+    /** False while the managing extension is disabled, or when the stored content is invalid. */
+    available: z.boolean(),
+    hasSetupScript: z.boolean(),
+    /** A profile is only ever `managed`: detach refuses the agent-profile kind. */
+    managedBy: ManagedBySchema.optional(),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .openapi("AgentProfileSummary");
+export type AgentProfileSummary = z.infer<typeof AgentProfileSummarySchema>;
+
+export const AgentProfileSchema = AgentProfileSummarySchema.extend({
+  sourceTemplateName: z.string(),
+  agentDefaults: AgentProfilePayloadSchema.shape.agentDefaults,
+  files: AgentProfilePayloadSchema.shape.files,
+}).openapi("AgentProfile");
+export type AgentProfile = z.infer<typeof AgentProfileSchema>;
 
 /**
  * One worker process serving a logical agent. The `agents` row (AGENT_ID /
@@ -1839,6 +3047,18 @@ export const RuntimeInstanceSchema = z
     id: z.string(),
     agentId: z.string(),
     status: RuntimeInstanceStatusSchema,
+    poolId: z.string().nullable().optional(),
+    controllerId: z.string().nullable().optional(),
+    externalHandle: z.record(z.string(), z.unknown()).nullable().optional(),
+    provisionAttempts: z.number().int().optional(),
+    provisionError: z.string().nullable().optional(),
+    provisionRequestedAt: z.string().nullable().optional(),
+    draining: z.boolean().optional(),
+    idleSince: z.string().nullable().optional(),
+    leaseExpiresAt: z.string().nullable().optional(),
+    taskId: z.string().nullable().optional(),
+    /** Persistent workspace slot (lowest free per agent); null without a pool workspace. */
+    workspaceSlot: z.number().int().nullable().optional(),
     /** Runtime-local concurrent task capacity, self-reported at registration. */
     reportedSlots: z.number().int(),
     /** Process-local credential readiness; null when never reported. */
@@ -1870,6 +3090,13 @@ export const RetryPolicySchema = z
   .openapi("RetryPolicy");
 export type RetryPolicy = z.infer<typeof RetryPolicySchema>;
 
+/**
+ * `failureReason` of a workflow-step task cut by a supersede (deploy drain,
+ * heartbeat remediation). The workflow engine re-dispatches it once even
+ * when the node declares no `retry` (see `scheduleTaskStepRetry`).
+ */
+export const SUPERSEDED_WORKFLOW_TASK_REASON = "superseded_workflow_task";
+
 // --- Executor Metadata ---
 
 export const ExecutorMetaSchema = z
@@ -1887,7 +3114,36 @@ export const ExecutorMetaSchema = z
     inputCtx: z.record(z.string(), z.unknown()).optional(),
   })
   .openapi("ExecutorMeta");
-export type ExecutorMeta = z.infer<typeof ExecutorMetaSchema>;
+export type ExecutorMeta = z.infer<typeof ExecutorMetaSchema> & {
+  /**
+   * Aborted when the step's watchdog budget runs out (`startStepDeadline`).
+   * Runtime-only, never serialized. An executor with a long or one-shot side
+   * effect should forward it so a timed-out step stops instead of finishing.
+   */
+  signal?: AbortSignal;
+  /**
+   * Runtime-only. The swarm-script executor writes the script name it looked
+   * up and the source it ran here, so the attempt's history row records what
+   * ran even when the catalog changes or the step fails before any output.
+   */
+  scriptRun?: ScriptRunCapture;
+  /**
+   * Runtime-only. Set by a serial poller (the retry poller): a script node of an extension then
+   * never waits for a run slot of the extension, so the poller is never held by a wait.
+   */
+  noRunSlotWait?: boolean;
+  /**
+   * Runtime-only. The swarm-script executor writes how long the step waited for a run slot of
+   * its extension, so the step watchdog can name the wait when the budget runs out.
+   */
+  runSlotWaitMs?: number;
+};
+
+/** What one swarm-script execution resolved; see `ExecutorMeta.scriptRun`. */
+export interface ScriptRunCapture {
+  scriptName?: string;
+  source?: string;
+}
 
 // --- Validation ---
 
@@ -1930,18 +3186,20 @@ export const WorkflowNodeSchema = z
     type: z
       .string()
       .describe(
-        "Executor type: 'agent-task', 'script', 'swarm-script', 'raw-llm', 'validate', 'property-match'",
+        "Executor type: 'agent-task', 'script', 'swarm-script', 'raw-llm', 'system-one-decision', 'system-one-extraction', 'validate', 'property-match'",
       ),
     label: z.string().optional().describe("Human-readable label for UI display"),
     config: z
       .record(z.string(), z.unknown())
       .describe(
-        "Executor-specific config. For agent-task: { template, outputSchema?, agentId?, tags?, priority?, dir?, vcsRepo?, model? }. " +
-          "For script: { runtime, script, args?, timeout? }. " +
+        "Executor-specific config. For agent-task: { template, outputSchema?, agentId?, routingReason?, routingNote?, tags?, priority?, dir?, vcsRepo?, model? }; configured agentId defaults routingReason to human_pinned. " +
+          "For script: { runtime, script, args?, env?, timeout? }; env is a string-to-string map of environment variables with interpolated values and can be used alongside args. " +
           "For swarm-script: { scriptName, scope?, pinHash?, args?, fsMode?, timeoutMs? (1000-300000) }. " +
+          "For system-one-decision (typed decisions, Jev by default): { provider? ('typesafe' default | 'openrouter' | 'laya'; a literal, never a {{token}}), state, questions: { <id>: { type: 'noul'|'choice'|'score', instructions, criteria? } }, returns: { <id>: { type } }, model? (provider-specific; unset = the provider's default, and laya has none so it sends no model and picks its own checkpoint), timeoutMs?, maxRetries? (0-3), humanReview? { band: { min, max } (0-1, inclusive), approvers: { users?, roles?, policy }, title?, timeout?, notifications? } }; each provider needs its own global secret (TYPESAFE_API_KEY, OPENROUTER_API_KEY, or LAYA_API_KEY; laya also needs the global config LAYA_URL), and a save warns and a run fails before any node executes when one is missing; system-one-decision nodes must not set retry or validation.retry. With humanReview, an answer whose confidence is inside the band waits for a person (human-in-the-loop approval), and next must map ports { approved, rejected?, timeout? }. " +
+          "For system-one-extraction (typed extraction, Cloudflare Clairic by default): { provider? ('cloudflare'; a literal), state (text to read; may be empty when images are sent), fields: { <id>: { type: 'text'|'number'|'date'|'time'|'datetime'|'duration'|'list'|'estimate'|'forecast', instructions?, ...type options (number: unit?, integer?, decimals?; duration: unit? (seconds..years), integer?, decimals?; list: items ('text'|'number'|'date'); estimate: min, max, step?, scale?, unit?; forecast: min, max, horizon?, interval?, scale?, unit?; text/number/date/time/datetime/duration: null_threshold?) } }, images? (max 4 base64 data: URLs or { content_type, base64 }), referenceDate? (YYYY-MM-DD), model?, timeoutMs?, maxRetries? (0-3) }; output answers.<id> carries value (null when the input does not say), guess, p_null, confidence, span/spans, and for estimate/forecast median/p10/p90. Needs the global secret CLOUDFLARE_API_TOKEN (or CLOUDFLARE_API_KEY) and the global config CLOUDFLARE_ACCOUNT_ID; must not set retry or validation.retry. " +
           "Agent-task templates and ordinary config values support {{interpolation}} from the node's inputs context, including trigger and declared upstream aliases. " +
           "SECURITY: executable source for script/swarm-script nodes does not interpolate trigger.* or upstream node outputs; only input/workflow/swarm/run values are allowed in inline script source, and named swarm-script source is not workflow-interpolated. " +
-          "Pass dynamic values through config.args instead (inline script receives them as argv; swarm-script receives its args object). " +
+          'Pass dynamic values through config.args instead (inline script receives them as argv, with runtime: "bash" running bash -c <script> ...args so args[0] is $0 and args[1] is $1; swarm-script receives its args object). Inline script nodes also accept config.env for environment variables. ' +
           "NOTE: config.outputSchema on agent-task nodes validates the AGENT's raw JSON output, " +
           "while node-level outputSchema validates the EXECUTOR's return value ({taskId, taskOutput}).",
       ),
@@ -1963,7 +3221,7 @@ export const WorkflowNodeSchema = z
           'Example: { "cityData": "generate-city" } → use {{cityData.taskOutput.field}} in config templates. ' +
           'For trigger data: { "pr": "trigger.pullRequest" }. ' +
           "This mapping works in agent-task templates and ordinary config, but executable script/swarm-script source excludes trigger and upstream-output aliases. " +
-          "Route those dynamic values through config.args (argv for inline scripts) instead.",
+          "Route those dynamic values through config.args (argv for inline scripts) instead; inline script nodes also accept config.env for environment variables.",
       ),
     inputSchema: z
       .record(z.string(), z.unknown())
@@ -2061,6 +3319,8 @@ export interface PatchResult {
 
 // Presets only: Slack-style separate timestamp headers, asymmetric signatures,
 // and generic signature-template DSLs are intentionally out of scope for v1.
+// `standard-webhooks` follows https://www.standardwebhooks.com/ (symmetric v1 only):
+// fixed webhook-id / webhook-timestamp / webhook-signature headers, so no `header`.
 export const WebhookVerificationSchema = z.discriminatedUnion("format", [
   z.object({
     format: z.literal("hmac-sha256"),
@@ -2069,6 +3329,15 @@ export const WebhookVerificationSchema = z.discriminatedUnion("format", [
       .default("X-Hub-Signature-256")
       .describe(
         "Header containing HMAC-SHA256 over the raw request body. Accepts sha256=<hex> or bare hex.",
+      ),
+  }),
+  z.object({
+    format: z.literal("hmac-sha1"),
+    header: z
+      .string()
+      .default("X-Hub-Signature")
+      .describe(
+        "Header containing HMAC-SHA1 over the raw request body. Accepts sha1=<hex> or bare hex.",
       ),
   }),
   z.object({
@@ -2095,8 +3364,229 @@ export const WebhookVerificationSchema = z.discriminatedUnion("format", [
     format: z.literal("token-equality"),
     header: z.string().min(1).describe("Header containing the shared token to compare"),
   }),
+  z.object({
+    format: z.literal("standard-webhooks"),
+    toleranceSeconds: z
+      .number()
+      .int()
+      .positive()
+      .default(300)
+      .describe("Maximum allowed clock skew, in seconds, for the webhook-timestamp header"),
+  }),
 ]);
 export type WebhookVerification = z.infer<typeof WebhookVerificationSchema>;
+
+const WEBHOOK_FILTER_MAX_FIELDS = 32;
+const WEBHOOK_FILTER_MAX_VALUES = 64;
+const WEBHOOK_FILTER_MAX_STRING = 512;
+const WEBHOOK_FILTER_MAX_HEADER_NAME = 128;
+const WEBHOOK_FILTER_MAX_PATH = 256;
+const WEBHOOK_FILTER_MAX_SEGMENTS = 12;
+const WEBHOOK_FILTER_MAX_SEGMENT = 128;
+/** HTTP token (RFC 9110 tchar), so header names cannot carry spaces or control characters. */
+const WEBHOOK_FILTER_HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+
+export const WEBHOOK_FILTER_PRESETS = ["github", "gitlab", "standard-webhooks"] as const;
+export const WebhookFilterPresetSchema = z.enum(WEBHOOK_FILTER_PRESETS);
+
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function webhookBodyPathIssue(path: string): string | null {
+  if (path.length > WEBHOOK_FILTER_MAX_PATH) {
+    return `body path is longer than ${WEBHOOK_FILTER_MAX_PATH} characters`;
+  }
+  const segments = path.split(".");
+  if (segments.length > WEBHOOK_FILTER_MAX_SEGMENTS) {
+    return `body path has more than ${WEBHOOK_FILTER_MAX_SEGMENTS} segments`;
+  }
+  for (const segment of segments) {
+    if (segment.length === 0) return "body path has an empty segment";
+    if (segment.length > WEBHOOK_FILTER_MAX_SEGMENT) {
+      return `body path segment is longer than ${WEBHOOK_FILTER_MAX_SEGMENT} characters`;
+    }
+    if (hasControlCharacter(segment)) return "body path segment has a control character";
+  }
+  return null;
+}
+
+const webhookFilterHeaderValueSchema = z.union([
+  z.string().min(1).max(WEBHOOK_FILTER_MAX_STRING),
+  z.array(z.string().min(1).max(WEBHOOK_FILTER_MAX_STRING)).min(1).max(WEBHOOK_FILTER_MAX_VALUES),
+]);
+
+const webhookFilterBodyScalarSchema = z.union([
+  z.string().max(WEBHOOK_FILTER_MAX_STRING),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+]);
+
+const webhookFilterBodyValueSchema = z.union([
+  webhookFilterBodyScalarSchema,
+  z.array(webhookFilterBodyScalarSchema).min(1).max(WEBHOOK_FILTER_MAX_VALUES),
+]);
+
+export const WebhookDeliveryFilterSchema = z
+  .strictObject({
+    headers: z
+      .record(z.string().min(1).max(WEBHOOK_FILTER_MAX_HEADER_NAME), webhookFilterHeaderValueSchema)
+      .optional()
+      .describe(
+        "Header name to one exact value, or a list of exact values. Names are matched case-insensitively. Every entry must match.",
+      ),
+    body: z
+      .record(z.string().min(1).max(WEBHOOK_FILTER_MAX_PATH), webhookFilterBodyValueSchema)
+      .optional()
+      .describe(
+        "Dot path into the JSON body, to one exact scalar or a list of scalars. A numeric segment indexes an array (commits.0.id). No type coercion. Every entry must match.",
+      ),
+  })
+  .superRefine((filter, ctx) => {
+    const headerNames = filter.headers ? Object.keys(filter.headers) : [];
+    const bodyPaths = filter.body ? Object.keys(filter.body) : [];
+    if (headerNames.length + bodyPaths.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        message: "filter needs at least one header or body field",
+      });
+    }
+    if (headerNames.length > WEBHOOK_FILTER_MAX_FIELDS) {
+      ctx.addIssue({
+        code: "custom",
+        message: `filter has more than ${WEBHOOK_FILTER_MAX_FIELDS} headers`,
+        path: ["headers"],
+      });
+    }
+    if (bodyPaths.length > WEBHOOK_FILTER_MAX_FIELDS) {
+      ctx.addIssue({
+        code: "custom",
+        message: `filter has more than ${WEBHOOK_FILTER_MAX_FIELDS} body fields`,
+        path: ["body"],
+      });
+    }
+    const seenHeaders = new Set<string>();
+    for (const name of headerNames) {
+      if (!WEBHOOK_FILTER_HEADER_NAME.test(name)) {
+        ctx.addIssue({
+          code: "custom",
+          message: "header name must be an HTTP token",
+          path: ["headers", name],
+        });
+      }
+      const folded = name.toLowerCase();
+      if (seenHeaders.has(folded)) {
+        ctx.addIssue({
+          code: "custom",
+          message: "duplicate header name",
+          path: ["headers", name],
+        });
+      }
+      seenHeaders.add(folded);
+    }
+    for (const path of bodyPaths) {
+      const issue = webhookBodyPathIssue(path);
+      if (issue) {
+        ctx.addIssue({ code: "custom", message: issue, path: ["body", path] });
+      }
+    }
+  })
+  .describe(
+    "AND of header and JSON body allowlists. A delivery that misses is acknowledged with 200 and creates no run.",
+  );
+export type WebhookDeliveryFilter = z.infer<typeof WebhookDeliveryFilterSchema>;
+
+/** Bus events that start workflows with a matching `event` trigger. */
+export const WORKFLOW_EVENT_TRIGGER_NAMES = [
+  "slack.message",
+  "azure-devops.work_item.assigned",
+  "azure-devops.work_item.commented",
+  "github.pull_request.opened",
+  "github.pull_request.ready_for_review",
+  "github.pull_request.synchronize",
+  "github.pull_request.closed",
+  "github.issue.opened",
+  "github.issue.assigned",
+  "github.issue.labeled",
+  "github.issue_comment.created",
+  "github.check_suite.completed",
+  "jira.issue.assigned",
+  "jira.issue.commented",
+  "jira.issue.transitioned",
+  "app.row.created",
+  "app.row.updated",
+  "app.row.deleted",
+  "swarm:task.updated",
+] as const;
+export type WorkflowEventTriggerName = (typeof WORKFLOW_EVENT_TRIGGER_NAMES)[number];
+
+/**
+ * App row and task record events. Dispatched after commit straight to event
+ * triggers, never onto the workflow bus, so no `wait` node can receive them.
+ */
+export const ONTOLOGY_EVENT_NAMES = [
+  "app.row.created",
+  "app.row.updated",
+  "app.row.deleted",
+  "swarm:task.updated",
+] as const satisfies readonly WorkflowEventTriggerName[];
+export type OntologyEventName = (typeof ONTOLOGY_EVENT_NAMES)[number];
+
+export function isOntologyEventName(name: string): name is OntologyEventName {
+  return (ONTOLOGY_EVENT_NAMES as readonly string[]).includes(name);
+}
+
+const matchValue = (what: string) =>
+  z.string().trim().min(1).describe(`${what} Compared case-insensitively.`);
+
+export const EventTriggerMatchSchema = z
+  .object({
+    repo: matchValue("GitHub repository `owner/name` (payload `repo`)."),
+    project: matchValue("Jira project key (payload `project`)."),
+    label: matchValue(
+      "Label. On a `labeled` event, the label the event added; otherwise any current label (payload `labels`).",
+    ),
+    assignee: matchValue(
+      "Assignee. On an `assigned` event, the new assignee (GitHub login, Jira display name or accountId); otherwise any current assignee.",
+    ),
+    status: matchValue("Jira status the issue moved to (payload `status`)."),
+    appId: z
+      .string()
+      .trim()
+      .min(1)
+      .describe("App id (payload `appId`). Required on `app.row.*`. Compared exactly."),
+    model: z.string().trim().min(1).describe("Model name (payload `model`). Compared exactly."),
+    changed: z
+      .array(z.string().min(1))
+      .min(1)
+      .describe("Start when any of these columns changed (payload `changed`)."),
+    where: z
+      .union([z.record(z.string(), z.unknown()), z.string().max(2048)])
+      .describe(
+        'Wait-filter over the whole event payload: an object of dot paths compared by deep equality (`{"after.status": "failed"}`), or a JS predicate source `(payload) => boolean`.',
+      ),
+  })
+  .partial()
+  .strict()
+  .describe(
+    "Start a run only when every given field matches the event payload. A field the payload lacks never matches.",
+  );
+export type EventTriggerMatch = z.infer<typeof EventTriggerMatchSchema>;
+export type EventTriggerMatchField = keyof EventTriggerMatch;
+
+/** Match fields an event trigger accepts, by event family. */
+export function eventTriggerMatchFields(eventName: string): EventTriggerMatchField[] {
+  if (eventName.startsWith("github.")) return ["repo", "label", "assignee"];
+  if (eventName.startsWith("jira.")) return ["project", "label", "assignee", "status"];
+  if (eventName.startsWith("app.row.")) return ["appId", "model", "changed", "where"];
+  if (eventName === "swarm:task.updated") return ["changed", "where"];
+  return [];
+}
 
 export const TriggerConfigSchema = z
   .discriminatedUnion("type", [
@@ -2112,6 +3602,25 @@ export const TriggerConfigSchema = z
       verification: WebhookVerificationSchema.optional().describe(
         "Optional webhook verification format. Omit to keep legacy HMAC-SHA256 behavior with fallback header scanning.",
       ),
+      events: z
+        .array(z.string().min(1))
+        .optional()
+        .describe(
+          "Deprecated alias of one delivery-filter clause, AND-ed with filter. Matched exactly against eventHeader, or against the preset event field when eventHeader is omitted: X-GitHub-Event (github, and the default), X-Gitlab-Event (gitlab), or JSON body type (standard-webhooks). A miss returns 200 skipped with reason event-not-allowed and creates no run. Omit or leave empty to add no event clause.",
+        ),
+      eventHeader: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Deprecated. Header read for events. The name lookup is case-insensitive and the value is exact. Overrides preset. Defaults to X-GitHub-Event when preset is omitted.",
+        ),
+      preset: WebhookFilterPresetSchema.optional().describe(
+        "Optional sender preset for the events allowlist. github reads X-GitHub-Event, gitlab reads X-Gitlab-Event, and standard-webhooks reads the JSON body field type. A preset alone does not filter. Ignored when eventHeader is set.",
+      ),
+      filter: WebhookDeliveryFilterSchema.optional().describe(
+        "Header and JSON body allowlists, AND-ed with events. Evaluated after signature verification and before a run is saved. A miss returns 200 skipped with reason filter-not-matched and creates no run.",
+      ),
     }),
     z.object({
       type: z.literal("schedule"),
@@ -2119,10 +3628,37 @@ export const TriggerConfigSchema = z
     }),
     z.object({
       type: z.literal("event"),
-      eventName: z.literal("slack.message"),
+      eventName: z.enum(WORKFLOW_EVENT_TRIGGER_NAMES),
+      match: EventTriggerMatchSchema.optional(),
     }),
   ])
   .superRefine((trigger, ctx) => {
+    if (trigger.type === "event" && trigger.match) {
+      const allowed = eventTriggerMatchFields(trigger.eventName);
+      for (const field of Object.keys(trigger.match)) {
+        if (!allowed.includes(field as EventTriggerMatchField)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: allowed.length
+              ? `match.${field} is not supported on ${trigger.eventName}; use ${allowed.join(", ")}`
+              : `${trigger.eventName} takes no match fields`,
+            path: ["match", field],
+          });
+        }
+      }
+    }
+    if (
+      trigger.type === "event" &&
+      trigger.eventName.startsWith("app.row.") &&
+      !trigger.match?.appId
+    ) {
+      // Model names are app-local: without the app the trigger would fire on every app.
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `match.appId is required on ${trigger.eventName}`,
+        path: ["match", "appId"],
+      });
+    }
     if (trigger.type === "webhook" && trigger.verification && !trigger.hmacSecret) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -2140,6 +3676,10 @@ export const CooldownConfigSchema = z
     hours: z.number().min(0).optional(),
     minutes: z.number().min(0).optional(),
     seconds: z.number().min(0).optional(),
+    // "finish" (default): also wait out the window after the last successful
+    // run finished. "start": count only from run starts, so a long run never
+    // pushes the next fixed-time trigger out.
+    from: z.enum(["finish", "start"]).optional(),
   })
   .refine((v) => v.hours !== undefined || v.minutes !== undefined || v.seconds !== undefined, {
     message: "At least one of hours, minutes, or seconds is required",
@@ -2179,7 +3719,7 @@ export type WorkflowTemplate = z.infer<typeof WorkflowTemplateSchema>;
 
 // --- Workflow Snapshot (for version history) ---
 
-export const WorkflowSnapshotSchema = z
+const WorkflowSnapshotSchema = z
   .object({
     name: z.string(),
     description: z.string().optional(),
@@ -2218,6 +3758,7 @@ export const WorkflowSchema = z
     dir: z.string().min(1).startsWith("/").optional(),
     vcsRepo: z.string().min(1).optional(),
     createdByAgentId: z.string().optional(),
+    updatedByAgentId: z.string().optional(),
     createdAt: z.string(),
     lastUpdatedAt: z.string(),
     createdBy: z.string().optional(),
@@ -2254,10 +3795,101 @@ export type PageContentType = z.infer<typeof PageContentTypeSchema>;
 export const PageAuthModeSchema = z.enum(["public", "authed", "password"]);
 export type PageAuthMode = z.infer<typeof PageAuthModeSchema>;
 
+// Per-page theme overrides as stored: page token names (`--color-primary`,
+// `--radius-lg`) mapped to CSS values, per mode. Writes go through
+// `importThemeTokens` (src/themes/import.ts), which maps outside names onto the
+// token contract and checks every value, so the stored form is always normalized.
+export const PageThemeTokensSchema = z
+  .object({
+    light: z.record(z.string(), z.string()),
+    dark: z.record(z.string(), z.string()),
+  })
+  .openapi("PageThemeTokens");
+
+// Write-side `themeTokens` input, mirroring `ThemeImportInput` (src/themes/import.ts)
+// as one flat object: the default `tokens` format sends `light` / `dark` maps,
+// the `css` format sends a CSS variable block. `importThemeTokens` checks which
+// fields go with which format, so a mismatch gets a precise error message. The
+// `format` enum is the importer's own list, so a new importer needs no change
+// here unless it takes a new payload field.
+export const PageThemeTokensInputSchema = z.strictObject({
+  format: z.enum(THEME_IMPORT_FORMATS).optional(),
+  light: z.record(z.string(), z.string()).optional(),
+  dark: z.record(z.string(), z.string()).optional(),
+  css: z.string().optional(),
+});
+export type PageThemeTokensInput = z.infer<typeof PageThemeTokensInputSchema>;
+
+// The org design system (KV `design-system` / `org`, src/themes/design-system.ts).
+// It restyles every designVersion 2 page that sets no `theme`.
+export const DesignSystemStatusSchema = z.enum(["active", "declined"]);
+export const DesignSystemModeSchema = z.enum(["viewer", "light", "dark"]);
+export const DesignSystemSourceSchema = z.object({
+  kind: z.enum(["manual", "website", "brand-kit", "preset"]),
+  ref: z.string().max(2048).optional(),
+  extractedAt: z.string().max(64).optional(),
+});
+export const DesignSystemLogoSchema = z.object({
+  url: z.string().min(1).max(2048),
+  alt: z.string().min(1).max(200),
+});
+
+export const DesignSystemSchema = z
+  .object({
+    v: z.literal(1),
+    status: DesignSystemStatusSchema,
+    basePreset: z.string(),
+    tokens: PageThemeTokensSchema,
+    fontsHref: z.string().optional(),
+    logo: DesignSystemLogoSchema.optional(),
+    mode: DesignSystemModeSchema,
+    chartPalette: z.array(z.string()).optional(),
+    source: DesignSystemSourceSchema,
+    updatedBy: z.string().nullable(),
+    updatedByAgentId: z.string().optional(),
+    updatedAt: z.string(),
+  })
+  .openapi("DesignSystem");
+export type DesignSystem = z.infer<typeof DesignSystemSchema>;
+
+export const DesignSystemInputSchema = z.strictObject({
+  status: DesignSystemStatusSchema.optional().describe(
+    '"active" (default) saves the design system. "declined" records that the requester does not want one, so agents stop asking. A declined record keeps only `source`.',
+  ),
+  basePreset: z
+    .string()
+    .optional()
+    .describe("Preset id the tokens apply on top of, for example hive or paper. Default hive."),
+  themeTokens: PageThemeTokensInputSchema.optional().describe(
+    'Token overrides on top of the base preset, in the same formats as create_page themeTokens: { light, dark } maps, or { format: "css", css } with a shadcn, tweakcn or Tailwind v4 variable block.',
+  ),
+  fontsHref: z
+    .string()
+    .max(2048)
+    .optional()
+    .describe(
+      "Google Fonts stylesheet URL (https://fonts.googleapis.com/...) that loads the fonts the tokens name.",
+    ),
+  logo: DesignSystemLogoSchema.optional().describe("https logo URL and its alt text."),
+  mode: DesignSystemModeSchema.optional().describe(
+    '"viewer" (default) follows the viewer\'s light or dark mode. "light" or "dark" locks every page to that mode.',
+  ),
+  chartPalette: z
+    .array(z.string())
+    .max(12)
+    .optional()
+    .describe("Ordered chart series colors, as CSS color values."),
+  source: DesignSystemSourceSchema.optional().describe(
+    "Where the design system came from. Default { kind: manual }.",
+  ),
+});
+export type DesignSystemInput = z.infer<typeof DesignSystemInputSchema>;
+
 // PageSnapshot captures the mutable content fields frozen per-version in
 // page_versions.snapshot. Omits id / agentId / slug / timestamps (these are
 // invariant across versions for a given page id; the slug is a parent-only
-// identifier).
+// identifier). The design fields are optional because snapshots taken before
+// design version 2 do not carry them (they read as design version 1).
 export const PageSnapshotSchema = z
   .object({
     title: z.string(),
@@ -2267,6 +3899,9 @@ export const PageSnapshotSchema = z
     passwordHash: z.string().optional(),
     body: z.string(),
     needsCredentials: z.array(z.string()).optional(),
+    theme: z.string().nullable().optional(),
+    themeTokens: PageThemeTokensSchema.nullable().optional(),
+    designVersion: z.number().int().min(1).optional(),
   })
   .openapi("PageSnapshot");
 export type PageSnapshot = z.infer<typeof PageSnapshotSchema>;
@@ -2284,6 +3919,9 @@ export const PageSchema = z
     passwordHash: z.string().optional(),
     body: z.string(),
     needsCredentials: z.array(z.string()).optional(),
+    theme: z.string().nullable(),
+    themeTokens: PageThemeTokensSchema.nullable(),
+    designVersion: z.number().int().min(1),
     viewCount: z.number().int().min(0).default(0),
     createdAt: z.string(),
     updatedAt: z.string(),
@@ -2307,8 +3945,15 @@ export type WorkflowSummary = Omit<
   "definition" | "triggers" | "cooldown" | "input" | "triggerSchema"
 > & { nodeCount: number };
 
-/** `/api/pages` list item — drops the (potentially huge) `body` and `passwordHash`. */
-export type PageSummary = Omit<Page, "body" | "passwordHash">;
+/**
+ * `/api/pages` list item: drops the (potentially huge) `body` and `passwordHash`,
+ * plus the design fields (`theme`, `themeTokens`, `designVersion`). List views do
+ * not render a page, so those only come with `?fields=full` or the get-by-id route.
+ */
+export type PageSummary = Omit<
+  Page,
+  "body" | "passwordHash" | "theme" | "themeTokens" | "designVersion"
+>;
 
 /** `/api/schedules` list item — swaps the full `taskTemplate` for a short preview. */
 export type ScheduledTaskSummary = Omit<ScheduledTask, "taskTemplate"> & {
@@ -2346,14 +3991,42 @@ export type AgentTaskSummary = Pick<
   | "scheduleId"
   | "model"
   | "modelTier"
+  | "resolvedModel"
+  | "modelSource"
+  | "modelAlias"
   | "effort"
+  | "resolvedEffort"
+  | "profile"
+  | "resolvedProfile"
+  | "modelGroup"
   | "provider"
   | "requestedByUserId"
   | "progress"
   | "createdAt"
   | "lastUpdatedAt"
   | "finishedAt"
+  | "statusKind"
   | "peakContextPercent"
+  | "totalCostUsd"
+>;
+
+/**
+ * `/api/tasks?fields=timeline` list item: only what the dashboard activity
+ * timeline draws (lane, bar extent, label, hover stats). Same bounded `task`
+ * preview as `AgentTaskSummary`.
+ */
+export type AgentTaskTimelineItem = Pick<
+  AgentTask,
+  | "id"
+  | "agentId"
+  | "parentTaskId"
+  | "task"
+  | "title"
+  | "status"
+  | "createdAt"
+  | "lastUpdatedAt"
+  | "finishedAt"
+  | "peakContextTokens"
   | "totalCostUsd"
 >;
 
@@ -2535,9 +4208,36 @@ export const WorkflowRunSchema = z
     startedAt: z.string(),
     lastUpdatedAt: z.string(),
     finishedAt: z.string().optional(),
+    /** The `sub-workflow` step that started this run. Unset on a top-level run. */
+    parentStepId: z.string().optional(),
+    /**
+     * The parent step's attempt (its `retryCount`) that started this run. A
+     * step has at most one child per attempt, so `(parentStepId,
+     * parentStepAttempt)` identifies the invocation; a node `retry` adds a
+     * child with the next attempt. Unset on a top-level run.
+     */
+    parentStepAttempt: z.number().int().min(0).optional(),
+    /** Set when this run was triggered by a schedule. */
+    scheduleId: z.string().optional(),
   })
   .openapi("WorkflowRun");
+
+/** The run and `sub-workflow` step that started a child run. */
+export const WorkflowRunParentSchema = z
+  .object({
+    runId: z.string(),
+    workflowId: z.string(),
+    stepId: z.string(),
+    nodeId: z.string(),
+  })
+  .openapi("WorkflowRunParent");
 export type WorkflowRun = z.infer<typeof WorkflowRunSchema>;
+
+/** List row of a run: no `context`, which `GET /api/workflow-runs/{id}` serves. */
+export const WorkflowRunSummarySchema = WorkflowRunSchema.omit({ context: true }).openapi(
+  "WorkflowRunSummary",
+);
+export type WorkflowRunSummary = z.infer<typeof WorkflowRunSummarySchema>;
 
 // --- Script Workflow Runs ---
 
@@ -2566,6 +4266,9 @@ export type ScriptRunKind = z.infer<typeof ScriptRunKindSchema>;
 
 export const ScriptRunSchema = z
   .object({
+    objectScriptId: z.string().optional(),
+    objectId: z.string().optional(),
+    objectMethod: z.string().optional(),
     id: z.string().uuid(),
     agentId: z.string(),
     scriptName: z.string().optional(),
@@ -2581,6 +4284,14 @@ export const ScriptRunSchema = z
     lastHeartbeatAt: z.string().optional(),
     idempotencyKey: z.string().optional(),
     requestedByUserId: z.string().optional(),
+    /** Task whose session launched the run; the follow-up re-delegation guard reads it. */
+    sourceTaskId: z.string().optional(),
+    /** Workflow step that ran this script (`workflowRunId` set) or whose script called it. */
+    sourceStepId: z.string().optional(),
+    /** Set only on the row of a workflow swarm-script step: the run that step belongs to. */
+    workflowRunId: z.string().optional(),
+    /** Set when this script run was triggered by a schedule. */
+    scheduleId: z.string().optional(),
   })
   .openapi("ScriptRun");
 export type ScriptRun = z.infer<typeof ScriptRunSchema>;
@@ -2589,6 +4300,7 @@ export const ScriptRunListItemSchema = ScriptRunSchema.omit({
   source: true,
   args: true,
   output: true,
+  sourceTaskId: true,
 });
 export type ScriptRunListItem = z.infer<typeof ScriptRunListItemSchema>;
 
@@ -2643,6 +4355,15 @@ export const WorkflowRunStepSchema = z
   })
   .openapi("WorkflowRunStep");
 export type WorkflowRunStep = z.infer<typeof WorkflowRunStepSchema>;
+
+/**
+ * Step of `GET /api/workflow-runs/{id}?fields=slim`: no `input`, the context
+ * snapshot taken when the step started. Loops repeat it once per iteration.
+ */
+export const WorkflowRunStepSlimSchema = WorkflowRunStepSchema.omit({ input: true }).openapi(
+  "WorkflowRunStepSlim",
+);
+export type WorkflowRunStepSlim = z.infer<typeof WorkflowRunStepSlimSchema>;
 
 // --- Wait State (workflow `wait` node side table) ---
 
@@ -2733,6 +4454,9 @@ export type ScriptScope = z.infer<typeof ScriptScopeSchema>;
 export const ScriptFsModeSchema = z.enum(["none", "workspace-rw"]);
 export type ScriptFsMode = z.infer<typeof ScriptFsModeSchema>;
 
+export const ScriptExecutorNameSchema = z.enum(["native", "quickjs"]);
+export type ScriptExecutorName = z.infer<typeof ScriptExecutorNameSchema>;
+
 export const ScriptRecordSchema = z
   .object({
     id: z.string(),
@@ -2749,7 +4473,12 @@ export const ScriptRecordSchema = z
     isScratch: z.boolean(),
     typeChecked: z.boolean(),
     fsMode: ScriptFsModeSchema,
+    executor: ScriptExecutorNameSchema.nullable().default(null),
     createdByAgentId: z.string().nullable(),
+    // Audit: last writing agent, and the person behind the create / last update.
+    updatedByAgentId: z.string().nullable().default(null),
+    createdBy: z.string().nullable().default(null),
+    updatedBy: z.string().nullable().default(null),
     createdAt: z.string(),
     updatedAt: z.string(),
   })
@@ -2773,16 +4502,206 @@ export const ScriptVersionRecordSchema = z
   .openapi("ScriptVersionRecord");
 export type ScriptVersionRecord = z.infer<typeof ScriptVersionRecordSchema>;
 
+// ============================================================================
+// Extension Types
+// ============================================================================
+
+/** The content of a workflow file an extension ships (`assets.workflows[].file`). */
+export const ExtensionWorkflowFileSchema = z
+  .object({
+    $schema: z.string().optional(),
+    name: z.string().min(1),
+    description: z.string().optional(),
+    definition: WorkflowDefinitionSchema,
+    triggers: z.array(TriggerConfigSchema).optional(),
+    cooldown: CooldownConfigSchema.optional(),
+    input: z.record(z.string(), InputValueSchema).optional(),
+    triggerSchema: z.record(z.string(), z.unknown()).optional(),
+    placeholders: z
+      .array(ExtensionPlaceholderNameSchema)
+      .max(32)
+      .refine((names) => new Set(names).size === names.length, "must not repeat a name")
+      .optional()
+      .describe(
+        "Names of the parameters an operator must set (in `params`) before a run. `{{NAME}}` in the definition renders the value.",
+      ),
+    requires: z
+      .array(AutomationIntegrationIdSchema)
+      .refine((ids) => new Set(ids).size === ids.length, "must not repeat an integration")
+      .optional()
+      .describe("Integrations that must be set up before a run."),
+  })
+  .strict();
+export type ExtensionWorkflowFile = z.infer<typeof ExtensionWorkflowFileSchema>;
+
+// The package keeps its own copies of these enums (it imports nothing from src/): keep them equal.
+type SameValues<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+const _integrationIdsMatch: SameValues<
+  z.infer<typeof ExtensionIntegrationIdSchema>,
+  AutomationIntegrationId
+> = true;
+const _modelTiersMatch: SameValues<z.infer<typeof ExtensionModelTierSchema>, ModelTier> = true;
+void _integrationIdsMatch;
+void _modelTiersMatch;
+
+const _manifestShapeGuard: import("./extensions/contract").ExtensionManifest = {} as z.infer<
+  typeof ExtensionManifestSchema
+>;
+const _manifestSchemaGuard: z.infer<typeof ExtensionManifestSchema> =
+  {} as import("./extensions/contract").ExtensionManifest;
+void _manifestShapeGuard;
+void _manifestSchemaGuard;
+
+// Re-exported from @desplega/extensions for the src/ modules that import it from here.
+export { type ExtensionManifest, ExtensionManifestSchema } from "@desplega/extensions/schemas";
+
+export const ExtensionStatusSchema = z.enum(["disabled", "enabled", "error", "auto-disabled"]);
+export type ExtensionStatus = z.infer<typeof ExtensionStatusSchema>;
+
+export const ExtensionSchema = z
+  .object({
+    id: z.string(),
+    name: ExtensionNameSchema,
+    description: z.string(),
+    runtime: z.enum(["api", "worker"]),
+    manifestJson: z.string(),
+    contentHash: z.string(),
+    version: z.number().int().min(1),
+    activeVersion: z.number().int().min(1),
+    enabled: z.boolean(),
+    priority: z.number().int(),
+    configJson: z.string(),
+    status: ExtensionStatusSchema,
+    consecutiveFailures: z.number().int().min(0),
+    lastError: z.string().nullable(),
+    agentId: z.string().nullable(),
+    createdByAgentId: z.string().nullable(),
+    identityMode: z
+      .enum(["legacy", "principal"])
+      .describe(
+        "How the installation acts at run time. `principal`: as the extension itself, with the runtime grants of its active version. `legacy`: through its `ext:<name>` agent, as installations from before the extension principal do until they are converted.",
+      ),
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .openapi("Extension");
+export type Extension = z.infer<typeof ExtensionSchema>;
+
+export const ExtensionFileSchema = z
+  .object({
+    id: z.string(),
+    extensionId: z.string(),
+    path: z.string(),
+    content: z.string(),
+    contentHash: z.string(),
+  })
+  .openapi("ExtensionFile");
+export type ExtensionFile = z.infer<typeof ExtensionFileSchema>;
+
+export const ExtensionVersionSchema = z
+  .object({
+    id: z.string(),
+    extensionId: z.string(),
+    version: z.number().int().min(1),
+    manifestJson: z.string(),
+    filesJson: z.string(),
+    contentHash: z.string(),
+    changedByAgentId: z.string().nullable(),
+    changedAt: z.string(),
+    changeReason: z.string().nullable(),
+    identityMode: z
+      .enum(["legacy", "principal"])
+      .describe(
+        "`principal` for a version stored since the extension principal: activating it runs the installation as the extension itself. `legacy` for an older version: activating it keeps a legacy installation on its `ext:<name>` agent.",
+      ),
+  })
+  .openapi("ExtensionVersion");
+export type ExtensionVersion = z.infer<typeof ExtensionVersionSchema>;
+
+export const ExtensionRunSchema = z
+  .object({
+    id: z.string(),
+    extensionId: z.string(),
+    version: z.number().int().min(1),
+    event: z.string(),
+    action: z.enum(["continue", "modify", "block", "error", "timeout", "load-error"]),
+    durationMs: z.number().int().nullable(),
+    message: z.string().nullable(),
+    agentId: z.string().nullable(),
+    subject: z.string().nullable(),
+    createdAt: z.string(),
+  })
+  .openapi("ExtensionRun");
+export type ExtensionRun = z.infer<typeof ExtensionRunSchema>;
+
+/** The extension asset kinds that a tracking row (`extension_assets`) can hold. */
+export const ExtensionAssetKindSchema = z.enum([
+  "script",
+  "schedule",
+  "workflow",
+  "skill",
+  "agent-profile",
+  "app",
+]);
+
+/**
+ * An extension install names exactly one source: a catalog `template`, or an inline
+ * `manifest` with its `files`. Shared by the HTTP body and the `extension-install` tool input.
+ */
+export function checkExtensionInstallSource(
+  body: { template?: unknown; manifest?: unknown; files?: unknown },
+  ctx: z.RefinementCtx,
+): void {
+  const inline = body.manifest !== undefined || body.files !== undefined;
+  if (body.template !== undefined && inline) {
+    ctx.addIssue({
+      code: "custom",
+      message: "template is mutually exclusive with manifest and files",
+    });
+  } else if (body.template === undefined && !inline) {
+    ctx.addIssue({ code: "custom", message: "provide either template, or manifest with files" });
+  } else if (inline && body.manifest === undefined) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["manifest"],
+      message: "manifest is required with files",
+    });
+  } else if (inline && body.files === undefined) {
+    ctx.addIssue({ code: "custom", path: ["files"], message: "files is required with manifest" });
+  }
+}
+
+export const ExtensionInstallBodySchema = z
+  .object({
+    template: ExtensionNameSchema.optional().describe(
+      "Name of a predefined extension in the catalog (`GET /api/extensions/catalog`). Mutually exclusive with `manifest` and `files`.",
+    ),
+    manifest: ExtensionManifestSchema.optional().describe(
+      "Inline bundle manifest. Requires `files`. Accepted only when `EXTENSION_ALLOW_INLINE_INSTALL` is on and the caller is a lead, operator, or dashboard user.",
+    ),
+    files: z
+      .record(z.string(), z.string())
+      .optional()
+      .describe("Inline bundle files keyed by relative path. Requires `manifest`."),
+    priority: z.number().int().optional().describe("Handler priority. Lower values run first."),
+    config: z.record(z.string(), z.unknown()).optional().describe("Extension configuration."),
+  })
+  .strict()
+  .superRefine(checkExtensionInstallSource)
+  .openapi("ExtensionInstallBody");
+export type ExtensionInstallBody = z.infer<typeof ExtensionInstallBodySchema>;
+
 /** Lean projection served by `GET /api/scripts` — omits `source` (payload size) and raw JSON blobs. */
 export type ScriptListItem = Omit<
   ScriptRecord,
   "source" | "signatureJson" | "argsJsonSchema" | "contentHash"
->;
+> & { kind: "function" | "durable"; managedBy?: ManagedBy };
 
 /** Full record served by `GET /api/scripts/{id}` — includes `source` plus parsed `signature`/`argsJsonSchema`. */
 export type ScriptDetail = Omit<ScriptRecord, "argsJsonSchema"> & {
   signature: unknown;
   argsJsonSchema: unknown;
+  managedBy?: ManagedBy;
 };
 
 // ─── External script APIs (POST /api/x/script/<id>) ──────────────────────────
@@ -2848,6 +4767,17 @@ export const SkillSchema = z
     version: z.number(),
     isEnabled: z.boolean(),
     systemDefault: z.boolean(),
+    invocationCount: z
+      .number()
+      .int()
+      .describe("Confirmed invocations across all harnesses, at most one per runner session"),
+    lastInvokedAt: z.string().nullable(),
+    // Audit: who created / last updated the skill (agent and person). NULL on
+    // seeded and system rows. ownerAgentId is ownership, not the creator.
+    createdByAgentId: z.string().nullable().default(null),
+    updatedByAgentId: z.string().nullable().default(null),
+    createdBy: z.string().nullable().default(null),
+    updatedBy: z.string().nullable().default(null),
     createdAt: z.string(),
     lastUpdatedAt: z.string(),
     lastFetchedAt: z.string().nullable(),
@@ -2995,6 +4925,64 @@ export const ContextSnapshotSchema = z
 
 export type ContextSnapshot = z.infer<typeof ContextSnapshotSchema>;
 
+// Migration 248: per-session request composition manifest. Each part is one
+// static piece of the prompt the harness sends on every LLM call. Message
+// history and the harness's own base prompt are derived at read time.
+export const RequestCompositionPartKindSchema = z.enum([
+  "system_section",
+  "persona",
+  "claude_md",
+  "operator_prompt",
+  "tool_schemas",
+  "skills_listing",
+  "task_prompt",
+  "memories",
+]);
+export type RequestCompositionPartKind = z.infer<typeof RequestCompositionPartKindSchema>;
+
+export const RequestCompositionFidelitySchema = z.enum(["exact", "estimate"]);
+
+/** A part as the worker measures it: chars only, the server adds the estimate. */
+export const RequestCompositionPartInputSchema = z.object({
+  kind: RequestCompositionPartKindSchema,
+  id: z.string().min(1).max(200),
+  label: z.string().min(1).max(200),
+  chars: z.number().int().min(0),
+  fidelity: RequestCompositionFidelitySchema.default("exact"),
+});
+export type RequestCompositionPartInput = z.input<typeof RequestCompositionPartInputSchema>;
+
+export const RequestCompositionPartSchema = RequestCompositionPartInputSchema.extend({
+  estTokens: z.number().int().min(0),
+}).openapi("RequestCompositionPart");
+export type RequestCompositionPart = z.infer<typeof RequestCompositionPartSchema>;
+
+/**
+ * Which swarm tool schemas the harness sends up front. Worker-side facts:
+ * claude defers every MCP tool behind ToolSearch except preloaded ones, pi
+ * with PI_TOOL_DEFERRAL keeps the core set plus preloaded ones.
+ */
+export const RequestCompositionToolLoadingSchema = z.enum(["all", "core", "preloaded", "none"]);
+export type RequestCompositionToolLoading = z.infer<typeof RequestCompositionToolLoadingSchema>;
+
+export const RequestCompositionSchema = z
+  .object({
+    id: z.uuid(),
+    taskId: z.string(),
+    agentId: z.string(),
+    sessionId: z.string(),
+    seq: z.number().int().min(0),
+    provider: z.string(),
+    model: z.string().nullable(),
+    source: z.enum(["worker", "harness-hook"]),
+    parts: z.array(RequestCompositionPartSchema),
+    staticEstTokens: z.number().int().min(0),
+    tokenRatio: z.number(),
+    createdAt: z.iso.datetime(),
+  })
+  .openapi("RequestComposition");
+export type RequestComposition = z.infer<typeof RequestCompositionSchema>;
+
 // ============================================================================
 // Budgets + Pricing (per-agent daily cost budget — V1)
 // ============================================================================
@@ -3034,6 +5022,15 @@ export const PricingProviderSchema = z.enum([
   // adapter reports `totalCostUsd: 0`, so these rows settle at
   // `costSource: 'unpriced'`. Accepted here so the row is recorded at all.
   "acp",
+  "dsh",
+  "amp",
+  "cursor",
+  "grok",
+  "fx",
+  "antigravity",
+  // SystemOne decisions recorded on a task; model keys are `<host>/<model>`
+  // (e.g. `cloudflare/clef`). No seeded rows: unpriced until an operator adds one.
+  "system-one",
 ]);
 export type PricingProvider = z.infer<typeof PricingProviderSchema>;
 

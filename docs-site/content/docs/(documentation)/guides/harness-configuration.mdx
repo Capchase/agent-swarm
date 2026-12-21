@@ -1,15 +1,22 @@
 ---
 title: Harness Configuration
-description: Configure the AI provider (Claude Code, Codex, opencode, pi-mono, Devin, or Claude Managed Agents) that powers your agents
+description: Configure the harness (Claude Code, Codex, opencode, pi-mono, Devin, Claude Managed Agents, dsh, Amp, Cursor, Grok, or fx) that powers your agents
+agent:
+  offer: true
+  when: "Someone wants agents to run on a different harness or coding CLI"
 ---
 
 import { Tab, Tabs } from "fumadocs-ui/components/tabs";
 
-Agent Swarm uses a **harness** abstraction to decouple task execution from the underlying AI provider. Each worker runs one harness — the harness spawns sessions, manages credentials, and normalizes events so the rest of the system doesn't care which provider is underneath.
+Agent Swarm uses a **harness** abstraction to decouple task execution from the model behind it. Each worker runs one harness — the harness spawns sessions, manages credentials, and normalizes events so the rest of the system doesn't care which harness is underneath.
 
-## Supported Providers
+## Harness vs. provider
 
-| Provider | `HARNESS_PROVIDER` | Description |
+A **harness** is the runtime that drives the model: Claude Code, Codex, opencode, pi-mono and the others below. `HARNESS_PROVIDER` picks it, one per worker. A **provider** is the account, key or gateway that authorizes model calls: an Anthropic or OpenAI API key, a Claude or ChatGPT subscription, DeepSeek, or a gateway such as OpenRouter. One harness can use several providers, and one provider can serve several harnesses. The dashboard's [AI providers](/docs/ui#ai-providers) page manages provider credentials, not harnesses; [Model Gateways](/docs/guides/provider-auth/model-gateways) covers routing a harness through a gateway.
+
+## Supported harnesses
+
+| Harness | `HARNESS_PROVIDER` | Description |
 |----------|-------------------|-------------|
 | **Claude Code** | `claude` (default) | Anthropic's Claude Code CLI. Recommended for most use cases |
 | **Codex** | `codex` | OpenAI Codex CLI with API-key or ChatGPT OAuth authentication |
@@ -17,11 +24,16 @@ Agent Swarm uses a **harness** abstraction to decouple task execution from the u
 | **pi-mono** | `pi` | Open-source coding agent by [@badlogic](https://github.com/badlogic/pi-mono). Supports multiple model backends |
 | **Devin** | `devin` | Cognition's Devin via the `/sessions` API — session executes in Devin's managed cloud, ACU-based cost tracking |
 | **Claude Managed Agents** | `claude-managed` | Anthropic's managed cloud sandbox — sessions execute outside the worker. Requires one-time setup CLI to create the Anthropic-side Agent + Environment |
-| **ACP (Agent Client Protocol)** | `acp` | Any [Agent Client Protocol](https://agentclientprotocol.com) agent, spawned as a subprocess and driven over stdio. No swarm-side model-provider credential — the target owns its own model auth. It does receive the worker's swarm API key as the swarm MCP bearer, same as every other spawned harness |
+| **ACP (Agent Client Protocol)** | `acp` | Any [Agent Client Protocol](https://agentclientprotocol.com) agent, spawned as a subprocess and driven over stdio. No swarm-side model-provider credential — the target owns its own model auth. It receives a session-scoped `aseph_` token as the swarm MCP bearer, granting that agent's swarm MCP access for up to 24 hours; point it only at a binary you trust |
+| **DeepSeek Harness** | `dsh` | DeepSeek's `@deepseek-ai/dsh` CLI. A model's `openrouter/` prefix selects OpenRouter; bare IDs select DeepSeek's API |
+| **Amp** | `amp` | Sourcegraph's Amp CLI in execute mode. Amp selects the model for each mode on its service |
+| **Cursor** | `cursor` | Cursor's local Agent SDK runtime with Cursor-hosted models |
+| **Grok** | `grok` | xAI's Grok CLI, run as an ACP server with a fresh session home |
+| **fx** | `fx` | Vercel Labs' fx agent, run as an ACP server on OpenRouter, OpenAI or Vercel AI Gateway keys |
 
 ## How It Works
 
-The `HARNESS_PROVIDER` environment variable selects which provider adapter is used. The runner creates the adapter at startup:
+The `HARNESS_PROVIDER` environment variable selects which harness adapter is used. The runner creates the adapter at startup:
 
 ```
 HARNESS_PROVIDER=claude          →  ClaudeAdapter         →  spawns `claude` CLI process
@@ -35,11 +47,14 @@ HARNESS_PROVIDER=claude-managed  →  ClaudeManagedAdapter  →  opens SSE strea
                                                             (session executes server-side)
 HARNESS_PROVIDER=acp             →  ACPAdapter            →  spawns `ACP_TARGET_COMMAND`,
                                                             speaks ndjson ACP over stdio
+HARNESS_PROVIDER=dsh             →  DshAdapter            →  spawns `dsh` in headless JSON mode
+HARNESS_PROVIDER=amp             →  AmpAdapter            →  spawns `amp` in execute mode
+HARNESS_PROVIDER=cursor          →  CursorAdapter         →  creates a local Cursor SDK agent
+HARNESS_PROVIDER=grok            →  GrokAdapter           →  starts `grok agent` through ACP
+HARNESS_PROVIDER=fx              →  FxAdapter             →  starts `fx acp` through ACP
 ```
 
-Both adapters implement the same `ProviderAdapter` interface, producing normalized `ProviderEvent` streams (session init, tool calls, cost data, context usage, etc.) that the runner consumes identically.
-
-For local coding harnesses, Agent Swarm now wires in the `context-mode` MCP server by default for Claude Code, Codex, and opencode. That gives those providers the same `ctx_*` compressed-search / fetch-and-index tools out of the box. Hook guidance now nudges agents toward `ctx_execute` / `ctx_batch_execute` after every 3 qualifying external-MCP calls by default (override with `CONTEXT_MODE_EXTERNAL_MCP_NUDGE_EVERY`). Set `CONTEXT_MODE_DISABLED=true` to opt a worker out.
+Every adapter implements the same `ProviderAdapter` interface, producing normalized `ProviderEvent` streams (session init, tool calls, cost data, context usage, etc.) that the runner consumes identically.
 
 When the runner refreshes an already-cloned repo for a new task, dirty working trees are auto-stashed instead of forcing a skipped pull. Any resulting `swarm-autostash` refs are appended to the composed prompt so the agent can restore them intentionally with `git stash apply <ref>` or `git stash pop <ref>` when that work matters to the current task.
 
@@ -99,6 +114,8 @@ Or use the onboard wizard which runs this automatically:
 bunx @desplega.ai/agent-swarm onboard
 ```
 
+When the wizard asks for a preset, choose `full`. It deploys the agent roster of the reference deployment, [`docker-compose.example.yml`](https://github.com/desplega-ai/agent-swarm/blob/main/docker-compose.example.yml) (1 lead and 11 workers), with one coder where the example runs two. Pick a smaller preset only when you have a reason to.
+
 ### Environment Variables
 
 | Variable | Required | Default | Description |
@@ -133,6 +150,20 @@ If you want provider-agnostic intent instead of a concrete model string, use `mo
 Set a per-agent reasoning/effort level with `PATCH /api/agents/{id}/runtime` (`reasoning_effort: off | low | medium | high | xhigh`), persisted as the `REASONING_EFFORT_OVERRIDE` swarm config key. Claude translates this into the `CLAUDE_CODE_EFFORT_LEVEL` env var — no CLI flag is used (`--effort` is buggy in `-p` mode). `off` on a legacy model that still exposes a numeric thinking budget instead sets `MAX_THINKING_TOKENS=0`.
 
 **Precedence**: if an operator's `additionalArgs` includes `--effort`, the CLI flag wins over `CLAUDE_CODE_EFFORT_LEVEL` — the standard "`additionalArgs` is an escape hatch" behavior, not special-cased for effort. Not every model supports every level (e.g. some Opus variants don't support `off`); the dashboard's effort selector greys out unsupported levels per selected model, and the API 400s an unsupported `(model, level)` combo.
+
+### Prompt cache TTL and compaction
+
+The `claude` CLI reads three environment variables that control prompt-cache lifetime and auto-compaction. Set them in `swarm_config` (global or agent-scoped) or worker env; `ClaudeAdapter` passes them through to spawned `claude` sessions, and the TTL variables take precedence over `ENABLE_PROMPT_CACHING_1H=1`. `ClaudeAdapter` sets `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m` unless you set it yourself.
+
+| Variable | Example | Default | Scope and purpose |
+|----------|---------|---------|-------------------|
+| `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` | `1h` | `5m` | Cache TTL (`5m` or `1h`) for sub-agent calls. Set `1h` to revert to the old default. |
+| `CLAUDE_CODE_PROMPT_CACHE_TTL` | `5m` | `1h` | Cache TTL (`5m` or `1h`) for the main session. Recommended per-agent `5m` on busy workers only. |
+| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | `283000` | Model default | Token count (minimum `100000`) at which the session auto-compacts. Compacts earlier so later turns re-read fewer tokens. Set per-agent and trial before wider rollout. |
+
+At Anthropic list prices, cache writes cost 1.25× base input on the `5m` TTL versus 2× on the `1h` TTL, while cache reads cost the same under either TTL and vary by model (see [Anthropic's prompt caching pricing table](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing)). Every cache read refreshes the TTL, so a busy worker making calls every few seconds keeps a `5m` cache warm and saves 37.5% on cache writes. Keep the `1h` default on idle agents whose gaps between calls exceed 5 minutes.
+
+Sub-agents run short bursts, so they write `5m` cache by default; set `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=1h` (global or per agent) to go back to `1h`. Apply `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` per agent only on busy workers, and trial `CLAUDE_CODE_AUTO_COMPACT_WINDOW` per agent to verify compaction quality on your workload. See [Token classes, cache TTLs, and input semantics](/docs/guides/cost-and-context-computation#token-classes-cache-ttls-and-input-semantics) for how both TTL write classes are priced and tracked.
 
 ---
 
@@ -176,7 +207,7 @@ The following keys are stored in the swarm config store (via `PUT /api/config` o
 
 ### Model Selection
 
-The default model baked into the worker image is `gpt-5.4`. You can override it with `MODEL_OVERRIDE` if needed.
+Codex uses `gpt-6.1-terra` as its no-tier fallback only when no worker-wide `MODEL_OVERRIDE`, task-level `model`, task `modelTier`, or task/agent model profile selects a model. A task `modelTier` or task/agent model profile can resolve to a different model even when neither of the first two overrides is set. Set `MODEL_OVERRIDE` to choose a worker-wide baseline model, or set a task-level `model` to choose a concrete model for one task. `MODEL_TIER_CODEX_REGULAR` affects explicit regular-tier resolution only; it does not change the no-tier fallback.
 
 ### Reasoning / Effort
 
@@ -212,6 +243,9 @@ opencode checks credentials in this priority order:
 | **OpenRouter API key** (recommended) | `OPENROUTER_API_KEY` | Access 100+ models via [openrouter.ai](https://openrouter.ai) |
 | **Anthropic API key** | `ANTHROPIC_API_KEY` | Direct Anthropic API billing |
 | **OpenAI API key** | `OPENAI_API_KEY` | Direct OpenAI API billing |
+| **NaN API key** | `NAN_API_KEY` (alias `HELMCODE_API_NAN`) | Flat-rate NaN models. See [NaN and Helmcode](#nan-and-helmcode) |
+| **Helmcode API key** | `HELMCODE_API_KEY` | Flat-rate Helmcode models. See [NaN and Helmcode](#nan-and-helmcode) |
+| **Z.ai API key** | `ZAI_API_KEY` | Flat-rate GLM Coding Plan models. See [Z.ai Coding Plan](#zai-coding-plan) |
 | **Auth file** | `~/.local/share/opencode/auth.json` | Native opencode CLI auth file |
 
 At least one credential source is required. The Docker entrypoint validates this on startup.
@@ -222,12 +256,14 @@ At least one credential source is required. The Docker entrypoint validates this
 |----------|----------|---------|-------------|
 | `HARNESS_PROVIDER` | Yes | — | Must be set to `opencode` |
 | `OPENROUTER_API_KEY` | One of* | — | OpenRouter API key (primary — gives access to all OpenRouter models) |
-| `OPENROUTER_BASE_URL` | No | `https://openrouter.ai/api/v1` | Route OpenRouter provider, model-refresh, and session-summary traffic through an OpenAI-compatible gateway |
+| `OPENROUTER_BASE_URL` | No | `https://openrouter.ai/api/v1` | Route OpenRouter provider and session-summary traffic through an OpenAI-compatible gateway |
 | `ANTHROPIC_API_KEY` | One of* | — | Anthropic API key for Claude models |
 | `OPENAI_API_KEY` | One of* | — | OpenAI API key for GPT models |
-| `OPENCODE_BINARY` | No | `opencode` | Path to the opencode CLI binary (if not in `$PATH`) |
+| `NAN_API_KEY` | One of* | — | NaN API key for `nan/<id>` models. `HELMCODE_API_NAN` is accepted as an alias; `NAN_API_KEY` wins when both are set. Comma-separated values form a pool |
+| `HELMCODE_API_KEY` | One of* | — | Helmcode API key for `helmcode/<id>` models. Comma-separated values form a pool |
+| `OPENCODE_SDK_PATH` | No | Global npm root | Absolute path to `@opencode/sdk/dist/index.js`, when it is not under `/usr/lib/node_modules` or `/usr/local/lib/node_modules` |
 
-\* At least one credential source is required (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `~/.local/share/opencode/auth.json`).
+\* At least one credential source is required (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `NAN_API_KEY`, `HELMCODE_API_KEY`, or `~/.local/share/opencode/auth.json`).
 
 ### Model Selection
 
@@ -238,16 +274,19 @@ The default model is `openrouter/qwen/qwen3-coder-flash`. Set `MODEL_OVERRIDE` t
 | OpenRouter | `openrouter/qwen/qwen3-coder-flash` | Default. See [OpenRouter model catalog](https://openrouter.ai/models) |
 | Anthropic | `anthropic/claude-sonnet-4-6` | Requires `ANTHROPIC_API_KEY` |
 | OpenAI | `openai/gpt-4o` | Requires `OPENAI_API_KEY` |
+| NaN | `nan/glm5.3-flash` | Requires `NAN_API_KEY` (or `HELMCODE_API_NAN`) |
+| Helmcode | `helmcode/deepseek-v4-flash` | Requires `HELMCODE_API_KEY` |
 
 ### Reasoning / Effort
 
-Set the per-agent reasoning/effort level (`off | low | medium | high | xhigh`) via `PATCH /api/agents/{id}/runtime`. opencode has no single reasoning knob — the swarm translates the level into provider-keyed options in the per-task `opencode.json`: `anthropic/*` models get `thinking.budgetTokens` (an internal numeric translation, not a user-facing knob), `openrouter/*` models get `reasoning.effort`, and OpenAI-compatible models get `reasoningEffort`. `off` omits reasoning keys entirely — opencode has no explicit off switch.
+Set the per-agent reasoning/effort level (`off | low | medium | high | xhigh | max`) via `PATCH /api/agents/{id}/runtime`. `max` is offered only when the model declares it and the harness passes it through (`codex`, `cursor`, `opencode` and `pi`). opencode has no single reasoning knob — the swarm translates the level into provider-keyed options in the per-task opencode config: `anthropic/*` models get `thinking.budgetTokens` (an internal numeric translation, not a user-facing knob), or `effort` for `max`, `openrouter/*` models get `reasoning.effort`, and OpenAI-compatible models (including `opencode-go/*`) get `reasoningEffort`. `off` omits reasoning keys entirely — opencode has no explicit off switch.
 
 ### opencode Specifics
 
-- **Agent-swarm plugin**: the `plugin/opencode-plugins/agent-swarm.ts` plugin is automatically injected at session creation. It handles heartbeat, task cancellation, identity sync, system-prompt transformation, compaction, and idle hooks — no manual configuration needed.
-- **Per-task isolation**: each session gets its own agent file (`.opencode/agents/swarm-<taskId>.md`), config file (`/tmp/opencode-<taskId>.json`), and data directory (`/tmp/opencode-data-<taskId>`) to prevent cross-task state bleed.
-- **MCP tool discovery**: the swarm MCP endpoint is wired in automatically via the per-task config; installed MCP servers are also discovered and merged in.
+- **In-process OpenCode 2**: each task runs its own embedded `@opencode/sdk` host inside the worker process. There is no `opencode serve` child. Config is passed as a string, the session database is in memory, and nothing is written into the task's working directory.
+- **Agent-swarm plugin**: `src/providers/opencode-swarm-plugin.ts` is passed to the host as a plugin object. It handles task cancellation, the polling limit, the activity heartbeat, lead concurrent context, and the compaction goal reminder. The adapter runs identity sync, memory auto-indexing, the session summary, and session close from the event stream.
+- **MCP tool discovery**: the swarm MCP endpoint is wired in automatically via the per-task config; installed MCP servers are also discovered and merged in. Before the first prompt the adapter waits up to 30 seconds for the swarm server to connect and register `store-progress`; a refused, unauthorized, or tool-less server fails the task with the reason instead of running without swarm tools.
+- **Session summaries do not read `auth.json`**: the end-of-session summary uses the shared internal-ai credentials, not OpenCode's `~/.local/share/opencode/auth.json`. A worker that authenticates OpenCode only through that file runs tasks normally but skips summaries (`session_summary skipped (opencode)`). To keep them, give the worker `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, Codex OAuth (see [Provider Auth: Codex OAuth](/docs/guides/provider-auth/codex-oauth)), or `CLAUDE_CODE_OAUTH_TOKEN`; the first one found wins, in that order.
 
 ---
 
@@ -264,7 +303,10 @@ pi-mono supports several authentication methods depending on which model provide
 | **Anthropic** | `ANTHROPIC_API_KEY` | Direct Anthropic API access |
 | **OpenRouter** | `OPENROUTER_API_KEY` | Access 100+ models via OpenRouter |
 | **OpenAI** | `OPENAI_API_KEY` | Direct OpenAI API access |
-| **Google** | `GOOGLE_API_KEY` | Direct Google AI API access (only honored when `MODEL_OVERRIDE` starts with `google/`) |
+| **Google** | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | Direct Google AI API access (only honored when `MODEL_OVERRIDE` starts with `google/`) |
+| **NaN** | `NAN_API_KEY` (alias `HELMCODE_API_NAN`) | Flat-rate NaN models. See [NaN and Helmcode](#nan-and-helmcode) |
+| **Helmcode** | `HELMCODE_API_KEY` | Flat-rate Helmcode models. See [NaN and Helmcode](#nan-and-helmcode) |
+| **Z.ai** | `ZAI_API_KEY` | Flat-rate GLM Coding Plan models. See [Z.ai Coding Plan](#zai-coding-plan) |
 | **Auth file** | `~/.pi/agent/auth.json` | Pre-configured auth file |
 
 At least one of these must be available. The Docker entrypoint validates this on startup. When `MODEL_OVERRIDE` starts with a provider prefix, only the matching key is required; when it's unset, any one of `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY` suffices.
@@ -278,7 +320,9 @@ At least one of these must be available. The Docker entrypoint validates this on
 | `OPENROUTER_API_KEY` | One of* | — | OpenRouter API key for multi-provider access |
 | `OPENROUTER_BASE_URL` | No | `https://openrouter.ai/api/v1` | Route OpenRouter model and session-summary traffic through an OpenAI-compatible gateway |
 | `OPENAI_API_KEY` | One of* | — | OpenAI API key for GPT models |
-| `GOOGLE_API_KEY` | When prefixed | — | Google AI API key — required only when `MODEL_OVERRIDE` uses a `google/` prefix |
+| `GOOGLE_API_KEY` or `GEMINI_API_KEY` | When prefixed | — | Google AI API key — required only when `MODEL_OVERRIDE` uses a `google/` prefix |
+| `NAN_API_KEY` | One of* | — | NaN API key for `nan/<id>` models. `HELMCODE_API_NAN` is accepted as an alias; `NAN_API_KEY` wins when both are set. Comma-separated values form a pool |
+| `HELMCODE_API_KEY` | One of* | — | Helmcode API key for `helmcode/<id>` models. Comma-separated values form a pool |
 
 \* At least one credential source is required (API key or `~/.pi/agent/auth.json`).
 
@@ -300,11 +344,18 @@ The prefix before the first `/` selects the provider and the matching credential
 | `anthropic/<id>` | `anthropic/claude-sonnet-4-6` ([Anthropic model IDs](https://platform.claude.com/docs/en/about-claude/models/overview)) | `ANTHROPIC_API_KEY` |
 | `openrouter/<id>` | `openrouter/moonshotai/kimi-k2.5` ([OpenRouter catalog](https://openrouter.ai/models)) | `OPENROUTER_API_KEY` |
 | `openai/<id>` | `openai/gpt-4o` | `OPENAI_API_KEY` |
-| `google/<id>` | `google/gemini-2.5-pro` | `GOOGLE_API_KEY` |
+| `google/<id>` | `google/gemini-2.5-pro` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` |
+| `nan/<id>` | `nan/mimo-v2.6-flash` | `NAN_API_KEY` (or `HELMCODE_API_NAN`) |
+| `helmcode/<id>` | `helmcode/glm5.3-flash` | `HELMCODE_API_KEY` |
+| `opencode-go/<id>` | `opencode-go/deepseek-v4.1-flash` | `OPENCODE_API_KEY` |
+
+Pi checks its bundled and cached catalog and `models.json` for the configured model. On a miss, it gives the provider catalog up to three seconds to refresh. Pi skips network catalog refreshes when `PI_OFFLINE` is set in the worker or session environment. If the model still cannot be resolved, the task fails before the session starts.
+
+The agent runtime picker filters catalog options using the models reported by its Pi worker, including the worker's OpenCode Go list. Custom entries can still be entered manually. The task detail shows the actual model from the harness cost record when available.
 
 ### Reasoning / Effort
 
-Set the per-agent reasoning/effort level (`off | low | medium | high | xhigh`) via `PATCH /api/agents/{id}/runtime` — pi-mono translates it directly into the `thinkingLevel` session option, a top-level sibling of `model` on `CreateAgentSessionOptions`. pi's native vocabulary already includes `off`, so no special-casing is needed there.
+Set the per-agent reasoning/effort level (`off | low | medium | high | xhigh | max`) via `PATCH /api/agents/{id}/runtime` — pi-mono translates it directly into the `thinkingLevel` session option, a top-level sibling of `model` on `CreateAgentSessionOptions`. pi's native vocabulary already includes `off` and `max`, so no special-casing is needed there. `max` is offered only when the model declares it (e.g. `opencode-go/deepseek-v4.1-flash`), and pi-ai clamps any level to the model's own `thinkingLevelMap`.
 
 ### pi-mono Specifics
 
@@ -314,6 +365,94 @@ Set the per-agent reasoning/effort level (`off | low | medium | high | xhigh`) v
 - **MCP tool discovery**: pi-mono discovers swarm MCP tools at session creation via HTTP and registers them as custom tools. This is handled automatically — no `.mcp.json` needed for the swarm connection (though installed MCP servers are also discovered).
 - **Skills sync**: The worker mirrors skills into `~/.claude/skills/`, `~/.pi/agent/skills/`, `~/.codex/skills/`, `~/.opencode/skills/`, and `~/.agents/skills/` so local harnesses share the same skill inventory.
 - **Per-task hot-reload**: between tasks the worker polls a cheap `GET /api/agents/:id/skills/signature` (hash) endpoint and only re-syncs the filesystem when the installed-skill set actually changes. Newly installed / uninstalled skills appear on the next task without restarting the worker, while unchanged sessions skip the work. Foreign skills (`~/.claude/skills/<name>/SKILL.md` files not owned by the swarm) are preserved across re-syncs. See `src/utils/skills-refresh.ts`.
+
+---
+
+## NaN and Helmcode
+
+[NaN](https://nan.builders) and [Helmcode](https://helmcode.com) are OpenAI-compatible model providers billed at a flat rate per key. Their models run on the **pi** and **opencode** harnesses only, plus the ACP `opencode` target (`HARNESS_PROVIDER=acp`, `ACP_TARGET=opencode`). The `claude` and `codex` harnesses reject `nan/*` and `helmcode/*` models with the usual harness mismatch error.
+
+| Provider | Env var | Model ids |
+|----------|---------|-----------|
+| NaN | `NAN_API_KEY` (alias `HELMCODE_API_NAN`) | Known to support tool calls: `nan/deepseek-v4-flash`, `nan/glm5.3`, `nan/glm5.3-flash`, `nan/qwen3.6`, `nan/qwen3.8-flash`, `nan/gemma4`, `nan/mimo-v2.6-flash`. Other `nan/<id>` catalog ids are accepted but untested |
+| Helmcode | `HELMCODE_API_KEY` | `helmcode/deepseek-v4-flash`, `helmcode/glm5.3`, `helmcode/glm5.3-flash`, `helmcode/qwen3.6`, `helmcode/gemma4` |
+
+- **Entering keys**: use the NaN and Helmcode cards on the dashboard Connect → AI providers page, or set the env vars on the worker. A key saved on the dashboard needs no restart.
+- **Alias**: `HELMCODE_API_NAN` is accepted for the NaN key. When both `NAN_API_KEY` and `HELMCODE_API_NAN` are set, `NAN_API_KEY` wins.
+- **Base URL**: `NAN_BASE_URL` and `HELMCODE_BASE_URL` override the default API roots (`https://api.nan.builders/v1`, `https://api.helmcode.com/v1`), for example to go through a proxy. They are not secrets. Set them on the provider's card on Connect → AI providers (under Advanced) or as env vars; the pi and opencode config blocks and the key check read them per task.
+- **Catalog**: Helmcode is not on models.dev. The swarm builds its catalog section from the five models in the provider registry (see [Adding a provider](#adding-a-provider)). Helmcode's resold Claude, GPT and Gemini models are not in the catalog.
+- **Pricing**: both providers are flat-rate per key. Sessions record $0 marginal cost with `costSource: "pricing-table"`. See [Cost and context computation](/docs/guides/cost-and-context-computation).
+- **`latest:` aliases** do not cover these providers. Use concrete model ids.
+
+### Per-key limits
+
+Both providers cap each key. One key shared across a fleet of workers hits these caps fast. Put several keys in a comma-separated pool (see [pi and opencode API-key pools](#pi-and-opencode-api-key-pools)); each task gets one key from the pool.
+
+| Provider | Requests per minute | Concurrency | Tokens per minute |
+|----------|---------------------|-------------|-------------------|
+| NaN | 60 | 7 concurrent requests in total on the base plan, 10 on premium; 5 per model on `qwen3.6`, `gemma4` and the `mimo` models | Not documented |
+| Helmcode | 100 | 5 concurrent requests per model; 10 on the GLM family, DeepSeek V4.1 Flash and Qwen 3.8 Flash | 2M |
+
+### Default harness and model tiers
+
+When `HARNESS_PROVIDER` is unset and a NaN or Helmcode key is the worker's only LLM credential, the worker defaults to `pi`.
+
+The built-in `pi` and `opencode` tier defaults still point at `openrouter/...` models. On a swarm whose only LLM credential is a NaN or Helmcode key, a `modelTier` task resolves to an OpenRouter model and fails because `OPENROUTER_API_KEY` is missing. Set the global tier config keys (`swarm_config`, written with `set-config` or `PUT /api/config`) to models you can run, for example:
+
+```bash
+MODEL_TIER_PI_SMOL=nan/glm5.3-flash
+MODEL_TIER_PI_REGULAR=nan/glm5.3-flash
+MODEL_TIER_PI_SMART=nan/qwen3.6
+MODEL_TIER_PI_ULTRA=nan/qwen3.6
+MODEL_TIER_OPENCODE_SMOL=nan/glm5.3-flash
+MODEL_TIER_OPENCODE_REGULAR=nan/glm5.3-flash
+MODEL_TIER_OPENCODE_SMART=nan/qwen3.6
+MODEL_TIER_OPENCODE_ULTRA=nan/qwen3.6
+```
+
+A task with neither `model` nor `modelTier` runs the agent's `MODEL_OVERRIDE`, else the adapter default (an OpenRouter model). Set `MODEL_OVERRIDE` to a `nan/` or `helmcode/` model on those agents too. See [Model tiers](https://github.com/desplega-ai/agent-swarm/blob/main/runbooks/model-tiers.md).
+
+### Adding a provider
+
+NaN and Helmcode are entries in one registry: `packages/model-catalog/src/openai-compatible-providers.ts` (`OPENAI_COMPATIBLE_PROVIDERS`). The API server, the worker and the dashboard all derive from it. To add another OpenAI-compatible provider (for example an AI gateway), change two places:
+
+1. **The registry entry.** Add one entry with these fields:
+
+   | Field | Meaning |
+   |-------|---------|
+   | `id` | Model prefix (`<id>/<model>`), catalog section id and provider block id |
+   | `displayName`, `description` | Card, picker and label text |
+   | `baseUrl` | Default API root. `<ID>_BASE_URL` (the id in upper case) overrides it |
+   | `docsUrl` | Vendor docs |
+   | `envVar`, `aliasEnvVars` | Canonical key var, and other names the runner copies into it |
+   | `keyNote` | Optional extra sentence for the key field |
+   | `catalog` | `"models.dev"` when models.dev lists the provider (opencode then ships it built in), else `"registry"` (the catalog section is built from `models`, and opencode gets a custom provider block) |
+   | `npm` | `@ai-sdk/openai-compatible` |
+   | `models` | Tool-calling models: id, name, context and output limits, input modalities, reasoning, `compat`. `family` and `reasoningEfforts` feed a `"registry"` catalog section |
+
+2. **The glyph.** Add an icon component for the id to `ICON_BY_PROVIDER` in `apps/ui/src/components/shared/provider-icon.tsx`. The type check fails until you do.
+
+The new key var is a secret-scrubber rule change: bump `SCRUBBER_RULES_VERSION` in `src/utils/secret-scrubber.ts` and its pin in `src/tests/secret-scrubber.test.ts`, which fails until you do.
+
+Nothing else changes. These surfaces derive from the entry: credential routing and pools, key aliases, the default harness, the opencode credential check, secret scrubbing, E2B and ACP env forwarding, the live key check, the pi `models.json` block, the opencode provider block, $0 pricing rows, the model catalog, and on the dashboard the AI providers card (key plus base URL), the API keys and usage labels, the setup card and the model picker. The `docker-entrypoint.sh` boot warning still names NaN and Helmcode only; it is a warning, not a gate.
+
+---
+
+## Z.ai Coding Plan
+
+[Z.ai's GLM Coding Plan](https://docs.z.ai/devpack/quick-start) is a flat-rate subscription whose GLM models run on the **pi** and **opencode** harnesses through Z.ai's OpenAI-compatible endpoint. The `claude` and `codex` harnesses reject `zai-coding-plan/*` models with the usual harness mismatch error.
+
+| | |
+|----------|---------|
+| Env var | `ZAI_API_KEY` |
+| Base URL | `https://api.z.ai/api/coding/paas/v4` (fixed; no override) |
+| Models | `zai-coding-plan/glm-5.3-flash` (the everyday default), `zai-coding-plan/glm-5.3`, `zai-coding-plan/glm-5.2`, `zai-coding-plan/glm-5.1`, `zai-coding-plan/glm-5-turbo` |
+
+- **Entering keys**: use the Z.ai Coding Plan card on the dashboard Connect → AI providers page, or set `ZAI_API_KEY` on the worker. A key saved on the dashboard needs no restart.
+- **Key kind**: Z.ai keys are product-specific. Use a key created under the GLM Coding Plan; a pay-as-you-go Z.ai key is rejected on this endpoint.
+- **Catalog**: models.dev lists the plan (`zai-coding-plan` section); the picker shows its tool-calling chat models. The endpoint itself serves a few more ids — the newer `glm-5.3-flashx` pair and the 4.x generation — which stay out of the picker until models.dev lists them, and the section's `*-highspeed` ids are not served and are excluded.
+- **Pricing**: plan billing is flat. models.dev lists every plan model at cost 0, so sessions record $0 with `costSource: "pricing-table"`. See [Cost and context computation](/docs/guides/cost-and-context-computation).
+- **Default harness**: when `HARNESS_PROVIDER` is unset and a Z.ai key is the worker's only LLM credential, the worker defaults to `pi`. Set `MODEL_OVERRIDE=zai-coding-plan/glm-5.3-flash` on those agents, or retarget the tier config keys (`MODEL_TIER_PI_*`, `MODEL_TIER_OPENCODE_*`) as in the NaN and Helmcode section above.
 
 ---
 
@@ -345,7 +484,7 @@ Re-run with `--force` to recreate the agent + environment from scratch (rare —
 | `MANAGED_AGENT_ID` | Yes | — | Anthropic Agent ID; written by `claude-managed-setup` |
 | `MANAGED_ENVIRONMENT_ID` | Yes | — | Anthropic Environment ID; written by `claude-managed-setup` |
 | `MCP_BASE_URL` | Yes | — | Must be **HTTPS-public** so Anthropic's sandbox can reach `/mcp` |
-| `MANAGED_AGENT_MODEL` | No | `claude-sonnet-5` | Default model on `sessions.create`; per-task `task.model` overrides |
+| `MANAGED_AGENT_MODEL` | No | `claude-sonnet-5-5` | Default model on `sessions.create`; per-task `task.model` overrides |
 | `MANAGED_GITHUB_VAULT_ID` | No | — | Anthropic vault ID holding a GitHub PAT, for repo-bound tasks (recommended for prod) |
 | `MANAGED_GITHUB_TOKEN` | No | — | Literal GitHub PAT injected as `authorization_token` on `github_repository` resources (dev-only fallback) |
 
@@ -355,7 +494,7 @@ Re-run with `--force` to recreate the agent + environment from scratch (rare —
 
 ### Model Selection
 
-Default: `claude-sonnet-5`. Override per-worker via `MANAGED_AGENT_MODEL`, or per-task via the standard `task.model` field. Cost computation lives in [`src/providers/claude-managed-models.ts`](https://github.com/desplega-ai/agent-swarm/blob/main/src/providers/claude-managed-models.ts) — token rates per [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) plus Anthropic's $0.08/session-hour runtime fee.
+Default: `claude-sonnet-5-5`. Override per-worker via `MANAGED_AGENT_MODEL`, or per-task via the standard `task.model` field. Cost computation lives in [`src/providers/claude-managed-models.ts`](https://github.com/desplega-ai/agent-swarm/blob/main/src/providers/claude-managed-models.ts) — token rates per [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing) plus Anthropic's $0.08/session-hour runtime fee.
 
 ### claude-managed Specifics
 
@@ -363,7 +502,7 @@ Default: `claude-sonnet-5`. Override per-worker via `MANAGED_AGENT_MODEL`, or pe
 - **System prompt rides in the user message** with a `cache_control: { type: "ephemeral" }` breakpoint between the static prefix and the per-task body, so the static prefix is cache-hit across tasks for the same agent.
 - **Repo provisioning** uses `resources: [{ type: "github_repository", url, authorization_token, checkout: { type: "branch", name: "main" } }]` on `sessions.create` when the task carries `vcsRepo`. Anthropic clones into `/workspace/<repo-name>` server-side before the agent runs.
 
-For full provider design rationale (why we don't `agents.create` at runtime, the SDK shape deviations, the prompt-cache breakpoint decision), see [Adding a Harness Provider §12](/docs/guides/harness-providers#12-claude-managed-agents-pre-existing-agent-environment-pattern).
+For full harness design rationale (why we don't `agents.create` at runtime, the SDK shape deviations, the prompt-cache breakpoint decision), see [Adding a Harness Provider §12](/docs/guides/harness-providers#12-claude-managed-agents-pre-existing-agent-environment-pattern).
 
 ---
 
@@ -371,11 +510,11 @@ For full provider design rationale (why we don't `agents.create` at runtime, the
 
 `acp` drives any agent that speaks the [Agent Client Protocol](https://agentclientprotocol.com) — an open, editor-agnostic JSON-RPC protocol for driving coding agents over stdio. If your agent already has an ACP server mode (or you build one), you can run it as a swarm worker with no adapter code of your own. See the protocol's own [Get started → Agents](https://agentclientprotocol.com/get-started/agents) guide for what it takes for an agent to speak ACP.
 
-The dashboard offers a curated **OpenCode** preset and a free-form **Custom** target. ACP has no live steering (see the steering table in [Adding a Harness Provider](/docs/guides/harness-providers#live-task-steering) — ACP exposes a single in-flight `session/prompt` and the only interrupt is a full `session/cancel`).
+The dashboard offers curated **OpenCode**, **Gemini CLI**, **GitHub Copilot CLI**, **Qwen Code**, **Kiro CLI**, and **Goose** presets and a free-form **Custom** target. ACP has no live steering (see the steering table in [Adding a Harness Provider](/docs/guides/harness-providers#live-task-steering) — ACP exposes a single in-flight `session/prompt` and the only interrupt is a full `session/cancel`).
 
 ### How it works
 
-The `ACPAdapter` spawns the selected target as a subprocess and speaks ndjson ACP over its stdio using [`@agentclientprotocol/sdk`](https://www.npmjs.com/package/@agentclientprotocol/sdk)'s `ClientSideConnection`. On session start it calls `initialize` then `newSession`, passing the swarm MCP server (`{apiUrl}/mcp`, over HTTP with the standard `Authorization` / `X-Agent-ID` / `X-Source-Task-Id` headers) plus every other MCP server installed on the agent, translated into ACP's `McpServer` shape. It reads the returned `configOptions` and applies configured knobs with `session/set_config_option` before the first prompt. Missing or rejected options use the preset fallback and do not fail the session. Sanitized advertised options are reported to the dashboard. Session notifications (`session/update`) are translated into the swarm's normalized `ProviderEvent` stream the same way every other provider's events are.
+The `ACPAdapter` spawns the selected target as a subprocess and speaks ndjson ACP over its stdio using a client app from [`@agentclientprotocol/sdk`](https://www.npmjs.com/package/@agentclientprotocol/sdk)'s `/unstable` entry point, which speaks ACP v1 and keeps unstable fields such as turn `usage`. On session start it calls `initialize` then `newSession`, passing the swarm MCP server (`{apiUrl}/mcp`, over HTTP with the standard `Authorization` / `X-Agent-ID` / `X-Source-Task-Id` headers) plus every other MCP server installed on the agent, translated into ACP's `McpServer` shape. It reads the returned `configOptions` and applies configured knobs with `session/set_config_option` before the first prompt. Missing or rejected options use the preset fallback and do not fail the session. Sanitized advertised options are reported to the dashboard. Session notifications (`session/update`) are translated into the swarm's normalized `ProviderEvent` stream the same way every other provider's events are.
 
 Because the target process owns its own model credentials, `acp` reports `ready: true` with no required env vars from the swarm's credential-wait gate, and its cost rows settle at `costSource: "unpriced"` — the swarm has no visibility into what the target agent is billed for a turn.
 
@@ -384,13 +523,15 @@ Because the target process owns its own model credentials, `acp` reports `ready:
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `HARNESS_PROVIDER` | Yes | — | Must be set to `acp` |
-| `ACP_TARGET` | No | `custom` | `opencode` for the curated OpenCode preset, or `custom` for an operator-supplied command |
+| `ACP_TARGET` | No | `custom` | `opencode`, `gemini`, `copilot`, `qwen`, `kiro` or `goose` for a curated preset, or `custom` for an operator-supplied command. Values are trimmed and case-insensitive; empty or whitespace-only values use `custom` |
 | `ACP_TARGET_COMMAND` | Custom only | — | Executable to spawn as the custom ACP agent (also accepts the shorter `ACP_COMMAND` alias). Must resolve on `$PATH` or be an absolute path |
 | `ACP_TARGET_ARGS` | No | — | Arguments to the target command. Accepts a JSON array (`["acp", "--flag"]`) or a plain whitespace-separated string |
-| `ACP_TARGET_ENV_KEYS` | No | `[]` | JSON array (or comma-separated list for hand-authored config) of environment/config keys explicitly allowed into a custom target process |
+| `ACP_TARGET_ENV_KEYS` | No | `[]` | JSON array of strings (or comma-separated list for hand-authored config) naming environment/config keys explicitly allowed into a custom target process. JSON arrays containing non-string members fail with an `AcpTargetResolutionError` naming `ACP_TARGET_ENV_KEYS` |
 | `ACP_MODEL_ENV_KEY` | No | — | Custom target environment variable that receives `MODEL_OVERRIDE` when the ACP `model` option is unavailable |
 | `ACP_CONFIG_OPTIONS` | No | `{}` | JSON object of additional string or boolean ACP option values to apply when advertised |
 | `ACP_SYSTEM_PROMPT_PATH` | No | — | Where to write the composed system prompt before spawning, for targets that read their prompt from a file instead of an ACP field. Relative paths resolve against the task `cwd`; absolute paths are used as-is |
+
+All built-in ACP targets forward `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` when set. For a custom target, include the proxy variables you need in `ACP_TARGET_ENV_KEYS`.
 
 Use the dashboard runtime editor when possible. It updates the harness, `MODEL_OVERRIDE`, and ACP fields atomically. Selecting ACP from another harness defaults to OpenCode; existing ACP agents with no `ACP_TARGET` stay custom for backward compatibility.
 
@@ -398,7 +539,7 @@ Use the dashboard runtime editor when possible. It updates the harness, `MODEL_O
 
 Any ACP-speaking agent works. A few starting points:
 
-<Tabs items={["opencode", "claude-code-acp", "Gemini CLI", "Custom"]}>
+<Tabs items={["opencode", "GitHub Copilot CLI", "claude-code-acp", "Gemini CLI", "Qwen Code", "Kiro CLI", "Goose", "Custom"]}>
   <Tab value="opencode">
     [opencode](https://opencode.ai) ships a built-in ACP server:
 
@@ -410,6 +551,37 @@ Any ACP-speaking agent works. A few starting points:
 
     The adapter applies `MODEL_OVERRIDE` through ACP's advertised `model` option. It also merges the model into `OPENCODE_CONFIG_CONTENT` before spawn as a fallback. OpenCode resolves its own model credentials from `~/.local/share/opencode/auth.json` or the preset's allowlisted provider env vars (`OPENROUTER_API_KEY`, `OPENAI_API_KEY`, etc.).
   </Tab>
+  <Tab value="GitHub Copilot CLI">
+    [GitHub Copilot CLI](https://github.com/github/copilot-cli) runs as `copilot --acp`. The full worker image ships it, pinned. On a slim or custom image, install it first (`npm install -g @github/copilot`); the runner fails an affected task with that hint when the binary is missing. The worker can join before the missing dependency is discovered.
+
+    With a Copilot subscription, give it a token that has the **Copilot Requests** permission:
+
+    ```bash
+    HARNESS_PROVIDER=acp
+    ACP_TARGET=copilot
+    COPILOT_GITHUB_TOKEN=github_pat_...
+    MODEL_OVERRIDE=claude-sonnet-4.5   # optional; the CLI default otherwise
+    ```
+
+    Without one, bring your own model provider (BYOK). No GitHub login is needed:
+
+    ```bash
+    HARNESS_PROVIDER=acp
+    ACP_TARGET=copilot
+    COPILOT_PROVIDER_BASE_URL=https://openrouter.ai/api/v1
+    COPILOT_PROVIDER_API_KEY=sk-or-...
+    COPILOT_PROVIDER_MAX_PROMPT_TOKENS=200000
+    MODEL_OVERRIDE=google/gemini-3-flash-preview
+    ```
+
+    Set `COPILOT_PROVIDER_MAX_PROMPT_TOKENS` to the model's real context window. For a model it does not know, Copilot assumes a small budget, and the first turn (about 150k tokens of Copilot and swarm tool definitions) fails with "Static system messages and tool definitions exceed the model's usable context budget".
+
+    The preset forwards only `COPILOT_*` variables (`COPILOT_GITHUB_TOKEN`, every `COPILOT_PROVIDER_*` BYOK knob, `COPILOT_HOME`, `COPILOT_MODEL`) plus `GH_HOST` and the proxy variables. It never forwards the worker's `GITHUB_TOKEN` or `GH_TOKEN`: a git token without the Copilot Requests permission would fail Copilot auth. `MODEL_OVERRIDE` becomes `COPILOT_MODEL`. The adapter sets `COPILOT_AUTO_UPDATE=false`, so the pinned CLI is the one that runs.
+
+    Copilot CLI has no system-prompt flag. The adapter writes the swarm system prompt to `.github/instructions/agent-swarm.instructions.md` in a per-task directory outside the repo, and prepends that directory to `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` (your own value is kept after it). Copilot reads it alongside the repo's own `AGENTS.md` and instructions; no repo file is written. The directory is removed when the session ends.
+
+    Copilot CLI is proprietary software under the [GitHub Copilot CLI License](https://github.com/github/copilot-cli/blob/main/LICENSE.md); the image keeps a copy at `/usr/share/doc/github-copilot-cli/LICENSE.md`. Its use is subject to the GitHub Terms of Service and Copilot terms.
+  </Tab>
   <Tab value="claude-code-acp">
     Zed's [`claude-code-acp`](https://github.com/zed-industries/claude-code-acp) bridges Claude Code to ACP:
 
@@ -417,20 +589,59 @@ Any ACP-speaking agent works. A few starting points:
     HARNESS_PROVIDER=acp
     ACP_TARGET_COMMAND=npx
     ACP_TARGET_ARGS=["-y", "@zed-industries/claude-code-acp"]
+    ACP_TARGET_ENV_KEYS=["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
     ```
 
-    Needs `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` in the worker env — the bridge process picks it up the same way the `claude` CLI does. This is a different code path from the swarm's native `HARNESS_PROVIDER=claude` adapter; prefer `claude` directly unless you specifically need the ACP transport.
+    Needs `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` in the worker env. `ACP_TARGET_ENV_KEYS` explicitly forwards both supported credential options to the bridge process. This is a different code path from the swarm's native `HARNESS_PROVIDER=claude` adapter; prefer `claude` directly unless you specifically need the ACP transport.
   </Tab>
   <Tab value="Gemini CLI">
-    Gemini CLI has an experimental ACP mode:
+    [Gemini CLI](https://github.com/google-gemini/gemini-cli) has a curated preset that runs `gemini --acp` (the full worker image ships it):
 
     ```bash
     HARNESS_PROVIDER=acp
-    ACP_TARGET_COMMAND=gemini
-    ACP_TARGET_ARGS=["--experimental-acp"]
+    ACP_TARGET=gemini
+    MODEL_OVERRIDE=gemini-3-flash-preview
+    GEMINI_API_KEY=...
     ```
 
-    Needs `GEMINI_API_KEY` (or whatever credential the installed Gemini CLI version expects) in the worker env.
+    The preset forwards `GEMINI_API_KEY`, `GOOGLE_API_KEY`, the Vertex AI set (`GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_APPLICATION_CREDENTIALS`), `GOOGLE_GEMINI_BASE_URL`, `GOOGLE_VERTEX_BASE_URL` and `GEMINI_CLI_HOME`. The adapter writes the composed system prompt to a private temp file outside the task `cwd` and points `GEMINI_SYSTEM_MD` at it, so it replaces Gemini CLI's built-in prompt. Gemini CLI does not advertise an ACP `model` option, so `MODEL_OVERRIDE` reaches it as `GEMINI_MODEL` at spawn. The preset also sets `GEMINI_CLI_TRUST_WORKSPACE=true`, because a worker cannot answer the folder-trust prompt.
+  </Tab>
+  <Tab value="Qwen Code">
+    [Qwen Code](https://github.com/QwenLM/qwen-code) runs as `qwen --acp`. The full worker image ships it, pinned. Give it an OpenAI-compatible endpoint:
+
+    ```bash
+    HARNESS_PROVIDER=acp
+    ACP_TARGET=qwen
+    OPENAI_API_KEY=sk-...
+    OPENAI_BASE_URL=https://api.openai.com/v1
+    MODEL_OVERRIDE=gpt-4.1-mini
+    ```
+
+    Set `OPENAI_BASE_URL` explicitly: without it Qwen Code calls DashScope. `QWEN_AUTH_TYPE` switches to `anthropic`, `gemini`, `vertex-ai` or `openai-responses` (with that provider's keys); browser-only Qwen OAuth is not supported. `MODEL_OVERRIDE` is passed as `--model`. The swarm system prompt replaces Qwen's built-in one through `QWEN_SYSTEM_MD`, from a temp file outside the repo.
+  </Tab>
+  <Tab value="Kiro CLI">
+    [Kiro CLI](https://kiro.dev/docs/cli/acp/) runs as `kiro-cli acp`. The full worker image ships it, pinned. It authenticates with a `KIRO_API_KEY`, which only paid Kiro plans can create:
+
+    ```bash
+    HARNESS_PROVIDER=acp
+    ACP_TARGET=kiro
+    KIRO_API_KEY=ksk_...
+    ```
+
+    `MODEL_OVERRIDE` is passed as `--model`. Kiro reads its prompt from a Kiro agent config, so the swarm system prompt is not injected. Kiro CLI is proprietary AWS software.
+  </Tab>
+  <Tab value="Goose">
+    [Goose](https://goose-docs.ai/docs/gdk/acp/) runs as `goose acp`. The full worker image ships it, pinned. Pick a provider and give it that provider's key:
+
+    ```bash
+    HARNESS_PROVIDER=acp
+    ACP_TARGET=goose
+    GOOSE_PROVIDER=anthropic
+    ANTHROPIC_API_KEY=sk-ant-...
+    MODEL_OVERRIDE=claude-sonnet-4-5
+    ```
+
+    Goose sends every MCP tool to the model at once. OpenAI-API providers cap a request at 128 tools, and the swarm exposes more, so use a provider without that cap. The preset disables the OS keyring and passes the swarm system prompt through `GOOSE_MOIM_MESSAGE_FILE`, which Goose adds to each turn's context.
   </Tab>
   <Tab value="Custom">
     Any executable that speaks ACP over stdio (reads ndjson on stdin, writes ndjson on stdout) works without modification:
@@ -451,32 +662,118 @@ An ACP agent's *own* tools (file edit, shell, etc.) are whatever the target proc
 
 ### ACP Specifics
 
-- **The target receives the worker's swarm API key.** `newSession`'s swarm MCP server entry carries the worker's bearer as an `Authorization` header (see [How it works](#how-it-works) above) — the same credential every other spawned harness process receives (`claude`, `codex`, and the rest all pass their swarm bearer to the spawned CLI/subprocess the same way). `ACP_TARGET_COMMAND` is operator-configured and runs in the worker container as the worker; point it only at a binary you trust with that credential.
-- **No swarm-side credential gate.** The `acp` adapter has no `readyCheck` — the worker reports `ready: true` immediately. If `ACP_TARGET_COMMAND` is unset or unresolvable, the failure surfaces at session-spawn time (task fails with `ACP target failed during startup: ...`), not at boot.
-- **No live steering.** `deliverSteering` is not implemented; mid-run messages promote to follow-up tasks the same way an unsupported provider always handles them.
+- **The target receives a session-scoped `aseph_` token.** `newSession`'s swarm MCP server entry carries this token as an `Authorization` header (see [How it works](#how-it-works) above). The adapter mints it for the session's agent and task, with a 24-hour expiry, and fails closed if minting fails; it never falls back to the operator key. Session completion starts best-effort revocation. If revocation fails, the token remains valid until expiry. `ACP_TARGET_COMMAND` is operator-configured and runs in the worker container as the worker; point it only at a binary you trust with that agent's swarm MCP access for up to 24 hours.
+- **No swarm-side credential gate.** The `acp` adapter has no `readyCheck` — the worker reports `ready: true` immediately. The Docker entrypoint does check the target binary at boot: it resolves the command the adapter would spawn (`opencode`, `gemini`, `copilot`, `qwen`, `kiro-cli` or `goose` for a preset, otherwise `ACP_TARGET_COMMAND` / `ACP_COMMAND`) and exits with `FATAL` if no target is configured or the executable is not on `$PATH`. Outside the Docker image, an unresolvable target still surfaces at session-spawn time (task fails with `ACP target failed during startup: ...`).
+- **No live steering.** `deliverSteering` is not implemented; mid-run messages promote to follow-up tasks the same way an unsupported harness always handles them.
 - **No skill filesystem sync.** The generic worker image still seeds `~/.claude/skills`, `~/.opencode/skills`, etc. at boot, so a target that reads one of those directories natively (like opencode) still sees skills; a fully custom target sees whatever `ACP_SYSTEM_PROMPT_PATH` writes and nothing more.
 
 For full adapter internals (the `SwarmAcpClient`/`ACPSession` classes, MCP server translation, event mapping), see [`src/providers/acp-adapter.ts`](https://github.com/desplega-ai/agent-swarm/blob/main/src/providers/acp-adapter.ts) and [Adding a Harness Provider](/docs/guides/harness-providers).
 
 ---
 
-## Choosing a Provider
+## DeepSeek Harness (dsh)
+
+Set `HARNESS_PROVIDER=dsh` and provide `DEEPSEEK_API_KEY` for bare DeepSeek
+model IDs, or `OPENROUTER_API_KEY` for `openrouter/<id>` models. The tier
+defaults are OpenRouter Flash, OpenRouter Flash, OpenRouter DeepSeek Pro, and
+OpenRouter Claude Opus for `smol` through `ultra`. Reasoning effort is passed
+to dsh when supported. The adapter inserts swarm MCP, has no live steering or
+native resume, and accepts `DSH_BINARY` for a trusted executable override. See
+[Provider Auth: DeepSeek Harness](/docs/guides/provider-auth/dsh) for the route
+selector and a direct-DeepSeek tier map.
+
+## Amp
+
+Set `HARNESS_PROVIDER=amp` and `AMP_API_KEY`. Its tiers map to Amp modes:
+`low`, `medium`, `high`, and `ultra`. A concrete `provider/model` pin overrides
+the mode; reasoning effort applies only to that pin. Amp inserts swarm MCP,
+supports queued steering only, and stores every thread on ampcode.com. See
+[Provider Auth: Amp](/docs/guides/provider-auth/amp) for token setup, mode
+behavior, and cost tracking.
+
+## Cursor
+
+Set `HARNESS_PROVIDER=cursor` and `CURSOR_API_KEY`. The defaults are
+`gpt-5.6-luna`, `claude-sonnet-5-5`, `claude-opus-5-5`, and
+`claude-fable-5-1` for `smol` through `ultra`; the SDK resolves them against
+the account's model list. Cursor passes supported reasoning effort through the
+model's own parameter, wires swarm MCP, and supports steer and queue. Sessions
+are not resumable. See [Provider Auth: Cursor](/docs/guides/provider-auth/cursor)
+for plans and key creation.
+
+## Grok
+
+Set `HARNESS_PROVIDER=grok` and `XAI_API_KEY`, or `OPENROUTER_API_KEY` for an
+`openrouter/<id>` model. Tier defaults are `grok-build-0.1`, `grok-4.3`,
+`grok-4.6`, and `grok-4.7`. Reasoning effort becomes the Grok CLI's effort
+setting when the model supports it. Each session has a fresh `GROK_HOME`,
+includes swarm MCP, and has no live steering or native resume. See
+[Provider Auth: Grok](/docs/guides/provider-auth/grok) for route and billing
+details.
+
+## fx
+
+Set `HARNESS_PROVIDER=fx` and one of `OPENROUTER_API_KEY` (for
+`openrouter/<vendor>/<id>`), `OPENAI_API_KEY` (for a bare id) or
+`AI_GATEWAY_API_KEY` (for `vercel/<vendor>/<id>`). Tier defaults are
+`openrouter/deepseek/deepseek-v4.1-flash-1017` for `smol` and `regular`,
+`openrouter/moonshotai/kimi-k3.1-pro` for `smart` and
+`openrouter/anthropic/claude-opus-5.5` for `ultra`. fx includes swarm MCP,
+steers natively and resumes sessions. Cost is a pricing-table estimate. fx
+ships only in `worker-full`. See [Provider Auth: fx](/docs/guides/provider-auth/fx)
+for routing, limits and upgrades.
+
+## Devin
+
+Set `HARNESS_PROVIDER=devin`, `DEVIN_API_KEY`, and `DEVIN_ORG_ID`. Every tier
+resolves to `devin`; the adapter does not select a model or apply reasoning
+effort. Sessions run in Devin's cloud, track cost in ACUs, and support queued
+steering. `HAS_MCP=true` is not supported. A suspended session can resume, but
+an exited or errored one cannot. `DEVIN_MAX_ACU_LIMIT` optionally caps a task's
+ACU usage.
+
+---
+
+## Choosing a harness
 
 | Consideration | Claude Code | Codex | opencode | pi-mono | Claude Managed | ACP |
 |---------------|-------------|-------|----------|---------|----------------|-----|
 | **Setup complexity** | Minimal — install CLI + OAuth token | Minimal — CLI plus API key or OAuth bootstrap | Minimal — CLI plus OpenRouter key | Requires API key(s) | One-time `claude-managed-setup` CLI; HTTPS-public `MCP_BASE_URL` | Depends entirely on the target agent |
-| **Billing model** | Uses Claude Pro/Max/Team subscription | OpenAI API billing or ChatGPT OAuth | Pay-per-token via OpenRouter/Anthropic/OpenAI | Pay-per-token via API | Anthropic API tokens + $0.08/session-hour runtime fee | Owned by the target process; swarm reports `costSource: "unpriced"` |
+| **Billing model** | Uses Claude Pro/Max/Team subscription | OpenAI API billing or ChatGPT OAuth | Pay-per-token via OpenRouter/Anthropic/OpenAI, or flat-rate NaN/Helmcode keys | Pay-per-token via API, or flat-rate NaN/Helmcode keys | Anthropic API tokens + $0.08/session-hour runtime fee | Owned by the target process; swarm reports `costSource: "unpriced"` |
 | **Model flexibility** | Claude models only | Codex/OpenAI models | 100+ models via OpenRouter | Any provider via OpenRouter | Claude models only | Whatever the target agent supports |
 | **Follow-up continuity** | DB-backed context preamble | DB-backed context preamble | DB-backed context preamble | DB-backed context preamble | DB-backed context preamble | DB-backed context preamble |
 | **MCP integration** | Native (`.mcp.json` config) | Native (`~/.codex/config.toml`) | Auto-wired per-task via config file | HTTP-based tool discovery | Server-side on the Anthropic Agent | Passed via ACP `newSession.mcpServers`; target must honor it |
 | **Where session runs** | Worker container | Worker container | Worker container | Worker container | Anthropic's managed cloud sandbox | Worker container (subprocess) |
 | **Maturity** | Production-grade, well-tested | Production-grade, well-tested | Early support (2026-05) | Community project, actively developed | Public beta (2026-04) | Experimental — one generic target, no named profiles |
 
+**DeepSeek Harness** suits direct DeepSeek or OpenRouter workloads when its
+model-prefix routing is configured deliberately. **Amp** is a managed-mode
+choice with queue-only steering. **Cursor** suits a Cursor account that needs
+native model effort controls and live steering. **Grok** suits xAI API models
+or OpenRouter models on the Grok CLI. **fx** suits OpenRouter, OpenAI or AI
+Gateway models with native steering. **Devin** runs work remotely in
+Cognition's cloud and bills in ACUs rather than worker-side tokens.
+
 **Recommendation**: Use Claude Code with OAuth for most setups. Use Codex when you specifically want the OpenAI/Codex toolchain or ChatGPT OAuth-backed workers. Use opencode when you want a lightweight open-source runner with access to the full OpenRouter model catalog at low cost. Consider pi-mono when you need a library-based open-source runner. Choose `claude-managed` when you want managed sandboxing (faster cold-start, vault-based credential isolation) and don't need a local runtime. Choose `acp` when you already have (or are building) an ACP-speaking agent and want to run it as a swarm worker without writing a new adapter.
 
 ---
 
 ## Multi-Credential Pools
+
+The dashboard lists each key by its last 5 characters and its status.
+You add or remove one key at a time.
+A new key is tested before it is saved, and a key the provider rejects with HTTP 401 is not saved.
+With a gateway in `ANTHROPIC_BASE_URL`, an `ANTHROPIC_API_KEY` is tested at the gateway.
+
+Workers test every key in a pool at boot and again when a key changes.
+A worker that waits for its first key sees it within about 10 seconds.
+A running worker sees a changed key when its idle poll returns, within about a minute.
+Workers repeat the tests every 10 minutes while a key is rejected.
+A key that the provider rejects with HTTP 401 is skipped until it passes or leaves the pool.
+A key that gets HTTP 403 shows a failed check, but workers keep using it: a valid key can lack the scope that the check endpoint needs.
+The provider keys on [Connect → AI providers](/docs/ui#ai-providers) and the setup step show these results.
+Other users of a pooled key also send one member per call: memory embeddings, internal AI calls (memory rating, session summaries, workflow LLM nodes), audio transcription, and the claude-managed integration test.
+When the memory setup step reuses a pooled key, it tests and saves the first member.
 
 ### Claude Code
 
@@ -490,9 +787,64 @@ CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat-token1,sk-ant-oat-token2,sk-ant-oat-token3
 ANTHROPIC_API_KEY=sk-ant-api-key1,sk-ant-api-key2
 ```
 
-Each session randomly selects one credential from the pool. A log line indicates the selected index (never the credential itself). Single values work unchanged.
+Each session selects one available credential from the pool in three steps. First, it keeps the keys within 0.10 of the lowest score. Second, among those, it keeps the keys with the fewest running sessions (`in_progress` tasks on that key). Third, it breaks ties at random. `CREDENTIAL_SELECTION_STRATEGY` sets the score:
+
+- `usage`: the higher of the key's live 5-hour and 7-day utilization. A reset or unobserved window counts as 0.
+- `pace` (default): the key's pace delta. For each live window, it is the utilization minus the share of the window that has passed (the even-use point the dashboard Usage page draws). The key's score is its highest delta across the 5-hour and 7-day windows, plus the weekly window of the task's model family (Fable, Opus or Sonnet) when it has one. The most under-pace key wins, so a key with 39% used two days before its weekly reset goes before a key with 18% used five days before it. A key over pace on any of those windows ranks behind the keys under pace on all of them. A key with no live window scores 0.
+
+The score only orders the pick: no score excludes a key. Codex OAuth slots still pick at random. A log line shows the selected index, its usage, its pace delta and the strategy (never the credential itself). Single values work unchanged.
 
 This is useful when running multiple concurrent workers that would otherwise hit rate limits on a single subscription.
+
+### Model-scoped weekly windows
+
+The Fable weekly limit arrives as `rateLimitType: "seven_day_overage_included"`. Claude Code CLI emits three model-scoped weekly windows on the same `rate_limit_event`, alongside the key-wide `five_hour`, `seven_day`, and `overage` windows:
+
+| `rateLimitType` | Model    |
+| ---------------- | -------- |
+| `seven_day_overage_included` | Fable  |
+| `seven_day_opus`             | Opus   |
+| `seven_day_sonnet`           | Sonnet |
+
+A rejection on one of these three windows blocks only that model family on the key — the key's `status` stays `available` for every other model, unlike a key-wide rejection (`five_hour` / `seven_day` / `overage`) which marks the whole key `rate_limited`. `GET /api/keys/status` exposes the derived, readable view as `modelLimits` per key (model, window, reset time, whether it's still active).
+
+Before picking a key, the worker resolves the task's model (or `modelTier`) and sends the family on `GET /api/keys/available?model=<family>` (`fable`, `opus`, or `sonnet` — Haiku has no weekly window in the CLI enum, so a Haiku task sends no `model` param). The server excludes a key with an active rejected window for that family from the pick.
+
+When every key in a pool is either key-wide rate-limited or blocked by the requested model's window, `MODEL_WINDOW_EXHAUSTED_POLICY` controls what the worker does:
+
+- `fail` (default) — fail the task immediately with the model name and earliest reset time. Re-dispatch with another model or `modelTier`, or wait.
+- `fallback` — legacy behavior: pick a key at random anyway.
+
+The policy applies at task admission only. Worker boot, credential recovery, and periodic configuration refresh never fail on an exhausted window, so a worker whose default model (`MODEL_OVERRIDE`) is exhausted still starts and still accepts tasks for another model.
+
+Windows are independent. A model-scoped rejection never clears a key-wide rejection from the same session, and the reverse is also true: the worker reports both. Only a later non-rejected event for the same window clears a rejection. Stored window snapshots merge per window, and a snapshot never replaces one that was observed later (`lastSeenAt`), so an older `allowed` read cannot reopen an exhausted window. A structured rejection keeps the time its event was observed, so a rejection reported late cannot overwrite a recovery that another worker saw after it. Only a text-only rejection, which has no event, takes the report time.
+
+### Subscription seat limits
+
+The subscription plan of a key decides which model families it can run. A Claude Team standard seat (`claude_team_standard`) cannot run Fable. `GET /api/keys/available?model=fable` excludes those keys from the pick and lists them in `seatBlockedIndices`. A key with no plan, or a plan the swarm does not know, stays eligible.
+
+When no key in the pool can run the model, the task fails at once. The failure reason names the cause, for example `No CLAUDE_CODE_OAUTH_TOKEN key can run Fable: 9 keys are on a seat without Fable, 0 keys have the Fable window exhausted. Re-dispatch with another model or modelTier.` The swarm does not queue the task and does not change the model. `MODEL_WINDOW_EXHAUSTED_POLICY=fallback` does not apply to a seat block, because a seat block never resets.
+
+When the CLI rejects a model with `errorCode: "credits_required"` (for example `Fable 5.1 requires usage credits`), the worker records a seat mismatch, not a rate limit. The key `status` stays `available`. The key row gets `lastSeatMismatchAt` and `lastSeatMismatchModel`. For a Fable rejection, when `planSource` is not `manual`, the plan becomes `claude_team_standard` with `planSource: detected`. A rejection for another model changes no plan, because no plan in the map excludes that model. A `manual` plan is never changed; the server logs the contradiction instead.
+
+To correct the plan of a key, use the plan picker on the dashboard API keys page, or:
+
+```bash
+curl -X PATCH "$MCP_BASE_URL/api/keys/plan" \
+  -H "Authorization: Bearer $AGENT_SWARM_API_KEY" -H "Content-Type: application/json" \
+  -d '{"keyType":"CLAUDE_CODE_OAUTH_TOKEN","keySuffix":"TJAAA","plan":"claude_team_standard"}'
+```
+
+### pi and opencode API-key pools
+
+On the `pi` and `opencode` harnesses, `OPENROUTER_API_KEY`, `NAN_API_KEY` (or its alias `HELMCODE_API_NAN`) and `HELMCODE_API_KEY` also accept comma-separated values. Each task gets one key from the pool, chosen by the model's provider prefix (`openrouter/`, `nan/`, `helmcode/`).
+
+```bash
+NAN_API_KEY=nan-key1,nan-key2,nan-key3
+HELMCODE_API_KEY=helmcode-key1,helmcode-key2
+```
+
+On opencode, the adapter passes the picked key to the provider config for the task's model. An `OPENROUTER_API_KEY` pool therefore also works on opencode.
 
 ### Codex OAuth Pool
 
@@ -520,11 +872,13 @@ For the full provisioning guide, rate-limit detection details, and verification 
 
 ## Docker Configuration Examples
 
+These are reduced `.env` fragments that show only the harness settings for one agent. For a full install, start from [`docker-compose.example.yml`](https://github.com/desplega-ai/agent-swarm/blob/main/docker-compose.example.yml) and deploy its full roster (1 lead and 11 workers) by default, then apply these settings to the agents that should use each harness.
+
 ### Claude Code Worker
 
 ```bash
 # .env.docker
-HARNESS_PROVIDER=claude              # Optional — claude is the default
+HARNESS_PROVIDER=claude              # Optional — defaults to pi with OPENROUTER_API_KEY and neither ANTHROPIC_API_KEY nor CLAUDE_CODE_OAUTH_TOKEN; otherwise claude
 CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat-...
 API_KEY=your-api-key
 MCP_BASE_URL=http://host.docker.internal:3013
@@ -561,7 +915,7 @@ GITHUB_TOKEN=ghp_...
 
 ### Mixed Swarm
 
-You can run different providers for different agents in the same swarm. For example, a Claude Code lead with pi-mono workers:
+You can run different harnesses for different agents in the same swarm. For example, a Claude Code lead with pi-mono workers:
 
 ```bash
 # .env.docker-lead
@@ -580,13 +934,13 @@ OPENROUTER_API_KEY=sk-or-...
 
 ### Worker is parked in `waiting_for_credentials`
 
-The container booted but no harness credentials are present. This is expected — the worker waits at runtime instead of crash-looping. Set the missing key via `PUT /api/config` (scope=agent or scope=global) and the worker picks it up within ≤30s. See [Worker Credential Recovery](/docs/guides/worker-credential-recovery) for the full lifecycle, the `credentialMissing` payload, and the configuration knobs (`BOOT_INITIAL_BACKOFF_MS`, `BOOT_MAX_BACKOFF_MS`, `BOOT_MAX_WAIT_SECONDS`).
+The container booted but no harness credentials are present. This is expected — the worker waits at runtime instead of crash-looping. Set the missing key via `PUT /api/config` (scope=agent or scope=global) and the worker picks it up within ≤10s. See [Worker Credential Recovery](/docs/guides/worker-credential-recovery) for the full lifecycle, the `credentialMissing` payload, and the configuration knobs (`BOOT_INITIAL_BACKOFF_MS`, `BOOT_MAX_BACKOFF_MS`, `BOOT_MAX_WAIT_SECONDS`).
 
 ### Claude Code: "Claude CLI not found"
 
 The `claude` binary must be in `$PATH` inside the Docker container. The worker Docker image includes it by default. If using a custom image, set `CLAUDE_BINARY=/path/to/claude`.
 
-### Wrong provider selected
+### Wrong harness selected
 
 Check the startup logs — the entrypoint prints `Harness Provider: <value>`. If it says `claude` when you expected `pi`, ensure `HARNESS_PROVIDER=pi` is in your env file and not being overridden.
 

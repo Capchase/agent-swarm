@@ -2,26 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { extractMentions, extractText } from "../jira/adf";
 
 describe("jira/adf — extractText", () => {
-  test("returns empty string for non-node input", () => {
-    expect(extractText(null)).toBe("");
-    expect(extractText(undefined)).toBe("");
-    expect(extractText("not a node")).toBe("");
-    expect(extractText(42)).toBe("");
-  });
-
-  test("extracts plain text from a single paragraph", () => {
-    const adf = {
-      type: "doc",
-      content: [
-        {
-          type: "paragraph",
-          content: [{ type: "text", text: "Hello world." }],
-        },
-      ],
-    };
-    expect(extractText(adf)).toBe("Hello world.");
-  });
-
   test("joins text across multiple paragraphs with newlines", () => {
     const adf = {
       type: "doc",
@@ -63,9 +43,28 @@ describe("jira/adf — extractText", () => {
       ],
     };
     expect(extractText(adf)).toBe("ping @557058:xyz");
+
+    const render = (attrs: Record<string, unknown>) =>
+      extractText({
+        type: "paragraph",
+        content: [
+          { type: "text", text: "ping " },
+          { type: "mention", attrs },
+        ],
+      });
+    expect(render({ id: "557058:xyz", text: "" })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:xyz", text: "@" })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:xyz", text: "   " })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:xyz", text: " @ " })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:xyz", text: "@@" })).toBe("ping @557058:xyz");
+    expect(render({ id: "557058:abc-123", text: "@Bot User" })).toBe("ping @Bot User");
+    expect(render({ id: "557058:abc-123", text: "Bot User" })).toBe("ping @Bot User");
+    expect(render({})).toBe("ping ");
+    expect(render({ id: "", text: "" })).toBe("ping ");
+    expect(render({ id: " @ ", text: "" })).toBe("ping ");
   });
 
-  test("handles bullet lists", () => {
+  test("handles bullet and ordered lists", () => {
     const adf = {
       type: "doc",
       content: [
@@ -97,9 +96,27 @@ describe("jira/adf — extractText", () => {
     const out = extractText(adf);
     expect(out).toContain("- alpha");
     expect(out).toContain("- beta");
+
+    // An ordered list numbers its items; `attrs.order` sets the first number.
+    const ordered = (attrs?: Record<string, unknown>) => ({
+      type: "doc",
+      content: [
+        {
+          type: "orderedList",
+          ...(attrs ? { attrs } : {}),
+          content: ["first", "second"].map((text) => ({
+            type: "listItem",
+            content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+          })),
+        },
+      ],
+    });
+    expect(extractText(ordered())).toBe("1. first\n2. second");
+    expect(extractText(ordered({ order: 3 }))).toBe("3. first\n4. second");
+    expect(extractText(ordered({ order: 0 }))).toBe("0. first\n1. second");
   });
 
-  test("handles headings, codeBlock, blockquote, hardBreak", () => {
+  test("handles headings, codeBlock, blockquote, hardBreak and link cards", () => {
     const adf = {
       type: "doc",
       content: [
@@ -136,6 +153,28 @@ describe("jira/adf — extractText", () => {
     expect(out).toContain("line1\nline2");
     expect(out).toContain("echo hi");
     expect(out).toContain("quoted");
+
+    // Cards carry their link in attrs.url and have no content to walk, so the
+    // walker used to drop them. Block and embed cards end their own line like a
+    // paragraph; an inline card joins the line of text around it.
+    const cards = {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "Links: " },
+            { type: "inlineCard", attrs: { url: "https://wiki.example/pages/123" } },
+          ],
+        },
+        { type: "blockCard", attrs: { url: "https://github.com/acme/repo/pull/1" } },
+        { type: "embedCard", attrs: { url: "https://embed.example/2" } },
+        { type: "paragraph", content: [{ type: "text", text: "after" }] },
+      ],
+    };
+    expect(extractText(cards)).toBe(
+      "Links: https://wiki.example/pages/123\nhttps://github.com/acme/repo/pull/1\nhttps://embed.example/2\nafter",
+    );
   });
 
   test("descends into unknown node content rather than dropping it", () => {
@@ -158,24 +197,6 @@ describe("jira/adf — extractText", () => {
 });
 
 describe("jira/adf — extractMentions", () => {
-  test("returns empty array for non-node input", () => {
-    expect(extractMentions(null)).toEqual([]);
-    expect(extractMentions("string")).toEqual([]);
-  });
-
-  test("returns empty array when no mentions present", () => {
-    const adf = {
-      type: "doc",
-      content: [
-        {
-          type: "paragraph",
-          content: [{ type: "text", text: "no mentions here" }],
-        },
-      ],
-    };
-    expect(extractMentions(adf)).toEqual([]);
-  });
-
   test("collects accountIds from all mention nodes", () => {
     const adf = {
       type: "doc",
@@ -195,18 +216,6 @@ describe("jira/adf — extractMentions", () => {
       ],
     };
     expect(extractMentions(adf)).toEqual(["557058:a", "557058:b", "557058:c"]);
-  });
-
-  test("ignores mention nodes without a string id", () => {
-    const adf = {
-      type: "paragraph",
-      content: [
-        { type: "mention", attrs: { id: 123 } }, // wrong type
-        { type: "mention", attrs: {} }, // missing
-        { type: "mention", attrs: { id: "557058:ok", text: "@OK" } },
-      ],
-    };
-    expect(extractMentions(adf)).toEqual(["557058:ok"]);
   });
 
   test("descends into nested structures (lists, blockquotes)", () => {

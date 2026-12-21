@@ -43,9 +43,10 @@ export function useCredentialBindings() {
   });
 }
 
-export function useOAuthApps() {
+export function useOAuthApps(options: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: ["oauth-apps"],
+    enabled: options.enabled ?? true,
     queryFn: () => api.fetchOAuthApps(),
     select: (data) => data.oauthApps as OAuthAppSummary[],
   });
@@ -134,6 +135,19 @@ export function useSetScriptConnectionEnabled() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["script-connections"] });
       queryClient.invalidateQueries({ queryKey: ["script-connection"] });
+      queryClient.invalidateQueries({ queryKey: ["script-type-defs"] });
+    },
+  });
+}
+
+export function useDeleteScriptConnection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteScriptConnection(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["script-connections"] });
+      queryClient.invalidateQueries({ queryKey: ["script-connection"] });
+      queryClient.invalidateQueries({ queryKey: ["credential-bindings"] });
       queryClient.invalidateQueries({ queryKey: ["script-type-defs"] });
     },
   });

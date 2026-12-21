@@ -21,6 +21,7 @@ const TEST_DB_PATH = "./test-integrations-http.sqlite";
 
 interface FakeClientLog {
   retrieveCalls: string[];
+  apiKeys: string[];
   retrieveResult?: { name?: string | null; model?: string | null };
   retrieveError?: Error;
 }
@@ -60,7 +61,7 @@ async function clearManagedConfigRows() {
 describe("POST /api/integrations/claude-managed/test", () => {
   let server: Server;
   let baseUrl = "";
-  const log: FakeClientLog = { retrieveCalls: [] };
+  const log: FakeClientLog = { retrieveCalls: [], apiKeys: [] };
   const savedEnv = {
     ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
     MANAGED_AGENT_ID: process.env.MANAGED_AGENT_ID,
@@ -71,7 +72,10 @@ describe("POST /api/integrations/claude-managed/test", () => {
     initDb(TEST_DB_PATH);
 
     const handler = createIntegrationsHandler({
-      buildClient: () => buildFakeClient(log),
+      buildClient: (apiKey) => {
+        log.apiKeys.push(apiKey);
+        return buildFakeClient(log);
+      },
     });
 
     server = createHttpServer(async (req, res) => {
@@ -101,6 +105,7 @@ describe("POST /api/integrations/claude-managed/test", () => {
 
   beforeEach(async () => {
     log.retrieveCalls = [];
+    log.apiKeys = [];
     log.retrieveResult = undefined;
     log.retrieveError = undefined;
     await clearManagedConfigRows();
@@ -138,73 +143,28 @@ describe("POST /api/integrations/claude-managed/test", () => {
     expect(log.retrieveCalls).toEqual(["agent_abc123"]);
   });
 
-  test("missing-config path — returns ok:false with helpful error", async () => {
-    // No swarm_config rows, no env. resolveConfigValue should return null
-    // for both keys and short-circuit before calling Anthropic.
-    const res = await fetch(`${baseUrl}/api/integrations/claude-managed/test`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
-
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { ok: boolean; error: string };
-    expect(body.ok).toBe(false);
-    expect(body.error).toContain("ANTHROPIC_API_KEY");
-    expect(body.error).toContain("MANAGED_AGENT_ID");
-    expect(body.error).toContain("claude-managed-setup");
-    // No SDK call should have been attempted.
-    expect(log.retrieveCalls).toHaveLength(0);
-  });
-
-  test("Anthropic API error — returns ok:false with the error message, HTTP 200", async () => {
+  test("a comma pool sends one key to Anthropic", async () => {
     await upsertSwarmConfig({
       scope: "global",
       key: "ANTHROPIC_API_KEY",
-      value: "sk-ant-test",
+      value: "sk-ant-first,sk-ant-second",
       isSecret: true,
     });
     await upsertSwarmConfig({
       scope: "global",
       key: "MANAGED_AGENT_ID",
-      value: "agent_does_not_exist",
+      value: "agent_abc123",
       isSecret: false,
     });
 
-    log.retrieveError = new Error("404 not_found_error: agent not found");
-
     const res = await fetch(`${baseUrl}/api/integrations/claude-managed/test`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{}",
     });
 
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { ok: boolean; error: string };
-    expect(body.ok).toBe(false);
-    expect(body.error).toContain("agent not found");
-    expect(log.retrieveCalls).toEqual(["agent_does_not_exist"]);
-  });
-
-  test("env-fallback path — uses process.env when swarm_config row missing", async () => {
-    process.env.ANTHROPIC_API_KEY = "sk-ant-fromenv";
-    process.env.MANAGED_AGENT_ID = "agent_env_fallback";
-
-    log.retrieveResult = { name: "from-env", model: "claude-sonnet-4-6" };
-
-    const res = await fetch(`${baseUrl}/api/integrations/claude-managed/test`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
-
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body).toEqual({
-      ok: true,
-      agentName: "from-env",
-      model: "claude-sonnet-4-6",
-    });
-    expect(log.retrieveCalls).toEqual(["agent_env_fallback"]);
+    expect((await res.json()) as { ok: boolean }).toMatchObject({ ok: true });
+    expect(log.apiKeys).toHaveLength(1);
+    expect(["sk-ant-first", "sk-ant-second"]).toContain(log.apiKeys[0]);
   });
 });

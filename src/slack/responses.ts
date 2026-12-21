@@ -1,9 +1,13 @@
 import type { ChatUpdateArguments, WebClient } from "@slack/web-api";
-import { getAgentById, getTaskAttachments, markTaskSlackReplySent } from "../be/db";
+import { getAgentById, markTaskSlackReplySent } from "../be/db";
+import { getTaskCitations } from "../be/task-citations";
 import type { Agent, AgentTask } from "../types";
+import { withUiSpecFallback } from "../ui-spec/fallback";
+import { renderTaskCitations, taskCitationCaptionItems } from "../utils/task-citations";
 import { getSlackApp } from "./app";
 import {
   buildCancelledBlocks,
+  buildCaptionBlock,
   buildCompletedBlockBatches,
   buildCompletedBlocks,
   buildFailedBlocks,
@@ -11,10 +15,17 @@ import {
   formatAttachmentsBlockForSlack,
   formatDuration,
   getTaskLink,
+  getTaskUrl,
   isTreeOutputTruncated,
+  MAX_MARKDOWN_BLOCK_LENGTH,
   markdownToSlack,
   splitSlackSectionText,
 } from "./blocks";
+import { isSlackReplyFooterEnabled } from "./config";
+import { completedStatusIcon, iconPrefix } from "./reaction-shortcode";
+import { clickableLinks, linkKey } from "./reviewed-deliverables";
+import { getSlackOutputAttachments } from "./task-attachments";
+import { slackTaskOutput } from "./task-output";
 
 // Re-export for backward compatibility
 export { markdownToSlack } from "./blocks";
@@ -51,12 +62,12 @@ export function getAgentDisplayName(agent: Agent): string {
   return isDev ? `(dev) ${agent.name}` : agent.name;
 }
 
-export function shouldPostInlineCompletionOutput(task: AgentTask): boolean {
+export async function shouldPostInlineCompletionOutput(task: AgentTask): Promise<boolean> {
   if (task.status !== "completed") return false;
   if (!task.slackChannelId || !task.slackThreadTs) return false;
   if (task.slackReplySent) return false;
 
-  const output = task.output?.trim();
+  const output = (await slackTaskOutput(task))?.trim();
   return !!output && isTreeOutputTruncated(markdownToSlack(output));
 }
 
@@ -65,7 +76,7 @@ export function formatInlineCompletionOutputChunks(opts: {
   taskId: string;
   output: string;
 }): string[] {
-  const header = `✅ *${opts.agentName}* completed with output (${getTaskLink(opts.taskId)}):\n\n`;
+  const header = `${iconPrefix(completedStatusIcon())}*${opts.agentName}* completed with output (${getTaskLink(opts.taskId)}):\n\n`;
   const slackOutput = markdownToSlack(opts.output.trim());
   return splitSlackSectionText(header + slackOutput);
 }
@@ -85,7 +96,7 @@ export async function sendInlineTaskOutput(task: AgentTask): Promise<boolean> {
   const chunks = formatInlineCompletionOutputChunks({
     agentName: agent.name,
     taskId: task.id,
-    output: task.output,
+    output: await withUiSpecFallback(task.id, (await slackTaskOutput(task)) ?? ""),
   });
 
   try {
@@ -96,7 +107,7 @@ export async function sendInlineTaskOutput(task: AgentTask): Promise<boolean> {
         thread_ts: task.slackThreadTs,
         text: batch.join("\n\n"),
         username: getAgentDisplayName(agent),
-        icon_emoji: getAgentEmoji(agent),
+        icon: getAgentSlackIcon(agent),
         blocks: batch.map((chunk) => ({
           type: "section",
           text: { type: "mrkdwn", text: chunk },
@@ -107,6 +118,100 @@ export async function sendInlineTaskOutput(task: AgentTask): Promise<boolean> {
     return true;
   } catch (error) {
     console.error(`[Slack] Failed to send inline output for task ${task.id}:`, error);
+    return false;
+  }
+}
+
+// The citation links `renderTaskCitations` writes in `slack-markdown`: a `[N]` marker
+// or a ✓ check. Their destinations never hold parentheses or whitespace.
+const MARKDOWN_CITATION_LINK = /\[(\[\d+\]|✓)\]\(([^()\s]+)\)/g;
+
+/**
+ * `slack-markdown` citation links in mrkdwn form, so the mrkdwn fallback keeps
+ * them clickable and `clickableLinks` skips them.
+ * shortcut: also rewrites a literal `[✓](url)` inside code; fine for a fallback,
+ * render a second `slack` body if code with such text shows up.
+ */
+function citationLinksToMrkdwn(text: string): string {
+  return text.replace(MARKDOWN_CITATION_LINK, "<$2|$1>");
+}
+
+/**
+ * Posts a completed task's output as a plain agent message, the shape a
+ * `slack-reply` produces: the output with its citations rendered, a sources
+ * caption, then a small `<agent> · <task>` footer.
+ * Used when the agent answered somewhere else (a Sessions follow-up) and the
+ * thread should read as if it had replied in Slack. Marks `slackReplySent`.
+ *
+ * The output goes in a `markdown` block, as on the outcome card, so Slack
+ * renders its tables, headings and links. A `mrkdwn` section shows a table as
+ * raw pipes.
+ */
+export async function sendTaskOutputAsReply(task: AgentTask): Promise<boolean> {
+  const app = getSlackApp();
+  if (!app || !task.slackChannelId || !task.slackThreadTs || !task.agentId) return false;
+
+  const agent = await getAgentById(task.agentId);
+  if (!agent) {
+    console.error(`[Slack] Agent not found for task ${task.id}`);
+    return false;
+  }
+
+  const output = await withUiSpecFallback(
+    task.id,
+    (await slackTaskOutput(task)) || "Task completed.",
+  );
+  // Citations render as on the outcome card: a check on each verified claim,
+  // unknown markers stripped, sources in one caption under the reply.
+  const citations = await getTaskCitations(task.id);
+  // The verified check rides with the footer: footer off, no check on Slack.
+  const inlineVerified = isSlackReplyFooterEnabled();
+  const drawn = new Map<string, string>();
+  // The `markdown` block takes standard Markdown links, not mrkdwn `<url|text>`.
+  const body =
+    renderTaskCitations(output, citations, "slack-markdown", false, inlineVerified, drawn).trim() +
+    formatAttachmentsBlockForSlack(await getSlackOutputAttachments(task.id), "markdown");
+  // A cited source keeps its caption entry: only links outside citations count as shown.
+  const inlineKeys = new Set(clickableLinks(citationLinksToMrkdwn(body)).map(linkKey));
+  const caption = buildCaptionBlock(
+    taskCitationCaptionItems(
+      output,
+      citations,
+      inlineVerified,
+      (url) => inlineKeys.has(linkKey(url)),
+      new Set(drawn.keys()),
+    ),
+    { moreUrl: getTaskUrl(task.id) },
+  );
+  // shortcut: an output over 12,000 chars splits at a line break, which can cut a
+  // table or code fence in two; use a fence-aware split if long outputs need it.
+  const chunks = splitSlackSectionText(body, MAX_MARKDOWN_BLOCK_LENGTH);
+  const footer = {
+    type: "context",
+    elements: [{ type: "mrkdwn", text: `${agent.name} · ${getTaskLink(task.id)}` }],
+  };
+
+  try {
+    // One `markdown` block per message: Slack caps their combined text at 12,000.
+    for (const [i, chunk] of chunks.entries()) {
+      const isLast = i === chunks.length - 1;
+      await sendWithPersona(app.client, {
+        channel: task.slackChannelId,
+        thread_ts: task.slackThreadTs,
+        text: markdownToSlack(citationLinksToMrkdwn(chunk)),
+        username: getAgentDisplayName(agent),
+        icon: getAgentSlackIcon(agent),
+        blocks: [
+          { type: "markdown", text: chunk },
+          ...(isLast && caption ? [caption] : []),
+          ...(isLast && isSlackReplyFooterEnabled() ? [footer] : []),
+        ],
+      });
+    }
+    await markTaskSlackReplySent(task.id);
+    return true;
+  } catch (error) {
+    console.error(`[Slack] Failed to send reply for task ${task.id}:`, error);
     return false;
   }
 }
@@ -136,9 +241,14 @@ export async function sendTaskResponse(task: AgentTask): Promise<boolean> {
 
   try {
     if (task.status === "completed") {
-      const output = task.output || "Task completed.";
+      const output = await withUiSpecFallback(
+        task.id,
+        (await slackTaskOutput(task)) || "Task completed.",
+      );
       const slackOutput = markdownToSlack(output);
-      const attachmentsBlock = formatAttachmentsBlockForSlack(await getTaskAttachments(task.id));
+      const attachmentsBlock = formatAttachmentsBlockForSlack(
+        await getSlackOutputAttachments(task.id),
+      );
       const body = slackOutput + attachmentsBlock;
       const duration =
         task.finishedAt && task.createdAt
@@ -165,10 +275,10 @@ export async function sendTaskResponse(task: AgentTask): Promise<boolean> {
           thread_ts: task.slackThreadTs,
           text:
             task.slackReplySent || i > 0
-              ? `✅ ${agentName} completed${i > 0 ? ` (continued ${i + 1}/${blockBatches.length})` : ""}`
+              ? `${iconPrefix(completedStatusIcon())}${agentName} completed${i > 0 ? ` (continued ${i + 1}/${blockBatches.length})` : ""}`
               : body,
           username: getAgentDisplayName(agent),
-          icon_emoji: getAgentEmoji(agent),
+          icon: getAgentSlackIcon(agent),
           blocks: blockBatches[i],
         });
       }
@@ -180,7 +290,7 @@ export async function sendTaskResponse(task: AgentTask): Promise<boolean> {
         thread_ts: task.slackThreadTs,
         text: `Task failed: ${reason}`,
         username: getAgentDisplayName(agent),
-        icon_emoji: getAgentEmoji(agent),
+        icon: getAgentSlackIcon(agent),
         blocks,
       });
     } else if (task.status === "cancelled") {
@@ -190,7 +300,7 @@ export async function sendTaskResponse(task: AgentTask): Promise<boolean> {
         thread_ts: task.slackThreadTs,
         text: "Task cancelled",
         username: getAgentDisplayName(agent),
-        icon_emoji: getAgentEmoji(agent),
+        icon: getAgentSlackIcon(agent),
         blocks,
       });
     }
@@ -227,7 +337,7 @@ export async function sendProgressUpdate(
       thread_ts: task.slackThreadTs,
       text: progress,
       username: getAgentDisplayName(agent),
-      icon_emoji: getAgentEmoji(agent),
+      icon: getAgentSlackIcon(agent),
       blocks,
     });
   } catch (error) {
@@ -297,9 +407,11 @@ export async function updateToFinal(
   let completionBlockBatches: unknown[][] | undefined;
 
   if (task.status === "completed") {
-    const output = task.output || "Task completed.";
+    const output = (await slackTaskOutput(task)) || "Task completed.";
     const slackOutput = markdownToSlack(output);
-    const attachmentsBlock = formatAttachmentsBlockForSlack(await getTaskAttachments(task.id));
+    const attachmentsBlock = formatAttachmentsBlockForSlack(
+      await getSlackOutputAttachments(task.id),
+    );
     const body = slackOutput + attachmentsBlock;
     const duration =
       task.finishedAt && task.createdAt
@@ -318,7 +430,9 @@ export async function updateToFinal(
     };
     completionBlockBatches = buildCompletedBlockBatches(completionOpts);
     blocks = completionBlockBatches[0] ?? buildCompletedBlocks(completionOpts);
-    text = task.slackReplySent ? `✅ ${agentName} completed` : body;
+    text = task.slackReplySent
+      ? `${iconPrefix(completedStatusIcon())}${agentName} completed`
+      : body;
   } else if (task.status === "cancelled") {
     blocks = buildCancelledBlocks({ agentName, taskId: task.id });
     text = "Task cancelled";
@@ -345,9 +459,9 @@ export async function updateToFinal(
         await sendWithPersona(app.client, {
           channel: task.slackChannelId,
           thread_ts: task.slackThreadTs ?? messageTs,
-          text: `✅ ${agentName} completed (continued ${i + 1}/${completionBlockBatches.length})`,
+          text: `${iconPrefix(completedStatusIcon())}${agentName} completed (continued ${i + 1}/${completionBlockBatches.length})`,
           username: getAgentDisplayName(agent),
-          icon_emoji: getAgentEmoji(agent),
+          icon: getAgentSlackIcon(agent),
           blocks: completionBlockBatches[i],
         });
       }
@@ -411,7 +525,7 @@ export async function sendWithPersona(
     thread_ts: string;
     text: string;
     username: string;
-    icon_emoji: string;
+    icon: SlackPersonaIcon;
     blocks?: unknown[];
   },
 ): Promise<string | undefined> {
@@ -426,12 +540,25 @@ export async function sendWithPersona(
     unfurl_links: false,
     unfurl_media: false,
     username: options.username,
-    icon_emoji: options.icon_emoji,
+    ...options.icon,
     // biome-ignore lint/suspicious/noExplicitAny: Block Kit objects are typed as plain JSON
     blocks: blocks as any,
   });
 
   return result.ts;
+}
+
+/** Empty = no override, so Slack shows the app's own avatar. */
+export type SlackPersonaIcon =
+  | { icon_emoji: string }
+  | { icon_url: string }
+  | Record<string, never>;
+
+export function getAgentSlackIcon(agent: Agent): SlackPersonaIcon {
+  if (agent.slackIcon?.type === "url") return { icon_url: agent.slackIcon.url };
+  if (agent.slackIcon?.type === "emoji") return { icon_emoji: agent.slackIcon.emoji };
+  if (agent.slackIcon?.type === "app") return {};
+  return { icon_emoji: getAgentEmoji(agent) };
 }
 
 export function getAgentEmoji(agent: Agent): string {

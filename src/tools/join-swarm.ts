@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
-import { createAgent, getAllAgents, getDbClient, updateAgentProfile } from "@/be/db";
+import { createAgent, getAllAgents, updateAgentProfile } from "@/be/db";
+import { getStorage } from "@/be/storage";
 import {
   generateDefaultClaudeMd,
   generateDefaultIdentityMd,
@@ -35,6 +36,7 @@ const agentOutputShape = z.looseObject({
   credentialMissing: z.array(z.string()).nullable().optional(),
   credStatus: z.looseObject({}).nullable().optional(),
   avatar: z.looseObject({}).nullable().optional(),
+  slackIcon: z.looseObject({}).nullable().optional(),
   createdAt: z.string().optional(),
   lastUpdatedAt: z.string().optional(),
 });
@@ -83,8 +85,8 @@ export const registerJoinSwarmTool = (server: McpServer) => {
       const agentId = requestInfo.agentId ?? requestedId ?? "";
 
       try {
-        const agent = await getDbClient().transaction(async () => {
-          const agents = await getAllAgents();
+        const agent = await getStorage().transaction(async () => {
+          const agents = await getAllAgents({ includeExtensions: true });
 
           const existingIdAgent = agents.find((agent) => agent.id === agentId);
 
@@ -137,7 +139,8 @@ export const registerJoinSwarmTool = (server: McpServer) => {
             capabilities,
             claudeMd: defaultClaudeMd,
             soulMd: defaultSoulMd,
-            identityMd: defaultIdentityMd,
+            // A pending file import may have written it in createAgent.
+            identityMd: agent.identityMd || defaultIdentityMd,
           });
 
           return updatedAgent ?? agent;

@@ -8,7 +8,7 @@ export function appQueryKey(appId: string, queryName: string) {
   return ["app-query", appId, queryName] as const;
 }
 
-/** App catalog for `/apps`. 5s polling matches the dashboard default. */
+/** App catalog for `/apps`, polled every 5s. */
 export function useApps() {
   return useQuery({
     queryKey: ["apps"],
@@ -89,6 +89,28 @@ export interface AppQueryPlan {
   name: string;
   params?: Record<string, string | number | boolean>;
   enabled?: boolean;
+}
+
+/**
+ * Merge-patch one app (`PATCH /api/apps/:id`), then refresh the catalog and
+ * that app's definition. Polls must not overwrite the write with a GET that
+ * started before it, so both keys are cancelled first.
+ */
+export function usePatchApp(appId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (patch: Parameters<typeof api.patchApp>[1]) => api.patchApp(appId, patch),
+    onMutate: async () => {
+      await Promise.all([
+        queryClient.cancelQueries({ queryKey: ["apps"] }),
+        queryClient.cancelQueries({ queryKey: ["app", appId] }),
+      ]);
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ["apps"] });
+      void queryClient.invalidateQueries({ queryKey: ["app", appId] });
+    },
+  });
 }
 
 /**

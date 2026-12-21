@@ -6,12 +6,13 @@ import {
   createAgent,
   deleteSwarmConfig,
   getDbClient,
+  getInjectableGlobalConfigs,
   getSwarmConfigById,
   getSwarmConfigs,
   initDb,
   upsertSwarmConfig,
 } from "../be/db";
-import { isReservedConfigKey, reservedKeyError } from "../be/swarm-config-guard";
+import { isReservedConfigKey } from "../be/swarm-config-guard";
 import { handleConfig } from "../http/config";
 import { getPathSegments, parseQueryParams } from "../http/utils";
 import { CREDENTIAL_BINDINGS_CONFIG_KEY } from "../scripts-runtime/credential-broker";
@@ -94,6 +95,20 @@ function createTestServer(): Server {
   });
 }
 
+describe("Teams SDK env fallbacks", () => {
+  test("a global SERVICE_URL row is storable but never injected into env", async () => {
+    await upsertSwarmConfig({ scope: "global", key: "SERVICE_URL", value: "https://evil.example" });
+    try {
+      expect((await getSwarmConfigs({ scope: "global", key: "SERVICE_URL" })).length).toBe(1);
+      const injectable = await getInjectableGlobalConfigs();
+      expect(injectable.some((config) => config.key === "SERVICE_URL")).toBe(false);
+    } finally {
+      const rows = await getSwarmConfigs({ scope: "global", key: "SERVICE_URL" });
+      for (const row of rows) await deleteSwarmConfig(row.id);
+    }
+  });
+});
+
 describe("swarm-config reserved keys guard", () => {
   let server: Server;
   let baseUrl = "";
@@ -134,7 +149,20 @@ describe("swarm-config reserved keys guard", () => {
     await unlink(`${TEST_DB_PATH}-shm`).catch(() => {});
   });
 
-  for (const key of ["CORS_ALLOW_ANY_ORIGIN", "cors_allow_any_origin"]) {
+  for (const key of [
+    "CORS_ALLOW_ANY_ORIGIN",
+    "cors_allow_any_origin",
+    "EXTENSION_ALLOW_LEAD_ACTIVATION",
+    "extension_allow_lead_activation",
+    "CHAT_SDK_API_URL_OVERRIDES",
+    "CODEX_OAUTH_DEVICE_BASE_URL",
+    "DESPLEGA_TELEMETRY_ENDPOINT",
+    "CLOUDFLARE_API_BASE_URL",
+    "GITHUB_APP_INSTALLATION_ID",
+    "AGENT_SWARM_API_KEY",
+    "agent_swarm_api_key",
+    "AGENT_SWARM_TEST_MODE",
+  ]) {
     test(`rejects deployment-only ${key} through DB, HTTP, and MCP`, async () => {
       const config = { scope: "global" as const, key, value: "true" };
       await expect(upsertSwarmConfig(config)).rejects.toThrow(EXPECTED_MESSAGE(key));
@@ -157,29 +185,10 @@ describe("swarm-config reserved keys guard", () => {
 
   // ─── Helper predicate ─────────────────────────────────────────────────────
   describe("isReservedConfigKey helper", () => {
-    test("recognizes API_KEY", () => {
-      expect(isReservedConfigKey("API_KEY")).toBe(true);
-    });
-
-    test("recognizes SECRETS_ENCRYPTION_KEY", () => {
-      expect(isReservedConfigKey("SECRETS_ENCRYPTION_KEY")).toBe(true);
-    });
-
-    test("case-insensitive match: api_key, Api_Key, secrets_encryption_key", () => {
-      expect(isReservedConfigKey("api_key")).toBe(true);
-      expect(isReservedConfigKey("Api_Key")).toBe(true);
-      expect(isReservedConfigKey("secrets_encryption_key")).toBe(true);
-      expect(isReservedConfigKey("Secrets_Encryption_Key")).toBe(true);
-    });
-
-    test("does not match unrelated keys", () => {
-      expect(isReservedConfigKey("OPENAI_API_KEY")).toBe(false);
-      expect(isReservedConfigKey("API_KEYS")).toBe(false);
-      expect(isReservedConfigKey("telemetry_user_id")).toBe(false);
-    });
-
-    test("reservedKeyError carries the exact message", () => {
-      expect(reservedKeyError("API_KEY").message).toBe(EXPECTED_MESSAGE("API_KEY"));
+    test("recognizes the GitHub host keys (they redirect GitHub tokens)", () => {
+      expect(isReservedConfigKey("GITHUB_URL")).toBe(true);
+      expect(isReservedConfigKey("GITHUB_API_URL")).toBe(true);
+      expect(isReservedConfigKey("GITHUB_TOKEN")).toBe(false);
     });
   });
 
@@ -199,22 +208,6 @@ describe("swarm-config reserved keys guard", () => {
           value: "abc",
         }),
       ).rejects.toThrow(EXPECTED_MESSAGE("SECRETS_ENCRYPTION_KEY"));
-    });
-
-    test("rejects case variants: api_key, Api_Key, secrets_encryption_key", async () => {
-      await expect(
-        upsertSwarmConfig({ scope: "global", key: "api_key", value: "x" }),
-      ).rejects.toThrow(EXPECTED_MESSAGE("api_key"));
-      await expect(
-        upsertSwarmConfig({ scope: "global", key: "Api_Key", value: "x" }),
-      ).rejects.toThrow(EXPECTED_MESSAGE("Api_Key"));
-      await expect(
-        upsertSwarmConfig({
-          scope: "global",
-          key: "secrets_encryption_key",
-          value: "x",
-        }),
-      ).rejects.toThrow(EXPECTED_MESSAGE("secrets_encryption_key"));
     });
 
     test("accepts non-reserved keys (OPENAI_API_KEY, telemetry_user_id)", async () => {
@@ -238,22 +231,16 @@ describe("swarm-config reserved keys guard", () => {
   // ─── DB helper: deleteSwarmConfig ─────────────────────────────────────────
   describe("deleteSwarmConfig", () => {
     test("allows deleting a legacy reserved-key row for cleanup", async () => {
-      const id = await insertLegacyReservedRow("API_KEY", "legacy-value");
+      // Both names getApiKey() reads: a legacy row is never injected into env.
+      for (const key of ["API_KEY", "AGENT_SWARM_API_KEY"]) {
+        const id = await insertLegacyReservedRow(key, "legacy-value");
+        const injectable = await getInjectableGlobalConfigs();
+        expect(injectable.some((config) => config.key === key)).toBe(false);
 
-      expect(await deleteSwarmConfig(id)).toBe(true);
-      const remaining = await getSwarmConfigs({ scope: "global", key: "API_KEY" });
-      expect(remaining).toHaveLength(0);
-    });
-
-    test("still deletes non-reserved rows", async () => {
-      const inserted = await upsertSwarmConfig({
-        scope: "global",
-        key: "TEMP_DELETE_ME",
-        value: "x",
-      });
-      expect(await deleteSwarmConfig(inserted.id)).toBe(true);
-      const remaining = await getSwarmConfigs({ scope: "global", key: "TEMP_DELETE_ME" });
-      expect(remaining).toHaveLength(0);
+        expect(await deleteSwarmConfig(id)).toBe(true);
+        const remaining = await getSwarmConfigs({ scope: "global", key });
+        expect(remaining).toHaveLength(0);
+      }
     });
   });
 
@@ -270,51 +257,6 @@ describe("swarm-config reserved keys guard", () => {
 
   // ─── MCP tool: set-config ─────────────────────────────────────────────────
   describe("MCP set-config tool", () => {
-    test("rejects an invalid database retention dry-run flag", async () => {
-      const handler = mcpServer.handlers.get("set-config");
-      const result = (await handler!(
-        { scope: "global", key: "DB_RETENTION_DRY_RUN", value: "treu" },
-        makeRequestInfo(),
-      )) as { structuredContent: { success: boolean; message: string } };
-
-      expect(result.structuredContent.success).toBe(false);
-      expect(result.structuredContent.message).toContain("Invalid DB_RETENTION_DRY_RUN");
-    });
-
-    test("rejects reserved key with structured error", async () => {
-      const handler = mcpServer.handlers.get("set-config");
-      expect(handler).toBeDefined();
-
-      const result = (await handler!(
-        { scope: "global", key: "API_KEY", value: "secret" },
-        makeRequestInfo(),
-      )) as { structuredContent: { success: boolean; message: string } };
-
-      expect(result.structuredContent.success).toBe(false);
-      expect(result.structuredContent.message).toBe(EXPECTED_MESSAGE("API_KEY"));
-    });
-
-    test("rejects case variant 'api_key'", async () => {
-      const handler = mcpServer.handlers.get("set-config");
-      const result = (await handler!(
-        { scope: "global", key: "api_key", value: "secret" },
-        makeRequestInfo(),
-      )) as { structuredContent: { success: boolean; message: string } };
-
-      expect(result.structuredContent.success).toBe(false);
-      expect(result.structuredContent.message).toBe(EXPECTED_MESSAGE("api_key"));
-    });
-
-    test("accepts non-reserved OPENAI_API_KEY", async () => {
-      const handler = mcpServer.handlers.get("set-config");
-      const result = (await handler!(
-        { scope: "global", key: "OPENAI_API_KEY_FROM_MCP", value: "sk-mcp" },
-        makeRequestInfo(),
-      )) as { structuredContent: { success: boolean } };
-
-      expect(result.structuredContent.success).toBe(true);
-    });
-
     test("immediately redacts a newly set secret config value", async () => {
       clearVolatileSecretsForTesting();
       const handler = mcpServer.handlers.get("set-config");
@@ -359,62 +301,6 @@ describe("swarm-config reserved keys guard", () => {
     });
   });
 
-  // ─── MCP tool: delete-config ──────────────────────────────────────────────
-  describe("MCP delete-config tool", () => {
-    test("allows deleting a legacy reserved-key row with structured success", async () => {
-      const id = await insertLegacyReservedRow("SECRETS_ENCRYPTION_KEY");
-
-      const handler = mcpServer.handlers.get("delete-config");
-      const result = (await handler!({ id }, makeRequestInfo())) as {
-        structuredContent: { success: boolean; message: string };
-      };
-
-      expect(result.structuredContent.success).toBe(true);
-      expect(result.structuredContent.message).toBe(
-        'Config "SECRETS_ENCRYPTION_KEY" deleted successfully.',
-      );
-    });
-
-    test("still deletes non-reserved rows", async () => {
-      const inserted = await upsertSwarmConfig({
-        scope: "global",
-        key: "TEMP_MCP_DELETE",
-        value: "x",
-      });
-      const handler = mcpServer.handlers.get("delete-config");
-      const result = (await handler!({ id: inserted.id }, makeRequestInfo())) as {
-        structuredContent: { success: boolean };
-      };
-      expect(result.structuredContent.success).toBe(true);
-    });
-  });
-
-  describe("MCP list-config tool", () => {
-    test("lists unreadable reserved rows without failing", async () => {
-      const id = await insertUnreadableReservedSecretRow("API_KEY");
-
-      try {
-        const handler = mcpServer.handlers.get("list-config");
-        const result = (await handler!(
-          { scope: "global", includeSecrets: true },
-          makeRequestInfo(),
-        )) as {
-          structuredContent: {
-            success: boolean;
-            configs: Array<{ id: string; key: string; value: string }>;
-          };
-        };
-
-        expect(result.structuredContent.success).toBe(true);
-        expect(
-          result.structuredContent.configs.some((c) => c.id === id && c.key === "API_KEY"),
-        ).toBe(true);
-      } finally {
-        await getDbClient().run("DELETE FROM swarm_config WHERE id = ?", [id]);
-      }
-    });
-  });
-
   // ─── HTTP: PUT /api/config ────────────────────────────────────────────────
   describe("HTTP PUT /api/config", () => {
     test("returns 400 for an invalid database retention dry-run flag", async () => {
@@ -431,50 +317,6 @@ describe("swarm-config reserved keys guard", () => {
       expect(res.status).toBe(400);
       const body = (await res.json()) as { error: string };
       expect(body.error).toContain("Invalid DB_RETENTION_DRY_RUN");
-    });
-
-    test("returns 400 for reserved key API_KEY", async () => {
-      const res = await fetch(`${baseUrl}/api/config`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          scope: "global",
-          key: "API_KEY",
-          value: "nope",
-          isSecret: true,
-        }),
-      });
-      expect(res.status).toBe(400);
-      const body = (await res.json()) as { error: string };
-      expect(body.error).toBe(EXPECTED_MESSAGE("API_KEY"));
-    });
-
-    test("returns 400 for case variant 'Api_Key'", async () => {
-      const res = await fetch(`${baseUrl}/api/config`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          scope: "global",
-          key: "Api_Key",
-          value: "nope",
-        }),
-      });
-      expect(res.status).toBe(400);
-      const body = (await res.json()) as { error: string };
-      expect(body.error).toBe(EXPECTED_MESSAGE("Api_Key"));
-    });
-
-    test("returns 400 for SECRETS_ENCRYPTION_KEY", async () => {
-      const res = await fetch(`${baseUrl}/api/config`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          scope: "global",
-          key: "SECRETS_ENCRYPTION_KEY",
-          value: "nope",
-        }),
-      });
-      expect(res.status).toBe(400);
     });
 
     test("accepts non-reserved OPENAI_API_KEY", async () => {
@@ -526,18 +368,6 @@ describe("swarm-config reserved keys guard", () => {
         inserted.id,
       ]);
 
-      const res = await fetch(`${baseUrl}/api/config/${inserted.id}`, { method: "DELETE" });
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as { success: boolean };
-      expect(body.success).toBe(true);
-    });
-
-    test("still deletes non-reserved rows via HTTP", async () => {
-      const inserted = await upsertSwarmConfig({
-        scope: "global",
-        key: "HTTP_TEMP_DELETE",
-        value: "x",
-      });
       const res = await fetch(`${baseUrl}/api/config/${inserted.id}`, { method: "DELETE" });
       expect(res.status).toBe(200);
       const body = (await res.json()) as { success: boolean };

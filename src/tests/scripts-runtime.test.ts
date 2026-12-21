@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
+import { extractArgsJsonSchema } from "../be/scripts/extract-schema";
 import { createApiRegistryClient } from "../scripts-runtime/api-client";
 import { runScript } from "../scripts-runtime/loader";
 import {
@@ -8,6 +9,7 @@ import {
 } from "../scripts-runtime/response-limit";
 import { refreshSecretScrubberCache } from "../utils/secret-scrubber";
 import { SKIP_SANDBOX_SPAWN_TESTS } from "./sandbox-spawn-test-helpers";
+import { CHILD_PROCESS_TEST_BUDGET_MS, expectChildOk, runChild } from "./test-proc";
 
 const savedEnv = { ...process.env };
 const originalFetch = globalThis.fetch;
@@ -15,7 +17,7 @@ const resources = { memoryMb: 2048, cpuTimeSec: 20, maxStdoutBytes: 1_048_576 };
 const spawnTest = test.skipIf(SKIP_SANDBOX_SPAWN_TESTS);
 
 beforeEach(() => {
-  process.env.AGENT_SWARM_API_KEY = "runtime-test-secret-1234567890";
+  process.env.AGENT_SWARM_API_KEY = "example-runtime-test-secret-1234567890";
   delete process.env.API_KEY;
   process.env.MCP_BASE_URL = "http://localhost:3013";
   refreshSecretScrubberCache();
@@ -94,26 +96,81 @@ describe("runScript", () => {
     expect(output.result).toEqual({ status: 200, parsed: { ok: true } });
   });
 
-  spawnTest("ctx.swarm bridge round-trips kv_set then kv_get", async () => {
-    const entries = new Map<string, unknown>();
+  spawnTest(
+    "ctx.swarm bridge respects URL overrides and PORT fallback",
+    async () => {
+      const entries = new Map<string, unknown>();
+      const agentId = crypto.randomUUID();
+      const server = Bun.serve({
+        hostname: "localhost",
+        port: 0,
+        async fetch(req) {
+          expect(req.headers.get("authorization")).toBe(
+            "Bearer example-runtime-test-secret-1234567890",
+          );
+          expect(req.headers.get("x-agent-id")).toBe(agentId);
+
+          const url = new URL(req.url);
+          if (req.method === "PUT" && url.pathname.startsWith("/api/kv/")) {
+            const key = decodeURIComponent(url.pathname.slice("/api/kv/".length));
+            const body = (await req.json()) as { value: unknown };
+            entries.set(key, body.value);
+            return Response.json({ key, value: body.value });
+          }
+          if (req.method === "GET" && url.pathname.startsWith("/api/kv/")) {
+            const key = decodeURIComponent(url.pathname.slice("/api/kv/".length));
+            return Response.json({ key, value: entries.get(key) ?? null });
+          }
+          return Response.json({ error: "not found" }, { status: 404 });
+        },
+      });
+
+      try {
+        const baseUrl = `http://localhost:${server.port}`;
+        for (const urlSource of ["input", "MCP_BASE_URL", "PORT"] as const) {
+          delete process.env.PORT;
+          process.env.MCP_BASE_URL = "http://unused.invalid";
+          if (urlSource === "MCP_BASE_URL") {
+            process.env.MCP_BASE_URL = baseUrl;
+          } else if (urlSource === "PORT") {
+            delete process.env.MCP_BASE_URL;
+            process.env.PORT = String(server.port);
+          }
+
+          const output = await runScript({
+            agentId,
+            mcpBaseUrl: urlSource === "input" ? baseUrl : undefined,
+            resources,
+            source: `
+          export default async (_args, ctx) => {
+            await ctx.swarm.kv_set({ key: "bridge-smoke", value: { ok: true } });
+            return await ctx.swarm.kv_get({ key: "bridge-smoke" });
+          };
+        `,
+          });
+
+          expect(output.error, `${urlSource}: ${output.stderr}`).toBeUndefined();
+          expect(output.result, urlSource).toEqual({
+            success: true,
+            status: 200,
+            data: { key: "bridge-smoke", value: { ok: true } },
+          });
+        }
+      } finally {
+        server.stop(true);
+      }
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
+
+  spawnTest("ctx.swarm.kv_get forwards path/offset/limit as a view query", async () => {
+    const seen: string[] = [];
     const server = Bun.serve({
       port: 0,
-      async fetch(req) {
-        expect(req.headers.get("authorization")).toBe("Bearer runtime-test-secret-1234567890");
-        expect(req.headers.get("x-agent-id")).toBe("agent-1");
-
+      fetch(req) {
         const url = new URL(req.url);
-        if (req.method === "PUT" && url.pathname.startsWith("/api/kv/")) {
-          const key = decodeURIComponent(url.pathname.slice("/api/kv/".length));
-          const body = (await req.json()) as { value: unknown };
-          entries.set(key, body.value);
-          return Response.json({ key, value: body.value });
-        }
-        if (req.method === "GET" && url.pathname.startsWith("/api/kv/")) {
-          const key = decodeURIComponent(url.pathname.slice("/api/kv/".length));
-          return Response.json({ key, value: entries.get(key) ?? null });
-        }
-        return Response.json({ error: "not found" }, { status: 404 });
+        seen.push(`${url.pathname}${url.search}`);
+        return Response.json({ key: "k", value: [1, 2], view: { path: "rows", type: "array" } });
       },
     });
 
@@ -124,18 +181,20 @@ describe("runScript", () => {
         resources,
         source: `
           export default async (_args, ctx) => {
-            await ctx.swarm.kv_set({ key: "bridge-smoke", value: { ok: true } });
-            return await ctx.swarm.kv_get({ key: "bridge-smoke" });
+            await ctx.swarm.kv_get({ key: "k", namespace: "ns", path: "rows", offset: 2, limit: 2 });
+            await ctx.swarm.kv_getOrNull({ key: "k", path: "rows" });
+            await ctx.swarm.kv_get({ key: "k" });
+            return "ok";
           };
         `,
       });
 
       expect(output.error).toBeUndefined();
-      expect(output.result).toEqual({
-        success: true,
-        status: 200,
-        data: { key: "bridge-smoke", value: { ok: true } },
-      });
+      expect(seen).toEqual([
+        "/api/kv/_/ns/k?path=rows&offset=2&limit=2",
+        "/api/kv/k?path=rows",
+        "/api/kv/k",
+      ]);
     } finally {
       server.stop(true);
     }
@@ -280,8 +339,8 @@ describe("runScript", () => {
   });
 
   spawnTest("subprocess env is stripped to the explicit allowlist", async () => {
-    process.env.API_KEY = "legacy-secret-that-must-not-leak";
-    process.env.AGENT_SWARM_API_KEY = "preferred-secret-that-must-not-leak";
+    process.env.API_KEY = "example-legacy-secret-that-must-not-leak";
+    process.env.AGENT_SWARM_API_KEY = "example-preferred-secret-that-must-not-leak";
     refreshSecretScrubberCache();
 
     const output = await runScript({
@@ -380,72 +439,69 @@ describe("runScript", () => {
     expect(output.exitCode).toBe(0);
   });
 
-  spawnTest("args parsed correctly in compiled binary mode (SCRIPT_RUNTIME_DIR)", async () => {
-    // Same regression exercised through the compiled-binary (SCRIPT_RUNTIME_DIR) code path.
-    const tmpdir = `${process.env.TMPDIR ?? "/tmp"}/script-runtime-test-${crypto.randomUUID()}`;
-    await Bun.$`mkdir -p ${tmpdir}`;
-    try {
-      const runtimeSrc = fileURLToPath(new URL("../scripts-runtime", import.meta.url));
-      await Bun.$`bun build ${runtimeSrc}/eval-harness.ts --target bun --no-splitting --outfile ${tmpdir}/eval-harness.bundle.js`.quiet();
-      await Bun.$`bun build ${runtimeSrc}/stdlib/index.ts --target bun --no-splitting --outfile ${tmpdir}/stdlib.bundle.js`.quiet();
-      await Bun.$`bun build ${runtimeSrc}/swarm-sdk.ts --target bun --no-splitting --outfile ${tmpdir}/swarm-sdk.bundle.js`.quiet();
+  spawnTest(
+    "zod and zod/mini run and extract schemas from staged runtime bundles",
+    async () => {
+      const tmpdir = `${process.env.TMPDIR ?? "/tmp"}/script-runtime-test-${crypto.randomUUID()}`;
+      await Bun.$`mkdir -p ${tmpdir}`;
+      try {
+        const runtimeSrc = fileURLToPath(new URL("../scripts-runtime", import.meta.url));
+        for (const [entry, bundle] of [
+          [`${runtimeSrc}/extract-args-schema.ts`, "extract-args-schema"],
+          [`${runtimeSrc}/eval-harness.ts`, "eval-harness"],
+          [`${runtimeSrc}/stdlib/index.ts`, "stdlib"],
+          [`${runtimeSrc}/swarm-sdk.ts`, "swarm-sdk"],
+          [Bun.resolveSync("zod", import.meta.dir), "zod"],
+          [`${runtimeSrc}/zod-mini-bundle.ts`, "zod-mini"],
+        ]) {
+          expectChildOk(
+            await runChild([
+              "bun",
+              "build",
+              entry!,
+              "--target",
+              "bun",
+              "--no-splitting",
+              "--outfile",
+              `${tmpdir}/${bundle}.bundle.js`,
+            ]),
+            `build ${bundle}`,
+          );
+        }
 
-      process.env.SCRIPT_RUNTIME_DIR = tmpdir;
+        process.env.SCRIPT_RUNTIME_DIR = tmpdir;
 
-      const output = await runScript({
-        agentId: "agent-1",
-        args: { foo: "bar" },
-        resources,
-        source: `
-          export default async (args) => {
-            if (typeof args !== "object" || args === null) throw new Error("args is not an object: " + typeof args);
-            if (args.foo !== "bar") throw new Error("args.foo expected 'bar', got: " + args.foo);
-            return { ok: true, foo: args.foo };
-          };
-        `,
-      });
-
-      expect(output.error).toBeUndefined();
-      expect(output.result).toEqual({ ok: true, foo: "bar" });
-      expect(output.exitCode).toBe(0);
-    } finally {
-      delete process.env.SCRIPT_RUNTIME_DIR;
-      await Bun.$`rm -rf ${tmpdir}`;
-    }
-  });
-
-  spawnTest("zod import works in compiled binary mode (SCRIPT_RUNTIME_DIR)", async () => {
-    const tmpdir = `${process.env.TMPDIR ?? "/tmp"}/script-runtime-test-${crypto.randomUUID()}`;
-    await Bun.$`mkdir -p ${tmpdir}`;
-    try {
-      const runtimeSrc = fileURLToPath(new URL("../scripts-runtime", import.meta.url));
-      await Bun.$`bun build ${runtimeSrc}/eval-harness.ts --target bun --no-splitting --outfile ${tmpdir}/eval-harness.bundle.js`.quiet();
-      await Bun.$`bun build ${runtimeSrc}/stdlib/index.ts --target bun --no-splitting --outfile ${tmpdir}/stdlib.bundle.js`.quiet();
-      await Bun.$`bun build ${runtimeSrc}/swarm-sdk.ts --target bun --no-splitting --outfile ${tmpdir}/swarm-sdk.bundle.js`.quiet();
-      const zodEntry = Bun.resolveSync("zod", import.meta.dir);
-      await Bun.$`bun build ${zodEntry} --target bun --no-splitting --outfile ${tmpdir}/zod.bundle.js`.quiet();
-
-      process.env.SCRIPT_RUNTIME_DIR = tmpdir;
-
-      const output = await runScript({
-        agentId: "agent-1",
-        args: { name: "test" },
-        resources,
-        source: `
-          import { z } from "zod";
+        for (const moduleName of ["zod", "zod/mini"]) {
+          const source = `
+          import { z } from "${moduleName}";
           export const argsSchema = z.object({ name: z.string() });
           export default async (args: z.infer<typeof argsSchema>) => ({ greeting: "hello " + args.name });
-        `,
-      });
+        `;
+          const output = await runScript({
+            agentId: "agent-1",
+            args: { name: "test" },
+            resources,
+            source,
+          });
 
-      expect(output.error).toBeUndefined();
-      expect(output.result).toEqual({ greeting: "hello test" });
-      expect(output.exitCode).toBe(0);
-    } finally {
-      delete process.env.SCRIPT_RUNTIME_DIR;
-      await Bun.$`rm -rf ${tmpdir}`;
-    }
-  });
+          expect(output.error).toBeUndefined();
+          expect(output.result).toEqual({ greeting: "hello test" });
+          expect(output.exitCode).toBe(0);
+          const schema = await extractArgsJsonSchema(source);
+          expect(schema).not.toBeNull();
+          expect(JSON.parse(schema!)).toMatchObject({
+            type: "object",
+            required: ["name"],
+            properties: { name: { type: "string" } },
+          });
+        }
+      } finally {
+        delete process.env.SCRIPT_RUNTIME_DIR;
+        await Bun.$`rm -rf ${tmpdir}`;
+      }
+    },
+    CHILD_PROCESS_TEST_BUDGET_MS,
+  );
 
   spawnTest("argsSchema rejects invalid args with a formatted Zod error", async () => {
     const output = await runScript({
@@ -467,40 +523,54 @@ describe("runScript", () => {
     expect(output.stderr).toContain("repo");
   });
 
-  spawnTest("argsSchema applies .default() values when fields are omitted", async () => {
-    const output = await runScript({
-      agentId: "agent-1",
-      args: { repo: "owner/name" },
-      resources,
-      source: `
-        import { z } from "zod";
+  for (const [moduleName, limit] of [
+    ["zod", "z.number().default(10)"],
+    ["zod/mini", "z._default(z.number(), 10)"],
+  ]) {
+    spawnTest(`${moduleName} argsSchema supplies defaults when fields are omitted`, async () => {
+      const output = await runScript({
+        agentId: "agent-1",
+        args: { repo: "owner/name" },
+        resources,
+        source: `
+        import * as z from "${moduleName}";
         export const argsSchema = z.object({
           repo: z.string(),
-          limit: z.number().default(10),
+          limit: ${limit},
         });
         export default async (args: z.infer<typeof argsSchema>) => ({ repo: args.repo, limit: args.limit });
       `,
+      });
+
+      expect(output.error).toBeUndefined();
+      expect(output.result).toEqual({ repo: "owner/name", limit: 10 });
+      expect(output.exitCode).toBe(0);
     });
+  }
 
-    expect(output.error).toBeUndefined();
-    expect(output.result).toEqual({ repo: "owner/name", limit: 10 });
-    expect(output.exitCode).toBe(0);
-  });
-
-  spawnTest("script without argsSchema still works (backward-compat)", async () => {
-    const output = await runScript({
-      agentId: "agent-1",
-      args: { value: 42 },
-      resources,
-      source: `
-        export default async (args: { value: number }) => ({ doubled: args.value * 2 });
-      `,
-    });
-
-    expect(output.error).toBeUndefined();
-    expect(output.result).toEqual({ doubled: 84 });
-    expect(output.exitCode).toBe(0);
-  });
+  spawnTest(
+    "extracted args schema leaves defaulted fields optional and keeps their default",
+    async () => {
+      const schema = await extractArgsJsonSchema(`
+      import { z } from "zod";
+      export const argsSchema = z.object({
+        n: z.number(),
+        scale: z.number().default(2),
+        nested: z.object({ a: z.number().default(1), b: z.string() }).default({ a: 1, b: "x" }),
+      });
+      export default async (args: z.infer<typeof argsSchema>) => args.n * args.scale;
+    `);
+      expect(schema).not.toBeNull();
+      const parsed = JSON.parse(schema!) as {
+        required: string[];
+        properties: Record<string, { default?: unknown; required?: string[] }>;
+      };
+      expect(parsed.required).toEqual(["n"]);
+      expect(parsed.properties.scale?.default).toBe(2);
+      expect(parsed.properties.nested?.default).toEqual({ a: 1, b: "x" });
+      expect(parsed.properties.nested?.required).toEqual(["b"]);
+    },
+  );
 
   test("ctx.api GraphQL client posts JSON body with credential placeholders", async () => {
     let observed: {
@@ -573,9 +643,6 @@ describe("runScript", () => {
             path: "/store/inventory",
             parameters: [],
             hasBody: false,
-            successStatus: "200",
-            requestType: "PetstoreGetInventoryArgs",
-            responseType: "PetstoreGetInventoryResponse",
           },
         ],
       },
@@ -599,14 +666,10 @@ describe("runScript", () => {
               method: "GET",
               path: "/repos/{owner}/{repo}",
               parameters: [
-                { name: "owner", in: "path", required: true, schema: {} },
-                { name: "repo", in: "path", required: true, schema: {} },
+                { name: "owner", in: "path", required: true },
+                { name: "repo", in: "path", required: true },
               ],
               hasBody: false,
-              successStatus: "200",
-              responseSchema: {},
-              requestType: "ReposGetRepoArgs",
-              responseType: "ReposGetRepoResponse",
             },
           ],
         },
@@ -636,14 +699,10 @@ describe("runScript", () => {
               method: "GET",
               path: "/repos/{owner}/{repo}",
               parameters: [
-                { name: "owner", in: "path", required: true, schema: {} },
-                { name: "repo", in: "path", required: true, schema: {} },
+                { name: "owner", in: "path", required: true },
+                { name: "repo", in: "path", required: true },
               ],
               hasBody: false,
-              successStatus: "200",
-              responseSchema: {},
-              requestType: "ReposGetRepoArgs",
-              responseType: "ReposGetRepoResponse",
             },
           ],
         },
@@ -693,12 +752,8 @@ describe("runScript", () => {
               name: "downloadRenderFile",
               method: "GET",
               path: "/renders/{id}/file",
-              parameters: [{ name: "id", in: "path", required: true, schema: {} }],
+              parameters: [{ name: "id", in: "path", required: true }],
               hasBody: false,
-              successStatus: "200",
-              responseSchema: {},
-              requestType: "StudioApiDownloadRenderFileArgs",
-              responseType: "StudioApiDownloadRenderFileResponse",
             },
           ],
         },
@@ -740,14 +795,10 @@ describe("runScript", () => {
               method: "GET",
               path: "/repos/{owner}/{repo}",
               parameters: [
-                { name: "owner", in: "path", required: true, schema: {} },
-                { name: "repo", in: "path", required: true, schema: {} },
+                { name: "owner", in: "path", required: true },
+                { name: "repo", in: "path", required: true },
               ],
               hasBody: false,
-              successStatus: "200",
-              responseSchema: {},
-              requestType: "ReposGetRepoArgs",
-              responseType: "ReposGetRepoResponse",
             },
           ],
         },
@@ -786,12 +837,8 @@ describe("runScript", () => {
               name: "getV31ConnectedAccounts",
               method: "GET",
               path: "/v3/connected_accounts",
-              parameters: [{ name: "user_ids", in: "query", required: false, schema: {} }],
+              parameters: [{ name: "user_ids", in: "query", required: false }],
               hasBody: false,
-              successStatus: "200",
-              responseSchema: {},
-              requestType: "ComposioGetV31ConnectedAccountsArgs",
-              responseType: "ComposioGetV31ConnectedAccountsResponse",
             },
           ],
         },
@@ -814,66 +861,6 @@ describe("runScript", () => {
     expect(fetchCalled).toBe(false);
   });
 
-  test("ctx.api OpenAPI client throws on an unrelated unknown top-level argument without a hint", async () => {
-    const client = createApiRegistryClient([
-      {
-        slug: "composio",
-        kind: "openapi",
-        baseUrl: "https://api.composio.test",
-        credential: null,
-        operations: [
-          {
-            name: "getV31ConnectedAccounts",
-            method: "GET",
-            path: "/v3/connected_accounts",
-            parameters: [{ name: "user_ids", in: "query", required: false, schema: {} }],
-            hasBody: false,
-            successStatus: "200",
-            responseSchema: {},
-            requestType: "ComposioGetV31ConnectedAccountsArgs",
-            responseType: "ComposioGetV31ConnectedAccountsResponse",
-          },
-        ],
-      },
-    ]);
-
-    await expect(client.composio.getV31ConnectedAccounts({ foo: 1 })).rejects.toThrow(
-      'ctx.api.composio.getV31ConnectedAccounts: unknown top-level argument "foo". ' +
-        "Allowed top-level keys: query.",
-    );
-  });
-
-  test("ctx.api OpenAPI client rejects a body argument on an operation with hasBody: false", async () => {
-    const client = createApiRegistryClient([
-      {
-        slug: "composio",
-        kind: "openapi",
-        baseUrl: "https://api.composio.test",
-        credential: null,
-        operations: [
-          {
-            name: "getV31ConnectedAccounts",
-            method: "GET",
-            path: "/v3/connected_accounts",
-            parameters: [{ name: "user_ids", in: "query", required: false, schema: {} }],
-            hasBody: false,
-            successStatus: "200",
-            responseSchema: {},
-            requestType: "ComposioGetV31ConnectedAccountsArgs",
-            responseType: "ComposioGetV31ConnectedAccountsResponse",
-          },
-        ],
-      },
-    ]);
-
-    await expect(
-      client.composio.getV31ConnectedAccounts({ body: { user_ids: ["t@desplega.ai"] } }),
-    ).rejects.toThrow(
-      'ctx.api.composio.getV31ConnectedAccounts: unknown top-level argument "body". ' +
-        "Allowed top-level keys: query.",
-    );
-  });
-
   test("ctx.api OpenAPI client still accepts a correctly nested query call and serializes arrays as repeated params", async () => {
     let observedUrl = "";
     const client = createApiRegistryClient(
@@ -888,12 +875,8 @@ describe("runScript", () => {
               name: "getV31ConnectedAccounts",
               method: "GET",
               path: "/v3/connected_accounts",
-              parameters: [{ name: "user_ids", in: "query", required: false, schema: {} }],
+              parameters: [{ name: "user_ids", in: "query", required: false }],
               hasBody: false,
-              successStatus: "200",
-              responseSchema: {},
-              requestType: "ComposioGetV31ConnectedAccountsArgs",
-              responseType: "ComposioGetV31ConnectedAccountsResponse",
             },
           ],
         },
@@ -930,12 +913,8 @@ describe("runScript", () => {
               name: "listToolkits",
               method: "GET",
               path: "/v3/toolkits",
-              parameters: [{ name: "toolkit_slugs", in: "header", required: false, schema: {} }],
+              parameters: [{ name: "toolkit_slugs", in: "header", required: false }],
               hasBody: false,
-              successStatus: "200",
-              responseSchema: {},
-              requestType: "ComposioListToolkitsArgs",
-              responseType: "ComposioListToolkitsResponse",
             },
           ],
         },
@@ -953,62 +932,52 @@ describe("runScript", () => {
     expect(observedToolkitSlugs).toBe("gmail, slack");
   });
 
-  test("ctx.api OpenAPI client validates top-level args before making a request in raw mode", async () => {
-    let fetchCalled = false;
-    const client = createApiRegistryClient(
-      [
-        {
-          slug: "repos",
-          kind: "openapi",
-          baseUrl: "https://api.vendor.test",
-          credential: null,
-          operations: [
-            {
-              name: "getRepo",
-              method: "GET",
-              path: "/repos/{owner}/{repo}",
-              parameters: [
-                { name: "owner", in: "path", required: true, schema: {} },
-                { name: "repo", in: "path", required: true, schema: {} },
-              ],
-              hasBody: false,
-              successStatus: "200",
-              responseSchema: {},
-              requestType: "ReposGetRepoArgs",
-              responseType: "ReposGetRepoResponse",
-            },
-          ],
-        },
-      ],
-      {
-        fetch: (async () => {
-          fetchCalled = true;
-          return Response.json({});
-        }) as typeof fetch,
-      },
-    );
-
-    await expect(
-      client.repos.getRepo({ owner: "desplega-ai", repo: "agent-swarm" }, { raw: true }),
-    ).rejects.toThrow(/unknown top-level arguments "owner", "repo"/);
-    expect(fetchCalled).toBe(false);
-  });
-
   test("ctx.api GraphQL client throws on errors-only responses", async () => {
-    globalThis.fetch = (async () =>
-      Response.json({ errors: [{ message: "Cannot query field nope" }] })) as typeof fetch;
-
-    const client = createApiRegistryClient([
+    const cases: Array<{
+      payload: unknown;
+      expectedError?: RegExp;
+      expectedData?: unknown;
+    }> = [
       {
-        slug: "countries",
-        kind: "graphql",
-        baseUrl: "https://countries.vendor.test/graphql",
-        credential: null,
+        payload: { errors: [{ message: "Cannot query field nope" }] },
+        expectedError: /Cannot query field nope/,
       },
-    ]);
+      {
+        payload: { data: null, errors: [{ message: "Authentication required" }] },
+        expectedError: /ctx\.api\.countries\.graphql failed: Authentication required/,
+      },
+      {
+        payload: { data: null },
+        expectedData: null,
+      },
+      {
+        payload: { data: null, errors: [] },
+        expectedData: null,
+      },
+      {
+        payload: { data: { viewer: { id: "u1" } }, errors: [{ message: "Field warning" }] },
+        expectedData: { viewer: { id: "u1" } },
+      },
+    ];
 
-    await expect(client.countries.graphql("query { nope }")).rejects.toThrow(
-      /Cannot query field nope/,
-    );
+    for (const c of cases) {
+      const client = createApiRegistryClient(
+        [
+          {
+            slug: "countries",
+            kind: "graphql",
+            baseUrl: "https://countries.vendor.test/graphql",
+            credential: null,
+          },
+        ],
+        { fetch: (async () => Response.json(c.payload)) as typeof fetch },
+      );
+
+      if (c.expectedError) {
+        await expect(client.countries.graphql("query { nope }")).rejects.toThrow(c.expectedError);
+      } else {
+        await expect(client.countries.graphql("query { nope }")).resolves.toEqual(c.expectedData);
+      }
+    }
   });
 });

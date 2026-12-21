@@ -9,7 +9,7 @@ export const argsSchema = z.object({
     .describe("Max seconds to wait inside this call, capped at 25 (default 20)"),
 });
 
-/** Wait (bounded, max ~25s) for a task to reach a terminal state; returns {done, status, output} — call again while done=false. */
+/** Wait (bounded, max ~25s) for a task to reach a terminal state; returns {done, status, output}. While done=false, defer with wakeOn settled (the await-tasks tool does both) instead of chaining calls. */
 export default async function waitForTask(args: any, ctx: any) {
   const parsed = argsSchema.safeParse(args);
   if (!parsed.success) return { done: false, error: "invalid args: " + parsed.error.message };
@@ -23,10 +23,16 @@ export default async function waitForTask(args: any, ctx: any) {
     const t: any = await ctx.swarm.task_get({ taskId });
     const d = t?.data ?? t ?? {};
     last = { status: d.status ?? null, output: d.output ?? null };
-    if (["completed", "failed", "cancelled"].includes(String(last.status))) {
+    // A workflow step whose supersede cut got a retry moves from failed to
+    // superseded with no resume to follow; it is as settled as the failure was.
+    const cutWithRetry =
+      last.status === "superseded" && d.failureReason === "superseded_workflow_task";
+    if (cutWithRetry || ["completed", "failed", "cancelled", "skipped"].includes(String(last.status))) {
       return { done: true, ...last };
     }
     await new Promise((r) => setTimeout(r, 2000));
   }
-  return { done: false, ...(last ?? {}), note: "budget exhausted — call wait-for-task again" };
+  return { done: false, ...(last ?? {}), note:
+      "still running. Do not keep calling this: with MCP tools use await-tasks (it defers for you); otherwise defer your task with wakeOn settled on this task.",
+  };
 }

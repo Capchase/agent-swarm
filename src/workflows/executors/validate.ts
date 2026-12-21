@@ -11,7 +11,7 @@ export const ValidateConfigSchema = z.object({
   schema: z.record(z.string(), z.unknown()).optional(),
 });
 
-export const ValidateOutputSchema = z.object({
+const ValidateOutputSchema = z.object({
   pass: z.boolean(),
   reasoning: z.string(),
   confidence: z.number().min(0).max(1),
@@ -119,6 +119,7 @@ export class ValidateExecutor extends BaseExecutor<
       const provider = createOpenAI({
         baseURL: llmConfig.baseURL,
         apiKey: llmConfig.apiKey,
+        headers: llmConfig.headers,
       });
 
       const { object } = await generateObject({

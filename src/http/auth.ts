@@ -3,18 +3,18 @@ import { getPage } from "../be/db";
 import {
   findUserById,
   fingerprintApiKey,
-  resolveBySessionToken,
-  resolveUserByToken,
+  resolveSessionToken,
+  resolveUserToken,
 } from "../be/users";
 import type { User } from "../types";
 import { verifyPageSession } from "../utils/page-session";
 import type { HttpRequestAuth } from "../utils/request-auth-context";
+import { verifyTokenEquality } from "../workflows/triggers";
 
-function extractBearer(req: IncomingMessage): string | null {
+export function extractBearer(req: IncomingMessage): string | null {
   const raw = req.headers.authorization;
   const header = Array.isArray(raw) ? raw[0] : raw;
-  if (!header?.startsWith("Bearer ")) return null;
-  return header.slice("Bearer ".length).trim();
+  return header?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() ?? null;
 }
 
 function singleHeader(req: IncomingMessage, name: string): string | null {
@@ -26,11 +26,12 @@ function singleHeader(req: IncomingMessage, name: string): string | null {
 export async function resolveHttpRequestAuth(
   req: IncomingMessage,
   apiKey: string | undefined,
+  options: { touchSessionToken?: boolean } = {},
 ): Promise<HttpRequestAuth | null> {
   const bearer = extractBearer(req);
   if (!bearer) return null;
 
-  if (apiKey && bearer === apiKey) {
+  if (apiKey && verifyTokenEquality(apiKey, bearer)) {
     const pageSession = singleHeader(req, "x-page-session");
     if (pageSession !== null) {
       const pageId = singleHeader(req, "x-page-id");
@@ -45,28 +46,31 @@ export async function resolveHttpRequestAuth(
         if (!isActiveUser(user)) return null;
         return { kind: "user", userId: user.id, user, page };
       }
-      return { kind: "operator", fingerprint: fingerprintApiKey(bearer), page };
+      if (payload.op) {
+        return { kind: "operator", fingerprint: fingerprintApiKey(bearer), page };
+      }
+      return { kind: "guest", page };
     }
     return { kind: "operator", fingerprint: fingerprintApiKey(bearer) };
   }
 
   if (bearer.startsWith("aswt_")) {
-    const user = await resolveUserByToken(bearer);
-    if (isActiveUser(user)) {
-      return { kind: "user", userId: user.id, user };
+    const resolved = await resolveUserToken(bearer);
+    const user = resolved?.user ?? null;
+    if (resolved && isActiveUser(user)) {
+      return { kind: "user", userId: user.id, user, tokenId: resolved.tokenId };
     }
   }
 
   if (bearer.startsWith("aseph_")) {
-    const principal = await resolveBySessionToken(bearer);
-    if (principal) {
-      return { kind: "agent", agentId: principal.agentId, taskId: principal.taskId };
-    }
+    return await resolveSessionToken(bearer, { touch: options.touchSessionToken });
   }
 
   return null;
 }
 
-function isActiveUser(user: User | null): user is User {
-  return !!user && user.status === "active";
+export function isActiveUser(user: User | null): user is User {
+  // A merge source (mergedIntoUserId set) is on its way out: the merge route
+  // revoked its tokens, and any credential that still names it is refused.
+  return !!user && user.status === "active" && !user.mergedIntoUserId;
 }

@@ -39,7 +39,7 @@ const agentmailBuffer = createIngressBuffer<BufferedAgentMailMessage>({
     if (items.length === 0) return;
     const first = items[0]!;
     const combinedPreview = items.map((m) => m.preview).join("\n---\n");
-    const followupResult = resolveTemplate("agentmail.email.followup", {
+    const followupResult = await resolveTemplate("agentmail.email.followup", {
       from: first.from,
       subject: first.subject,
       inbox_id: first.inboxId,
@@ -47,17 +47,23 @@ const agentmailBuffer = createIngressBuffer<BufferedAgentMailMessage>({
       preview: `[${items.length} buffered message(s)]\n\n${combinedPreview}`,
     });
     if (followupResult.skipped) return;
-    const task = await createTaskWithSiblingAwareness(followupResult.text, {
-      agentId: first.agentId,
-      source: "agentmail",
-      taskType: "agentmail-reply",
-      agentmailInboxId: first.inboxId,
-      agentmailMessageId: first.messageId,
-      agentmailThreadId: first.threadId,
-      parentTaskId: first.parentTaskId,
-      requestedByUserId: first.requestedByUserId,
-      contextKey,
-    });
+    const task = await createTaskWithSiblingAwareness(
+      followupResult.text,
+      {
+        agentId: first.agentId,
+        routingReason: "continuity",
+        routingSource: "engine_default",
+        source: "agentmail",
+        taskType: "agentmail-reply",
+        agentmailInboxId: first.inboxId,
+        agentmailMessageId: first.messageId,
+        agentmailThreadId: first.threadId,
+        parentTaskId: first.parentTaskId,
+        requestedByUserId: first.requestedByUserId,
+        contextKey,
+      },
+      { origin: "webhook" },
+    );
     console.log(
       `[AgentMail] Buffered flush → task ${task.id} (${items.length} messages, thread ${first.threadId})`,
     );
@@ -65,11 +71,13 @@ const agentmailBuffer = createIngressBuffer<BufferedAgentMailMessage>({
 });
 
 /**
- * Extract bare email address from a from_ field like "Taras Yarema <t@desplega.ai>" or "t@desplega.ai".
+ * Extract the mailbox from one from_ entry like "Taras Yarema <t@desplega.ai>" or "t@desplega.ai".
+ * The mailbox is the trailing `<...>`; a display name may itself contain an address.
  */
 function extractEmailFromField(from: string): string | undefined {
-  const angleMatch = from.match(/<([^>]+@[^>]+)>/);
-  if (angleMatch?.[1]) return angleMatch[1].toLowerCase();
+  const angleMatch = from.match(/<([^<>]+@[^<>]+)>\s*$/);
+  if (angleMatch?.[1]) return angleMatch[1].trim().toLowerCase();
+  if (from.includes("<")) return undefined;
   const bareMatch = from.match(/[\w.+-]+@[\w.-]+\.\w+/);
   return bareMatch?.[0]?.toLowerCase();
 }
@@ -85,33 +93,41 @@ function extractNameFromField(from: string): string | undefined {
 }
 
 /**
- * Check if an inbox domain is allowed by the filter.
- * Returns true if no filter is set or the inbox domain matches.
+ * Check an email address against comma-separated filter entries.
+ * An entry containing "@" matches that exact address; a bare entry matches any
+ * address on that domain. Comparison is case-insensitive.
  */
-export function isInboxAllowed(inboxId: string, filter: string | undefined): boolean {
-  if (!filter) return true;
-  const allowedDomains = filter.split(",").map((d) => d.trim().toLowerCase());
-  const inboxDomain = inboxId.split("@")[1]?.toLowerCase();
-  return !!inboxDomain && allowedDomains.includes(inboxDomain);
+function matchesAddressFilter(email: string, filter: string): boolean {
+  const address = email.trim().toLowerCase();
+  const domain = address.split("@")[1];
+  if (!domain) return false;
+  return filter
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .some((entry) => (entry.includes("@") ? entry === address : entry === domain));
 }
 
 /**
- * Check if a sender domain is allowed by the filter.
- * Returns true if no filter is set or at least one sender domain matches.
+ * Check if an inbox address is allowed by the filter (full addresses or domains).
+ * Returns true if no filter is set or the inbox matches an entry.
+ */
+export function isInboxAllowed(inboxId: string, filter: string | undefined): boolean {
+  if (!filter) return true;
+  return matchesAddressFilter(inboxId, filter);
+}
+
+/**
+ * Check if a sender address is allowed by the filter (full addresses or domains).
+ * Returns true if no filter is set or the first From entry matches an entry.
+ * Only the first entry counts: handleMessageReceived takes the sender from it.
  */
 export function isSenderAllowed(
   from: AgentMailMessage["from_"],
   filter: string | undefined,
 ): boolean {
   if (!filter) return true;
-  const allowedDomains = filter.split(",").map((d) => d.trim().toLowerCase());
-  const fromAddresses = Array.isArray(from) ? from : [from || ""];
-  return fromAddresses.some((addr) => {
-    const emailMatch = addr.match(/<([^>]+)>/);
-    const email = emailMatch?.[1] ?? addr;
-    const domain = email.split("@")[1]?.toLowerCase();
-    return !!domain && allowedDomains.includes(domain);
-  });
+  const email = extractEmailFromField((Array.isArray(from) ? from[0] : from) ?? "");
+  return email !== undefined && matchesAddressFilter(email, filter);
 }
 
 // Simple deduplication cache (60 second TTL)
@@ -174,10 +190,15 @@ export async function handleMessageReceived(
   // primary identifier for inbound email events, so always auto-create when
   // missing. findOrCreateUserByEmail emits identity_added (new row) or
   // auto_merge (existing row matched via primary email or emailAliases).
-  const senderEmail = extractEmailFromField(from);
-  const senderName = extractNameFromField(from);
+  // A sender that failed authentication is never linked to a user.
+  const senderEntry = (Array.isArray(message.from_) ? message.from_[0] : message.from_) ?? "";
+  const senderEmail = extractEmailFromField(senderEntry);
+  const senderName = extractNameFromField(senderEntry);
+  const senderAuthenticated =
+    payload.event_type !== "message.received.unauthenticated" &&
+    !message.labels?.includes("unauthenticated");
   let requestedByUserId: string | undefined;
-  if (senderEmail) {
+  if (senderEmail && senderAuthenticated) {
     const { user } = await findOrCreateUserByEmail(
       senderEmail,
       { name: senderName ?? undefined },
@@ -187,13 +208,15 @@ export async function handleMessageReceived(
   }
   // Render the resolved canonical name (or the UNKNOWN sentinel) for
   // agent-visible text — never the raw From header. `findOrCreateUserByEmail`
-  // above auto-creates on a real email, so `senderEmail` present implies
-  // resolved; a missing/unparseable From header has no machine-carried
-  // identifier at all, so it renders the same non-name sentinel shape via
-  // the identity primitive rather than echoing the raw header string.
-  const senderDisplay = senderEmail
-    ? renderIdentity(await resolveIdentityByEmail(senderEmail))
-    : renderIdentity({ status: "unknown", kind: "email", externalId: "unknown" });
+  // above auto-creates on a real email, so an authenticated `senderEmail`
+  // implies resolved; an unauthenticated sender or a missing/unparseable From
+  // header renders the non-name sentinel shape via the identity primitive
+  // rather than echoing the raw header string.
+  const senderDisplay = renderIdentity(
+    senderEmail && senderAuthenticated
+      ? await resolveIdentityByEmail(senderEmail)
+      : { status: "unknown", kind: "email", externalId: senderEmail ?? "unknown" },
+  );
   const preview = body.length > 500 ? `${body.substring(0, 500)}...` : body;
 
   // Emit workflow trigger event
@@ -235,7 +258,7 @@ export async function handleMessageReceived(
     }
 
     // Create a follow-up task with parentTaskId to continue the session
-    const followupResult = resolveTemplate("agentmail.email.followup", {
+    const followupResult = await resolveTemplate("agentmail.email.followup", {
       from: senderDisplay,
       subject,
       inbox_id,
@@ -247,17 +270,23 @@ export async function handleMessageReceived(
       return { created: false };
     }
 
-    const task = await createTaskWithSiblingAwareness(followupResult.text, {
-      agentId: existingTask.agentId,
-      source: "agentmail",
-      taskType: "agentmail-reply",
-      agentmailInboxId: inbox_id,
-      agentmailMessageId: message_id,
-      agentmailThreadId: thread_id,
-      parentTaskId: existingTask.id,
-      requestedByUserId,
-      contextKey,
-    });
+    const task = await createTaskWithSiblingAwareness(
+      followupResult.text,
+      {
+        agentId: existingTask.agentId,
+        routingReason: existingTask.agentId ? "continuity" : undefined,
+        routingSource: existingTask.agentId ? "engine_default" : undefined,
+        source: "agentmail",
+        taskType: "agentmail-reply",
+        agentmailInboxId: inbox_id,
+        agentmailMessageId: message_id,
+        agentmailThreadId: thread_id,
+        parentTaskId: existingTask.id,
+        requestedByUserId,
+        contextKey,
+      },
+      { origin: "webhook" },
+    );
 
     console.log(
       `[AgentMail] Created follow-up task ${task.id} for thread ${thread_id} (parent: ${existingTask.id})`,
@@ -273,7 +302,7 @@ export async function handleMessageReceived(
     if (agent) {
       if (agent.isLead) {
         // Route to lead as task
-        const leadResult = resolveTemplate("agentmail.email.mapped_lead", {
+        const leadResult = await resolveTemplate("agentmail.email.mapped_lead", {
           from: senderDisplay,
           subject,
           inbox_id,
@@ -286,16 +315,22 @@ export async function handleMessageReceived(
           return { created: false };
         }
 
-        const task = await createTaskWithSiblingAwareness(leadResult.text, {
-          agentId: agent.id,
-          source: "agentmail",
-          taskType: "agentmail-message",
-          agentmailInboxId: inbox_id,
-          agentmailMessageId: message_id,
-          agentmailThreadId: thread_id,
-          requestedByUserId,
-          contextKey: agentmailContextKey({ threadId: thread_id }),
-        });
+        const task = await createTaskWithSiblingAwareness(
+          leadResult.text,
+          {
+            agentId: agent.id,
+            routingReason: "human_pinned",
+            routingSource: "engine_default",
+            source: "agentmail",
+            taskType: "agentmail-message",
+            agentmailInboxId: inbox_id,
+            agentmailMessageId: message_id,
+            agentmailThreadId: thread_id,
+            requestedByUserId,
+            contextKey: agentmailContextKey({ threadId: thread_id }),
+          },
+          { origin: "webhook" },
+        );
 
         console.log(
           `[AgentMail] Created task ${task.id} for lead ${agent.name} (inbox: ${inbox_id})`,
@@ -304,7 +339,7 @@ export async function handleMessageReceived(
       }
 
       // Route to worker as task
-      const workerResult = resolveTemplate("agentmail.email.mapped_worker", {
+      const workerResult = await resolveTemplate("agentmail.email.mapped_worker", {
         from: senderDisplay,
         subject,
         inbox_id,
@@ -316,16 +351,22 @@ export async function handleMessageReceived(
         return { created: false };
       }
 
-      const task = await createTaskWithSiblingAwareness(workerResult.text, {
-        agentId: agent.id,
-        source: "agentmail",
-        taskType: "agentmail-message",
-        agentmailInboxId: inbox_id,
-        agentmailMessageId: message_id,
-        agentmailThreadId: thread_id,
-        requestedByUserId,
-        contextKey: agentmailContextKey({ threadId: thread_id }),
-      });
+      const task = await createTaskWithSiblingAwareness(
+        workerResult.text,
+        {
+          agentId: agent.id,
+          routingReason: "human_pinned",
+          routingSource: "engine_default",
+          source: "agentmail",
+          taskType: "agentmail-message",
+          agentmailInboxId: inbox_id,
+          agentmailMessageId: message_id,
+          agentmailThreadId: thread_id,
+          requestedByUserId,
+          contextKey: agentmailContextKey({ threadId: thread_id }),
+        },
+        { origin: "webhook" },
+      );
 
       console.log(
         `[AgentMail] Created task ${task.id} for worker ${agent.name} (inbox: ${inbox_id})`,
@@ -337,7 +378,7 @@ export async function handleMessageReceived(
   // No mapping found - route to lead as task
   const lead = await findLeadAgent();
   if (lead) {
-    const unmappedResult = resolveTemplate("agentmail.email.unmapped", {
+    const unmappedResult = await resolveTemplate("agentmail.email.unmapped", {
       from: senderDisplay,
       subject,
       inbox_id,
@@ -350,16 +391,22 @@ export async function handleMessageReceived(
       return { created: false };
     }
 
-    const task = await createTaskWithSiblingAwareness(unmappedResult.text, {
-      agentId: lead.id,
-      source: "agentmail",
-      taskType: "agentmail-message",
-      agentmailInboxId: inbox_id,
-      agentmailMessageId: message_id,
-      agentmailThreadId: thread_id,
-      requestedByUserId,
-      contextKey: agentmailContextKey({ threadId: thread_id }),
-    });
+    const task = await createTaskWithSiblingAwareness(
+      unmappedResult.text,
+      {
+        agentId: lead.id,
+        routingReason: "skill",
+        routingSource: "engine_default",
+        source: "agentmail",
+        taskType: "agentmail-message",
+        agentmailInboxId: inbox_id,
+        agentmailMessageId: message_id,
+        agentmailThreadId: thread_id,
+        requestedByUserId,
+        contextKey: agentmailContextKey({ threadId: thread_id }),
+      },
+      { origin: "webhook" },
+    );
 
     console.log(
       `[AgentMail] Created task ${task.id} for lead ${lead.name} (unmapped inbox: ${inbox_id})`,
@@ -368,7 +415,7 @@ export async function handleMessageReceived(
   }
 
   // No lead available - create unassigned task
-  const noAgentResult = resolveTemplate("agentmail.email.no_agent", {
+  const noAgentResult = await resolveTemplate("agentmail.email.no_agent", {
     from: senderDisplay,
     subject,
     inbox_id,
@@ -380,15 +427,19 @@ export async function handleMessageReceived(
     return { created: false };
   }
 
-  const task = await createTaskWithSiblingAwareness(noAgentResult.text, {
-    source: "agentmail",
-    taskType: "agentmail-message",
-    agentmailInboxId: inbox_id,
-    agentmailMessageId: message_id,
-    agentmailThreadId: thread_id,
-    requestedByUserId,
-    contextKey: agentmailContextKey({ threadId: thread_id }),
-  });
+  const task = await createTaskWithSiblingAwareness(
+    noAgentResult.text,
+    {
+      source: "agentmail",
+      taskType: "agentmail-message",
+      agentmailInboxId: inbox_id,
+      agentmailMessageId: message_id,
+      agentmailThreadId: thread_id,
+      requestedByUserId,
+      contextKey: agentmailContextKey({ threadId: thread_id }),
+    },
+    { origin: "webhook" },
+  );
 
   console.log(`[AgentMail] Created unassigned task ${task.id} (no lead or mapping available)`);
   return { created: true, taskId: task.id };

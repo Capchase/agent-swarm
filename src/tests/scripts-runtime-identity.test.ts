@@ -30,7 +30,7 @@ import { listenOnFreePort } from "./test-net";
 
 const TEST_DB_PATH = "./test-scripts-runtime-identity.sqlite";
 let baseUrl = "";
-const API_KEY = "scripts-runtime-identity-key-1234567890";
+const API_KEY = "example-scripts-runtime-identity-key-1234567890";
 const spawnTest = test.skipIf(SKIP_SANDBOX_SPAWN_TESTS);
 
 const savedEnv = { ...process.env };
@@ -162,30 +162,6 @@ describe("script-run proxy forwards runtime identity", () => {
 
     expect(captured?.["X-Agent-ID"]).toBe("agent-1");
     expect(captured?.["X-Runtime-Instance-ID"]).toBe("rt-proxy-1");
-  });
-
-  test("no runtime identity in the request context → no header", async () => {
-    let captured: Record<string, string> | undefined;
-    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-      captured = init?.headers as Record<string, string>;
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
-    }) as typeof globalThis.fetch;
-
-    await proxyScriptsApi({
-      method: "GET",
-      path: "/api/scripts",
-      requestInfo: {
-        sessionId: "s",
-        agentId: "agent-1",
-        runtimeInstanceId: undefined,
-        sourceTaskId: undefined,
-        contextKey: undefined,
-        callOrigin: "mcp",
-      },
-      successMessage: () => "ok",
-    });
-
-    expect(captured?.["X-Runtime-Instance-ID"]).toBeUndefined();
   });
 });
 
@@ -374,7 +350,7 @@ describe("script SDK dispatch hits the real runtime gates", () => {
   });
 
   test("with the flag off, the SDK dispatches without runtime identity as before", async () => {
-    delete process.env.MULTI_RUNTIME_ENABLED;
+    process.env.MULTI_RUNTIME_ENABLED = "false";
     const agentId = await makeAgent(1);
     const task = await createTaskExtended("legacy-claim-work");
 

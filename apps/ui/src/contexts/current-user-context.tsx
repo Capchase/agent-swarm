@@ -8,6 +8,8 @@
  *   - "pending"     while `useUsers()` is still loading (don't auto-pop modal)
  *   - "needs-pick"  no userId stored OR stored userId doesn't match any row
  *                   in `useUsers()` (defensive: covers a deleted/renamed user)
+ *                   OR the stored user has no email (then `user` is that
+ *                   user, and "Who are you?" asks for the email)
  *   - "ready"       userId resolved + matches a row from `useUsers()`
  *
  * Multi-tab semantics: the provider attaches a `storage` event listener so
@@ -34,6 +36,7 @@
  * value in localStorage.
  */
 
+import { useIsRestoring, useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
   type ReactNode,
@@ -41,18 +44,29 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
+import { invalidateFavoriteQueries } from "@/api/hooks/use-favorites";
 import { useFeatureGate } from "@/api/hooks/use-feature-gate";
-import { useUsers } from "@/api/hooks/use-users";
-import { useWhoami } from "@/api/hooks/use-whoami";
-import type { User } from "@/api/types";
+import { USERS_POLL_MS, useUsers } from "@/api/hooks/use-users";
+import { useWhoami, whoamiQueryKey } from "@/api/hooks/use-whoami";
+import type { User, WhoamiGrants } from "@/api/types";
 import { useConfig } from "@/hooks/use-config";
 import { deriveStorageKey } from "@/hooks/use-dismissible-card-key";
+import { noteAllUsersScopeUserSwitch } from "@/lib/all-users-scope";
 import { isUserTokenApiKey } from "@/lib/config";
+import { CURRENT_USER_CARD_KEY } from "@/lib/dashboard-user";
 import { uiDeploymentConfig } from "@/lib/deployment-config";
+import {
+  type FreshBaseline,
+  GrantsContext,
+  type GrantsState,
+  isFreshAnswer,
+  nextFreshBaseline,
+} from "@/lib/use-can";
 
-const CARD_KEY = "current-user";
+export { CURRENT_USER_CARD_KEY } from "@/lib/dashboard-user";
 
 export type CurrentUserState = "pending" | "needs-pick" | "ready";
 
@@ -67,6 +81,13 @@ export interface CurrentUserContextValue {
    * `setUserId` and `clearUser` become no-ops while locked.
    */
   locked: boolean;
+  /**
+   * The caller's RBAC grants from whoami. `undefined` on operator-key tabs,
+   * while whoami is pending, and on APIs that do not send them. Read them
+   * through `useCan` / `useIsAdmin` (`@/lib/use-can`), which treat unknown
+   * grants as "show everything".
+   */
+  grants: WhoamiGrants | undefined;
 }
 
 const CurrentUserContext = createContext<CurrentUserContextValue | null>(null);
@@ -83,7 +104,10 @@ function readStoredUserId(storageKey: string): string | null {
 export function CurrentUserProvider({ children }: { children: ReactNode }) {
   const { config, pendingIdentity, clearPendingIdentity } = useConfig();
   const { supported: identitySupported } = useFeatureGate("1.76.0");
-  const storageKey = useMemo(() => deriveStorageKey(config.apiUrl, CARD_KEY), [config.apiUrl]);
+  const storageKey = useMemo(
+    () => deriveStorageKey(config.apiUrl, CURRENT_USER_CARD_KEY),
+    [config.apiUrl],
+  );
 
   // DES-771: a user-bound `aswt_` bearer fixes the tab's identity server-side
   // — resolve it from /api/whoami instead of localStorage. `locked` is true
@@ -94,13 +118,16 @@ export function CurrentUserProvider({ children }: { children: ReactNode }) {
   // `kind: "operator"` answer — an operator key that merely looks like a
   // token (`aswt_`-prefixed) is not user-bound and keeps the picker flow.
   const tokenBound = isUserTokenApiKey(config.apiKey);
-  const whoamiQuery = useWhoami(tokenBound);
+  const whoamiQuery = useWhoami(tokenBound, { refreshOnLoad: true });
   const tokenLocked = tokenBound && whoamiQuery.data?.kind !== "operator";
   const deploymentUserId = uiDeploymentConfig.userId;
   const locked = Boolean(deploymentUserId) || tokenLocked;
 
   // A deployment user still needs the directory so the UI can resolve its name.
-  const usersQuery = useUsers({ enabled: Boolean(deploymentUserId) || !tokenLocked });
+  const usersQuery = useUsers({
+    enabled: Boolean(deploymentUserId) || !tokenLocked,
+    refetchInterval: USERS_POLL_MS,
+  });
   const [storedUserId, setStoredUserId] = useState<string | null>(() =>
     readStoredUserId(storageKey),
   );
@@ -122,6 +149,20 @@ export function CurrentUserProvider({ children }: { children: ReactNode }) {
     window.addEventListener("storage", handler);
     return () => window.removeEventListener("storage", handler);
   }, [storageKey]);
+
+  // Favorites belong to the picked user (the API client sends it), so a
+  // switch here or in another tab refetches every starred list and detail.
+  // The "All users" scope is stored per user too: a switch to or from a user
+  // who had it on drops every cached result and kept page.
+  const queryClient = useQueryClient();
+  const previousStoredUserId = useRef(storedUserId);
+  useEffect(() => {
+    if (previousStoredUserId.current === storedUserId) return;
+    const previous = previousStoredUserId.current;
+    previousStoredUserId.current = storedUserId;
+    invalidateFavoriteQueries(queryClient);
+    noteAllUsersScopeUserSwitch(config, previous, storedUserId);
+  }, [storedUserId, queryClient, config]);
 
   const setUserId = useCallback(
     (id: string) => {
@@ -206,6 +247,8 @@ export function CurrentUserProvider({ children }: { children: ReactNode }) {
     if (!storedUserId) return { state: "needs-pick", user: null };
     const match = users.find((u) => u.id === storedUserId) ?? null;
     if (!match) return { state: "needs-pick", user: null };
+    // Every picked user needs an email: "Who are you?" opens on adding one for `user`.
+    if (!match.email) return { state: "needs-pick", user: match };
     return { state: "ready", user: match };
   }, [
     tokenLocked,
@@ -216,6 +259,32 @@ export function CurrentUserProvider({ children }: { children: ReactNode }) {
     storedUserId,
   ]);
 
+  const grants = tokenLocked ? whoamiQuery.data?.grants : undefined;
+  const grantsPending = tokenLocked && whoamiQuery.isPending;
+  // A redirect needs a successful whoami answer from this page load. The
+  // persister restores the last answer after this mounts, so count the
+  // successful answers after the restore, per connection. A failed refetch
+  // adds none, and no timestamp is compared, so a clock change cannot help.
+  const isRestoring = useIsRestoring();
+  const whoamiKey = whoamiQueryKey(config.apiUrl, config.apiKey);
+  // Read `dataUpdatedAt` through the result: react-query re-renders only for
+  // the result fields read here, and a success with unchanged data keeps the
+  // same `data`. No answer yet means no success.
+  const successes = whoamiQuery.dataUpdatedAt
+    ? (queryClient.getQueryState(whoamiKey)?.dataUpdateCount ?? 0)
+    : 0;
+  const [restored, setRestored] = useState<FreshBaseline | null>(null);
+  const restoredKey = whoamiKey.join("|");
+  if (!isRestoring) {
+    const next = nextFreshBaseline(restored, restoredKey, successes);
+    if (next !== restored) setRestored(next);
+  }
+  const grantsFresh = !tokenLocked || isFreshAnswer(restored, restoredKey, successes);
+  const grantsState = useMemo<GrantsState>(
+    () => ({ operatorTab: !tokenLocked, pending: grantsPending, grants, fresh: grantsFresh }),
+    [tokenLocked, grantsPending, grants, grantsFresh],
+  );
+
   const value: CurrentUserContextValue = {
     state,
     userId: state === "ready" ? (user?.id ?? null) : null,
@@ -223,9 +292,14 @@ export function CurrentUserProvider({ children }: { children: ReactNode }) {
     setUserId,
     clearUser,
     locked,
+    grants,
   };
 
-  return <CurrentUserContext.Provider value={value}>{children}</CurrentUserContext.Provider>;
+  return (
+    <CurrentUserContext.Provider value={value}>
+      <GrantsContext.Provider value={grantsState}>{children}</GrantsContext.Provider>
+    </CurrentUserContext.Provider>
+  );
 }
 
 export function useCurrentUser(): CurrentUserContextValue {
@@ -234,4 +308,9 @@ export function useCurrentUser(): CurrentUserContextValue {
     throw new Error("useCurrentUser must be used within a CurrentUserProvider");
   }
   return ctx;
+}
+
+/** `useCurrentUser` for surfaces that also render outside the provider (an app embed); `null` there. */
+export function useOptionalCurrentUser(): CurrentUserContextValue | null {
+  return useContext(CurrentUserContext);
 }

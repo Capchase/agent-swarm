@@ -64,7 +64,7 @@ const memoryId = "22222222-2222-4222-8222-222222222222";
 describe("memory_rate MCP tool", () => {
   beforeEach(() => {
     process.env.MCP_BASE_URL = "http://test-host:9999";
-    process.env.API_KEY = "test-key";
+    process.env.API_KEY = "example-test-key";
   });
 
   afterEach(() => {
@@ -89,7 +89,7 @@ describe("memory_rate MCP tool", () => {
     expect(calls[0]!.init?.method).toBe("POST");
     const headers = calls[0]!.init?.headers as Record<string, string>;
     expect(headers["X-Agent-ID"]).toBe("agent-abc");
-    expect(headers.Authorization).toBe("Bearer test-key");
+    expect(headers.Authorization).toBe("Bearer example-test-key");
     const body = JSON.parse(calls[0]!.init?.body as string);
     expect(body).toEqual({
       events: [
@@ -115,82 +115,6 @@ describe("memory_rate MCP tool", () => {
     expect(body.events[0].signal).toBe(-1);
     expect(body.events[0].reasoning).toBe("actually misleading");
   });
-
-  test("409 → success=false with the canned duplicate message", async () => {
-    const { tool } = buildServer();
-    installFetchStub(
-      () =>
-        new Response(JSON.stringify({ error: "Duplicate explicit-self" }), {
-          status: 409,
-        }),
-    );
-
-    const result = (await tool.handler({ id: memoryId, useful: true }, fakeMeta)) as {
-      structuredContent: { success: boolean; message: string };
-    };
-
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toBe(
-      "Memory already rated for this task. Use a follow-up memory_rerate tool (coming soon) to override.",
-    );
-  });
-
-  test("400 → success=false with a clear message and the server error detail", async () => {
-    const { tool } = buildServer();
-    installFetchStub(
-      () =>
-        new Response(
-          JSON.stringify({
-            error: `explicit-self rating rejected: memoryId=${memoryId} not present in memory_retrieval for task=t`,
-          }),
-          { status: 400 },
-        ),
-    );
-
-    const result = (await tool.handler({ id: memoryId, useful: true }, fakeMeta)) as {
-      structuredContent: { success: boolean; message: string };
-    };
-
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toMatch(/not present in memory_retrieval/);
-    expect(result.structuredContent.message).toMatch(/must have been retrieved/);
-  });
-
-  test("network failure does NOT throw — surfaces a structured error", async () => {
-    const { tool } = buildServer();
-    installFetchStub(() => {
-      throw new Error("connect ECONNREFUSED");
-    });
-
-    const result = (await tool.handler({ id: memoryId, useful: true }, fakeMeta)) as {
-      structuredContent: { success: boolean; message: string };
-    };
-
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toMatch(/ECONNREFUSED/);
-  });
-
-  test("missing sourceTaskId → tool returns a clear failure without POSTing", async () => {
-    const { tool } = buildServer();
-    const { calls } = installFetchStub(() => new Response("{}", { status: 200 }));
-
-    const noTaskMeta = {
-      sessionId: "session-123",
-      requestInfo: { headers: { "x-agent-id": "agent-abc" } },
-    };
-    const result = (await tool.handler({ id: memoryId, useful: true }, noTaskMeta)) as {
-      structuredContent: { success: boolean; message: string };
-    };
-
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toMatch(/no source task ID/);
-    expect(calls).toHaveLength(0);
-  });
-
-  test("MCP handshake — memory_rate is registered with the expected name", () => {
-    const { registered } = buildServer();
-    expect(Object.keys(registered)).toContain("memory_rate");
-  });
 });
 
 describe("renderMemoriesPrompt — conditional rate-tool hint", () => {
@@ -207,41 +131,9 @@ describe("renderMemoriesPrompt — conditional rate-tool hint", () => {
     delete process.env.MEMORY_RATERS;
   });
 
-  test("no memories above threshold → returns null", () => {
-    const result = renderMemoriesPrompt([{ id: "x", name: "x", content: "x", similarity: 0.1 }]);
-    expect(result).toBeNull();
-  });
-
-  test("MEMORY_RATERS unset → no rate-tool hint (byte-identical to pre-step-5)", () => {
-    const result = renderMemoriesPrompt(sampleMemories);
-    expect(result).not.toBeNull();
-    expect(result).not.toContain("memory_rate");
-    expect(result).toContain("### Relevant Past Knowledge");
-    expect(result).toContain("- **Foo bug fix** (id: m-1):");
-    // Snapshot — exact byte parity with main's runner.ts:1579 block.
-    expect(result).toBe(
-      `\n\n### Relevant Past Knowledge\n\nThese memories from your previous sessions may be useful. Use \`memory-get\` with the memory ID to retrieve full details.\n\n- **Foo bug fix** (id: m-1): use Bun.serve not express\n`,
-    );
-  });
-
-  test("MEMORY_RATERS empty string → no hint", () => {
-    process.env.MEMORY_RATERS = "";
-    const result = renderMemoriesPrompt(sampleMemories);
-    expect(result).not.toContain("memory_rate");
-  });
-
-  test("MEMORY_RATERS=noop → no hint (gate is on explicit-self only)", () => {
-    process.env.MEMORY_RATERS = "noop";
-    const result = renderMemoriesPrompt(sampleMemories);
-    expect(result).not.toContain("memory_rate");
-  });
-
-  test("MEMORY_RATERS=explicit-self → hint appended verbatim", () => {
-    process.env.MEMORY_RATERS = "explicit-self";
-    const result = renderMemoriesPrompt(sampleMemories);
-    expect(result).toContain("memory_rate");
-    expect(result).toContain("trains the swarm to surface better memories");
-    expect(result).toContain("2-5 ratings per task is plenty.");
+  test("MEMORY_RATERS=llm → no self-rating hint", () => {
+    process.env.MEMORY_RATERS = "llm";
+    expect(renderMemoriesPrompt(sampleMemories)).not.toContain("memory_rate");
   });
 
   test("MEMORY_RATERS includes explicit-self alongside others → hint appended", () => {

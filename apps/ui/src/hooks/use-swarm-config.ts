@@ -2,10 +2,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { RowClickedEvent } from "ag-grid-community";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
+import { applySavedIdentity } from "@/api/hooks/status-query";
 import { useAgents } from "@/api/hooks/use-agents";
 import { useConfigs, useDeleteConfig, useUpsertConfig } from "@/api/hooks/use-config-api";
 import type { SwarmConfig, SwarmConfigScope } from "@/api/types";
 import { readStringParam, useUrlSearchState } from "@/hooks/use-url-search-state";
+import { DEFAULT_ROLE_KEY } from "../lib/rbac-roles";
 
 // ---------------------------------------------------------------------------
 // Single-key helpers
@@ -43,17 +45,17 @@ export interface UseSwarmConfigResult {
   value: string | undefined;
   isLoading: boolean;
   /** Upsert `{ scope: "global", key, value, isSecret: false }`. */
-  save: (value: string, options?: { description?: string | null }) => void;
+  save: (value: string, options?: { description?: string | null; successMessage?: string }) => void;
   /** Delete the row so the key falls back to env / the code default. No-op when unset. */
-  reset: () => void;
+  reset: (successMessage?: string) => void;
   isSaving: boolean;
 }
 
 /**
  * Read + write a single global `swarm_config` value.
  *
- * Env vars still win at boot; a value saved here becomes effective after the
- * server's debounced auto-reload (or an explicit `POST /api/config/reload`).
+ * Stored values override deployment env at boot and after the server's
+ * debounced auto-reload.
  */
 export function useSwarmConfig(key: string): UseSwarmConfigResult {
   const queryClient = useQueryClient();
@@ -69,6 +71,8 @@ export function useSwarmConfig(key: string): UseSwarmConfigResult {
   const invalidate = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ["configs"] });
     queryClient.invalidateQueries({ queryKey: ["config", "env-presence"] });
+    // The role list carries the default role.
+    if (key === DEFAULT_ROLE_KEY) queryClient.invalidateQueries({ queryKey: ["rbac-roles"] });
     // The server applies global upserts/deletes to `process.env` via a ~250ms
     // debounced reload, so the immediate refetch above usually still observes
     // the OLD env presence. Re-check after the debounce has fired so source
@@ -78,10 +82,10 @@ export function useSwarmConfig(key: string): UseSwarmConfigResult {
       queryClient.invalidateQueries({ queryKey: ["configs"] });
       queryClient.invalidateQueries({ queryKey: ["config", "env-presence"] });
     }, 1500);
-  }, [queryClient]);
+  }, [queryClient, key]);
 
   const save = useCallback(
-    (value: string, options?: { description?: string | null }) => {
+    (value: string, options?: { description?: string | null; successMessage?: string }) => {
       upsertConfig.mutate(
         {
           scope: "global",
@@ -94,7 +98,8 @@ export function useSwarmConfig(key: string): UseSwarmConfigResult {
         {
           onSuccess: () => {
             invalidate();
-            toast.success(`Saved ${key}`);
+            applySavedIdentity(queryClient, key, value);
+            toast.success(options?.successMessage ?? `Saved ${key}`);
           },
           onError: (err) => {
             toast.error(`Failed to save ${key}: ${errorMessage(err)}`);
@@ -102,21 +107,25 @@ export function useSwarmConfig(key: string): UseSwarmConfigResult {
         },
       );
     },
-    [invalidate, key, upsertConfig],
+    [invalidate, key, queryClient, upsertConfig],
   );
 
-  const reset = useCallback(() => {
-    if (!config) return;
-    deleteConfig.mutate(config.id, {
-      onSuccess: () => {
-        invalidate();
-        toast.success(`Reset ${key} to its default`);
-      },
-      onError: (err) => {
-        toast.error(`Failed to reset ${key}: ${errorMessage(err)}`);
-      },
-    });
-  }, [config, deleteConfig, invalidate, key]);
+  const reset = useCallback(
+    (successMessage?: string) => {
+      if (!config) return;
+      deleteConfig.mutate(config.id, {
+        onSuccess: () => {
+          invalidate();
+          applySavedIdentity(queryClient, key, null);
+          toast.success(successMessage ?? `Reset ${key} to its default`);
+        },
+        onError: (err) => {
+          toast.error(`Failed to reset ${key}: ${errorMessage(err)}`);
+        },
+      });
+    },
+    [config, deleteConfig, invalidate, key, queryClient],
+  );
 
   return {
     config,
@@ -151,6 +160,7 @@ export interface ConfigFormData {
   value: string;
   isSecret: boolean;
   description: string;
+  exportToEnv: boolean;
 }
 
 export const emptyConfigForm: ConfigFormData = {
@@ -160,6 +170,7 @@ export const emptyConfigForm: ConfigFormData = {
   value: "",
   isSecret: false,
   description: "",
+  exportToEnv: true,
 };
 
 type SwarmConfigScopeFilter = SwarmConfigScope | "all";
@@ -192,6 +203,9 @@ export function useSwarmConfigTable() {
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editEntry, setEditEntry] = useState<SwarmConfig | null>(null);
+  // Bumped on every open, so the entry dialog remounts with a fresh form
+  // (a cancelled "Add" otherwise kept its typed values for the next one).
+  const [dialogSession, setDialogSession] = useState(0);
   const [deleteTarget, setDeleteTarget] = useState<SwarmConfig | null>(null);
   const [detailEntry, setDetailEntry] = useState<SwarmConfig | null>(null);
   const scopeFilter = coerceScopeFilter(readStringParam(searchParams, "scope", "all"));
@@ -220,11 +234,13 @@ export function useSwarmConfigTable() {
 
   function handleAdd() {
     setEditEntry(null);
+    setDialogSession((n) => n + 1);
     setDialogOpen(true);
   }
 
   const handleEdit = useCallback((entry: SwarmConfig) => {
     setEditEntry(entry);
+    setDialogSession((n) => n + 1);
     setDialogOpen(true);
   }, []);
 
@@ -236,6 +252,7 @@ export function useSwarmConfigTable() {
       value: data.value,
       isSecret: data.isSecret,
       description: data.description || null,
+      exportToEnv: data.exportToEnv,
     });
     setEditEntry(null);
   }
@@ -280,6 +297,7 @@ export function useSwarmConfigTable() {
     agentMap,
     dialogOpen,
     setDialogOpen,
+    dialogSession,
     editEntry,
     setEditEntry,
     deleteTarget,

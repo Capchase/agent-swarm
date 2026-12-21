@@ -5,13 +5,18 @@
     "slack",
     "github",
     "gitlab",
+    "azure-devops",
+    "bitbucket",
     "linear",
     "jira",
     "sentry",
+    "signoz",
     "agentmail",
     "kapso",
+    "chat-sdk",
     "composio",
     "salesforce",
-    "microsoft-graph"
+    "microsoft-graph",
+    "serply"
   ]
 }

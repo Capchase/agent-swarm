@@ -11,7 +11,11 @@ An App definition is the versioned contract for its data and interface. The serv
 
 ## Models
 
-Models define persistent rows. Each model has typed columns: `string`, `number`, `boolean`, `date`, or `enum`. Columns can be required, defaulted, or indexed where the kind supports it. The server adds identity, timestamps, and authorship fields to every row.
+Models define persistent rows. A definition has up to 50 models with up to 200 columns each and up to 100 actions by default (`APPS_MAX_MODELS`, `APPS_MAX_COLUMNS_PER_MODEL`, `APPS_MAX_ACTIONS`). Each model has typed columns: `string`, `number`, `boolean`, `date`, `enum`, or `json` (any JSON value; serialized size capped at 256 KB by default, `APPS_JSON_COLUMN_MAX_BYTES`). Columns can be required, defaulted, or indexed where the kind supports it; a `json` column cannot be indexed, filtered, or sorted. The server adds identity, timestamps, and authorship fields to every row.
+
+A `ref` column links rows: `{"kind": "ref", "to": "customers"}` holds the id of a row of another model of the same app (or the same model), and `"to": "swarm:task"` holds a task id. A write is refused when the target does not exist. `onDelete` decides what deleting a target does: `restrict` (the default) refuses the delete while a row points at it, and `nullify` clears the ref (at most 10,000 rows per delete). A source-bound ref and a `swarm:task` ref take no `nullify`. A hidden ref is not checked on delete, so unhiding it is refused while one of its values names a row that is gone: pass `migration.<column>` with `{coerce: true, else: null}` to clear those. Ref columns are always indexed. Row listing (`app-rows-list`, `GET .../rows?expand=customer&backlinks=invoices.customer:5`), `app-query` and named queries (`expand`, `backlinks` in the query definition) attach the linked rows: `row.$expand.<column>` is the target row (a task expands to `{id, title, status, agentId, updatedAt}` when the caller may read it, else `{id}`), and `row.$backlinks["<model>.<via>"]` is `{rows, hasMore}` with up to `limit` rows per row (default 20, max 100).
+
+A single write can reference up to 2,000 distinct targets across all rows and columns. A read can expand up to 1,000 distinct tasks and attach up to 2,000 rows in total, counting each populated ref and each returned backlink. Backlinks share a limit of 250 index pages per request, including pages that contain stale entries. Each parent and backlink pair needs at least one page. If a request exceeds a limit, split the write or request fewer rows or links. The API returns a validation error and leaves the data unchanged.
 
 Prefer hiding a column when a field is being retired. Hiding preserves existing values and keeps rollback possible. Purging a column is an explicit, irreversible migration and should be reserved for data that really must be removed.
 
@@ -19,7 +23,7 @@ Prefer hiding a column when a field is being retired. Hiding preserves existing 
 
 Queries give an App a declared read surface. A query selects one model and can add equality filters, sorting, and a row limit. Parameter placeholders such as `{ "$param": "competitor" }` let a detail page or agent request one specific record without exposing an unfiltered fallback.
 
-Agents call named queries with `app-query`; saved scripts use `ctx.swarm.app_query`. Scripts also receive generated per-App TypeScript types for models and queries starting in 1.129.0.
+Agents call named queries with `app-query`; saved scripts use `ctx.swarm.app_query`. Scripts also receive generated per-App TypeScript types for models and queries starting in 1.129.0. A script is typechecked against only the apps it names. Types are budgeted at 1 MiB per app and 4 MiB for all the apps one script names. An app past a budget stays callable untyped: an app write over the per-app budget returns a warning, and so does a `script-upsert` that names an untyped app.
 
 ## Actions
 
@@ -29,7 +33,37 @@ An App can declare up to 20 named actions:
 - **`script`** runs a saved script with definition defaults plus invocation input.
 - **`sync`** refreshes all or a selected subset of the App's external sources.
 
-Pages invoke these through `app.action`. Built-in interface actions also create, update, or delete rows; refresh queries; and navigate between App pages.
+Any action may declare typed input. `params` names each input field with a kind (`string`, `number`, `boolean`, `date`, `enum` with `enum` values, or `ref` with `to`, a model of the app or `swarm:task`) and `required`; an input key it does not name is refused, and a `ref` must name a row or task that exists. `validate` is a `wait`-node filter over `{input, caller}`: an object of dot paths compared for equality, or a `(payload) => boolean` source of at most 2 KB. A call that fails either check answers `400 {"error": "invalid action input", "issues": [...]}` and runs nothing. An action without `params` takes free-form input, as before.
+
+```json
+"close_issue": {
+  "kind": "script",
+  "scriptId": "<uuid>",
+  "params": {
+    "issue": { "kind": "ref", "to": "issues", "required": true },
+    "reason": { "kind": "string", "required": true }
+  },
+  "validate": "(payload) => payload.input.reason.length >= 5"
+}
+```
+
+Pages invoke these through `app.action`. A `task` action also accepts an optional `parentTaskId`, which chains the new task under an existing one. The caller needs the same parent access as `POST /api/tasks`, and `script` or `sync` actions reject the field. Built-in interface actions also create, update, or delete rows; refresh queries; and navigate between App pages.
+
+Script actions receive `caller` as a reserved, server-stamped argument. The server overwrites `caller` from definition defaults and request input.
+
+```typescript
+type AppActionCaller = {
+  kind: "user" | "agent" | "operator" | "guest";
+  id: string | null;
+  name?: string;
+  pageId?: string;
+};
+```
+
+The caller identifies the authenticated user or agent. Operator and guest callers have `id: null`. A signed page session adds `pageId`.
+With the swarm key, a registered `X-Agent-ID` produces an agent caller and `agent:<id>` row provenance. Missing or unknown agent IDs remain operator callers.
+A page the dashboard opens with the swarm key acts as the user picked in its user picker (`X-Swarm-User-Id` on `POST /api/pages/{id}/launch`), so its callers are that user. That identity is self-declared on the shared key, as it is for favorites, not verified. Only a user-bound token proves who the viewer is.
+Task actions include the same caller as server-verified JSON in the task prompt. Script execution still uses the saved script owner's bindings.
 
 ## Pages and reusable elements
 
@@ -37,11 +71,35 @@ Pages are flat, validated element trees rendered by the dashboard. The component
 
 Reusable elements live in the versioned definition. They are private by default and can be explicitly exported for another App to reference. The server compatibility-checks breaking changes to exported elements.
 
+## Chat and files
+
+A `SessionThread` element puts a session chat on a page: the same turn timeline and composer as the dashboard's Sessions. Each viewer gets their own session per `sessionKey`, and each message runs the element's `onDispatch` chain, whose `app.action` step creates or continues the session's task.
+
+Messages are text only until you set `attachments`. Then the composer takes files from its paperclip button, by drag and drop, and by image paste, as the session composer does:
+
+```json
+{ "type": "SessionThread", "props": {
+  "id": "chat",
+  "sessionKey": "main",
+  "attachments": { "dir": "/projects/demo/attachments", "accept": [".pdf", "image/*"], "maxFiles": 5 },
+  "onDispatch": [{ "action": "app.action", "params": {
+    "name": "reply", "input": { "$form": "" }, "parentTaskId": { "$chain": "leafTaskId" } } }]
+} }
+```
+
+- `dir` is the agent-fs folder the files go to. It is an absolute path without `..`, written out or bound, for example to a route parameter.
+- `accept` takes extensions or MIME types. The default is the session composer's list.
+- `maxFiles` (default 10 per message) and `maxBytes` (default 50 MB per file) must be positive integers.
+
+On send, the files upload with the viewer's own agent-fs key, so the viewer needs agent-fs connected with write access to `dir`. Then `onDispatch` runs with `$form.attachments`, a list of `{ path, name, mimeType, size }`. With `"input": { "$form": "" }` the task input carries `message` and `attachments`, and the chat shows the files on the message. If an upload fails, nothing is sent and the text and files stay in the composer. While a turn runs, the composer steers it and takes no files, as in Sessions.
+
+While the viewer's browser has no agent-fs key, a box above the composer lists the steps to connect, and its Connect Files button opens the connect flow. Once connected, the box goes away. In a `?mode=chromeless` iframe the box stays hidden, because a key saved there does not persist.
+
 ## Per-user configuration and theme
 
 `userConfig` declares typed settings, but each user's values are stored separately from the shared definition and rows. This is useful for preferences such as a default region, reporting window, or whether archived records are shown.
 
-An optional definition `theme` sets the App's default canvas preset. Viewers can override it per App without changing the shared definition. Treat the definition theme as a default, not an enforcement mechanism.
+An optional definition `theme` sets the App's default canvas preset. Viewers can override it per App without changing the shared definition. Treat the definition theme as a default, not an enforcement mechanism. An optional definition `icon` is shown next to the App on the dashboard Apps page. It takes the same shapes as agent avatars: a Lucide glyph (`{ type: "lucide", icon: "<name>", color?: "#RRGGBB" }`), an HTTPS image (`{ type: "url", url }`), or an image in agent-fs (`{ type: "agent-fs", path }` on the swarm drive, or with both `orgId` and `driveId` for another drive). The page shows a generic icon when the name is unknown or the image cannot load.
 
 ## Versioning, migrations, and rollback
 

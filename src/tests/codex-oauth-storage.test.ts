@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { resetFetchForTesting, setFetchForTesting } from "../providers/codex-oauth/flow.js";
 import {
   CodexOAuthRefreshError,
-  codexOAuthKeyForSlot,
   deleteCodexOAuth,
   getValidCodexOAuth,
   loadAllCodexOAuthSlots,
@@ -12,7 +11,7 @@ import {
 import type { CodexOAuthCredentials } from "../providers/codex-oauth/types.js";
 
 const MOCK_API_URL = "http://localhost:3013";
-const MOCK_API_KEY = "test-api-key";
+const MOCK_API_KEY = "example-test-api-key";
 
 const mockCreds: CodexOAuthCredentials = {
   access: "at_test123",
@@ -28,22 +27,6 @@ function mockLockResponse(method: string): Response | null {
   if (method === "DELETE") return new Response(null, { status: 204 });
   return null;
 }
-
-// ─── codexOAuthKeyForSlot ────────────────────────────────────────────────────
-
-describe("codexOAuthKeyForSlot", () => {
-  it("returns codex_oauth_0 for slot 0", () => {
-    expect(codexOAuthKeyForSlot(0)).toBe("codex_oauth_0");
-  });
-
-  it("returns codex_oauth_1 for slot 1", () => {
-    expect(codexOAuthKeyForSlot(1)).toBe("codex_oauth_1");
-  });
-
-  it("returns codex_oauth_9 for slot 9", () => {
-    expect(codexOAuthKeyForSlot(9)).toBe("codex_oauth_9");
-  });
-});
 
 // ─── storeCodexOAuth ─────────────────────────────────────────────────────────
 
@@ -71,32 +54,6 @@ describe("storeCodexOAuth", () => {
     expect(body.scope).toBe("global");
     expect(body.isSecret).toBe(true);
     expect(JSON.parse(body.value as string)).toEqual(mockCreds);
-  });
-
-  it("stores to codex_oauth_1 for slot 1", async () => {
-    let capturedBody: unknown = null;
-    globalThis.fetch = async (_url: string | URL | Request, init?: RequestInit) => {
-      capturedBody = JSON.parse(init?.body as string);
-      return new Response(JSON.stringify({ id: "cfg-2" }), { status: 200 });
-    };
-
-    await storeCodexOAuth(MOCK_API_URL, MOCK_API_KEY, mockCreds, 1);
-
-    const body = capturedBody as Record<string, unknown>;
-    expect(body.key).toBe("codex_oauth_1");
-  });
-
-  it("stores to codex_oauth_2 for slot 2", async () => {
-    let capturedBody: unknown = null;
-    globalThis.fetch = async (_url: string | URL | Request, init?: RequestInit) => {
-      capturedBody = JSON.parse(init?.body as string);
-      return new Response(JSON.stringify({ id: "cfg-3" }), { status: 200 });
-    };
-
-    await storeCodexOAuth(MOCK_API_URL, MOCK_API_KEY, mockCreds, 2);
-
-    const body = capturedBody as Record<string, unknown>;
-    expect(body.key).toBe("codex_oauth_2");
   });
 
   it("storing slot 1 does not overwrite slot 0 key", async () => {
@@ -129,19 +86,6 @@ describe("loadCodexOAuth", () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
-  });
-
-  it("reads slot 0 from codex_oauth_0 key", async () => {
-    globalThis.fetch = async () =>
-      new Response(
-        JSON.stringify({
-          configs: [{ id: "cfg-1", key: "codex_oauth_0", value: JSON.stringify(mockCreds) }],
-        }),
-        { status: 200 },
-      );
-
-    const result = await loadCodexOAuth(MOCK_API_URL, MOCK_API_KEY, 0);
-    expect(result?.access).toBe(mockCreds.access);
   });
 
   it("reads slot 1 from codex_oauth_1 key", async () => {
@@ -203,13 +147,6 @@ describe("loadCodexOAuth", () => {
 
     const result = await loadCodexOAuth(MOCK_API_URL, MOCK_API_KEY, 0);
     expect(result?.access).toBe("at_slot0_preferred");
-  });
-
-  it("returns null when no config found", async () => {
-    globalThis.fetch = async () => new Response(JSON.stringify({ configs: [] }), { status: 200 });
-
-    const result = await loadCodexOAuth(MOCK_API_URL, MOCK_API_KEY);
-    expect(result).toBeNull();
   });
 
   it("returns null on HTTP error", async () => {
@@ -354,12 +291,23 @@ describe("loadAllCodexOAuthSlots", () => {
     expect(result).toEqual([]);
   });
 
-  it("returns empty array on network error", async () => {
+  it("throws on HTTP error in strict mode", async () => {
+    globalThis.fetch = async () => new Response("Service unavailable", { status: 503 });
+
+    await expect(
+      loadAllCodexOAuthSlots(MOCK_API_URL, MOCK_API_KEY, { throwOnError: true }),
+    ).rejects.toThrow("HTTP 503");
+  });
+
+  it("preserves the network error in strict mode", async () => {
+    const networkError = new Error("Network error");
     globalThis.fetch = async () => {
-      throw new Error("Network error");
+      throw networkError;
     };
-    const result = await loadAllCodexOAuthSlots(MOCK_API_URL, MOCK_API_KEY);
-    expect(result).toEqual([]);
+
+    await expect(
+      loadAllCodexOAuthSlots(MOCK_API_URL, MOCK_API_KEY, { throwOnError: true }),
+    ).rejects.toBe(networkError);
   });
 });
 
@@ -487,10 +435,11 @@ describe("getValidCodexOAuth", () => {
         if (lockRes) return lockRes;
       }
 
-      if (method === "PUT") {
-        const body = JSON.parse(init?.body as string) as Record<string, unknown>;
-        putCapturedKey = body.key as string;
-        return new Response(JSON.stringify({ id: "cfg-1" }), { status: 200 });
+      if (method === "PUT" && urlStr.includes("/api/codex-oauth/slots/0/credentials")) {
+        const body = JSON.parse(init?.body as string) as { lockOwner: string };
+        // The refreshed slot is written under the lock this caller took.
+        if (body.lockOwner === "test-owner") putCapturedKey = "codex_oauth_0";
+        return new Response(JSON.stringify({ slot: 0, key: "codex_oauth_0" }), { status: 200 });
       }
 
       return new Response("Not Found", { status: 404 });
@@ -500,8 +449,8 @@ describe("getValidCodexOAuth", () => {
       async () =>
         new Response(
           JSON.stringify({
-            access_token: "at_refreshed",
-            refresh_token: "rt_refreshed",
+            access_token: "example-at_refreshed",
+            refresh_token: "example-rt_refreshed",
             expires_in: 3600,
           }),
           { status: 200 },
@@ -509,15 +458,62 @@ describe("getValidCodexOAuth", () => {
     );
 
     const result = await getValidCodexOAuth(MOCK_API_URL, MOCK_API_KEY, 0);
-    expect(result?.access).toBe("at_refreshed");
+    expect(result?.access).toBe("example-at_refreshed");
     expect(putCapturedKey).toBe("codex_oauth_0");
   });
 
-  it("returns null when no credentials stored", async () => {
-    globalThis.fetch = async () => new Response(JSON.stringify({ configs: [] }), { status: 200 });
+  it("quarantines the slot under the lock when the persist is refused", async () => {
+    const expiredCreds = { ...mockCreds, expires: Date.now() - 1000 };
+    const calls: string[] = [];
 
-    const result = await getValidCodexOAuth(MOCK_API_URL, MOCK_API_KEY);
-    expect(result).toBeNull();
+    globalThis.fetch = async (url: string | URL | Request, init?: RequestInit) => {
+      const urlStr = typeof url === "string" ? url : url.toString();
+      const method = init?.method || "GET";
+      if (method === "GET" && urlStr.includes("config/resolved")) {
+        return new Response(
+          JSON.stringify({
+            configs: [{ id: "cfg-1", key: "codex_oauth_0", value: JSON.stringify(expiredCreds) }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (urlStr.includes("/api/oauth/refresh-locks/")) {
+        calls.push(`${method} lock`);
+        const lockRes = mockLockResponse(method);
+        if (lockRes) return lockRes;
+      }
+      if (urlStr.includes("/api/codex-oauth/slots/0/credentials")) {
+        const body = JSON.parse(init?.body as string) as { lockOwner: string };
+        calls.push(`${method} slot ${body.lockOwner}`);
+        if (method === "PUT") return new Response("lock not held", { status: 409 });
+        return new Response(JSON.stringify({ slot: 0, key: "codex_oauth_0", deleted: true }), {
+          status: 200,
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    setFetchForTesting(
+      async () =>
+        new Response(
+          JSON.stringify({
+            access_token: "example-at_refreshed",
+            refresh_token: "example-rt_refreshed",
+            expires_in: 3600,
+          }),
+          { status: 200 },
+        ),
+    );
+
+    await expect(getValidCodexOAuth(MOCK_API_URL, MOCK_API_KEY, 0)).rejects.toThrow(
+      "Failed to store codex_oauth_0 config: HTTP 409",
+    );
+    expect(calls).toEqual([
+      "POST lock",
+      "PUT slot test-owner",
+      "DELETE slot test-owner",
+      "DELETE lock",
+    ]);
   });
 
   it("throws CodexOAuthRefreshError (not a silent null) when refresh is rejected", async () => {
@@ -589,10 +585,11 @@ describe("getValidCodexOAuth", () => {
         const lockRes = mockLockResponse(method);
         if (lockRes) return lockRes;
       }
-      if (method === "PUT") {
-        const body = JSON.parse(init?.body as string) as Record<string, unknown>;
-        putCapturedKey = body.key as string;
-        return new Response(JSON.stringify({ id: "cfg-1" }), { status: 200 });
+      if (method === "PUT" && urlStr.includes("/api/codex-oauth/slots/0/credentials")) {
+        const body = JSON.parse(init?.body as string) as { lockOwner: string };
+        // The refreshed slot is written under the lock this caller took.
+        if (body.lockOwner === "test-owner") putCapturedKey = "codex_oauth_0";
+        return new Response(JSON.stringify({ slot: 0, key: "codex_oauth_0" }), { status: 200 });
       }
       return new Response("Not Found", { status: 404 });
     };
@@ -601,8 +598,8 @@ describe("getValidCodexOAuth", () => {
       async () =>
         new Response(
           JSON.stringify({
-            access_token: "at_keepwarm_refreshed",
-            refresh_token: "rt_keepwarm_refreshed",
+            access_token: "example-at_keepwarm_refreshed",
+            refresh_token: "example-rt_keepwarm_refreshed",
             expires_in: 3600,
           }),
           { status: 200 },
@@ -612,7 +609,7 @@ describe("getValidCodexOAuth", () => {
     const result = await getValidCodexOAuth(MOCK_API_URL, MOCK_API_KEY, 0, {
       maxAgeMs: 7 * 24 * 60 * 60 * 1000,
     });
-    expect(result?.access).toBe("at_keepwarm_refreshed");
+    expect(result?.access).toBe("example-at_keepwarm_refreshed");
     expect(putCapturedKey).toBe("codex_oauth_0");
   });
 

@@ -110,6 +110,14 @@ export type LaunchSpec = {
 
 /** The byte-identical specs for the legacy `start-api` / `start-worker` paths. */
 const API_SPEC: LaunchSpec = { swarmRole: "api", envScope: "api", metadataSwarmRole: "api" };
+
+const API_ONLY_RUNTIME_KEYS = [
+  "SECRETS_ENCRYPTION_KEY",
+  "SECRETS_ENCRYPTION_KEY_FILE",
+  "API_AGENT_FS_API_KEY",
+  "SLACK_SIGNING_SECRET",
+  "TRANSCRIPTION_API_KEY",
+] as const;
 const WORKER_SPEC: LaunchSpec = {
   swarmRole: "worker",
   envScope: "worker",
@@ -339,7 +347,7 @@ type E2BIntegration = (typeof E2B_INTEGRATIONS)[number];
  * disables a single one (and stacks on top of the allowlist). Returns a map of
  * integration → enabled.
  */
-export function resolveIntegrationToggles(flags: ParsedFlags): Record<E2BIntegration, boolean> {
+function resolveIntegrationToggles(flags: ParsedFlags): Record<E2BIntegration, boolean> {
   const allowlistRaw = splitKeys(values(flags, "integrations")).map((s) => s.toLowerCase());
   const hasAllowlist = allowlistRaw.length > 0;
   const toggles = {} as Record<E2BIntegration, boolean>;
@@ -428,7 +436,6 @@ export async function loadRuntimeEnv(
     // --agent-role flag, keeping start-worker byte-identical to before.
     runtime.AGENT_ROLE = spec.agentRole ?? value(flags, "agent-role", "worker");
     runtime.HARNESS_PROVIDER = value(flags, "provider", runtime.HARNESS_PROVIDER || "claude");
-    runtime.WORKER_YOLO = value(flags, "worker-yolo", "false");
     runtime.WORKER_LOG_DIR = value(flags, "worker-log-dir", "/logs");
     runtime.LEAD_LOG_DIR = value(flags, "lead-log-dir", "/logs");
     runtime.HOME = value(flags, "home", runtime.HOME || "/home/worker");
@@ -473,6 +480,12 @@ export async function loadRuntimeEnv(
 
   delete runtime.E2B_API_KEY;
   delete runtime.E2B_ACCESS_TOKEN;
+  if (role !== "api") {
+    // Only the API reads these: the config master key and the API-only config
+    // keys (API_ONLY_CONFIG_KEYS in src/be/swarm-config-guard.ts). Drop them
+    // after every env layer so a lead or worker sandbox never receives them.
+    for (const key of API_ONLY_RUNTIME_KEYS) delete runtime[key];
+  }
   return runtime;
 }
 

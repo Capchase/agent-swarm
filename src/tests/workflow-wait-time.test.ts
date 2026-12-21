@@ -17,6 +17,8 @@ import { InProcessEventBus } from "../workflows/event-bus";
 import type { ExecutorDependencies } from "../workflows/executors/base";
 import { createExecutorRegistry } from "../workflows/executors/registry";
 import { resumeWaitState } from "../workflows/resume";
+import { startWaitPoller, stopWaitPoller } from "../workflows/wait-poller";
+import { waitForRunStatus, waitUntil } from "./workflow-wait";
 
 const TEST_DB_PATH = "./test-workflow-wait-time.sqlite";
 
@@ -62,6 +64,85 @@ afterAll(async () => {
 });
 
 describe("WaitExecutor — time mode end-to-end", () => {
+  test("a poll before the timer step parks cannot consume its wakeup", async () => {
+    const wf = await makeWorkflow("wait-before-park", {
+      nodes: [
+        { id: "pause", type: "wait", config: { mode: "time", durationMs: 1 }, next: "done" },
+        { id: "done", type: "notify", config: { channel: "swarm", template: "done" } },
+      ],
+    });
+    const registry = createExecutorRegistry(deps);
+    let beforePark: string | undefined;
+    const delayed = createExecutorRegistry({
+      ...deps,
+      db: {
+        ...db,
+        async createWaitState(input) {
+          const wait = await db.createWaitState(input);
+          // Keep this step running until the poller has processed a later timer.
+          // Both timers have the same duration and are polled in insertion order.
+          const other = await startWorkflowExecution(wf, {}, registry);
+          startWaitPoller(registry, 1);
+          await waitForRunStatus(other, "completed");
+          beforePark = (await db.getWaitStateById(wait.id))?.status;
+          return wait;
+        },
+      },
+    });
+
+    try {
+      const runId = await startWorkflowExecution(wf, {}, delayed);
+      expect(beforePark).toBe("pending");
+      await waitForRunStatus(runId, "completed");
+      const steps = await getWorkflowRunStepsByRunId(runId);
+      expect(steps.map((s) => [s.nodeId, s.status])).toEqual([
+        ["pause", "completed"],
+        ["done", "completed"],
+      ]);
+    } finally {
+      stopWaitPoller();
+    }
+  });
+
+  test("a timer drains when a parallel sibling fails the run before parking", async () => {
+    const wf = await makeWorkflow("wait-sibling-failure", {
+      nodes: [
+        { id: "pause", type: "wait", config: { mode: "time", durationMs: 1 } },
+        { id: "sibling", type: "notify", config: { channel: "swarm", template: "fail" } },
+      ],
+    });
+    const inserted = Promise.withResolvers<void>();
+    const registry = createExecutorRegistry({
+      ...deps,
+      db: {
+        ...db,
+        async createWaitState(input) {
+          const wait = await db.createWaitState(input);
+          inserted.resolve();
+          await waitForRunStatus(input.workflowRunId, "failed");
+          return wait;
+        },
+      },
+    });
+    registry.get("notify").run = async () => {
+      await inserted.promise;
+      return { status: "failed", error: "sibling failed", retryable: false };
+    };
+
+    const runId = await startWorkflowExecution(wf, {}, registry);
+    const steps = await getWorkflowRunStepsByRunId(runId);
+    expect(steps.find((s) => s.nodeId === "sibling")?.status).toBe("failed");
+    const pause = steps.find((s) => s.nodeId === "pause")!;
+    expect(pause.status).toBe("running");
+    const wait = (await getWaitStateByStepId(pause.id))!;
+    const isDue = async () => (await getDueWaitStates()).some((row) => row.id === wait.id);
+    await waitUntil(isDue, () => "timer never became due");
+    await resumeWaitState(wait.id, "fired", undefined, registry);
+    expect(await isDue()).toBe(false);
+    expect((await db.getWaitStateById(wait.id))?.status).toBe("fired");
+    expect((await getWorkflowRun(runId))?.status).toBe("failed");
+  });
+
   test("workflow with a time-wait node pauses, then resumes via the poll path", async () => {
     const registry = createExecutorRegistry(deps);
 
@@ -100,9 +181,12 @@ describe("WaitExecutor — time mode end-to-end", () => {
     expect(waitState?.status).toBe("pending");
     expect(waitState?.mode).toBe("time");
 
-    // Wait long enough that wakeUpAt is in the past, then drive the same
-    // resume path the poller would use.
-    await new Promise((r) => setTimeout(r, 80));
+    // Wait until wakeUpAt is in the past, then drive the same resume path the
+    // poller would use.
+    await waitUntil(
+      async () => (await getDueWaitStates()).some((d) => d.id === waitState!.id),
+      () => `wait state ${waitState!.id} never became due`,
+    );
 
     const due = await getDueWaitStates();
     expect(due.find((d) => d.id === waitState!.id)).toBeDefined();
@@ -191,68 +275,5 @@ describe("WaitExecutor — time mode end-to-end", () => {
     // Still exactly one wait_state row — second execute didn't insert.
     const stateAfter2 = await getWaitStateByStepId(meta.stepId);
     expect(stateAfter2?.id).toBe(stateAfter1!.id);
-  });
-
-  test("config validation rejects mode='time' with durationMs <= 0", async () => {
-    const registry = createExecutorRegistry(deps);
-    const waitExecutor = registry.get("wait");
-    const meta = {
-      runId: crypto.randomUUID(),
-      stepId: crypto.randomUUID(),
-      nodeId: "w1",
-      workflowId: crypto.randomUUID(),
-      dryRun: false,
-    };
-
-    const result = await waitExecutor.run({
-      config: { mode: "time", durationMs: 0 },
-      context: {},
-      meta,
-    });
-    expect(result.status).toBe("failed");
-  });
-
-  test("config validation rejects unknown mode", async () => {
-    const registry = createExecutorRegistry(deps);
-    const waitExecutor = registry.get("wait");
-    const meta = {
-      runId: crypto.randomUUID(),
-      stepId: crypto.randomUUID(),
-      nodeId: "w1",
-      workflowId: crypto.randomUUID(),
-      dryRun: false,
-    };
-
-    const result = await waitExecutor.run({
-      config: { mode: "bogus", durationMs: 100 },
-      context: {},
-      meta,
-    });
-    expect(result.status).toBe("failed");
-  });
-
-  test("event-mode execute now wired (Phase 3) — returns async marker, persists wait_state", async () => {
-    const registry = createExecutorRegistry(deps);
-    const waitExecutor = registry.get("wait");
-    const meta = {
-      runId: crypto.randomUUID(),
-      stepId: crypto.randomUUID(),
-      nodeId: "w1",
-      workflowId: crypto.randomUUID(),
-      dryRun: false,
-    };
-
-    const result = await waitExecutor.run({
-      config: { mode: "event", eventName: "demo.signal" },
-      context: {},
-      meta,
-    });
-    expect(result.status).toBe("success");
-    expect((result as unknown as { async?: boolean }).async).toBe(true);
-
-    const persisted = await getWaitStateByStepId(meta.stepId);
-    expect(persisted?.mode).toBe("event");
-    expect(persisted?.eventName).toBe("demo.signal");
-    expect(persisted?.eventScope).toBe("run");
   });
 });

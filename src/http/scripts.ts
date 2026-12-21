@@ -1,22 +1,31 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { claimsExtensionActor } from "@desplega/extensions/runtime-operations";
 import { z } from "zod";
-import { type AppValidationIssue, collectScriptReferences } from "../apps/definition";
 import { getScriptAppTypes } from "../apps/script-types";
-import { listAppRecords } from "../apps/store";
 import { resolveHttpAuditUserId } from "../be/audit-user";
-import { getAgentById, getDbClient, recordInlineScriptRun, upsertKv } from "../be/db";
+import { getAgentHeader, getScriptRun, recordInlineScriptRun, upsertKv } from "../be/db";
 import { createEvent } from "../be/events";
+import { oneWithManagedBy, withManagedBy } from "../be/extensions/ownership";
+import {
+  assertCanManageScriptApi,
+  assertCanWriteScript,
+  createScriptApiFor,
+  type DeleteScriptOutcome,
+  deleteScriptApiFor,
+  deleteScriptFor,
+  rotateScriptApiSecretFor,
+  updateScriptApiFor,
+  upsertScriptFor,
+} from "../be/resources/scripts";
 import {
   getScriptApiConnectionDescriptors,
   getScriptApiTypes,
   getScriptMcpConnectionDescriptors,
   getScriptMcpTypes,
+  loadScriptConnectionCatalog,
 } from "../be/script-connections";
 import { buildScriptCredentialBindingsWithFailures } from "../be/script-credential-broker";
 import {
-  createScriptApi,
-  deleteScript,
-  deleteScriptApi,
   getScript,
   getScriptApiById,
   getScriptApiSecret,
@@ -25,25 +34,35 @@ import {
   listScripts,
   listScriptVersions,
   restoreScratchScriptLastUsedIfUnchanged,
-  rotateScriptApiSecret,
   touchScratchScriptLastUsed,
-  updateScriptApi,
-  upsertScriptByName,
+  type UpsertScriptResult,
 } from "../be/scripts/db";
+import { callDurableObject } from "../be/scripts/durable";
 import { searchScripts } from "../be/scripts/embeddings";
 import { extractArgsJsonSchema } from "../be/scripts/extract-schema";
+import { runScriptWithRunCredential } from "../be/scripts/run-credential";
+import { refuseSourceWithSecrets } from "../be/scripts/source-secrets";
+import { isDerivedRunToolCallKey, runToolCallKeyPrefix } from "../be/scripts/tool-call-idempotency";
 import {
   scriptSdkTypesWithGeneratedApis,
   scriptStdlibTypesWithGeneratedApis,
   typecheckScript,
 } from "../be/scripts/typecheck";
-import { can } from "../rbac";
+import { toScriptSearchResults } from "../be/scripts/user-code-mode";
+import { isScriptRunToken } from "../be/users";
+import type { RbacPrincipal } from "../rbac";
+import { isExecutorAllowedByDeployment } from "../scripts-runtime/executors/registry";
+import type { ScriptCaller } from "../scripts-runtime/executors/types";
 import { extractScriptSignature, type ScriptSignature } from "../scripts-runtime/extract-signature";
-import { runScript } from "../scripts-runtime/loader";
+import type { RunScriptOutput } from "../scripts-runtime/loader";
+import { checkQuickJSCompat, quickJSCompatWarnings } from "../scripts-runtime/quickjs-compat";
 import {
+  ManagedBySchema,
   ScriptApiAuthModeSchema,
   ScriptApiRecordSchema,
+  type ScriptApiWithSecret,
   type ScriptDetail,
+  ScriptExecutorNameSchema,
   ScriptFsModeSchema,
   type ScriptListItem,
   type ScriptRecord,
@@ -52,9 +71,11 @@ import {
   ScriptScopeSchema,
   ScriptVersionRecordSchema,
 } from "../types";
-import { scrubObject, scrubSecrets } from "../utils/secret-scrubber";
+import { authUser, getCurrentRunProvenance, getRequestAuth } from "../utils/request-auth-context";
+import { scrubObjectWithSweep, scrubSecrets } from "../utils/secret-scrubber";
+import { refuseAgentTokenWithout, requestPrincipal } from "./request-principal";
 import { route, runtimeInstanceHeader } from "./route-def";
-import { json, jsonError } from "./utils";
+import { json, jsonError, MANAGED_ASSET_CONFLICT, respondResourceError } from "./utils";
 
 const scriptNameSchema = z.string().min(1).max(200);
 
@@ -65,20 +86,41 @@ const upsertBodySchema = z.object({
   intent: z.string().default(""),
   scope: ScriptScopeSchema.default("agent"),
   fsMode: ScriptFsModeSchema.default("none"),
+  executor: ScriptExecutorNameSchema.nullable().optional(),
 });
 
 const runBodySchema = z
   .object({
     name: scriptNameSchema.optional(),
     source: z.string().min(1).optional(),
+    object: z
+      .object({ id: z.string().min(1).max(256), method: z.string().min(1).max(128) })
+      .optional(),
     args: z.unknown().optional(),
     intent: z.string().default(""),
     scope: ScriptScopeSchema.optional(),
     fsMode: ScriptFsModeSchema.default("none"),
-    idempotencyKey: z.string().max(200).optional(),
+    executor: ScriptExecutorNameSchema.nullable().optional(),
+    idempotencyKey: z
+      .string()
+      .max(200)
+      .optional()
+      .describe(
+        "Run key. A successful run saves its output to kv script:executions/{key} (a re-run overwrites it). Every ctx.swarm call in the run also derives its own key from it, so a re-run under the same key (same agent, within 7 days) replays the first run's tool-bridge writes (task_send, slack_post, ...) and workflow_trigger calls instead of repeating them, and a nested script_run inherits a derived key. Reads and REST-routed writes (kv_*, schedule_*) run again.",
+      ),
+    /**
+     * The run this one works for, so it joins that run's tree. A background
+     * run's `ctx.step.swarmScript` and `ctx.swarm.script_run` set it; a run
+     * token's own provenance wins. It must name a running run of the calling
+     * agent (404 otherwise).
+     */
+    parentScriptRunId: z.string().min(1).optional(),
   })
   .refine((body) => Boolean(body.name) !== Boolean(body.source), {
     message: "Provide exactly one of name or source",
+  })
+  .refine((body) => !body.object || Boolean(body.name), {
+    message: "object requires name",
   });
 
 const searchBodySchema = z.object({
@@ -101,6 +143,13 @@ const listScriptsQuerySchema = z.object({
 // `extractScriptSignature`, so `JSON.parse(script.signatureJson)` is always
 // exactly this shape.
 const scriptSignatureSchema = z.object({
+  kind: z.literal("durable").optional(),
+  methods: z
+    .record(
+      z.string(),
+      z.object({ argsType: z.string(), resultType: z.string(), description: z.string() }),
+    )
+    .optional(),
   argsType: z.string(),
   resultType: z.string(),
   description: z.string(),
@@ -127,12 +176,27 @@ const rowAuditColumnsShape = {
   updated_by: z.string().nullable().optional(),
 };
 
+/** `durable` when the stored signature marks a DurableObject class script. */
+function scriptKind(signatureJson: string): "function" | "durable" {
+  try {
+    return (JSON.parse(signatureJson) as { kind?: unknown } | null)?.kind === "durable"
+      ? "durable"
+      : "function";
+  } catch {
+    return "function";
+  }
+}
+
 /** Lean projection served by `GET /api/scripts` — mirrors `ScriptListItem`. */
 const scriptListItemSchema = ScriptRecordSchema.omit({
   source: true,
   signatureJson: true,
   argsJsonSchema: true,
   contentHash: true,
+}).extend({
+  /** `durable` for a DurableObject class script, else `function`. */
+  kind: z.enum(["function", "durable"]),
+  managedBy: ManagedBySchema.optional(),
 });
 
 /**
@@ -146,6 +210,7 @@ const scriptDetailSchema = ScriptRecordSchema.omit({ argsJsonSchema: true }).ext
   signature: scriptSignatureSchema,
   argsJsonSchema: argsJsonSchemaValueSchema,
   ...rowAuditColumnsShape,
+  managedBy: ManagedBySchema.optional(),
 });
 
 /** Mirrors `ScriptApiWithSecret` — a `ScriptApiRecord` plus the plaintext token. */
@@ -154,10 +219,11 @@ const scriptApiWithSecretSchema = ScriptApiRecordSchema.extend({
 });
 
 // Mirrors `RunScriptOutput` (scripts-runtime/loader.ts), scrubbed via
-// `scrubObject`, plus the two optional persistence-side-effect markers this
+// `scrubObjectWithSweep`, plus the two optional persistence-side-effect markers this
 // route adds.
 const scriptRunResponseSchema = z.object({
   result: z.unknown().optional(),
+  object: z.object({ id: z.string(), stateVersion: z.number(), destroyed: z.boolean() }).optional(),
   autoSaved: z.object({ slug: z.string(), reason: z.string() }).optional(),
   kvSaved: z.object({ namespace: z.string(), key: z.string() }).optional(),
   truncated: z.object({ stdout: z.boolean(), stderr: z.boolean() }),
@@ -223,6 +289,10 @@ const upsertRoute = route({
   method: "post",
   path: "/api/scripts/upsert",
   pattern: ["api", "scripts", "upsert"],
+  auth: {
+    userNamesAgent:
+      "dashboard script playground: a user runs or saves a script in a chosen agent's scope",
+  },
   operationId: "scripts_upsert",
   summary: "Create or update a reusable script",
   description: "Explicit script upserts run a TypeScript typecheck before writing.",
@@ -235,10 +305,17 @@ const upsertRoute = route({
         name: z.string(),
         version: z.number(),
         contentDeduped: z.boolean(),
+        warnings: z
+          .array(z.string())
+          .optional()
+          .describe(
+            "Advisory findings: quickjs-executor compatibility, and apps the script names that have no generated script types. Never blocks the save.",
+          ),
       }),
     },
     400: { description: "Validation or typecheck failure" },
     403: { description: "Global write requires lead agent" },
+    409: { description: MANAGED_ASSET_CONFLICT },
   },
   rbac: { permission: "script.global.write" },
 });
@@ -247,6 +324,10 @@ const runRoute = route({
   method: "post",
   path: "/api/scripts/run",
   pattern: ["api", "scripts", "run"],
+  auth: {
+    userNamesAgent:
+      "dashboard script playground: a user runs or saves a script in a chosen agent's scope",
+  },
   operationId: "scripts_run",
   summary: "Run a reusable or inline script",
   description:
@@ -257,9 +338,14 @@ const runRoute = route({
   responses: {
     200: { description: "Script run completed", schema: scriptRunResponseSchema },
     400: { description: "Validation error" },
-    404: { description: "Script not found" },
+    404: {
+      description:
+        "Script not found, or parentScriptRunId names no running run of the calling agent",
+    },
+    409: { description: "Object busy, re-entry, or lease lost" },
     501: { description: "workspace-rw scripts are not supported in v1" },
   },
+  rbac: { permission: "script.run" },
 });
 
 const searchRoute = route({
@@ -291,7 +377,7 @@ const deleteRoute = route({
     200: { description: "Delete result", schema: z.object({ deleted: z.boolean() }) },
     400: { description: "Validation error" },
     403: { description: "Global delete requires lead agent" },
-    409: { description: "Script is referenced by an app definition" },
+    409: { description: `Script is referenced by an app definition. ${MANAGED_ASSET_CONFLICT}` },
   },
   rbac: { permission: "script.global.delete" },
 });
@@ -423,7 +509,15 @@ const createScriptApiRoute = route({
   params: idParamsSchema,
   body: createScriptApiBodySchema,
   responses: {
-    201: { description: "Endpoint created", schema: scriptApiWithSecretSchema },
+    201: {
+      description: "Endpoint created",
+      schema: scriptApiWithSecretSchema.extend({
+        warnings: z
+          .array(z.string())
+          .optional()
+          .describe("Advisory quickjs-executor compatibility findings for the script."),
+      }),
+    },
     400: { description: "Validation error or script has no owning agent" },
     404: { description: "Script not found" },
   },
@@ -525,37 +619,17 @@ const deleteScriptApiRoute = route({
   rbac: { permission: "script.api.delete" },
 });
 
+function agentPrincipal(agent: { id: string; isLead: boolean }): RbacPrincipal {
+  return { kind: "agent", agentId: agent.id, isLead: agent.isLead };
+}
+
 /**
- * Every app definition that references `scriptId`, as path-bearing issues.
- *
- * Two-pass by design: the tolerant collector walks the stored JSON (so an app
- * whose definition no longer parses still reports its references with exact
- * paths), and any app that failed to decode at all — invalid stored JSON, where
- * the "definition" is a raw string — falls back to a substring probe. A broken
- * app is not consent to break it further.
- *
- * Cost: O(apps x definition size) per delete, all in memory. Deletes are rare
- * and single-app installs hold tens of apps, so no index is warranted.
+ * The caller of a script API management route, from its credential alone (the
+ * X-Agent-ID header is not read): the shared API key is the operator, and an
+ * agent-bound token is its agent, which must hold the route's permission.
  */
-async function appScriptReferenceIssues(scriptId: string): Promise<AppValidationIssue[]> {
-  const issues: AppValidationIssue[] = [];
-  for (const app of await listAppRecords()) {
-    const paths = collectScriptReferences(app.definition).get(scriptId) ?? [];
-    if (
-      paths.length === 0 &&
-      app.definitionError !== undefined &&
-      JSON.stringify(app.definition ?? null).includes(scriptId)
-    ) {
-      paths.push("its (unparseable) definition");
-    }
-    for (const path of paths) {
-      issues.push({
-        path: `apps.${app.id}`,
-        message: `app "${app.name}" (${app.id}) uses this script at ${path}`,
-      });
-    }
-  }
-  return issues;
+async function scriptApiWriter(req: IncomingMessage): Promise<RbacPrincipal> {
+  return requestPrincipal(req, undefined, { unauthenticatedFallback: "operator" });
 }
 
 async function requireAgent(res: ServerResponse, agentId: string | undefined) {
@@ -563,12 +637,23 @@ async function requireAgent(res: ServerResponse, agentId: string | undefined) {
     jsonError(res, "X-Agent-ID required for scripts API", 400);
     return null;
   }
-  const agent = await getAgentById(agentId);
+  const agent = await getAgentHeader(agentId);
   if (!agent) {
     jsonError(res, "Agent not found", 404);
     return null;
   }
   return agent;
+}
+
+// Route params arrive percent-encoded, and clients (the script-delete and
+// script-query-types tools) encode the name: decode it, or a spaced name never matches its row.
+function decodeScriptName(res: ServerResponse, raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    jsonError(res, "Validation error: name: malformed percent-encoding", 400);
+    return null;
+  }
 }
 
 function signatureJsonFor(source: string): string {
@@ -634,19 +719,37 @@ export async function handleScripts(
     const agent = await requireAgent(res, agentId);
     if (!agent) return true;
 
-    // Global-scope writes require lead — the 403 this route has always
+    // Global-scope writes require lead: the 403 this route has always
     // documented, enforced since DES-445 slice 1. Agent-scope ops unchanged.
-    if (parsed.body.scope === "global") {
-      const decision = can({
-        principal: { kind: "agent", agentId: agent.id, isLead: agent.isLead },
-        verb: "script.global.write",
-        resource: { kind: "owned", scope: "global" },
-        source: "http",
-      });
-      if (!decision.allow) {
-        jsonError(res, "Global write requires lead agent", 403);
-        return true;
-      }
+    const principal = agentPrincipal(agent);
+    try {
+      assertCanWriteScript(principal, "script.global.write", parsed.body.scope);
+    } catch (error) {
+      if (respondResourceError(res, error)) return true;
+      throw error;
+    }
+
+    if (parsed.body.executor && !isExecutorAllowedByDeployment(parsed.body.executor)) {
+      jsonError(
+        res,
+        'Executor "native" is not permitted when deployment SCRIPT_EXECUTOR="quickjs"',
+        400,
+      );
+      return true;
+    }
+
+    const secretRefusal = refuseSourceWithSecrets(parsed.body.source);
+    if (secretRefusal) {
+      json(res, secretRefusal, 400);
+      return true;
+    }
+
+    if (
+      parsed.body.scope !== "global" &&
+      extractScriptSignature(parsed.body.source).kind === "durable"
+    ) {
+      jsonError(res, "DurableObject scripts must be global scope", 400);
+      return true;
     }
 
     const typecheck = await typecheckScript(parsed.body.source, { agentId: agent.id });
@@ -670,21 +773,28 @@ export async function handleScripts(
         ? await getScript({ name: parsed.body.name, scope: "agent", scopeId: agent.id })
         : null;
     const argsJsonSchema = await extractArgsJsonSchema(parsed.body.source);
-    const result = await upsertScriptByName({
-      name: parsed.body.name,
-      scope: parsed.body.scope,
-      scopeId: parsed.body.scope === "agent" ? agent.id : null,
-      source: parsed.body.source,
-      description: parsed.body.description,
-      intent: parsed.body.intent,
-      signatureJson: signatureJsonFor(parsed.body.source),
-      argsJsonSchema,
-      fsMode: parsed.body.fsMode,
-      agentId: agent.id,
-      isScratch: false,
-      typeChecked: true,
-      createdBy,
-    });
+    let result: UpsertScriptResult;
+    try {
+      result = await upsertScriptFor(principal, {
+        name: parsed.body.name,
+        scope: parsed.body.scope,
+        scopeId: parsed.body.scope === "agent" ? agent.id : null,
+        source: parsed.body.source,
+        description: parsed.body.description,
+        intent: parsed.body.intent,
+        signatureJson: signatureJsonFor(parsed.body.source),
+        argsJsonSchema,
+        fsMode: parsed.body.fsMode,
+        executor: parsed.body.executor,
+        agentId: agent.id,
+        isScratch: false,
+        typeChecked: true,
+        createdBy,
+      });
+    } catch (error) {
+      if (respondResourceError(res, error)) return true;
+      throw error;
+    }
 
     if (parsed.body.scope === "global" && !result.contentDeduped) {
       await emitGlobalUpsertEvent({
@@ -695,10 +805,17 @@ export async function handleScripts(
       });
     }
 
+    const warnings = [
+      ...quickJSCompatWarnings(
+        checkQuickJSCompat(parsed.body.source, { fsMode: parsed.body.fsMode }),
+      ),
+      ...(typecheck.warnings ?? []),
+    ];
     upsertRoute.respond(res, 200, {
       name: result.script.name,
       version: result.script.version,
       contentDeduped: result.contentDeduped,
+      ...(warnings.length > 0 ? { warnings } : {}),
     });
     return true;
   }
@@ -709,15 +826,54 @@ export async function handleScripts(
     const agent = await requireAgent(res, agentId);
     if (!agent) return true;
 
+    const callerProvenance = getCurrentRunProvenance();
+    const depth = callerProvenance?.depth ?? 0;
+    if (depth >= 16) {
+      jsonError(res, "call depth exceeds 16", 400);
+      return true;
+    }
+
+    // Same rule as POST /api/script-runs: a body-named parent is trusted only as
+    // the caller's own live run, and a user caller or a run token ignores it.
+    const parentScriptRunId =
+      authUser(getRequestAuth(req)) || callerProvenance?.sourceScriptRunId
+        ? undefined
+        : parsed.body.parentScriptRunId;
+    if (parentScriptRunId) {
+      const parent = await getScriptRun(parentScriptRunId);
+      if (parent?.agentId !== agent.id || parent.status !== "running") {
+        jsonError(res, "parentScriptRunId does not name a running run of this agent", 404);
+        return true;
+      }
+    }
+
     // Per-boot identity of the invoking worker process. Carried into the
     // script runtime as system context so SDK work-acquisition calls present
     // the same runtime the worker itself would — never script input.
     const runtimeInstanceId = ((h) => (Array.isArray(h) ? h[0] : h))(
       req.headers["x-runtime-instance-id"],
     );
+    // Forwarded to the run's `ctx.swarm` calls so their writes resolve the same
+    // audit person. Not trusted as-is: every resolver re-checks that the task
+    // belongs to the calling agent.
+    const sourceTaskId = ((h) => (Array.isArray(h) ? h[0] : h))(req.headers["x-source-task-id"]);
+
+    // Inline source is saved as a scratch script and recorded on the run row:
+    // refuse an embedded secret before it executes or persists.
+    const secretRefusal = parsed.body.source ? refuseSourceWithSecrets(parsed.body.source) : null;
+    if (secretRefusal) {
+      json(res, secretRefusal, 400);
+      return true;
+    }
+
+    if (parsed.body.source && extractScriptSignature(parsed.body.source).kind === "durable") {
+      jsonError(res, "DurableObject scripts must be saved globally and called by name", 400);
+      return true;
+    }
 
     let source = parsed.body.source;
     let fsMode = parsed.body.fsMode;
+    let executor = parsed.body.executor ?? null;
     let namedScript: ScriptRecord | null = null;
     if (parsed.body.name) {
       const script = await resolveScript(parsed.body.name, agent.id, parsed.body.scope);
@@ -728,10 +884,35 @@ export async function handleScripts(
       namedScript = script;
       source = script.source;
       fsMode = script.fsMode;
+      executor = parsed.body.executor !== undefined ? parsed.body.executor : script.executor;
+    }
+
+    const isDurable = namedScript && JSON.parse(namedScript.signatureJson).kind === "durable";
+    if (isDurable && namedScript) {
+      if (namedScript.scope !== "global") {
+        jsonError(res, "DurableObject scripts must be global scope", 400);
+        return true;
+      }
+      if (!parsed.body.object) {
+        jsonError(res, "DurableObject scripts require object: { id, method }", 400);
+        return true;
+      }
+    } else if (parsed.body.object) {
+      jsonError(res, "not a DurableObject", 400);
+      return true;
     }
 
     if (fsMode === "workspace-rw") {
       jsonError(res, "workspace-rw scripts are not supported by /api/scripts/run in v1", 501);
+      return true;
+    }
+
+    if (executor && !isExecutorAllowedByDeployment(executor)) {
+      jsonError(
+        res,
+        'Executor "native" is not permitted when deployment SCRIPT_EXECUTOR="quickjs"',
+        400,
+      );
       return true;
     }
 
@@ -741,18 +922,93 @@ export async function handleScripts(
     const runStartTouch = namedScript?.isScratch
       ? await touchScratchScriptLastUsed(namedScript.id)
       : null;
+    // The run's script_runs id is fixed up front so the rows the script creates
+    // through its token can point at it; a nested call keeps its caller's step.
+    const runId = crypto.randomUUID();
+    const provenance = {
+      ...callerProvenance,
+      sourceScriptRunId: runId,
+    };
     const credentials = await buildScriptCredentialBindingsWithFailures({ agentId: agent.id });
-    const output = await runScript({
-      source: source as string,
-      args: parsed.body.args,
-      fsMode,
+    const connectionCatalog = await loadScriptConnectionCatalog();
+    const runContext = {
       agentId: agent.id,
       runtimeInstanceId,
+      sourceTaskId,
+      // A keyed run keys every ctx.swarm call it makes, nested script_run included.
+      ...(parsed.body.idempotencyKey
+        ? { toolCallKeyPrefix: runToolCallKeyPrefix(parsed.body.idempotencyKey) }
+        : {}),
       egressSecrets: credentials.egressSecrets,
       failedBindings: credentials.failedBindings,
-      apiConnections: getScriptApiConnectionDescriptors({ agentId: agent.id }),
-      mcpConnections: getScriptMcpConnectionDescriptors({ agentId: agent.id }),
-    });
+      userConfig: credentials.userConfig,
+      agentFs: credentials.agentFs,
+      apiConnections: await getScriptApiConnectionDescriptors(
+        { agentId: agent.id },
+        connectionCatalog,
+      ),
+      mcpConnections: await getScriptMcpConnectionDescriptors(
+        { agentId: agent.id },
+        connectionCatalog,
+      ),
+    };
+    let output: RunScriptOutput;
+    let object: { id: string; stateVersion: number; destroyed: boolean } | undefined;
+    if (isDurable && namedScript && parsed.body.object) {
+      const auth = getRequestAuth(req);
+      // The caller's own script_runs row is written only after it finishes, so
+      // a nested call knows the calling agent but not yet the calling script.
+      const caller: ScriptCaller =
+        auth?.kind === "agent" && (await isScriptRunToken(auth.tokenId))
+          ? { kind: "script", agentId: agent.id }
+          : { kind: "agent", agentId: agent.id };
+      const result = await callDurableObject({
+        ...runContext,
+        script: namedScript,
+        objectId: parsed.body.object.id,
+        method: parsed.body.object.method,
+        args: parsed.body.args,
+        caller,
+        provenance,
+        executor,
+        fsMode,
+        nested: callerProvenance !== null,
+      });
+      if (!result.ok && result.code !== "run_failed") {
+        const status = ["busy", "reentry", "lease_lost"].includes(result.code) ? 409 : 400;
+        jsonError(res, result.message, status);
+        return true;
+      }
+      if (result.ok) {
+        output = result.output;
+        object = result.object;
+      } else {
+        output = result.output ?? {
+          result: undefined,
+          stdout: "",
+          stderr: result.message,
+          truncated: { stdout: false, stderr: false },
+          durationMs: 0,
+          exitCode: 1,
+          error: "executor_error",
+        };
+        if (output.exitCode === 0 && !output.error && !output.runtimeError) {
+          output = { ...output, exitCode: 1, error: "executor_error", stderr: result.message };
+        }
+      }
+    } else {
+      output = await runScriptWithRunCredential(
+        {
+          ...runContext,
+          source: source as string,
+          args: parsed.body.args,
+          fsMode,
+          executor,
+        },
+        { ...provenance, depth: depth + 1 },
+        sourceTaskId ? "task" : "inline",
+      );
+    }
     const ok = output.exitCode === 0 && !output.error && !output.runtimeError;
 
     if (namedScript?.isScratch && ok) {
@@ -770,7 +1026,7 @@ export async function handleScripts(
 
     // Persist output to KV when idempotencyKey is provided and run succeeded
     let kvSaved: { namespace: string; key: string } | undefined;
-    if (parsed.body.idempotencyKey && ok) {
+    if (parsed.body.idempotencyKey && ok && !isDerivedRunToolCallKey(parsed.body.idempotencyKey)) {
       const kvNamespace = `script:executions`;
       const kvKey = parsed.body.idempotencyKey;
       const kvValue = {
@@ -792,7 +1048,8 @@ export async function handleScripts(
     let autoSaved: { slug: string; reason: string } | undefined;
     if (parsed.body.source && ok) {
       const slug = scratchSlug(parsed.body.intent, parsed.body.source);
-      await upsertScriptByName({
+      // An agent-scope script: the caller's own write, which no gate checks.
+      await upsertScriptFor(agentPrincipal(agent), {
         name: slug,
         scope: "agent",
         scopeId: agent.id,
@@ -805,6 +1062,7 @@ export async function handleScripts(
         isScratch: true,
         typeChecked: false,
         changeReason: "Auto-saved successful inline run",
+        createdBy: await resolveHttpAuditUserId(req, agent.id),
       });
       autoSaved = { slug, reason: "successful_inline_run" };
     }
@@ -827,19 +1085,23 @@ export async function handleScripts(
         );
     try {
       await recordInlineScriptRun({
-        id: crypto.randomUUID(),
+        id: runId,
         agentId: agent.id,
         source: source as string,
         // Scrub args + result before persisting: the stored row is later served
         // raw by GET /api/script-runs/{id} to the dashboard, so it needs the same
         // redaction guarantees as the scrubbed run response below.
-        args: scrubObject(parsed.body.args ?? null),
+        args: scrubObjectWithSweep(parsed.body.args ?? null),
         scriptName: parsed.body.name ?? "(inline source)",
+        objectScriptId: isDurable ? namedScript?.id : undefined,
+        objectId: parsed.body.object?.id,
+        objectMethod: parsed.body.object?.method,
         status: ok ? "completed" : "failed",
-        output: scrubObject(output.result),
+        output: scrubObjectWithSweep(output.result),
         error: runError,
         startedAt,
         finishedAt: new Date().toISOString(),
+        parentScriptRunId,
       });
     } catch {
       // swallow — the run already executed; persistence is observability only.
@@ -848,8 +1110,9 @@ export async function handleScripts(
     runRoute.respond(
       res,
       200,
-      scrubObject({
+      scrubObjectWithSweep({
         result: output.result,
+        object,
         autoSaved,
         kvSaved,
         truncated: output.truncated,
@@ -877,17 +1140,7 @@ export async function handleScripts(
       limit: parsed.body.limit,
     });
 
-    searchRoute.respond(res, 200, {
-      results: matches.map(({ script, score }) => ({
-        name: script.name,
-        signature: JSON.parse(script.signatureJson),
-        argsJsonSchema: script.argsJsonSchema
-          ? (JSON.parse(script.argsJsonSchema) as Record<string, unknown>)
-          : null,
-        description: script.description,
-        score,
-      })),
-    });
+    searchRoute.respond(res, 200, { results: toScriptSearchResults(matches) });
     return true;
   }
 
@@ -897,10 +1150,13 @@ export async function handleScripts(
     const parsed = await listScriptsRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
     const scripts: ScriptListItem[] = (
-      await listScripts({
-        scope: parsed.query.scope,
-        includeScratch: parsed.query.includeScratch === "true",
-      })
+      await withManagedBy(
+        "script",
+        await listScripts({
+          scope: parsed.query.scope,
+          includeScratch: parsed.query.includeScratch === "true",
+        }),
+      )
     ).map((script) => ({
       id: script.id,
       name: script.name,
@@ -912,9 +1168,15 @@ export async function handleScripts(
       isScratch: script.isScratch,
       typeChecked: script.typeChecked,
       fsMode: script.fsMode,
+      executor: script.executor,
       createdByAgentId: script.createdByAgentId,
+      updatedByAgentId: script.updatedByAgentId,
+      createdBy: script.createdBy,
+      updatedBy: script.updatedBy,
       createdAt: script.createdAt,
       updatedAt: script.updatedAt,
+      kind: scriptKind(script.signatureJson),
+      ...(script.managedBy ? { managedBy: script.managedBy } : {}),
     }));
     listScriptsRoute.respond(res, 200, { scripts });
     return true;
@@ -923,8 +1185,8 @@ export async function handleScripts(
   // Must be matched before getScriptByIdRoute — its ["api", "scripts", null]
   // pattern would otherwise swallow the literal "type-defs" segment.
   if (typeDefsRoute.match(req.method, pathSegments)) {
-    const apiTypes = getScriptApiTypes();
-    const mcpTypes = getScriptMcpTypes();
+    const apiTypes = await getScriptApiTypes();
+    const mcpTypes = await getScriptMcpTypes();
     const appTypes = await getScriptAppTypes();
     typeDefsRoute.respond(res, 200, {
       sdkTypes: await scriptSdkTypesWithGeneratedApis(apiTypes, mcpTypes, appTypes),
@@ -944,7 +1206,7 @@ export async function handleScripts(
     // `source` is author-supplied TS (same trust surface as script_runs.source,
     // already served raw by GET /api/script-runs/{id}) — no env/secret material.
     const detail = {
-      ...script,
+      ...(await oneWithManagedBy("script", script)),
       signature: JSON.parse(script.signatureJson) as ScriptSignature,
       argsJsonSchema: script.argsJsonSchema
         ? (JSON.parse(script.argsJsonSchema) as Record<string, unknown>)
@@ -971,7 +1233,9 @@ export async function handleScripts(
     const agent = await requireAgent(res, agentId);
     if (!agent) return true;
 
-    const script = await resolveScript(parsed.params.name, agent.id, parsed.query.scope);
+    const name = decodeScriptName(res, parsed.params.name);
+    if (name === null) return true;
+    const script = await resolveScript(name, agent.id, parsed.query.scope);
     if (!script) {
       jsonError(res, "Script not found", 404);
       return true;
@@ -982,13 +1246,13 @@ export async function handleScripts(
         ? (JSON.parse(script.argsJsonSchema) as Record<string, unknown>)
         : null,
       sdkTypes: await scriptSdkTypesWithGeneratedApis(
-        getScriptApiTypes({ agentId: agent.id }),
-        getScriptMcpTypes({ agentId: agent.id }),
+        await getScriptApiTypes({ agentId: agent.id }),
+        await getScriptMcpTypes({ agentId: agent.id }),
         await getScriptAppTypes({ agentId: agent.id }),
       ),
       stdlibTypes: await scriptStdlibTypesWithGeneratedApis(
-        getScriptApiTypes({ agentId: agent.id }),
-        getScriptMcpTypes({ agentId: agent.id }),
+        await getScriptApiTypes({ agentId: agent.id }),
+        await getScriptMcpTypes({ agentId: agent.id }),
         await getScriptAppTypes({ agentId: agent.id }),
       ),
     });
@@ -1001,43 +1265,30 @@ export async function handleScripts(
     const agent = await requireAgent(res, agentId);
     if (!agent) return true;
 
-    // Global-scope deletes require lead — the 403 this route has always
+    // Global-scope deletes require lead: the 403 this route has always
     // documented, enforced since DES-445 slice 1. Agent-scope ops unchanged.
-    if (parsed.query.scope === "global") {
-      const decision = can({
-        principal: { kind: "agent", agentId: agent.id, isLead: agent.isLead },
-        verb: "script.global.delete",
-        resource: { kind: "owned", scope: "global" },
-        source: "http",
-      });
-      if (!decision.allow) {
-        jsonError(res, "Global delete requires lead agent", 403);
-        return true;
-      }
+    const principal = agentPrincipal(agent);
+    try {
+      assertCanWriteScript(principal, "script.global.delete", parsed.query.scope);
+    } catch (error) {
+      if (respondResourceError(res, error)) return true;
+      throw error;
     }
 
+    const name = decodeScriptName(res, parsed.params.name);
+    if (name === null) return true;
     const identity = {
-      name: parsed.params.name,
+      name,
       scope: parsed.query.scope,
       scopeId: parsed.query.scope === "agent" ? agent.id : null,
     };
-    // The reference check and the delete run in one transaction: an app
-    // upsert that validated against this still-present script and committed a
-    // definition referencing it would otherwise slip between a check outside
-    // the transaction and the DELETE, leaving the app with a dangling
-    // scriptId that only an operator can edit out.
-    const outcome = await getDbClient().transaction(async () => {
-      const existing = await getScript(identity);
-      if (existing) {
-        // An app that wires this script as a source or a script action would be
-        // left with a dangling reference: its definition stops parsing and every
-        // write 409s "needs repair". Refuse the delete instead. UPDATES stay
-        // allowed — a contract break there is a pass error with zero row churn.
-        const references = await appScriptReferenceIssues(existing.id);
-        if (references.length > 0) return { blocked: references };
-      }
-      return { deleted: await deleteScript(identity) };
-    });
+    let outcome: DeleteScriptOutcome;
+    try {
+      outcome = await deleteScriptFor(principal, identity);
+    } catch (error) {
+      if (respondResourceError(res, error)) return true;
+      throw error;
+    }
     if ("blocked" in outcome) {
       json(
         res,
@@ -1069,14 +1320,43 @@ export async function handleScripts(
       jsonError(res, "agentId is required: this script has no owning agent to run as", 400);
       return true;
     }
-    const endpoint = await createScriptApi({
-      scriptId: script.id,
-      agentId: runAsAgentId,
-      authMode: parsed.body.authMode,
-      label: parsed.body.label ?? null,
-      createdBy: await resolveHttpAuditUserId(req, agentId),
+    // Runs record this ID: it can never name an extension (extensionActorId).
+    if (claimsExtensionActor(runAsAgentId)) {
+      jsonError(res, "agentId cannot name an extension", 400);
+      return true;
+    }
+    const writer = await scriptApiWriter(req);
+    try {
+      assertCanManageScriptApi(writer, "script.api.create");
+    } catch (error) {
+      if (respondResourceError(res, error)) return true;
+      throw error;
+    }
+    // An agent-bound token must name a registered agent to run as.
+    if (writer.kind === "agent" && !(await getAgentHeader(runAsAgentId))) {
+      jsonError(res, `agentId "${runAsAgentId}" is not a registered agent`, 400);
+      return true;
+    }
+    let endpoint: ScriptApiWithSecret;
+    try {
+      endpoint = await createScriptApiFor(writer, {
+        scriptId: script.id,
+        agentId: runAsAgentId,
+        authMode: parsed.body.authMode,
+        label: parsed.body.label ?? null,
+        createdBy: await resolveHttpAuditUserId(req, agentId),
+      });
+    } catch (error) {
+      if (respondResourceError(res, error)) return true;
+      throw error;
+    }
+    const warnings = quickJSCompatWarnings(
+      checkQuickJSCompat(script.source, { fsMode: script.fsMode }),
+    );
+    createScriptApiRoute.respond(res, 201, {
+      ...endpoint,
+      ...(warnings.length > 0 ? { warnings } : {}),
     });
-    createScriptApiRoute.respond(res, 201, endpoint);
     return true;
   }
 
@@ -1096,6 +1376,7 @@ export async function handleScripts(
   if (revealScriptApiSecretRoute.match(req.method, pathSegments)) {
     const parsed = await revealScriptApiSecretRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
+    if (await refuseAgentTokenWithout(req, res, "script.api.read.secrets")) return true;
     const endpoint = await getScriptApiById(parsed.params.endpointId);
     if (!endpoint || endpoint.scriptId !== parsed.params.id) {
       jsonError(res, "Endpoint not found", 404);
@@ -1108,49 +1389,59 @@ export async function handleScripts(
   if (rotateScriptApiRoute.match(req.method, pathSegments)) {
     const parsed = await rotateScriptApiRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    const endpoint = await getScriptApiById(parsed.params.endpointId);
-    if (!endpoint || endpoint.scriptId !== parsed.params.id) {
-      jsonError(res, "Endpoint not found", 404);
-      return true;
+    const writer = await scriptApiWriter(req);
+    try {
+      assertCanManageScriptApi(writer, "script.api.rotate");
+      const rotated = await rotateScriptApiSecretFor(
+        writer,
+        parsed.params.id,
+        parsed.params.endpointId,
+        await resolveHttpAuditUserId(req, agentId),
+      );
+      if (!rotated) {
+        jsonError(res, "Cannot rotate a token on a 'none' auth endpoint", 400);
+        return true;
+      }
+      rotateScriptApiRoute.respond(res, 200, rotated);
+    } catch (error) {
+      if (respondResourceError(res, error)) return true;
+      throw error;
     }
-    const rotated = await rotateScriptApiSecret(
-      endpoint.id,
-      await resolveHttpAuditUserId(req, agentId),
-    );
-    if (!rotated) {
-      jsonError(res, "Cannot rotate a token on a 'none' auth endpoint", 400);
-      return true;
-    }
-    rotateScriptApiRoute.respond(res, 200, rotated);
     return true;
   }
 
   if (patchScriptApiRoute.match(req.method, pathSegments)) {
     const parsed = await patchScriptApiRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    const endpoint = await getScriptApiById(parsed.params.endpointId);
-    if (!endpoint || endpoint.scriptId !== parsed.params.id) {
-      jsonError(res, "Endpoint not found", 404);
-      return true;
+    const writer = await scriptApiWriter(req);
+    try {
+      assertCanManageScriptApi(writer, "script.api.update");
+      const updated = await updateScriptApiFor(writer, parsed.params.id, parsed.params.endpointId, {
+        enabled: parsed.body.enabled,
+        label: parsed.body.label,
+        updatedBy: await resolveHttpAuditUserId(req, agentId),
+      });
+      patchScriptApiRoute.respond(res, 200, updated);
+    } catch (error) {
+      if (respondResourceError(res, error)) return true;
+      throw error;
     }
-    const updated = await updateScriptApi(endpoint.id, {
-      enabled: parsed.body.enabled,
-      label: parsed.body.label,
-      updatedBy: await resolveHttpAuditUserId(req, agentId),
-    });
-    patchScriptApiRoute.respond(res, 200, updated);
     return true;
   }
 
   if (deleteScriptApiRoute.match(req.method, pathSegments)) {
     const parsed = await deleteScriptApiRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
-    const endpoint = await getScriptApiById(parsed.params.endpointId);
-    if (!endpoint || endpoint.scriptId !== parsed.params.id) {
-      jsonError(res, "Endpoint not found", 404);
-      return true;
+    const writer = await scriptApiWriter(req);
+    try {
+      assertCanManageScriptApi(writer, "script.api.delete");
+      deleteScriptApiRoute.respond(res, 200, {
+        deleted: await deleteScriptApiFor(writer, parsed.params.id, parsed.params.endpointId),
+      });
+    } catch (error) {
+      if (respondResourceError(res, error)) return true;
+      throw error;
     }
-    deleteScriptApiRoute.respond(res, 200, { deleted: await deleteScriptApi(endpoint.id) });
     return true;
   }
 

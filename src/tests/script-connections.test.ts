@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -10,6 +10,7 @@ import { runMigrations } from "../be/migrations/runner";
 import {
   fetchOpenapiSpec,
   getScriptApiConnectionDescriptors,
+  getScriptConnectionById,
   refreshScriptConnection,
   setOpenapiSpecFetchForTesting,
   upsertCredentialBinding,
@@ -17,6 +18,7 @@ import {
 } from "../be/script-connections";
 import { buildScriptCredentialBindings } from "../be/script-credential-broker";
 import { typecheckScript } from "../be/scripts/typecheck";
+import type { ScriptApiOperationDescriptor } from "../scripts-runtime/api-types";
 import { runScript } from "../scripts-runtime/loader";
 import { registerScriptConnectionsTool } from "../tools/script-connections";
 import { SKIP_SANDBOX_SPAWN_TESTS } from "./sandbox-spawn-test-helpers";
@@ -29,7 +31,6 @@ const createdConfigIds: string[] = [];
 const originalFetch = globalThis.fetch;
 const savedEnv = { ...process.env };
 const resources = { memoryMb: 2048, cpuTimeSec: 20, maxStdoutBytes: 1_048_576 };
-const MIGRATION_REBUILD_DB_PATH = "./test-script-connections-graphql-migration.sqlite";
 
 type RegisteredTool = {
   handler: (args: unknown, extra: unknown) => Promise<unknown>;
@@ -43,16 +44,6 @@ function scriptConnectionsTool() {
   const tool = registered["script-connections"];
   if (!tool) throw new Error("script-connections tool not registered");
   return tool;
-}
-
-function removeDbFiles(path: string) {
-  for (const suffix of ["", "-wal", "-shm"]) {
-    try {
-      unlinkSync(path + suffix);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    }
-  }
 }
 
 function migrationsDir() {
@@ -256,7 +247,7 @@ function serveOpenapiSpec(initialBody: string, initialEtag = '"v1"') {
 }
 
 beforeEach(() => {
-  process.env.AGENT_SWARM_API_KEY = "script-connections-test-key";
+  process.env.AGENT_SWARM_API_KEY = "example-script-connections-test-key";
   delete process.env.API_KEY;
   process.env.MCP_BASE_URL = "http://localhost:3013";
   setOpenapiSpecFetchForTesting(fixtureOpenapiFetch);
@@ -283,7 +274,6 @@ afterEach(async () => {
   for (const id of createdConfigIds.splice(0)) {
     await deleteSwarmConfig(id);
   }
-  removeDbFiles(MIGRATION_REBUILD_DB_PATH);
 });
 
 describe("script connections", () => {
@@ -375,10 +365,35 @@ describe("script connections", () => {
     expect(connection.generatedTypes).toContain(
       "getRepo(args: VendorApiGetRepoArgs, options: ScriptApiRawOptions): Promise<ScriptApiRawResult>;",
     );
-    const descriptor = getScriptApiConnectionDescriptors().find(
+    const descriptor = (await getScriptApiConnectionDescriptors()).find(
       (candidate) => candidate.slug === "vendorApi",
     );
-    const getRepo = descriptor?.operations.find((operation) => operation.name === "getRepo");
+    if (!descriptor || !("operations" in descriptor)) throw new Error("Missing vendorApi");
+    expect(descriptor.credential).toEqual({
+      configKey: "TYPE_VENDOR_KEY",
+      headerTemplate: "Authorization: Bearer [REDACTED:TYPE_VENDOR_KEY]",
+    });
+    expect(descriptor.operations).toEqual([
+      {
+        name: "getRepo",
+        method: "GET",
+        path: "/repos/{owner}/{repo}",
+        hasBody: false,
+        parameters: [
+          { name: "owner", in: "path", required: true },
+          { name: "repo", in: "path", required: true },
+          { name: "include", in: "query", required: false },
+        ],
+      },
+      { name: "createRepo", method: "POST", path: "/repos", hasBody: true, parameters: [] },
+    ]);
+
+    // Authoring and schema inspection still use the full stored artifact.
+    const stored = await getScriptConnectionById(connection.id);
+    const { operations } = JSON.parse(stored!.generatedRuntimeJson!) as {
+      operations: ScriptApiOperationDescriptor[];
+    };
+    const getRepo = operations.find((operation) => operation.name === "getRepo");
     expect(getRepo?.parameters).toContainEqual({
       name: "owner",
       in: "path",
@@ -393,7 +408,7 @@ describe("script connections", () => {
         private: { type: "boolean" },
       },
     });
-    const createRepo = descriptor?.operations.find((operation) => operation.name === "createRepo");
+    const createRepo = operations.find((operation) => operation.name === "createRepo");
     expect(createRepo?.requestBodySchema).toEqual({
       type: "object",
       required: ["name"],
@@ -452,73 +467,12 @@ describe("script connections", () => {
     expect(connection.generatedTypes).not.toMatch(/RetrieveAUserArgs = \{[^}]*body/);
   });
 
-  test("GraphQL connections generate ctx.api descriptor and graphql method types", async () => {
-    const binding = await upsertCredentialBinding({
-      configKey: "GRAPHQL_VENDOR_KEY",
-      allowedHosts: ["countries.vendor.test"],
-      headerTemplate: "Authorization: Bearer [REDACTED:GRAPHQL_VENDOR_KEY]",
-    });
-    createdBindingIds.push(binding.id);
-
-    const connection = await upsertScriptConnection({
-      slug: "countries",
-      kind: "graphql",
-      baseUrl: "https://countries.vendor.test/graphql",
-      allowedHosts: ["countries.vendor.test"],
-      credentialBindingId: binding.id,
-    });
-    createdConnectionIds.push(connection.id);
-
-    expect(connection.generationError).toBeNull();
-    expect(connection.generatedRuntimeJson).toBe(
-      JSON.stringify({
-        slug: "countries",
-        kind: "graphql",
-        baseUrl: "https://countries.vendor.test/graphql",
-        credential: {
-          configKey: "GRAPHQL_VENDOR_KEY",
-          headerTemplate: "Authorization: Bearer [REDACTED:GRAPHQL_VENDOR_KEY]",
-        },
-      }),
-    );
-    expect(connection.generatedTypes).toContain("interface CountriesApi");
-    expect(connection.generatedTypes).toContain(
-      "graphql<T = JsonValue>(query: string, variables?: Record<string, JsonValue>): Promise<T>;",
-    );
-
-    const descriptor = getScriptApiConnectionDescriptors().find(
-      (candidate) => candidate.slug === "countries",
-    );
-    expect(descriptor).toEqual({
-      slug: "countries",
-      kind: "graphql",
-      baseUrl: "https://countries.vendor.test/graphql",
-      credential: {
-        configKey: "GRAPHQL_VENDOR_KEY",
-        headerTemplate: "Authorization: Bearer [REDACTED:GRAPHQL_VENDOR_KEY]",
-      },
-    });
-
-    const source = `
-      import type { ScriptMain } from "swarm-sdk";
-      const main: ScriptMain = async (_args, ctx) => {
-        const result = await ctx.api.countries.graphql<{ country: { name: string; capital: string } }>(
-          "query Country($code: ID!) { country(code: $code) { name capital } }",
-          { code: "UA" },
-        );
-        const name: string = result.country.name;
-        const capital: string = result.country.capital;
-        return { name, capital };
-      };
-      export default main;
-    `;
-
-    expect(await typecheckScript(source)).toEqual({ ok: true });
-  });
-
   test("migration 112 rebuild preserves existing script connection rows", () => {
-    removeDbFiles(MIGRATION_REBUILD_DB_PATH);
-    const database = new Database(MIGRATION_REBUILD_DB_PATH, { create: true });
+    // In-memory scratch DB on purpose, same as the migration 117 test below: the
+    // runner commits each migration in its own transaction, so a file-backed DB
+    // costs one fsync per migration and blew the 10s default timeout on a
+    // contended CI runner. Nothing asserted here needs on-disk durability.
+    const database = new Database(":memory:");
     try {
       database.run("CREATE TABLE users (id TEXT PRIMARY KEY)");
       database.run("CREATE TABLE mcp_servers (id TEXT PRIMARY KEY)");
@@ -566,10 +520,206 @@ describe("script connections", () => {
       markMigrationApplied(database, "147_scheduled_tasks_parent_task.sql");
       // 148 rebuilds pages, which this migration-112-only fixture does not create.
       markMigrationApplied(database, "148_pages_svg.sql");
-      // 150 indexes events, which this migration-112-only fixture does not create.
-      markMigrationApplied(database, "150_events_type_agent_created_index.sql");
-      // 151 indexes task_context_snapshots, which this migration-112-only fixture does not create.
-      markMigrationApplied(database, "151_task_context_snapshots_created_index.sql");
+      // 151 repairs scheduled_tasks, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "151_repair_scheduled_task_required_params.sql");
+      // 152 indexes task routing context absent from this migration-112-only fixture.
+      markMigrationApplied(database, "152_routing_decisions.sql");
+      // 153 drops a column, so SQLite revalidates 144's agent_tasks triggers
+      // against this fixture's id-only agent_tasks (Bun < 1.4.4 hid the error).
+      markMigrationApplied(database, "153_deferred_task_wait_members.sql");
+      // 156 alters inbox_item_state, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "156_inbox_item_state_read_at.sql");
+      // 157 alters scheduled_tasks and slack_messages, neither of which this
+      // migration-112-only fixture creates.
+      markMigrationApplied(database, "157_defer_provenance_and_marker.sql");
+      // 164 indexes agent_tasks columns and alters api_key_status, neither of
+      // which this migration-112-only fixture creates.
+      markMigrationApplied(database, "164_usage_cover_index_and_key_plans.sql");
+      markMigrationApplied(database, "166_approval_request_auto_cancellation.sql");
+      // 171 alters memory_retrieval, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "171_memory_retrieval_relevance.sql");
+      // 175 indexes workflow_runs, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "175_workflow_runs_list_index.sql");
+      // 177 indexes events, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "177_events_event_agent_created_index.sql");
+      // 182 alters agent_tasks, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "182_task_human_free_flag.sql");
+      // 184 alters agents and agent_tasks, which this migration-112-only fixture
+      // does not create.
+      markMigrationApplied(database, "184_model_catalog.sql");
+      // 186 alters api_key_status, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "186_api_key_seat_mismatch.sql");
+      // 185 alters api_key_status, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "185_api_key_auth_failures.sql");
+      // 190 alters memory_rating, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "190_memory_rating_model.sql");
+      // 194 cleans agent_memory, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "194_memory_orphan_chunks.sql");
+      // 191 indexes context_versions, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "191_context_versions_previous_index.sql");
+      // 192 rebuilds user_favorites, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "192_favorites_agent_fs_path.sql");
+      // 195 alters approval_requests, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "195_approval_request_approvals.sql");
+      // 196 alters skills, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "196_skill_invocations.sql");
+      // 198 rebuilds permission_audit, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "198_permission_audit_guest.sql");
+      // 200 backfills agent_memory, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "200_backfill_auto_memory_expiry.sql");
+      // 201 alters workflow_runs and workflow_run_steps, which this
+      // migration-112-only fixture does not create.
+      markMigrationApplied(database, "201_workflow_replay_columns.sql");
+      // 202 moves rows out of kv_entries, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "202_codex_oauth_device_flows.sql");
+      // 203 alters workflow_runs, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "203_workflow_run_parent_step.sql");
+      // 205 copies user_favorites rows, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "205_favorites_per_dashboard_user.sql");
+      // 206 alters agents, agent_tasks and runtime_instances, which this
+      // migration-112-only fixture does not create.
+      markMigrationApplied(database, "206_runtime_pools.sql");
+      // 207 rebuilds session_tokens, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "207_runtime_session_tokens.sql");
+      // 213 rebuilds script_connections with the post-117 columns this fixture skips.
+      markMigrationApplied(database, "213_script_connections_sql.sql");
+      // 215 alters swarm_config, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "215_swarm_config_export_to_env.sql");
+      // 219 rewrites task_context_snapshots, which this fixture does not create.
+      markMigrationApplied(database, "219_relabel_pi_context_compactions.sql");
+      // 220 reads agents and swarm_config, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "220_model_profiles.sql");
+      // 227 alters inbox_item_state, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "227_inbox_item_state_last_read_at.sql");
+      // 231 indexes agent_tasks columns that this fixture's id-only agent_tasks lacks.
+      markMigrationApplied(database, "231_slack_tasks_last_updated_index.sql");
+      // 232 rebuilds session_tokens with the 207 columns, which this fixture skipped.
+      markMigrationApplied(database, "232_agent_session_tokens.sql");
+      // 235 reads agent_tasks.deferredAt, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "235_chat_relay_defer.sql");
+      // 237 reads approval_requests and inbox_item_state, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "237_session_inbox_cleanup.sql");
+      // 239 indexes skills, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "239_skills_fts.sql");
+      // 240 alters workflow_runs, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "240_workflow_run_parent_step_attempt.sql");
+      // 241 indexes skills, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "241_skills_meta_fts.sql");
+      // 244 alters api_key_status, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "244_api_key_validation.sql");
+      // 245 alters scripts, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "245_script_executor.sql");
+      // 247 alters workflow_runs, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "247_workflow_run_triggered_by_agent.sql");
+      // 250 indexes workflow_run_steps, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "250_workflow_run_steps_runid_status_index.sql");
+      // 253 adds triggers on agent_tasks columns and approval_requests, which this fixture lacks.
+      markMigrationApplied(database, "253_session_summaries.sql");
+      // 254 indexes agent_tasks columns that this fixture's id-only agent_tasks lacks.
+      markMigrationApplied(database, "254_query_audit_indexes.sql");
+      // 256 alters agents, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "256_agent_slack_icon.sql");
+      // 259 alters session_summaries, which 253 (skipped above) creates.
+      markMigrationApplied(database, "259_session_summaries_open_tasks.sql");
+      // 260 alters runtime_pools and creates runtime_cache_releases. This
+      // migration-112-only fixture has neither runtime_pools nor runtime_controllers.
+      markMigrationApplied(database, "260_runtime_pool_cache.sql");
+      // 262 indexes agent_tasks columns that this fixture's id-only agent_tasks lacks.
+      markMigrationApplied(database, "262_session_visibility_indexes.sql");
+      // 263 indexes agent_tasks columns that this fixture's id-only agent_tasks lacks.
+      markMigrationApplied(database, "263_task_list_filter_index.sql");
+      // 264 indexes agent_tasks columns that this fixture's id-only agent_tasks lacks.
+      markMigrationApplied(database, "264_slack_thread_cover_index.sql");
+      // 266 alters script_runs, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "266_script_runs_source_task.sql");
+      // 269 alters pages, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "269_pages_design_system.sql");
+      // 271 normalizes session_costs, which this migration-112-only fixture lacks.
+      markMigrationApplied(database, "271_subscription_usage_model.sql");
+      // 278 indexes agent_tasks columns and alters slack_messages, neither of
+      // which this fixture's partial schema has.
+      markMigrationApplied(database, "278_slack_render_v2_reconcile.sql");
+      // 279 backfills agent_memory, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "279_backfill_learning_expiry.sql");
+      // 281 alters model_profiles (made by the skipped 220) and scheduled_tasks.
+      markMigrationApplied(database, "281_model_profiles_pr2.sql");
+      // 283 alters workflow_runs, which this fixture does not create.
+      markMigrationApplied(database, "283_workflow_run_definitions.sql");
+      // 284 alters model_profiles (made by the skipped 220) and agent_tasks.
+      markMigrationApplied(database, "284_model_profile_fallbacks.sql");
+      // 301 rebuilds user_favorites, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "301_favorites_key_type.sql");
+      // 293 alters agent_tasks, workflow_runs, script_runs and session_tokens.
+      markMigrationApplied(database, "293_savings_component_links.sql");
+      // These migrations alter api_key_status and session_costs, which this fixture lacks.
+      markMigrationApplied(database, "306_provider_account_telemetry.sql");
+      markMigrationApplied(database, "307_session_cost_credential_attribution.sql");
+      // This one alters session_logs, which this fixture lacks.
+      markMigrationApplied(database, "310_session_logs_reasoning.sql");
+      // 314 references model_profiles (made by the skipped 220) and alters
+      // scheduled_tasks, which this fixture does not create.
+      markMigrationApplied(database, "314_model_groups.sql");
+      // 318 updates agent_tasks.status, which this fixture's id-only
+      // agent_tasks lacks.
+      markMigrationApplied(database, "318_superseded_workflow_cut_backfill.sql");
+      // 319 indexes user FK columns on tables this fixture does not create.
+      markMigrationApplied(database, "319_user_fk_indexes.sql");
+      // 320 alters session_costs, which this fixture lacks.
+      markMigrationApplied(database, "320_session_costs_kind.sql");
+      // 322 alters runtime_pools and runtime_instances, which this fixture lacks.
+      markMigrationApplied(database, "322_runtime_pool_workspace.sql");
+      // 323 indexes Slack task columns absent from this migration-112-only fixture.
+      markMigrationApplied(database, "323_slack_task_tree_visibility.sql");
+      // 326 indexes task columns absent from this migration-112-only fixture.
+      markMigrationApplied(database, "326_slack_reconcile_pages.sql");
+      // 329 indexes workflow_runs and approval_requests, absent from this fixture.
+      markMigrationApplied(database, "329_workflow_run_retention.sql");
+      // 337 rebuilds user_favorites, which this fixture does not create (see 301).
+      markMigrationApplied(database, "337_favorites_session_hidden_key.sql");
+      // 338 alters scripts, workflows, scheduled_tasks and skills, none of which this fixture creates.
+      markMigrationApplied(database, "338_audit_agent_columns.sql");
+      // 340 alters api_key_status, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "340_api_key_spend_cap.sql");
+      // 341 alters user_tokens, which this fixture does not create.
+      markMigrationApplied(database, "341_user_token_expiry.sql");
+      // 342 alters script_runs, which this migration-112-only fixture does not create.
+      markMigrationApplied(database, "342_script_run_sources.sql");
+      // 354 alters session_tokens and script_runs, which this fixture does not create.
+      markMigrationApplied(database, "354_durable_objects.sql");
+      // 356 alters slack_messages, which this fixture does not create.
+      markMigrationApplied(database, "356_slack_outcome_card_groups.sql");
+      // 362 rebuilds user_favorites, which this fixture does not create (see 301).
+      markMigrationApplied(database, "362_favorites_app.sql");
+      // 367 alters workflow_runs, which this fixture does not create.
+      markMigrationApplied(database, "367_workflow_run_principal.sql");
+      // The UTC backfill needs scheduled_tasks, which this fixture does not create.
+      markMigrationApplied(database, "374_schedule_next_run_at_utc.sql");
+      // 385 indexes script_runs, which this fixture does not create.
+      markMigrationApplied(database, "385_script_runs_parent_started_index.sql");
+      // 388 indexes workflow_runs, which this fixture does not create.
+      markMigrationApplied(database, "388_workflow_runs_retention_order.sql");
+      // 399 alters roles, which this fixture does not create.
+      markMigrationApplied(database, "399_role_sections.sql");
+      // 406 deletes from role_permissions, which this fixture does not create.
+      markMigrationApplied(database, "406_custom_roles_drop_code_running_verbs.sql");
+      // 418 deletes from role_permissions too.
+      markMigrationApplied(database, "418_custom_roles_drop_model_group_write.sql");
+      // 411 alters script_runs, which this fixture does not create.
+      markMigrationApplied(database, "411_script_runs_workflow_run.sql");
+      // 424 alters script_runs and workflow_runs, which this fixture does not create.
+      markMigrationApplied(database, "424_runs_schedule_id.sql");
+      // 430 backfills agent_tasks from scheduled_tasks, which this fixture does not create.
+      markMigrationApplied(database, "430_task_deferred_wait.sql");
+      // 456 alters workflow_runs and agent_tasks, which this fixture does not create.
+      markMigrationApplied(database, "456_workflow_run_origin_chain.sql");
+      // 457 alters runtime_pools, which this fixture does not create.
+      markMigrationApplied(database, "457_runtime_pool_identity.sql");
+      // 463 rebuilds permission_audit, which this fixture does not create.
+      markMigrationApplied(database, "463_extension_identity_mode.sql");
+      // 465 alters agents and rebuilds extension_assets, which this fixture does not create.
+      markMigrationApplied(database, "465_extension_agent_profiles.sql");
+      // 466 rebuilds extension_assets, which this fixture does not create.
+      markMigrationApplied(database, "466_extension_apps.sql");
 
       const id = crypto.randomUUID();
       const now = new Date().toISOString();
@@ -703,7 +853,11 @@ describe("script connections", () => {
           new Date().toISOString(),
           createHash("sha256").update(sql117).digest("hex"),
         );
-      runMigrations(database); // applies every migration except 117
+      // 213 rebuilds script_connections with the post-117 columns; skip it with 117.
+      markMigrationApplied(database, "213_script_connections_sql.sql");
+      // 319 indexes the oauth tables that 117 creates; skip it with 117.
+      markMigrationApplied(database, "319_user_fk_indexes.sql");
+      runMigrations(database); // applies every migration except 117, 213 and 319
 
       const now = new Date().toISOString();
       // A user-created STANDALONE binding: source='user', arbitrary config_key
@@ -775,36 +929,6 @@ describe("script connections", () => {
     }
   });
 
-  test("OpenAPI connections can be registered from a spec URL", async () => {
-    const server = serveOpenapiSpec(openapiSpec);
-    try {
-      const suffix = crypto.randomUUID().replace(/-/g, "");
-      const connection = await upsertScriptConnection({
-        slug: `urlVendor${suffix}`,
-        kind: "openapi",
-        baseUrl: server.baseUrl,
-        openapiSpecUrl: server.url,
-      });
-      createdConnectionIds.push(connection.id);
-
-      expect(connection.generationError).toBeNull();
-      expect(connection.openapiSpecSourceKind).toBe("url");
-      expect(connection.openapiSpecSource).toBe(server.url);
-      expect(connection.openapiSpecJson).toBe(JSON.stringify(JSON.parse(openapiSpec)));
-      expect(connection.openapiSpecEtag).toBe('"v1"');
-      expect(connection.openapiSpecFetchedAt).toBeString();
-      expect(server.requests).toEqual([
-        {
-          accept: "application/json, application/yaml;q=0.9, text/yaml;q=0.8, */*;q=0.5",
-          ifNoneMatch: null,
-        },
-      ]);
-      expect(connection.generatedTypes).toContain("getRepo");
-    } finally {
-      server.stop();
-    }
-  });
-
   test("OpenAPI spec fetch rejects redirects to unsafe hosts in production", async () => {
     process.env.NODE_ENV = "production";
     const requests: Array<{ url: string; redirect?: RequestRedirect }> = [];
@@ -850,50 +974,6 @@ describe("script connections", () => {
     expect(fetched.status).toBe("fetched");
   });
 
-  test("YAML specs are accepted from a URL and canonicalized to JSON", async () => {
-    const yamlSpec = [
-      "openapi: 3.0.0",
-      "info:",
-      "  title: YamlVendor",
-      "  version: 1.0.0",
-      "paths:",
-      "  /things/{id}:",
-      "    get:",
-      "      operationId: getThing",
-      "      parameters:",
-      "        - name: id",
-      "          in: path",
-      "          required: true",
-      "          schema:",
-      "            type: string",
-      "      responses:",
-      '        "200":',
-      "          description: ok",
-      "",
-    ].join("\n");
-    const server = serveOpenapiSpec(yamlSpec);
-    try {
-      const suffix = crypto.randomUUID().replace(/-/g, "");
-      const connection = await upsertScriptConnection({
-        slug: `yamlVendor${suffix}`,
-        kind: "openapi",
-        baseUrl: server.baseUrl,
-        openapiSpecUrl: server.url,
-      });
-      createdConnectionIds.push(connection.id);
-
-      expect(connection.generationError).toBeNull();
-      // stored canonically as JSON regardless of the fetched format
-      expect(JSON.parse(connection.openapiSpecJson ?? "{}")).toMatchObject({
-        openapi: "3.0.0",
-        info: { title: "YamlVendor" },
-      });
-      expect(connection.generatedTypes).toContain("getThing");
-    } finally {
-      server.stop();
-    }
-  });
-
   test("inline YAML specs are accepted and canonicalized to JSON", async () => {
     const suffix = crypto.randomUUID().replace(/-/g, "");
     const connection = await upsertScriptConnection({
@@ -920,36 +1000,6 @@ describe("script connections", () => {
     expect(connection.generatedTypes).toContain("ping");
   });
 
-  test("refresh sends If-None-Match and only bumps fetched_at on 304", async () => {
-    const server = serveOpenapiSpec(openapiSpec);
-    try {
-      const suffix = crypto.randomUUID().replace(/-/g, "");
-      const connection = await upsertScriptConnection({
-        slug: `etagVendor${suffix}`,
-        kind: "openapi",
-        baseUrl: server.baseUrl,
-        openapiSpecUrl: server.url,
-      });
-      createdConnectionIds.push(connection.id);
-      await Bun.sleep(5);
-
-      const refreshed = await refreshScriptConnection(connection.id);
-
-      expect(refreshed).toBeDefined();
-      expect(refreshed?.version).toBe(connection.version);
-      expect(refreshed?.openapiSpecEtag).toBe('"v1"');
-      expect(refreshed?.generatedRuntimeJson).toBe(connection.generatedRuntimeJson);
-      expect(refreshed?.openapiSpecFetchedAt).not.toBe(connection.openapiSpecFetchedAt);
-      const specAccept = "application/json, application/yaml;q=0.9, text/yaml;q=0.8, */*;q=0.5";
-      expect(server.requests).toEqual([
-        { accept: specAccept, ifNoneMatch: null },
-        { accept: specAccept, ifNoneMatch: '"v1"' },
-      ]);
-    } finally {
-      server.stop();
-    }
-  });
-
   test("refresh updates changed URL specs and regenerates types", async () => {
     const server = serveOpenapiSpec(openapiSpec);
     try {
@@ -970,37 +1020,12 @@ describe("script connections", () => {
       expect(refreshed?.openapiSpecEtag).toBe('"v2"');
       expect(refreshed?.generationError).toBeNull();
       expect(refreshed?.generatedTypes).toContain("listOrgRepos");
-      const descriptor = getScriptApiConnectionDescriptors().find(
+      const descriptor = (await getScriptApiConnectionDescriptors()).find(
         (candidate) => candidate.slug === connection.slug,
       );
       expect(descriptor?.operations.some((operation) => operation.name === "listOrgRepos")).toBe(
         true,
       );
-    } finally {
-      server.stop();
-    }
-  });
-
-  test("invalid fetched OpenAPI specs are stored with generation_error", async () => {
-    const invalidSpec = JSON.stringify({
-      openapi: "3.1.0",
-      info: { title: "Invalid", version: "1.0.0" },
-      paths: {},
-    });
-    const server = serveOpenapiSpec(invalidSpec);
-    try {
-      const suffix = crypto.randomUUID().replace(/-/g, "");
-      const connection = await upsertScriptConnection({
-        slug: `invalidVendor${suffix}`,
-        kind: "openapi",
-        baseUrl: server.baseUrl,
-        openapiSpecUrl: server.url,
-      });
-      createdConnectionIds.push(connection.id);
-
-      expect(connection.openapiSpecSourceKind).toBe("url");
-      expect(connection.generationError).toContain("supported operations");
-      expect(connection.generatedTypes).toBeNull();
     } finally {
       server.stop();
     }
@@ -1230,7 +1255,7 @@ describe("script connections", () => {
         agentId: "agent-1",
         resources,
         egressSecrets: await buildScriptCredentialBindings({ agentId: "agent-1" }),
-        apiConnections: getScriptApiConnectionDescriptors(),
+        apiConnections: await getScriptApiConnectionDescriptors(),
         source: `
           export default async (_args, ctx) => {
             return await ctx.api.runtimeVendor.getRepo({

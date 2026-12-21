@@ -6,15 +6,17 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import { deleteExpiredConnectorCodes, exchangeConnectorCode } from "../be/connector-codes";
 import { closeDb, createUser, getDbClient, initDb } from "../be/db";
-import { fingerprintApiKey } from "../be/users";
+import { fingerprintApiKey, resolveUserByToken } from "../be/users";
 import { handleCore } from "../http/core";
-import { handleUsers } from "../http/users";
+import { clientIp, createIpRateLimiter } from "../http/ip-rate-limit";
+import { _resetConnectorExchangeRateLimitForTests, handleUsers } from "../http/users";
 import { getPathSegments, parseQueryParams } from "../http/utils";
 import { listenOnFreePort } from "./test-net";
 
 const TEST_DB_PATH = "./test-user-token-routes.sqlite";
-const API_KEY = "test-user-token-key";
+const API_KEY = "example-test-user-token-key";
 const ORIGINAL_API_KEY = process.env.AGENT_SWARM_API_KEY;
 
 async function removeDbFiles(path: string): Promise<void> {
@@ -66,6 +68,9 @@ afterAll(async () => {
 
 beforeEach(async () => {
   const client = getDbClient();
+  _resetConnectorExchangeRateLimitForTests();
+  await client.run("DELETE FROM connector_codes");
+  await client.run("DELETE FROM swarm_config WHERE key IN ('PUBLIC_MCP_BASE_URL', 'APP_URL')");
   await client.run("DELETE FROM user_identity_events");
   await client.run("DELETE FROM user_tokens");
   await client.run("DELETE FROM users");
@@ -172,35 +177,224 @@ describe("operator MCP token routes", () => {
     });
     expect(deleteResponse.status).toBe(401);
   });
+});
 
-  test("DELETE unknown token returns 404", async () => {
-    const user = await createUser({ name: "Unknown Token User" });
-    const response = await authedFetch(`/api/users/${user.id}/mcp-tokens/not-a-token`, {
-      method: "DELETE",
-    });
-    expect(response.status).toBe(404);
+describe("ChatGPT connector codes", () => {
+  const ORIGINAL_PUBLIC_URL = process.env.PUBLIC_MCP_BASE_URL;
+  const ORIGINAL_CONNECT_URL = process.env.CONNECTOR_CONNECT_URL;
+
+  beforeEach(() => {
+    process.env.PUBLIC_MCP_BASE_URL = "https://swarm.example.com";
+    delete process.env.CONNECTOR_CONNECT_URL;
   });
 
-  test("POST unknown user returns 404", async () => {
-    const response = await authedFetch("/api/users/not-a-user/mcp-tokens", {
-      method: "POST",
-      body: JSON.stringify({ label: "nope" }),
-    });
-    expect(response.status).toBe(404);
+  afterAll(() => {
+    if (ORIGINAL_PUBLIC_URL === undefined) delete process.env.PUBLIC_MCP_BASE_URL;
+    else process.env.PUBLIC_MCP_BASE_URL = ORIGINAL_PUBLIC_URL;
+    if (ORIGINAL_CONNECT_URL === undefined) delete process.env.CONNECTOR_CONNECT_URL;
+    else process.env.CONNECTOR_CONNECT_URL = ORIGINAL_CONNECT_URL;
   });
 
-  test("operator events are tagged with the API-key fingerprint", async () => {
-    const user = await createUser({ name: "Actor User" });
-    const response = await authedFetch(`/api/users/${user.id}/mcp-tokens`, {
+  type CodeBody = { code: string; expiresAt: string; connectUrl: string };
+
+  async function createCode(userId: string, body: Record<string, unknown> = {}): Promise<CodeBody> {
+    const response = await authedFetch(`/api/users/${userId}/connector-codes`, {
       method: "POST",
-      body: JSON.stringify({ label: "actor" }),
+      body: JSON.stringify(body),
     });
+    expect(response.status).toBe(201);
+    return (await response.json()) as CodeBody;
+  }
+
+  function exchange(code: string, headers: Record<string, string> = {}): Promise<Response> {
+    return fetch(url("/api/connector/exchange"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({ code }),
+    });
+  }
+
+  test("POST creates a single-use code, stores only its hash, and mints no token", async () => {
+    const user = await createUser({ name: "Connector User" });
+    const before = Date.now();
+    const body = await createCode(user.id);
+
+    expect(body.code).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const ttl = new Date(body.expiresAt).getTime() - before;
+    expect(ttl).toBeGreaterThan(9 * 60 * 1000);
+    expect(ttl).toBeLessThanOrEqual(10 * 60 * 1000 + 1000);
+    expect(body.connectUrl).toBe(
+      `https://mcp.agent-swarm.dev/connections?swarm=${encodeURIComponent("https://swarm.example.com")}&code=${body.code}`,
+    );
+
+    const rows = await getDbClient().query<{
+      code_hash: string;
+      label: string;
+      used_at: string | null;
+    }>("SELECT code_hash, label, used_at FROM connector_codes WHERE user_id = ?", [user.id]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.code_hash).toHaveLength(64);
+    expect(rows[0]!.code_hash).not.toContain(body.code);
+    expect(rows[0]!.label).toBe("ChatGPT connector");
+    expect(rows[0]!.used_at).toBeNull();
+    const tokens = await getDbClient().query("SELECT id FROM user_tokens WHERE userId = ?", [
+      user.id,
+    ]);
+    expect(tokens).toHaveLength(0);
+  });
+
+  test("POST rejects an insecure or malformed CONNECTOR_CONNECT_URL without storing a code", async () => {
+    const user = await createUser({ name: "Insecure Connector User" });
+    for (const value of ["http://connector.test/connect", "not a url", "javascript:alert(1)"]) {
+      process.env.CONNECTOR_CONNECT_URL = value;
+      const response = await authedFetch(`/api/users/${user.id}/connector-codes`, {
+        method: "POST",
+        body: "{}",
+      });
+      expect(response.status).toBe(400);
+    }
+    expect(await getDbClient().query("SELECT code_hash FROM connector_codes")).toHaveLength(0);
+  });
+
+  test("POST rejects a non-HTTPS public origin, unknown users, and missing auth", async () => {
+    const user = await createUser({ name: "Http Origin User" });
+    process.env.PUBLIC_MCP_BASE_URL = "http://swarm.example.com";
+    const insecure = await authedFetch(`/api/users/${user.id}/connector-codes`, {
+      method: "POST",
+      body: "{}",
+    });
+    expect(insecure.status).toBe(400);
+    process.env.PUBLIC_MCP_BASE_URL = "https://swarm.example.com";
+
+    const unknown = await authedFetch("/api/users/not-a-user/connector-codes", {
+      method: "POST",
+      body: "{}",
+    });
+    expect(unknown.status).toBe(404);
+
+    const unauthed = await fetch(url(`/api/users/${user.id}/connector-codes`), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    expect(unauthed.status).toBe(401);
+    expect(await getDbClient().query("SELECT code_hash FROM connector_codes")).toHaveLength(0);
+  });
+
+  test("exchange mints a working token without the API key and records token_minted", async () => {
+    const user = await createUser({ name: "Exchange User" });
+    const { code } = await createCode(user.id);
+
+    const response = await exchange(code);
     expect(response.status).toBe(200);
+    const body = (await response.json()) as { token: string; userId: string; version: string };
+    expect(body.token.startsWith("aswt_")).toBe(true);
+    expect(body.userId).toBe(user.id);
+    const pkg = (await Bun.file("package.json").json()) as { version: string };
+    expect(body.version).toBe(pkg.version);
 
-    const row = await getDbClient().get<{ actor: string }>(
-      "SELECT actor FROM user_identity_events WHERE userId = ? AND eventType = 'token_minted'",
+    expect((await resolveUserByToken(body.token))?.id).toBe(user.id);
+    const event = await getDbClient().get<{ actor: string; afterJson: string }>(
+      "SELECT actor, afterJson FROM user_identity_events WHERE userId = ? AND eventType = 'token_minted'",
       [user.id],
     );
-    expect(row?.actor).toBe(`operator:${fingerprintApiKey(API_KEY)}`);
+    expect(event?.actor).toBe(`operator:${fingerprintApiKey(API_KEY)}`);
+    expect(JSON.parse(event!.afterJson).label).toBe("ChatGPT connector");
+    expect(JSON.parse(event!.afterJson).source).toBe("connector_exchange");
+    const row = await getDbClient().get<{ used_at: string | null }>(
+      "SELECT used_at FROM connector_codes WHERE user_id = ?",
+      [user.id],
+    );
+    expect(row?.used_at).toBeTruthy();
+  });
+
+  test("exchange returns the same 404 for reused, expired and unknown codes", async () => {
+    const user = await createUser({ name: "Invalid Code User" });
+    const { code } = await createCode(user.id);
+    expect((await exchange(code)).status).toBe(200);
+
+    const reused = await exchange(code);
+    expect(reused.status).toBe(404);
+    expect(await reused.json()).toEqual({ error: "code_invalid" });
+
+    const { code: expiredCode } = await createCode(user.id);
+    await getDbClient().run("UPDATE connector_codes SET expires_at = ? WHERE used_at IS NULL", [
+      new Date(Date.now() - 1000).toISOString(),
+    ]);
+    const expired = await exchange(expiredCode);
+    expect(expired.status).toBe(404);
+    expect(await expired.json()).toEqual({ error: "code_invalid" });
+
+    const unknown = await exchange("not-a-real-code");
+    expect(unknown.status).toBe(404);
+    expect(await unknown.json()).toEqual({ error: "code_invalid" });
+
+    const tokens = await getDbClient().query("SELECT id FROM user_tokens WHERE userId = ?", [
+      user.id,
+    ]);
+    expect(tokens).toHaveLength(1);
+  });
+
+  test("concurrent exchanges of one code mint exactly one token", async () => {
+    const user = await createUser({ name: "Race User" });
+    const { code } = await createCode(user.id);
+    const results = await Promise.all([exchangeConnectorCode(code), exchangeConnectorCode(code)]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+  });
+
+  test("exchange is rate limited to 10 per minute per IP", async () => {
+    const ip = { "X-Forwarded-For": "203.0.113.7" };
+    for (let i = 0; i < 10; i++) {
+      expect((await exchange(`unknown-${i}`, ip)).status).toBe(404);
+    }
+    const limited = await exchange("unknown-11", ip);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("6");
+    expect((await exchange("other-ip", { "X-Forwarded-For": "203.0.113.8" })).status).toBe(404);
+  });
+
+  test("cleanup deletes codes that expired more than an hour ago", async () => {
+    const user = await createUser({ name: "Sweep User" });
+    await createCode(user.id);
+    await createCode(user.id);
+    const now = Date.now();
+    await getDbClient().run(
+      "UPDATE connector_codes SET expires_at = ? WHERE rowid = (SELECT MIN(rowid) FROM connector_codes)",
+      [new Date(now - 61 * 60 * 1000).toISOString()],
+    );
+    expect(await deleteExpiredConnectorCodes(new Date(now))).toBe(1);
+    expect(await getDbClient().query("SELECT code_hash FROM connector_codes")).toHaveLength(1);
+  });
+});
+
+describe("clientIp", () => {
+  function fakeReq(remoteAddress: string, xff?: string): IncomingMessage {
+    return {
+      socket: { remoteAddress },
+      headers: xff ? { "x-forwarded-for": xff } : {},
+    } as unknown as IncomingMessage;
+  }
+
+  test("trusts the rightmost X-Forwarded-For hop only behind a private peer", () => {
+    expect(clientIp(fakeReq("127.0.0.1", "1.1.1.1, 203.0.113.7"))).toBe("203.0.113.7");
+    expect(clientIp(fakeReq("::ffff:172.18.0.2", "203.0.113.7"))).toBe("203.0.113.7");
+    expect(clientIp(fakeReq("10.0.0.5", "203.0.113.7"))).toBe("203.0.113.7");
+  });
+
+  test("ignores X-Forwarded-For from a public peer", () => {
+    expect(clientIp(fakeReq("198.51.100.4", "203.0.113.7"))).toBe("198.51.100.4");
+    expect(clientIp(fakeReq("172.32.0.1", "203.0.113.7"))).toBe("172.32.0.1");
+  });
+});
+
+describe("createIpRateLimiter", () => {
+  test("caps tracked buckets by evicting the oldest key", () => {
+    const limiter = createIpRateLimiter({ capacity: 1, refillPerMs: 0 });
+    const now = 1_000;
+    expect(limiter.take("first", now)).toBe(true);
+    expect(limiter.take("first", now)).toBe(false);
+    for (let i = 0; i < 50_000; i++) limiter.take(`ip-${i}`, now);
+    // "first" was evicted, so it starts with a fresh bucket.
+    expect(limiter.take("first", now)).toBe(true);
   });
 });

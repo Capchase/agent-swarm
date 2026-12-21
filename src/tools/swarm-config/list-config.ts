@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod";
 import { getAgentById, getSwarmConfigs, maskSecrets } from "@/be/db";
+import { isHiddenFromConfigReads } from "@/be/swarm-config-guard";
 import { can } from "@/rbac";
 import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
 import { SwarmConfigScopeSchema } from "@/types";
@@ -18,6 +19,7 @@ const configEntryShape = z.looseObject({
   createdAt: z.string().optional(),
   lastUpdatedAt: z.string().optional(),
   encrypted: z.boolean().optional(),
+  exportToEnv: z.boolean().optional(),
 });
 
 export const registerListConfigTool = (server: McpServer) => {
@@ -54,11 +56,13 @@ export const registerListConfigTool = (server: McpServer) => {
       }
 
       try {
-        const configs = await getSwarmConfigs({
-          scope,
-          scopeId,
-          key,
-        });
+        const configs = (
+          await getSwarmConfigs({
+            scope,
+            scopeId,
+            key,
+          })
+        ).filter((config) => !isHiddenFromConfigReads(config.key));
 
         // Reading UNMASKED secret values is lead-gated (DES-445 follow-up).
         // Non-lead callers don't hard-fail: we force-mask and note it.
@@ -99,7 +103,7 @@ export const registerListConfigTool = (server: McpServer) => {
             : result
                 .map(
                   (c) =>
-                    `- [${c.scope}${c.scopeId ? `:${c.scopeId}` : ""}] ${c.key}=${c.isSecret && !effectiveIncludeSecrets ? "********" : c.value}${c.description ? ` — ${c.description}` : ""}`,
+                    `- [${c.scope}${c.scopeId ? `:${c.scopeId}` : ""}] ${c.key}=${c.isSecret && !effectiveIncludeSecrets ? "********" : c.value}${c.exportToEnv ? "" : " [not in agent env]"}${c.description ? ` — ${c.description}` : ""}`,
                 )
                 .join("\n");
 

@@ -14,7 +14,18 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import crypto from "node:crypto";
 import { unlink } from "node:fs/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { closeDb, getPageBySlug, getPageVersions, initDb } from "../be/db";
+import {
+  closeDb,
+  createAgent,
+  createTaskExtended,
+  createUser,
+  getDbClient,
+  getPageBySlug,
+  getPageVersions,
+  initDb,
+} from "../be/db";
+import { saveDesignSystem } from "../be/design-system";
+import { buildDesignSystem } from "../themes/design-system";
 import { registerCreatePageTool } from "../tools/create-page";
 
 const TEST_DB_PATH = "./test-create-page-tool.sqlite";
@@ -48,6 +59,9 @@ describe("create_page MCP tool", () => {
       } catch {}
     }
     initDb(TEST_DB_PATH);
+    // A declined design system keeps the first-page ask out of the nudge assertions below
+    // (the ask itself is covered by the design-system E2E scenario).
+    await saveDesignSystem(buildDesignSystem({ status: "declined" }, { userId: null }).record);
     // The tool reads MCP_BASE_URL / APP_URL when building share URLs.
     delete process.env.PUBLIC_MCP_BASE_URL;
     process.env.MCP_BASE_URL = "http://test-api:9999";
@@ -106,21 +120,90 @@ describe("create_page MCP tool", () => {
     expect(row!.authMode).toBe("authed");
   });
 
-  test("explicit public auth mode is preserved", async () => {
-    const tool = buildServer();
-    await tool.handler(
+  test.each([
+    { name: "source group", taskKey: "shared/research/", inherited: true },
+    { name: "resource leaf", taskKey: "shared/task:abc/" },
+    { name: "explicit override", taskKey: "shared/research/", key: "shared/override/" },
+    { name: "another agent's task", taskKey: "shared/research/", spoof: true },
+    { name: "own personal group", taskKey: "personal-own", inherited: true },
+    { name: "another user's personal group", taskKey: "personal-other", denied: true },
+    {
+      name: "explicit personal mismatch",
+      taskKey: "shared/research/",
+      key: "personal-other",
+      denied: true,
+    },
+  ])("key default: $name", async (entry) => {
+    const caller = await createAgent({ name: entry.name, status: "idle" });
+    const requester = await createUser({ name: "Page requester" });
+    const other = await createUser({ name: "Other page user" });
+    const resolveKey = (key: string) =>
+      key === "personal-own"
+        ? `personal/${requester.id}/research/`
+        : key === "personal-other"
+          ? `personal/${other.id}/research/`
+          : key === "personal-root"
+            ? `personal/${requester.id}/`
+            : key;
+    const source = await createTaskExtended("Page source", {
+      agentId: entry.spoof ? crypto.randomUUID() : caller.id,
+      requestedByUserId: requester.id,
+      key: resolveKey(entry.taskKey),
+    });
+    if (entry.current) {
+      await getDbClient().run("UPDATE agent_tasks SET status = 'in_progress' WHERE id = ?", [
+        source.id,
+      ]);
+    }
+    const slug = crypto.randomUUID();
+    const result = (await buildServer().handler(
       {
-        title: "Public Page",
-        body: "<h1>public</h1>",
+        title: "Key default",
+        slug,
+        body: "content",
         contentType: "text/html",
-        authMode: "public",
+        ...(entry.key ? { key: resolveKey(entry.key) } : {}),
       },
-      fakeMeta,
-    );
+      {
+        requestInfo: {
+          headers: {
+            "x-agent-id": caller.id,
+            ...(!entry.current ? { "x-source-task-id": source.id } : {}),
+          },
+        },
+      },
+    )) as { isError?: boolean; structuredContent: { id: string; message: string } };
+    const page = await getPageBySlug(caller.id, slug);
+    if (entry.denied) {
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent.message).toContain("matching trusted user");
+      expect(page).toBeNull();
+    } else {
+      expect(result.isError).not.toBe(true);
+      expect(page?.key).toBe(
+        entry.key
+          ? resolveKey(entry.key)
+          : entry.inherited
+            ? source.key
+            : `shared/page:${page?.id}/`,
+      );
+    }
+  });
 
-    const row = await getPageBySlug(agentId, "public-page");
-    expect(row).not.toBeNull();
-    expect(row!.authMode).toBe("public");
+  test("updating a page without a key preserves its existing group", async () => {
+    const caller = await createAgent({ name: "Page updater", status: "idle" });
+    const source = await createTaskExtended("Update source", {
+      agentId: caller.id,
+      key: "shared/new-group/",
+    });
+    const meta = {
+      requestInfo: { headers: { "x-agent-id": caller.id, "x-source-task-id": source.id } },
+    };
+    const tool = buildServer();
+    const input = { title: "Keep page group", body: "v1", contentType: "text/html" };
+    await tool.handler({ ...input, key: "shared/original/" }, meta);
+    await tool.handler({ ...input, body: "v2" }, meta);
+    expect((await getPageBySlug(caller.id, "keep-page-group"))?.key).toBe("shared/original/");
   });
 
   test("re-running with the same slug upserts + bumps edit-counter", async () => {
@@ -159,6 +242,24 @@ describe("create_page MCP tool", () => {
     // Parent now holds the new body.
     const row = await getPageBySlug(agentId, "upsert");
     expect(row?.body).toBe("v1");
+
+    // The counter and the next snapshot number keep climbing from MAX(version).
+    const third = (await tool.handler(
+      {
+        title: "Upsert Page",
+        slug: "upsert",
+        body: "v2",
+        contentType: "text/html",
+        authMode: "public",
+      },
+      fakeMeta,
+    )) as { structuredContent: { version: number } };
+    expect(third.structuredContent.version).toBe(3);
+    const after = await getPageVersions(first.structuredContent.id);
+    expect(after.map((v) => [v.version, v.snapshot.body])).toEqual([
+      [2, "v1"],
+      [1, "v0"],
+    ]);
   });
 
   test("missing X-Agent-ID returns an error result", async () => {
@@ -184,38 +285,77 @@ describe("create_page MCP tool", () => {
         body: "secret",
         contentType: "text/html",
         authMode: "password",
-        password: "open-sesame",
+        password: "example-open-sesame",
       },
       fakeMeta,
     );
     const row = await getPageBySlug(agentId, "pw-tool");
     expect(row?.passwordHash).toBeDefined();
-    expect(row?.passwordHash).not.toBe("open-sesame");
-    expect(await Bun.password.verify("open-sesame", row!.passwordHash!)).toBe(true);
+    expect(row?.passwordHash).not.toBe("example-open-sesame");
+    expect(await Bun.password.verify("example-open-sesame", row!.passwordHash!)).toBe(true);
   });
-});
 
-describe("create_page MCP tool capability gating", () => {
-  test("not registered without 'pages' capability; registered with it", async () => {
-    // Save + clear env then load the server module fresh.
-    const orig = process.env.CAPABILITIES;
-    try {
-      // Default capabilities don't include 'pages' (step-3 enforced).
-      process.env.CAPABILITIES = "core,task-pool,profiles,services,scheduling,memory,workflows";
-      // Force a fresh module evaluation so the capability check re-runs.
-      delete require.cache[require.resolve("../server")];
-      const without = await import("../server");
-      expect(without.hasCapability("pages")).toBe(false);
+  describe("design fields", () => {
+    type ToolResult = {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+      structuredContent: {
+        id?: string;
+        message: string;
+        details?: string;
+        nudge?: string;
+        designVersion?: number;
+        ignoredTokens?: string[];
+        colorLiteralCount?: number;
+        usesDesignSystem?: boolean;
+        lightOnlyColors?: boolean;
+      };
+    };
 
-      process.env.CAPABILITIES =
-        "core,task-pool,profiles,services,scheduling,memory,workflows,pages";
-      delete require.cache[require.resolve("../server")];
-      const withPages = await import("../server");
-      expect(withPages.hasCapability("pages")).toBe(true);
-    } finally {
-      if (orig === undefined) delete process.env.CAPABILITIES;
-      else process.env.CAPABILITIES = orig;
-      delete require.cache[require.resolve("../server")];
+    const uniqueSlug = () => `design-${crypto.randomUUID().slice(0, 8)}`;
+
+    async function call(args: Record<string, unknown>): Promise<ToolResult> {
+      const tool = buildServer();
+      return (await tool.handler(
+        {
+          title: "Design Page",
+          slug: uniqueSlug(),
+          body: "<h1>hi</h1>",
+          contentType: "text/html",
+          authMode: "public",
+          ...args,
+        },
+        fakeMeta,
+      )) as ToolResult;
     }
+
+    test("bad themeTokens return an error that names the problem and save nothing", async () => {
+      const slug = uniqueSlug();
+      const unsafe = await call({
+        slug,
+        themeTokens: { light: { "--color-primary": "red; } body { display: none" } },
+      });
+      expect(unsafe.isError).toBe(true);
+      expect(unsafe.structuredContent.message).toContain("Invalid themeTokens");
+      expect(unsafe.structuredContent.message).toContain("--color-primary");
+
+      const missingCss = await call({ slug, themeTokens: { format: "css" } });
+      expect(missingCss.isError).toBe(true);
+      expect(missingCss.structuredContent.message).toContain("Invalid themeTokens");
+
+      expect(await getPageBySlug(agentId, slug)).toBeNull();
+    });
+
+    test("a rejected upsert leaves the page and its history alone", async () => {
+      const slug = uniqueSlug();
+      const first = await call({ slug, body: "<h1>kept</h1>", theme: "paper" });
+      const result = await call({ slug, body: "<h1>lost</h1>", theme: "neon" });
+      expect(result.isError).toBe(true);
+
+      const row = await getPageBySlug(agentId, slug);
+      expect(row?.body).toBe("<h1>kept</h1>");
+      expect(row?.theme).toBe("paper");
+      expect(await getPageVersions(first.structuredContent.id!)).toHaveLength(0);
+    });
   });
 });

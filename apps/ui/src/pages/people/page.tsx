@@ -1,19 +1,33 @@
 import type { ColDef } from "ag-grid-community";
-import { GitMerge, Inbox, Search, UserPlus, Users } from "lucide-react";
+import { GitMerge, Inbox, Search, Send, UserPlus, Users } from "lucide-react";
 import { useDeferredValue, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { useInvitesSupport } from "@/api/hooks/use-invites-support";
 import { useUnmapped, useUsers } from "@/api/hooks/use-users";
 import type { User } from "@/api/types";
-import { DataGrid } from "@/components/shared/data-grid";
+import { DataGridColumnsMenu } from "@/components/shared/columns-menu";
+import {
+  DataGrid,
+  type DataGridColumnsState,
+  HIDE_WHEN_COMPACT,
+  useDataGridColumns,
+} from "@/components/shared/data-grid";
+import { MobileList, MobileListRow } from "@/components/shared/mobile-list";
+import { UserAvatar } from "@/components/shared/user-avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { PageHeader } from "@/components/ui/page-header";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { useRolesGate } from "@/hooks/use-roles-gate";
 import { readStringParam, useUrlSearchState } from "@/hooks/use-url-search-state";
 import { formatRelative } from "@/lib/relative-time";
+import { useIsAdmin } from "@/lib/use-can";
+import { userTitle } from "@/lib/user-title";
 import { IdentityBadgeList } from "./identity-badges";
+import { InviteDialog } from "./invite-dialog";
 import { MergeModal } from "./merge-modal";
 import { NewUserDialog } from "./new-user-dialog";
 import { UnmappedTab } from "./unmapped/unmapped-tab";
@@ -34,21 +48,52 @@ function buildHaystack(u: User): string {
   return [
     u.name,
     u.email ?? "",
-    u.role ?? "",
+    userTitle(u) ?? "",
+    ...(u.roles ?? []),
     ...(u.emailAliases ?? []),
     ...(u.identities ?? []).flatMap((i) => [i.kind, i.externalId]),
   ].join(" ");
 }
 
+function RoleChips({ roles }: { roles: string[] }) {
+  return (
+    <span className="inline-flex max-w-full min-w-0 items-center gap-1 align-middle">
+      {roles.map((role) => (
+        <Badge key={role} variant="outline" size="tag" className="min-w-0 shrink" title={role}>
+          <span className="truncate">{role}</span>
+        </Badge>
+      ))}
+    </span>
+  );
+}
+
+const ACCESS_COLUMN: ColDef<User> = {
+  colId: "roles",
+  headerName: "Access",
+  flex: 1,
+  minWidth: 180,
+  // A string value: a poll that changes nothing does not repaint the cell.
+  valueGetter: (params) => params.data?.roles?.join(", "),
+  cellRenderer: (params: { data: User | undefined }) => (
+    <RoleChips roles={params.data?.roles ?? []} />
+  ),
+};
+
 function PeopleTable({
   users,
   isLoading,
+  showRoles,
   onRowClick,
+  columns,
 }: {
   users: User[] | undefined;
   isLoading: boolean;
+  /** The API sends each person's RBAC role names. */
+  showRoles: boolean;
   onRowClick: (id: string) => void;
+  columns: DataGridColumnsState;
 }) {
+  const isMobile = useIsMobile();
   const columnDefs = useMemo<ColDef<User>[]>(
     () => [
       {
@@ -59,43 +104,55 @@ function PeopleTable({
         cellRenderer: (params: { value: string; data: User | undefined }) => {
           if (!params.data) return null;
           return (
-            <div className="flex flex-col py-1 leading-tight">
-              <span className="text-sm font-medium">{params.value}</span>
-              {params.data.email && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span className="text-[11px] text-muted-foreground">{params.data.email}</span>
-                  </TooltipTrigger>
-                  {params.data.emailAliases && params.data.emailAliases.length > 0 && (
-                    <TooltipContent>
-                      <div className="text-xs font-medium mb-1">Aliases</div>
-                      <ul className="space-y-0.5 font-mono text-[11px]">
-                        {params.data.emailAliases.map((a) => (
-                          <li key={a}>{a}</li>
-                        ))}
-                      </ul>
-                    </TooltipContent>
-                  )}
-                </Tooltip>
-              )}
+            <div className="flex items-center gap-2">
+              <UserAvatar
+                id={params.data.id}
+                name={params.data.name}
+                avatar={params.data.avatar ?? null}
+              />
+              <div className="flex flex-col py-1 leading-tight">
+                <span className="text-sm font-medium">{params.value}</span>
+                {params.data.email && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span className="text-[11px] text-muted-foreground">{params.data.email}</span>
+                    </TooltipTrigger>
+                    {params.data.emailAliases && params.data.emailAliases.length > 0 && (
+                      <TooltipContent>
+                        <div className="text-xs font-medium mb-1">Aliases</div>
+                        <ul className="space-y-0.5 font-mono text-[11px]">
+                          {params.data.emailAliases.map((a) => (
+                            <li key={a}>{a}</li>
+                          ))}
+                        </ul>
+                      </TooltipContent>
+                    )}
+                  </Tooltip>
+                )}
+              </div>
             </div>
           );
         },
       },
       {
-        field: "role",
-        headerName: "Role",
+        // The id stays "role", so saved column layouts keep this column.
+        colId: "role",
+        headerName: "Title",
+        context: HIDE_WHEN_COMPACT,
         width: 160,
+        valueGetter: (params) => (params.data ? userTitle(params.data) : undefined),
         cellRenderer: (params: { data: User | undefined }) => {
           if (!params.data) return null;
-          const role = params.data.role?.trim();
+          const role = userTitle(params.data)?.trim();
           if (!role) return <span className="text-muted-foreground/60">—</span>;
-          return <span className="text-sm capitalize">{role}</span>;
+          return <span className="text-sm">{role}</span>;
         },
       },
+      ...(showRoles ? [ACCESS_COLUMN] : []),
       {
         field: "identities",
         headerName: "Identities",
+        context: HIDE_WHEN_COMPACT,
         flex: 1.4,
         minWidth: 220,
         cellRenderer: (params: { data: User | undefined }) => {
@@ -106,6 +163,7 @@ function PeopleTable({
       {
         field: "dailyBudgetUsd",
         headerName: "Budget",
+        context: HIDE_WHEN_COMPACT,
         width: 140,
         cellRenderer: (params: { data: User | undefined }) => {
           if (!params.data) return null;
@@ -133,6 +191,7 @@ function PeopleTable({
       {
         field: "lastUpdatedAt",
         headerName: "Last update",
+        context: HIDE_WHEN_COMPACT,
         width: 140,
         cellRenderer: (params: { value: string }) => (
           <Tooltip>
@@ -144,13 +203,46 @@ function PeopleTable({
         ),
       },
     ],
-    [],
+    [showRoles],
   );
+
+  // The grid clips every column but the first two at phone width; rows keep
+  // the role and the identity count in view.
+  if (isMobile) {
+    return (
+      <MobileList
+        label="People"
+        loading={isLoading}
+        emptyMessage="No users yet. Add the first one with the New user button."
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
+        {(users ?? []).map((user) => (
+          <MobileListRow
+            key={user.id}
+            to={`/people/${user.id}`}
+            title={user.name}
+            titleLines={1}
+            leading={<UserAvatar id={user.id} name={user.name} avatar={user.avatar ?? null} />}
+            status={<UserStatusPill status={user.status} />}
+            meta={[
+              user.email,
+              userTitle(user) || null,
+              showRoles && user.roles?.length ? <RoleChips key="roles" roles={user.roles} /> : null,
+              user.identities?.length
+                ? `${user.identities.length} identit${user.identities.length === 1 ? "y" : "ies"}`
+                : null,
+            ]}
+          />
+        ))}
+      </MobileList>
+    );
+  }
 
   return (
     <DataGrid
       rowData={users}
       columnDefs={columnDefs}
+      columns={columns}
       loading={isLoading}
       emptyMessage="No users yet — invite the first one with the New user button."
       paginationQueryKey="people"
@@ -162,6 +254,7 @@ function PeopleTable({
 }
 
 export default function PeoplePage() {
+  const gridColumns = useDataGridColumns("people");
   const navigate = useNavigate();
   const location = useLocation();
   const { searchParams, setParam } = useUrlSearchState();
@@ -172,7 +265,9 @@ export default function PeoplePage() {
       ? "unmapped"
       : "people";
 
+  const isMobile = useIsMobile();
   const { data: users, isLoading } = useUsers();
+  const showRoles = useRolesGate().supported;
   const { data: unmapped } = useUnmapped();
   const unmappedCount = unmapped?.length ?? 0;
 
@@ -189,6 +284,11 @@ export default function PeoplePage() {
 
   const [newUserOpen, setNewUserOpen] = useState(false);
   const [mergeOpen, setMergeOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  // Invites assign a role: admins only, on an API that serves them.
+  const isAdmin = useIsAdmin();
+  const invitesSupported = useInvitesSupport();
+  const canInvite = isAdmin && invitesSupported;
 
   return (
     <div className="flex flex-col flex-1 min-h-0 gap-4">
@@ -216,9 +316,9 @@ export default function PeoplePage() {
             active — the Unmapped tab owns its own search input. `ml-auto` on
             the tabs container guarantees right-alignment regardless of
             whether the search input is present or what width it takes. */}
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 shrink-0 md:flex-nowrap">
           {tab === "people" && (
-            <div className="relative flex-1 max-w-md min-w-0">
+            <div className="relative min-w-0 flex-1 basis-full max-md:order-last md:max-w-md md:basis-40">
               <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
               <Input
                 value={query}
@@ -234,13 +334,13 @@ export default function PeoplePage() {
             </div>
           )}
 
-          <TabsList className="shrink-0 ml-auto">
-            <TabsTrigger value="people">
-              <Users className="h-3.5 w-3.5 mr-1.5" />
+          <TabsList className="shrink-0 max-md:min-w-0 max-md:flex-1 md:ml-auto">
+            <TabsTrigger value="people" className="max-md:flex-1">
+              <Users className="mr-1.5 h-3.5 w-3.5 max-md:hidden" />
               People ({users?.length ?? 0})
             </TabsTrigger>
-            <TabsTrigger value="unmapped">
-              <Inbox className="h-3.5 w-3.5 mr-1.5" />
+            <TabsTrigger value="unmapped" className="max-md:flex-1">
+              <Inbox className="mr-1.5 h-3.5 w-3.5 max-md:hidden" />
               Unmapped
               {unmappedCount > 0 && (
                 <Badge
@@ -253,6 +353,7 @@ export default function PeoplePage() {
               )}
             </TabsTrigger>
           </TabsList>
+          {tab === "people" && !isMobile ? <DataGridColumnsMenu state={gridColumns} /> : null}
           {/* Page actions ride the toolbar, right of the tabs — no lone
               header action row. */}
           <Tooltip>
@@ -282,12 +383,25 @@ export default function PeoplePage() {
             </TooltipTrigger>
             <TooltipContent>New user</TooltipContent>
           </Tooltip>
+          {canInvite ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 shrink-0"
+              onClick={() => setInviteOpen(true)}
+            >
+              <Send />
+              <span className="max-md:sr-only">Invite</span>
+            </Button>
+          ) : null}
         </div>
 
         <TabsContent value="people" className="flex-1 min-h-0 flex flex-col">
           <PeopleTable
             users={filteredUsers}
             isLoading={isLoading}
+            showRoles={showRoles}
+            columns={gridColumns}
             onRowClick={(id) => navigate(`/people/${id}`)}
           />
         </TabsContent>
@@ -298,6 +412,7 @@ export default function PeoplePage() {
       </Tabs>
 
       <NewUserDialog open={newUserOpen} onOpenChange={setNewUserOpen} />
+      {canInvite ? <InviteDialog open={inviteOpen} onOpenChange={setInviteOpen} /> : null}
       <MergeModal open={mergeOpen} onOpenChange={setMergeOpen} />
     </div>
   );

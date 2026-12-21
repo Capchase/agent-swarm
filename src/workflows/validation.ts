@@ -1,5 +1,16 @@
-import type { ExecutorMeta, WorkflowNode } from "../types";
+import type { ExecutorMeta, ScriptRunCapture, WorkflowNode } from "../types";
+import type { ExecutorResult } from "./executors/base";
 import type { ExecutorRegistry } from "./executors/registry";
+import { validateJsonSchema } from "./json-schema-validator";
+import { recordValidatorScriptRun } from "./script-step-runs";
+
+/** Validate successful output before step validation or checkpointing. */
+export function validateOutputSchema(node: WorkflowNode, result: ExecutorResult): string | null {
+  if (!node.outputSchema || result.status !== "success") return null;
+
+  const errors = validateJsonSchema(node.outputSchema as Record<string, unknown>, result.output);
+  return errors.length > 0 ? `Output schema validation failed: ${errors.join("; ")}` : null;
+}
 
 export type ValidationOutcome = "pass" | "halt" | "retry";
 
@@ -72,14 +83,35 @@ export async function runStepValidation(
     [meta.nodeId]: stepOutput,
   };
 
+  const startedAt = new Date().toISOString();
+  // The validator's own capture: sharing the validated step's would overwrite
+  // that step's resolved script with the validator's.
+  const scriptRun: ScriptRunCapture = {};
   const result = await executor.run({
     config: validationConfig,
     context: validationContext,
     meta: {
       ...meta,
       stepId: crypto.randomUUID(), // Validation gets its own step ID
+      scriptRun: executorType === "swarm-script" ? scriptRun : undefined,
     },
   });
+
+  if (executorType === "swarm-script") {
+    // The validator's own step id is not a step row: its history row points at
+    // the step it validated.
+    await recordValidatorScriptRun(
+      {
+        runId: meta.runId,
+        stepId: meta.stepId,
+        config: validationConfig,
+        capture: scriptRun,
+        startedAt,
+        requestedByUserId: meta.requestedByUserId,
+      },
+      result,
+    );
+  }
 
   const passed = result.status === "success" && extractPassResult(executorType, result.output);
 

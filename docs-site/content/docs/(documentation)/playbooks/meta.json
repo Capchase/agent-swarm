@@ -2,6 +2,7 @@
   "title": "Playbooks",
   "pages": [
     "index",
+    "lead-agent-rulebook",
     "feature-development",
     "lead-prospecting",
     "content-generation",
@@ -12,6 +13,17 @@
     "dora-metrics",
     "reports-multiple-sources",
     "self-documenting-release-reports",
+    "open-prompt-showreel",
+    "email-domain-health",
+    "open-oncall",
+    "pr-review",
+    "software-factory",
+    "goals",
+    "linear-delivery-loop",
+    "slack-reply-gate",
+    "pr-timeline-app",
+    "small-company-workflows",
+    "use-cases",
     "---Hot patterns---",
     "patterns"
   ]

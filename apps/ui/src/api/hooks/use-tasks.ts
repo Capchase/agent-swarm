@@ -1,20 +1,33 @@
 import {
   keepPreviousData,
+  type Query,
   type QueryClient,
   useMutation,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { useAllUsersScopeChanges, useWithinAllUsersScope } from "../../lib/all-users-scope";
+import { allTasksTerminal } from "../../lib/task-activity";
+import { buildRetryInput } from "../../lib/task-retry";
+import { randomUUID } from "../../lib/uuid";
 import { api } from "../client";
 import type {
   AgentTask,
   AgentTaskSource,
   AgentTaskStatus,
+  RoutingReason,
+  SteeringSource,
   SteerMode,
   SteerResult,
   TaskWithLogs,
 } from "../types";
+import { LIVE_POLL_MS } from "./live-poll";
+import {
+  type RequestCompositionQueryInput,
+  requestCompositionQuery,
+} from "./request-composition-query";
 
 export interface TaskFilters {
   status?: string;
@@ -34,83 +47,164 @@ export interface TaskFilters {
   source?: string[];
   /** Exact requester user id, or the sentinel `none` for unattributed (NULL) rows. */
   requestedByUserId?: string;
+  /** Row projection; `timeline` is the narrow shape the dashboard timeline draws. */
+  fields?: "full" | "slim" | "timeline";
+  /** Ask for the filtered `total` (an extra COUNT(*)); only pagers need it. */
+  includeTotal?: boolean;
 }
 
 export interface UseTasksOptions {
   /**
    * Keep serving the previous key's data while a new key resolves, instead of
    * dropping to `undefined`. Callers whose filters are time-derived (and so
-   * mint a fresh query key on a timer) need this — otherwise every key change
+   * mint a fresh query key on a timer) need this, otherwise every key change
    * flashes their whole view back to its loading state.
    */
   keepPreviousData?: boolean;
+  /** Poll interval in ms. Defaults to `LIVE_POLL_MS`. */
+  refetchInterval?: number;
+  /** Disable the query when the caller does not need task rows. */
+  enabled?: boolean;
 }
 
 export function useTasks(filters?: TaskFilters, opts?: UseTasksOptions) {
+  // Never across a scope change: the kept page could hold all-users rows.
+  const keepPrevious = useWithinAllUsersScope(keepPreviousData);
   return useQuery({
     queryKey: ["tasks", filters],
     queryFn: () => api.fetchTasks(filters),
     select: (data) => ({ tasks: data.tasks, total: data.total }),
-    ...(opts?.keepPreviousData ? { placeholderData: keepPreviousData } : {}),
+    enabled: opts?.enabled ?? true,
+    ...(opts?.keepPreviousData ? { placeholderData: keepPrevious } : {}),
+    refetchInterval: opts?.refetchInterval ?? LIVE_POLL_MS,
   });
 }
 
-export function useTask(id: string, opts?: { refetchInterval?: number | false }) {
+export function useTask(
+  id: string,
+  opts?: {
+    enabled?: boolean;
+    refetchInterval?: number | false | ((query: Query<TaskWithLogs>) => number | false);
+  },
+) {
   return useQuery({
     queryKey: ["task", id],
     queryFn: () => api.fetchTask(id),
-    enabled: !!id,
-    // Only set `refetchInterval` when a caller explicitly opts in. Passing
-    // `refetchInterval: undefined` here would clobber the QueryClient's global
-    // 10s default (object-spread merge keeps the present-but-undefined key),
-    // freezing task status/output until window refocus. Omitting the key lets
-    // the default apply, while an explicit `false`/number still overrides.
-    ...(opts?.refetchInterval !== undefined ? { refetchInterval: opts.refetchInterval } : {}),
+    enabled: !!id && (opts?.enabled ?? true),
+    // A 403 (not shared) or 404 does not change on a retry. Other errors keep
+    // the dashboard's two retries.
+    retry: (failureCount, error) =>
+      (error as { status?: number } | null)?.status !== 403 &&
+      (error as { status?: number } | null)?.status !== 404 &&
+      failureCount < 2,
+    // Live task status and output; an explicit `false` or number overrides.
+    refetchInterval: opts?.refetchInterval ?? LIVE_POLL_MS,
   });
 }
 
-export function useTaskSessionLogs(taskId: string) {
+/**
+ * The tree `id` belongs to (`GET /api/tasks/{id}/lineage`). Polls every 5s
+ * while any task in it is still live, then stops.
+ */
+export function useTaskLineage(id: string | undefined) {
+  return useQuery({
+    queryKey: ["task-lineage", id],
+    queryFn: () => api.fetchTaskLineage(id!),
+    enabled: !!id,
+    retry: (failureCount, error) =>
+      (error as { status?: number } | null)?.status !== 403 &&
+      (error as { status?: number } | null)?.status !== 404 &&
+      failureCount < 3,
+    refetchInterval: (query) =>
+      query.state.data && allTasksTerminal(query.state.data.tasks) ? false : 5000,
+  });
+}
+
+/**
+ * How often a task's live data refetches. A caller that knows the task is
+ * finished passes `refetchInterval: false` and `staleTime: Infinity`: the data
+ * is frozen, so it is read once, with no refetch on window focus or
+ * reconnect. An invalidation still refetches it. An omitted (or `undefined`)
+ * value keeps the hook's default.
+ */
+interface TaskLiveReadOptions {
+  refetchInterval?: number | false;
+  staleTime?: number;
+}
+
+/** Session log lines, polled every 5 s. One read is about 300 KB. */
+export function useTaskSessionLogs(
+  taskId: string,
+  opts?: TaskLiveReadOptions & { enabled?: boolean },
+) {
   return useQuery({
     queryKey: ["task", taskId, "session-logs"],
     queryFn: () => api.fetchTaskSessionLogs(taskId),
-    enabled: !!taskId,
-    refetchInterval: 5000,
+    enabled: !!taskId && (opts?.enabled ?? true),
+    refetchInterval: opts?.refetchInterval ?? 5000,
+    ...(opts?.staleTime !== undefined ? { staleTime: opts.staleTime } : {}),
   });
 }
 
 /**
  * Steering lifecycle readout (≥1.122.1). Polls on the same 5s cadence as
- * `useTaskSessionLogs` — steering status moves `pending → delivered → handled`
+ * `useTaskSessionLogs`, steering status moves `pending → delivered → handled`
  * on the worker, and there is no websocket/SSE channel for it by design.
  */
 export function useTaskSteeringMessages(
   taskId: string,
-  opts?: { enabled?: boolean; refetchInterval?: number | false },
+  opts?: TaskLiveReadOptions & { enabled?: boolean },
 ) {
   return useQuery({
     queryKey: ["task", taskId, "steering-messages"],
     queryFn: () => api.fetchTaskSteeringMessages(taskId),
     enabled: !!taskId && (opts?.enabled ?? true),
     // Callers rendering many tasks at once (the sessions timeline) pass
-    // `false` for finished tasks — their steering rows are frozen history, so
+    // `false` for finished tasks, their steering rows are frozen history, so
     // there is nothing to poll for.
     refetchInterval: opts?.refetchInterval ?? 5000,
+    ...(opts?.staleTime !== undefined ? { staleTime: opts.staleTime } : {}),
   });
 }
 
-export function useTaskContext(taskId: string) {
+/** Context-window snapshots, polled every 10 s. */
+export function useTaskContext(taskId: string, opts?: TaskLiveReadOptions) {
   return useQuery({
     queryKey: ["task", taskId, "context"],
     queryFn: () => api.fetchTaskContext(taskId),
     enabled: !!taskId,
-    refetchInterval: 10000,
+    refetchInterval: opts?.refetchInterval ?? 10000,
+    ...(opts?.staleTime !== undefined ? { staleTime: opts.staleTime } : {}),
   });
+}
+
+/**
+ * The task's request composition manifests: polled while a session has none
+ * or a harness hook may still post a later seq, and read once more when the
+ * task ends. Policy in `request-composition-query.ts`.
+ */
+export function useRequestComposition(taskId: string, opts: RequestCompositionQueryInput) {
+  const queryClient = useQueryClient();
+  const wasLive = useRef(opts.live);
+  useEffect(() => {
+    if (wasLive.current && !opts.live) {
+      void queryClient.invalidateQueries({ queryKey: ["task", taskId, "request-composition"] });
+    }
+    wasLive.current = opts.live;
+  }, [opts.live, queryClient, taskId]);
+  // The query keeps the previous sessions' manifests only within one scope.
+  useAllUsersScopeChanges();
+  return useQuery(
+    requestCompositionQuery(taskId, opts, (id) => api.fetchTaskRequestComposition(id)),
+  );
 }
 
 interface CreateTaskInput {
   task: string;
   key?: string;
   agentId?: string;
+  routingReason?: RoutingReason;
+  routingNote?: string;
   taskType?: string;
   tags?: string[];
   priority?: number;
@@ -130,7 +224,7 @@ interface CreateTaskInput {
 
 interface TasksCache {
   tasks: AgentTask[];
-  total: number;
+  total?: number;
 }
 
 interface TaskMutationContext {
@@ -195,11 +289,17 @@ function applyTaskToTaskLists(queryClient: QueryClient, task: AgentTask) {
       const shouldAdd = !existed && matchesTaskFilters(task, filters);
       const rows = shouldAdd ? [task, ...filteredRows] : filteredRows;
       const limitedRows = filters?.limit ? rows.slice(0, filters.limit) : rows;
+      // Lists fetched without `includeTotal` carry no total to adjust.
       const total =
-        prev.total +
-        (shouldAdd ? 1 : 0) -
-        (existed && filteredRows.length < nextRows.length ? 1 : 0);
-      return { tasks: sortTasksByUpdatedAt(limitedRows), total: Math.max(0, total) };
+        prev.total === undefined
+          ? undefined
+          : Math.max(
+              0,
+              prev.total +
+                (shouldAdd ? 1 : 0) -
+                (existed && filteredRows.length < nextRows.length ? 1 : 0),
+            );
+      return { tasks: sortTasksByUpdatedAt(limitedRows), total };
     });
   }
 }
@@ -246,13 +346,15 @@ function rollbackTaskQueries(queryClient: QueryClient, context?: TaskMutationCon
 
 function optimisticCreatedTask(input: CreateTaskInput): TaskWithLogs {
   const now = new Date().toISOString();
-  const id = `optimistic:${crypto.randomUUID()}`;
+  const id = `optimistic:${randomUUID()}`;
   return {
     id,
     agentId: input.agentId ?? null,
     task: input.task,
     status: input.agentId ? "pending" : "unassigned",
     source: (input.source as AgentTaskSource | undefined) ?? "ui",
+    routingReason: input.routingReason,
+    routingNote: input.routingNote,
     key: input.key ?? `shared/task:${id}/`,
     taskType: input.taskType,
     tags: input.tags ?? [],
@@ -307,6 +409,78 @@ export function useCreateTask() {
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ["tasks"] });
+    },
+  });
+}
+
+/**
+ * Retry: a copy of the task as a new child (`buildRetryInput`), created with
+ * `POST /api/tasks`. Nothing is destroyed, so there is no confirm step. The
+ * caller moves to the new task (`mutate`'s `onSuccess`).
+ */
+export function useRetryTask() {
+  const queryClient = useQueryClient();
+  return useMutation<TaskWithLogs, Error, { task: AgentTask; userId: string | null }>({
+    mutationFn: async ({ task, userId }) => {
+      // Home supplies a slim list row: its prompt can be truncated and it omits
+      // session provenance needed to distinguish a reported model from a pin.
+      const fullTask = await api.fetchTask(task.id);
+      return api.createTask(buildRetryInput(fullTask, userId));
+    },
+    onSuccess: (created, { task }) => {
+      queryClient.setQueryData(["task", created.id], created);
+      queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      queryClient.invalidateQueries({ queryKey: ["session", task.id] });
+    },
+    onError: (err) => {
+      toast.error(err.message || "Failed to retry task");
+    },
+  });
+}
+
+/** The tag that hides a failed task from Home's Needs you. */
+export const DISMISSED_TAG = "ui:dismissed";
+
+/**
+ * Add and remove task tags. The cached task lists change at once (a dismissed
+ * failure leaves Needs you on the click) and roll back when the write fails.
+ */
+export function useUpdateTaskTags() {
+  const queryClient = useQueryClient();
+  return useMutation<
+    AgentTask,
+    Error,
+    { id: string; add?: string[]; remove?: string[] },
+    TaskMutationContext
+  >({
+    mutationFn: ({ id, add, remove }) => api.updateTaskTags(id, { add, remove }),
+    onMutate: async ({ id, add = [], remove = [] }) => {
+      await queryClient.cancelQueries({ queryKey: ["tasks"] });
+      const context = snapshotTaskQueries(queryClient, id);
+      const removed = new Set(remove);
+      const retag = (tags: string[] | undefined) =>
+        Array.from(new Set([...(tags ?? []), ...add])).filter((tag) => !removed.has(tag));
+      for (const [key] of queryClient.getQueriesData<TasksCache>({ queryKey: ["tasks"] })) {
+        queryClient.setQueryData<TasksCache>(key, (prev) =>
+          prev
+            ? {
+                ...prev,
+                tasks: prev.tasks.map((row) =>
+                  row.id === id ? { ...row, tags: retag(row.tags) } : row,
+                ),
+              }
+            : prev,
+        );
+      }
+      return context;
+    },
+    onError: (err, _vars, context) => {
+      rollbackTaskQueries(queryClient, context);
+      toast.error(err.message || "Failed to update the task tags");
+    },
+    onSettled: (_data, _err, { id }) => {
+      queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      queryClient.invalidateQueries({ queryKey: ["task", id] });
     },
   });
 }
@@ -398,6 +572,10 @@ export interface SteerTaskInput {
   message: string;
   mode: SteerMode;
   requestedByUserId?: string;
+  /** Originating surface; the client defaults to "ui". App pages send "app-page". */
+  source?: SteeringSource;
+  /** Attachments already uploaded to the task; the worker gets a fetch command for each. */
+  attachmentIds?: string[];
 }
 
 /**
@@ -409,8 +587,14 @@ export interface SteerTaskInput {
 export function useSteerTask() {
   const queryClient = useQueryClient();
   return useMutation<SteerResult, Error, SteerTaskInput, TaskMutationContext>({
-    mutationFn: ({ id, message, mode, requestedByUserId }) =>
-      api.steerTask(id, { message, mode, requestedByUserId }),
+    mutationFn: ({ id, message, mode, requestedByUserId, source, attachmentIds }) =>
+      api.steerTask(id, {
+        message,
+        mode,
+        requestedByUserId,
+        source,
+        ...(attachmentIds?.length ? { attachmentIds } : {}),
+      }),
     onMutate: async ({ id }) => {
       await queryClient.cancelQueries({ queryKey: ["task", id, "steering-messages"] });
       return snapshotTaskQueries(queryClient, id);
@@ -421,7 +605,7 @@ export function useSteerTask() {
     },
     onSuccess: (result, { id }) => {
       if (result.outcome === "promoted") {
-        // The message became a follow-up task — the chain/list views changed.
+        // The message became a follow-up task, the chain/list views changed.
         queryClient.invalidateQueries({ queryKey: ["tasks"] });
         queryClient.invalidateQueries({ queryKey: ["sessions"] });
         queryClient.invalidateQueries({ queryKey: ["session"] });

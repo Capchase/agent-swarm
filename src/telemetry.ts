@@ -3,19 +3,104 @@
  *
  * - Opt-out via ANONYMIZED_TELEMETRY=false
  * - Fire-and-forget: never throws, never blocks
- * - No external dependencies (uses global fetch + node:crypto)
+ * - No DB and no external services (global fetch + built-in APIs only)
  * - Importable from both API server and workers
+ * - Every event is schema_version 2: a top-level `context` identity envelope
+ *   plus properties typed against the proxy's event catalog
+ *   (`src/telemetry-contract`). An event or property that is not in the
+ *   catalog fails `tsc`, and the proxy rejects it at ingest.
  */
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import pkg from "../package.json";
+import { isSlackConfigured } from "./slack/config";
+import {
+  buildContext,
+  mintOrgId,
+  normalizeProperties,
+  type TelemetryActor,
+  type TelemetryUserRole,
+  validOrgDomain,
+  validOrgId,
+} from "./telemetry-context";
+import type { EventContext, PropsFor, TelemetryEventName } from "./telemetry-contract";
 import { isEnvFlagEnabled } from "./utils/env-flag";
+import { getNodeEnv } from "./utils/node-env";
+import { normalizeOrgWebsite } from "./utils/org-website";
+import { getCurrentRequestUserId } from "./utils/request-auth-context";
 
-const TELEMETRY_ENDPOINT = "https://proxy.desplega.sh/v1/events";
+export type { TelemetryActor } from "./telemetry-context";
+
+type SwarmEventName = TelemetryEventName<"agent-swarm">;
+/** `started` for `server.started`: the event names of one family, without the prefix. */
+type EventSuffix<Prefix extends string> = SwarmEventName extends infer E
+  ? E extends `${Prefix}.${infer Suffix}`
+    ? Suffix
+    : never
+  : never;
+type FamilyProps<Prefix extends string, S extends string> = PropsFor<
+  Extract<SwarmEventName, `${Prefix}.${S}`>
+>;
+
+const DEFAULT_TELEMETRY_ENDPOINT = "https://proxy.desplega.sh/v1/events";
+
+/**
+ * `DESPLEGA_TELEMETRY_ENDPOINT` is a test knob: the black-box suite points it at a
+ * loopback mock sink. Telemetry carries install ids and route templates, so the
+ * override is accepted only for https origins or plain http on loopback. Anything
+ * else is ignored with a warning and the default sink is used.
+ */
+export function resolveTelemetryEndpoint(raw: string | undefined): string {
+  const value = raw?.trim();
+  if (!value) return DEFAULT_TELEMETRY_ENDPOINT;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    console.warn("[telemetry] DESPLEGA_TELEMETRY_ENDPOINT is not a URL; using the default sink");
+    return DEFAULT_TELEMETRY_ENDPOINT;
+  }
+  const loopback =
+    url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
+  if (url.protocol === "https:" || (url.protocol === "http:" && loopback)) return url.toString();
+  console.warn(
+    "[telemetry] DESPLEGA_TELEMETRY_ENDPOINT must be https, or http on loopback; using the default sink",
+  );
+  return DEFAULT_TELEMETRY_ENDPOINT;
+}
+
+const TELEMETRY_ENDPOINT = resolveTelemetryEndpoint(process.env.DESPLEGA_TELEMETRY_ENDPOINT);
 const PRODUCT = "agent-swarm";
 const TIMEOUT_MS = 5_000;
 
 let installationId: string | null = null;
 let installedAt: string | null = null;
+/** An event the ingest endpoint answered with 2xx. */
+export interface TelemetryIngested {
+  installationId: string;
+  occurredAt: string;
+}
+let ingestObserver: ((ingested: TelemetryIngested) => void) | null = null;
+
+/**
+ * Called after each event the ingest endpoint accepted from this process.
+ * The API server registers it to record the proxy's observation start.
+ */
+export function setTelemetryIngestObserver(
+  observer: ((ingested: TelemetryIngested) => void) | null,
+): void {
+  ingestObserver = observer;
+}
+/** Org ID resolved at init (env, then `telemetry_org_id`). `SWARM_ORG_ID` is re-read per event. */
+let cachedOrgId: string | undefined;
+/** Email domain of the org's admin, set by the API server (`setTelemetryOrgDomain`). */
+let cachedOrgDomain: string | undefined;
+/** Storage engine of the API server (`setTelemetryDbEngine`). Workers leave it unset. */
+let cachedDbEngine: TelemetryDbEngine | undefined;
+let roleResolver: ((userId: string) => TelemetryUserRole | undefined) | null = null;
+let functionResolver: ((userId: string) => EventContext["user_function"]) | null = null;
+let identityReloader: (() => Promise<void>) | null = null;
+let lastIdentityLoadAt = 0;
 let source = "unknown";
 let cachedIsCloud = false;
 let cachedIsE2b = false;
@@ -25,7 +110,8 @@ let cachedHasEmailChannel = false;
 let cachedInstallMethod = "manual";
 let cachedInstallPreset: string | undefined;
 
-function isEnabled(): boolean {
+/** Effective opt-out state: `ANONYMIZED_TELEMETRY` (default on). Read at call time. */
+export function isTelemetryEnabled(): boolean {
   return isEnvFlagEnabled("ANONYMIZED_TELEMETRY", true);
 }
 
@@ -55,7 +141,7 @@ function isCloudHostname(hostname: string): boolean {
  * E2B automatically exposes `E2B_SANDBOX_ID` inside every sandbox.
  * Exported for tests; not part of the public API.
  */
-export function _isE2bSandbox(): boolean {
+function _isE2bSandbox(): boolean {
   return typeof process.env.E2B_SANDBOX_ID === "string" && process.env.E2B_SANDBOX_ID.length > 0;
 }
 
@@ -72,7 +158,7 @@ export function _isE2bSandbox(): boolean {
  *
  * Exported for tests; not part of the public API.
  */
-export function _resolveCloudMode(mcpBaseUrl: string | undefined | null): {
+function _resolveCloudMode(mcpBaseUrl: string | undefined | null): {
   isCloud: boolean;
 } {
   if (!mcpBaseUrl) return { isCloud: false };
@@ -101,7 +187,7 @@ const KNOWN_INSTALL_METHODS = new Set(["onboard_interactive", "onboard_nonintera
  *
  * Exported for tests; not part of the public API.
  */
-export function _resolveInstallMethod(raw: string | undefined | null, isE2b: boolean): string {
+function _resolveInstallMethod(raw: string | undefined | null, isE2b: boolean): string {
   const normalized = raw?.trim();
   if (normalized && KNOWN_INSTALL_METHODS.has(normalized)) return normalized;
   if (isE2b) return "e2b";
@@ -256,7 +342,7 @@ export function _resolveInstallPreset(raw: string | undefined | null): string | 
  *
  * Exported for tests; not part of the public API.
  */
-export function _hasEmbeddingKey(env: NodeJS.ProcessEnv = process.env): boolean {
+function _hasEmbeddingKey(env: NodeJS.ProcessEnv = process.env): boolean {
   return !!(env.EMBEDDING_API_KEY || env.OPENAI_API_KEY);
 }
 
@@ -268,10 +354,8 @@ export function _hasEmbeddingKey(env: NodeJS.ProcessEnv = process.env): boolean 
  *
  * Exported for tests; not part of the public API.
  */
-export function _hasSlackChannel(env: NodeJS.ProcessEnv = process.env): boolean {
-  return (
-    !!(env.SLACK_BOT_TOKEN && env.SLACK_APP_TOKEN) && !isEnvFlagEnabled("SLACK_DISABLE", false, env)
-  );
+function _hasSlackChannel(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isSlackConfigured(env);
 }
 
 /**
@@ -281,7 +365,7 @@ export function _hasSlackChannel(env: NodeJS.ProcessEnv = process.env): boolean 
  *
  * Exported for tests; not part of the public API.
  */
-export function _hasEmailChannel(env: NodeJS.ProcessEnv = process.env): boolean {
+function _hasEmailChannel(env: NodeJS.ProcessEnv = process.env): boolean {
   return !!env.AGENTMAIL_WEBHOOK_SECRET && !isEnvFlagEnabled("AGENTMAIL_DISABLE", false, env);
 }
 
@@ -311,7 +395,7 @@ export async function initTelemetry(
   setConfig: (key: string, value: string) => Promise<void> | void,
   options: InitTelemetryOptions = {},
 ): Promise<void> {
-  if (!isEnabled()) return;
+  if (!isTelemetryEnabled()) return;
   source = sourceId;
   const generateIfMissing = options.generateIfMissing === true;
 
@@ -362,6 +446,129 @@ export async function initTelemetry(
     }
     // else: leave installationId = null; track() will no-op
   }
+
+  if (installationId) {
+    await loadOrgIdentity(getConfig, setConfig, generateIfMissing);
+    if (!generateIfMissing) {
+      // Workers cannot mint an org ID and the API server updates the org
+      // domain while they run, so they re-read both through the same
+      // config reader: soon after boot while the org ID is missing, hourly after.
+      identityReloader = () => loadOrgIdentity(getConfig, setConfig, false);
+      lastIdentityLoadAt = Date.now();
+    }
+  }
+}
+
+const ORG_IDENTITY_RETRY_MS = 60_000;
+const ORG_IDENTITY_REFRESH_MS = 60 * 60_000;
+
+/**
+ * Resolve the org ID and the org email domain.
+ *
+ * The org ID is `SWARM_ORG_ID` when it is a valid ID (cloud sets it), else the
+ * one persisted as `swarm_config.telemetry_org_id`, else (API server only) a
+ * newly minted `org_<16 hex>` that is persisted next to the installation ID.
+ * The API server also persists a valid `SWARM_ORG_ID`, so workers, which never
+ * see that env var, send the same org ID.
+ */
+async function loadOrgIdentity(
+  getConfig: (key: string) => Promise<string | undefined> | string | undefined,
+  setConfig: (key: string, value: string) => Promise<void> | void,
+  generateIfMissing: boolean,
+): Promise<void> {
+  const rawEnvOrg = process.env.SWARM_ORG_ID?.trim();
+  const envOrg = validOrgId(rawEnvOrg);
+  if (rawEnvOrg && !envOrg && generateIfMissing) {
+    console.log(
+      "telemetry: SWARM_ORG_ID is not org_<16 hex> or org_<27 alphanumerics>; using a derived org ID",
+    );
+  }
+
+  let stored: string | undefined;
+  try {
+    stored = validOrgId(await getConfig("telemetry_org_id"));
+  } catch {
+    // Config unreadable: fall through with what the env gives us.
+  }
+
+  if (generateIfMissing) {
+    const wanted = envOrg ?? stored ?? mintOrgId();
+    if (wanted !== stored) {
+      try {
+        await setConfig("telemetry_org_id", wanted);
+      } catch {
+        // Not persisted: this session still sends `wanted`, like the ephemeral install ID.
+      }
+    }
+    cachedOrgId = wanted;
+  } else {
+    cachedOrgId = envOrg ?? stored;
+  }
+
+  try {
+    cachedOrgDomain = validOrgDomain(await getConfig("telemetry_org_domain"));
+  } catch {
+    // Keep the previous value.
+  }
+}
+
+/** The current org ID: a valid `SWARM_ORG_ID` (re-read per event) or the resolved one. */
+function currentOrgId(): string | undefined {
+  return validOrgId(process.env.SWARM_ORG_ID) ?? cachedOrgId;
+}
+
+function maybeRefreshOrgIdentity(): void {
+  if (!identityReloader) return;
+  const now = Date.now();
+  const interval = currentOrgId() ? ORG_IDENTITY_REFRESH_MS : ORG_IDENTITY_RETRY_MS;
+  if (now - lastIdentityLoadAt < interval) return;
+  lastIdentityLoadAt = now;
+  identityReloader().catch(() => {});
+}
+
+/** API server only: publish the org admin's email domain (never the email). */
+export function setTelemetryOrgDomain(domain: string | null | undefined): void {
+  cachedOrgDomain = validOrgDomain(domain);
+}
+
+export type TelemetryDbEngine = "sqlite" | "postgres";
+
+/**
+ * API server only: publish the storage engine as the `db_engine` property on
+ * every event of this process. Workers do not know the engine and omit it.
+ */
+export function setTelemetryDbEngine(engine: TelemetryDbEngine | null | undefined): void {
+  cachedDbEngine = engine === "sqlite" || engine === "postgres" ? engine : undefined;
+}
+
+/**
+ * API server only: how to look up a user's role for `context.user_role`
+ * without an await. The resolver must be synchronous and cache-backed.
+ */
+export function setTelemetryRoleResolver(
+  resolver: ((userId: string) => TelemetryUserRole | undefined) | null,
+): void {
+  roleResolver = resolver;
+}
+
+/** API server only: cache-backed lookup of the actor's job function. */
+export function setTelemetryFunctionResolver(
+  resolver: ((userId: string) => EventContext["user_function"]) | null,
+): void {
+  functionResolver = resolver;
+}
+
+/**
+ * True when `track()` would send: telemetry is on, an install ID exists and an
+ * org ID resolved. Emitters that record "already sent" state check this first.
+ */
+export function isTelemetryReady(): boolean {
+  return isTelemetryEnabled() && installationId !== null && currentOrgId() !== undefined;
+}
+
+/** The install ID, or null before `initTelemetry` resolved one (or after opt-out). */
+export function getTelemetryInstallationId(): string | null {
+  return installationId;
 }
 
 /**
@@ -390,10 +597,12 @@ async function tryPersistInstalledAt(
   }
 }
 
-interface TrackOptions {
-  event: string;
-  properties?: Record<string, unknown>;
+export interface TrackOptions<E extends SwarmEventName> {
+  event: E;
+  properties: PropsFor<E>;
   metadata?: Record<string, unknown>;
+  /** Who caused the event. Omit for system events (`user_ref` is then null). */
+  actor?: TelemetryActor;
 }
 
 /**
@@ -422,29 +631,114 @@ function isCloudDeployment(): boolean {
   return raw === "true" || raw === "1";
 }
 
-function getTelemetryEnvironment(): string {
+let cachedIsGitCheckout: boolean | undefined;
+
+function getTelemetryEnvironment(packageRoot = new URL("../", import.meta.url)): string {
   const explicit = process.env.DESPLEGA_TELEMETRY_ENV?.trim();
   if (explicit) return explicit;
 
   // Do not default from NODE_ENV: shipped Bun/npm installs can report
   // "development" even when the operator did not choose a telemetry cohort.
-  if (process.env.NODE_ENV === "test") return "test";
-  return "production";
+  if (getNodeEnv() === "test") return "test";
+  // Git checkouts (including worktrees) are development; shipped packages omit .git.
+  if (cachedIsGitCheckout === undefined) {
+    try {
+      cachedIsGitCheckout = existsSync(new URL(".git", packageRoot));
+    } catch {
+      cachedIsGitCheckout = false;
+    }
+  }
+  return cachedIsGitCheckout ? "development" : "production";
 }
 
-/** Fire-and-forget telemetry event. Never throws, never blocks. */
-export function track(options: TrackOptions): void {
-  if (!isEnabled() || !installationId) return;
+/**
+ * Fire-and-forget telemetry event. Never throws, never blocks.
+ *
+ * Sends `schema_version: 2`: a `context` identity envelope (org, pseudonymous
+ * user, plan, deployment, version) and catalog-typed `properties`. Drops the
+ * event (rather than sending a half-identified one) until an org ID exists.
+ */
+export function track<E extends SwarmEventName>(options: TrackOptions<E>): void {
+  emit(
+    options.event,
+    options.properties as Record<string, unknown>,
+    options.metadata,
+    options.actor,
+  );
+}
+
+/**
+ * Relay an event the dashboard asked the API to send (`POST /api/telemetry/ui-event`).
+ * The route validates the name and properties against the catalog first, so this
+ * takes them untyped. `emitter` is the catalog `source` of the event (`ui` for
+ * most), so the envelope names the surface the event happened on.
+ */
+export function trackRelayed(
+  event: string,
+  properties: Record<string, unknown>,
+  options: { actor?: TelemetryActor; emitter: string },
+): void {
+  emit(event, properties, undefined, options.actor, options.emitter);
+}
+
+/**
+ * The untyped sender behind `track` and the typed `telemetry.*` wrappers.
+ *
+ * `retryWithout` names properties the receiver may not know yet. When the
+ * proxy answers 400 `unknown_property`, the event is sent once more without
+ * them, so an emitter that ships before its catalog change still delivers the
+ * fields the receiver already accepts.
+ */
+function emit(
+  event: string,
+  properties: Record<string, unknown>,
+  metadata?: Record<string, unknown>,
+  actor?: TelemetryActor,
+  emitter: string = source,
+  identity?: { orgName: string; orgWebsite: string },
+  retryWithout?: readonly string[],
+): void {
+  if (!isTelemetryEnabled() || !installationId) return;
+  maybeRefreshOrgIdentity();
+  const orgId = currentOrgId();
+  if (!orgId) return;
   try {
+    const occurredAt = new Date().toISOString();
+    const sentFor = installationId;
+    const isCloud = cachedIsCloud || isCloudDeployment();
+    const orgIdentity = identity
+      ? { ...getOrgIdentity(), organization_name: identity.orgName }
+      : getOrgIdentity();
+    const userId = actor?.userId?.trim() || undefined;
     const payload = {
+      schema_version: 2 as const,
       product: PRODUCT,
-      event: options.event,
-      occurred_at: new Date().toISOString(),
-      source,
+      event,
+      occurred_at: occurredAt,
+      source: emitter,
       actor_mode: "anonymous" as const,
       actor_anonymous_id: installationId,
-      properties: {
-        ...(options.properties ?? {}),
+      context: buildContext({
+        orgId,
+        orgName: orgIdentity.organization_name,
+        orgDomain: cachedOrgDomain,
+        orgWebsite: identity?.orgWebsite ?? normalizeOrgWebsite(process.env.SWARM_ORG_WEBSITE),
+        installationId,
+        actor: userId ? { userId, role: actor?.role ?? roleResolver?.(userId) ?? null } : undefined,
+        isCloud,
+        isE2b: cachedIsE2b,
+        swarmVersion: pkg.version,
+        installMethod: cachedInstallMethod,
+        installPreset: cachedInstallPreset,
+        acquisitionSource: process.env.SWARM_ORG_ACQUISITION_SOURCE,
+        teamSize: process.env.SWARM_ORG_TEAM_SIZE,
+        useCase: process.env.SWARM_ORG_USE_CASE,
+        userFunction: userId ? functionResolver?.(userId) : undefined,
+      }),
+      properties: normalizeProperties(event, {
+        ...properties,
+        // Legacy keys, kept during the v1 window so dashboards that still read
+        // properties_json keep working; v2 carries the same facts in `context`.
         // Cloud-cohort signal. Two independent signals OR'd together:
         // `cachedIsCloud` (MCP_BASE_URL points at a host we own, resolved at
         // init time) catches self-host operators who point their swarm at
@@ -461,7 +755,7 @@ export function track(options: TrackOptions): void {
         // caller-supplied keys can never spoof the cohort classification.
         // The hostname is intentionally NOT included — telemetry must stay
         // anonymous, and the boolean is sufficient to split cloud vs self-host.
-        is_cloud: cachedIsCloud || isCloudDeployment(),
+        is_cloud: isCloud,
         is_e2b: cachedIsE2b,
         swarmVersion: pkg.version,
         // Instrumentation-gap closure (2026-07-29): activation-funnel signals.
@@ -473,25 +767,40 @@ export function track(options: TrackOptions): void {
         has_email_channel: cachedHasEmailChannel,
         has_notification_channel: cachedHasSlackChannel || cachedHasEmailChannel,
         install_method: cachedInstallMethod,
-      },
+        // API-server events only; spread LAST so callers can't spoof it.
+        ...(cachedDbEngine ? { db_engine: cachedDbEngine } : {}),
+      }),
       metadata: {
         transport: "https",
-        schema_version: 1,
         environment: getTelemetryEnvironment(),
         is_cloud: isCloudDeployment(),
-        ...getOrgIdentity(),
+        ...orgIdentity,
         // Optional — only present when known, same pattern as organization_*.
         ...(cachedInstallPreset ? { install_preset: cachedInstallPreset } : {}),
         ...(installedAt ? { install_created_at: installedAt } : {}),
-        ...options.metadata,
+        ...metadata,
       },
     };
-    fetch(TELEMETRY_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    }).catch(() => {});
+    const post = (body: typeof payload) =>
+      fetch(TELEMETRY_ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+    post(payload)
+      .then(async (first) => {
+        let response = first;
+        if (!response.ok && retryWithout?.length && response.status === 400) {
+          const problem = (await response.json().catch(() => null)) as { code?: unknown } | null;
+          if (problem?.code !== "unknown_property") return;
+          const properties = { ...payload.properties };
+          for (const key of retryWithout) delete properties[key];
+          response = await post({ ...payload, properties });
+        }
+        if (response.ok) ingestObserver?.({ installationId: sentFor, occurredAt });
+      })
+      .catch(() => {});
   } catch {
     // Never throw
   }
@@ -502,8 +811,10 @@ export function track(options: TrackOptions): void {
  * Do not call from production code.
  */
 export function _resetTelemetryStateForTests(): void {
+  cachedIsGitCheckout = undefined;
   installationId = null;
   installedAt = null;
+  ingestObserver = null;
   source = "unknown";
   cachedIsCloud = false;
   cachedIsE2b = false;
@@ -512,6 +823,18 @@ export function _resetTelemetryStateForTests(): void {
   cachedHasEmailChannel = false;
   cachedInstallMethod = "manual";
   cachedInstallPreset = undefined;
+  cachedOrgId = undefined;
+  cachedOrgDomain = undefined;
+  cachedDbEngine = undefined;
+  roleResolver = null;
+  functionResolver = null;
+  identityReloader = null;
+  lastIdentityLoadAt = 0;
+}
+
+/** Test-only: read the org ID resolved at init. */
+export function _getOrgIdForTests(): string | undefined {
+  return cachedOrgId;
 }
 
 /** Test-only: read the resolved install ID. */
@@ -525,61 +848,123 @@ export function _getInstalledAtForTests(): string | null {
 }
 
 export const telemetry = {
-  taskEvent(
-    event: string,
-    props: {
-      taskId: string;
-      source?: string;
-      durationMs?: number;
-      hasParent?: boolean;
-      agentId?: string;
-      priority?: number;
-      [k: string]: unknown;
-    },
+  taskEvent<S extends EventSuffix<"task">>(
+    event: S,
+    props: FamilyProps<"task", S>,
+    actor?: TelemetryActor,
   ): void {
-    track({ event: `task.${event}`, properties: props });
+    emit(`task.${event}`, props as Record<string, unknown>, undefined, actor);
   },
 
-  server(event: string, props?: Record<string, unknown>): void {
-    track({ event: `server.${event}`, properties: props ?? {} });
+  server<S extends EventSuffix<"server">>(event: S, props: FamilyProps<"server", S>): void {
+    emit(`server.${event}`, props as Record<string, unknown>, undefined);
   },
 
-  session(event: string, props: { agentId: string; taskId?: string; [k: string]: unknown }): void {
-    track({ event: `session.${event}`, properties: props });
+  session<S extends EventSuffix<"session">>(
+    event: S,
+    props: FamilyProps<"session", S>,
+    actor?: TelemetryActor,
+  ): void {
+    emit(`session.${event}`, props as Record<string, unknown>, undefined, actor);
   },
 
-  schedule(event: string, props: Record<string, unknown>): void {
-    track({ event: `schedule.${event}`, properties: props });
+  schedule<S extends EventSuffix<"schedule">>(event: S, props: FamilyProps<"schedule", S>): void {
+    emit(`schedule.${event}`, props as Record<string, unknown>, undefined);
   },
 
-  workflow(event: string, props: Record<string, unknown>): void {
-    track({ event: `workflow.${event}`, properties: props });
+  workflow<S extends EventSuffix<"workflow">>(
+    event: S,
+    props: FamilyProps<"workflow", S>,
+    actor?: TelemetryActor,
+  ): void {
+    emit(`workflow.${event}`, props as Record<string, unknown>, undefined, actor);
   },
 
-  agent(event: string, props: Record<string, unknown>): void {
-    track({ event: `agent.${event}`, properties: props });
+  agent<S extends EventSuffix<"agent">>(event: S, props: FamilyProps<"agent", S>): void {
+    emit(`agent.${event}`, props as Record<string, unknown>, undefined);
+  },
+
+  onboarding<S extends EventSuffix<"onboarding">>(
+    event: S,
+    props: Omit<FamilyProps<"onboarding", S>, "seconds_since_install">,
+    actor?: TelemetryActor,
+  ): void {
+    const installedAtMs = installedAt ? Date.parse(installedAt) : Number.NaN;
+    const secondsSinceInstall = Number.isFinite(installedAtMs)
+      ? Math.max(0, Math.floor((Date.now() - installedAtMs) / 1_000))
+      : undefined;
+    emit(
+      `onboarding.${event}`,
+      {
+        ...props,
+        ...(secondsSinceInstall !== undefined
+          ? { seconds_since_install: secondsSinceInstall }
+          : {}),
+      },
+      undefined,
+      actor,
+    );
+  },
+
+  /**
+   * Public-ranking events. The API passes the org identity it just read from
+   * config, so a listing built right after an identity edit still matches the
+   * envelope's `org_name` / `org_website` (the proxy rejects a mismatch) before
+   * the debounced config reload updates `process.env`.
+   */
+  ranking<S extends EventSuffix<"ranking">>(
+    event: S,
+    props: FamilyProps<"ranking", S>,
+    identity?: { orgName: string; orgWebsite: string },
+  ): void {
+    emit(
+      `ranking.${event}`,
+      props as Record<string, unknown>,
+      undefined,
+      undefined,
+      source,
+      identity,
+    );
+  },
+
+  org<S extends EventSuffix<"org">>(
+    event: S,
+    props: FamilyProps<"org", S>,
+    options?: { retryWithout?: readonly (keyof FamilyProps<"org", S> & string)[] },
+  ): void {
+    emit(
+      `org.${event}`,
+      props as Record<string, unknown>,
+      undefined,
+      undefined,
+      source,
+      undefined,
+      options?.retryWithout,
+    );
   },
 
   integration(
-    event: string,
+    event: "connected",
     props: { type: IntegrationType; provider?: IntegrationProvider; first_of_type: boolean },
+    actor?: TelemetryActor,
   ): void {
     const type = KNOWN_INTEGRATION_TYPES.has(props.type) ? props.type : "other";
     const provider = props.provider
       ? integrationProviderEntry(props.provider)?.provider
       : undefined;
-    track({
-      event: `integration.${event}`,
-      properties: {
-        type,
-        ...(provider ? { provider } : {}),
-        first_of_type: props.first_of_type,
-      },
-    });
+    emit(
+      `integration.${event}`,
+      { type, ...(provider ? { provider } : {}), first_of_type: props.first_of_type },
+      undefined,
+      actor,
+    );
   },
 
-  compaction(event: string, props: Record<string, unknown>): void {
-    track({ event: `compaction.${event}`, properties: props });
+  compaction<S extends EventSuffix<"compaction">>(
+    event: S,
+    props: FamilyProps<"compaction", S>,
+  ): void {
+    emit(`compaction.${event}`, props as Record<string, unknown>, undefined);
   },
 };
 
@@ -593,12 +978,18 @@ export function emitIntegrationConnected(
   providerSlug: string | null | undefined,
   firstOfType: boolean,
 ): boolean {
-  if (!isEnabled() || !installationId) return false;
+  if (!isTelemetryEnabled() || !installationId) return false;
   const provider = _resolveIntegrationProvider(providerSlug);
-  telemetry.integration("connected", {
-    type,
-    ...(provider ? { provider } : {}),
-    first_of_type: firstOfType,
-  });
+  telemetry.integration(
+    "connected",
+    {
+      type,
+      ...(provider ? { provider } : {}),
+      first_of_type: firstOfType,
+    },
+    // The user whose request connected it, when there is one (a boot-time
+    // built-in connection has none, so user_ref is null).
+    { userId: getCurrentRequestUserId() ?? null },
+  );
   return true;
 }

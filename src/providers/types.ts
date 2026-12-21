@@ -11,10 +11,26 @@ export type CostModelUsage = {
 
 /** Data for session cost tracking. Shared across all provider adapters. */
 export interface CostData {
+  /** Stable report identity and attribution captured by the worker at execution start. */
+  id?: string;
+  credentialKeyType?: string | null;
+  credentialKeySuffix?: string | null;
+  harness?: ProviderName | null;
   sessionId: string;
   taskId?: string;
   agentId: string;
   totalCostUsd: number;
+  /**
+   * `totalCostUsd` is what the model provider charged, not a token estimate,
+   * so it wins over the pricing table (opencode on OpenRouter).
+   */
+  harnessCostBilled?: boolean;
+  /**
+   * The token counts were summed from per-message usage because the session
+   * ended without its final cost report (Claude killed before its `result`
+   * event). The API prices them and tags the row `costSource: 'estimated'`.
+   */
+  estimated?: boolean;
   inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
@@ -28,7 +44,11 @@ export interface CostData {
   cacheWrite1hTokens?: number;
   /** Migration 063: codex reasoning_output_tokens (and similar) for reasoning models. */
   reasoningOutputTokens?: number;
-  /** Migration 063: claude extended-thinking tokens from CLI's `usage.thinking_input_tokens`. */
+  /**
+   * Migration 063: claude extended-thinking tokens from the result line's
+   * `usage.output_tokens_details.thinking_tokens`. Informational: they are a
+   * subset of `outputTokens` and already priced there.
+   */
   thinkingTokens?: number;
   /** Complete per-model usage, including sidechain/subagent tokens when available. */
   models?: CostModelUsage[];
@@ -46,11 +66,29 @@ export interface CostData {
    * for every provider with seeded pricing rows, so every adapter should
    * populate this field.
    */
-  provider?: "claude" | "claude-managed" | "codex" | "pi" | "opencode" | "devin" | "acp";
+  provider?:
+    | "claude"
+    | "claude-managed"
+    | "codex"
+    | "pi"
+    | "opencode"
+    | "devin"
+    | "acp"
+    | "dsh"
+    | "cursor"
+    | "amp"
+    | "grok"
+    | "fx"
+    | "antigravity";
 }
 
 import type { ProviderName, SteerMode } from "../types";
 import type { RateLimitWindowTelemetry } from "../utils/error-tracker";
+import type { ModelFamily } from "../utils/model-rate-limit-windows";
+import type {
+  ProviderAccountTelemetry,
+  RateLimitReplacement,
+} from "../utils/provider-account-telemetry";
 import type { ReasoningEffort } from "./reasoning-effort";
 
 /** Normalized event emitted by any provider adapter. */
@@ -69,8 +107,24 @@ export type ProviderEvent =
       content: string;
       messageId?: string;
     }
-  | { type: "tool_start"; toolCallId: string; toolName: string; args: unknown }
-  | { type: "tool_end"; toolCallId: string; toolName: string; result: unknown }
+  | {
+      type: "tool_start";
+      toolCallId: string;
+      toolName: string;
+      args: unknown;
+      /** The harness supplies the arguments for loop detection on tool_end. */
+      argsPending?: true;
+    }
+  | {
+      type: "tool_end";
+      toolCallId: string;
+      toolName: string;
+      result: unknown;
+      /** Final arguments for a call whose tool_start marked argsPending. */
+      finalArgs?: unknown;
+      /** The tool call failed. Set by adapters whose harness reports it; absent means unknown. */
+      isError?: boolean;
+    }
   | { type: "result"; cost: CostData; output?: string; isError: boolean; errorCategory?: string }
   | { type: "error"; message: string; category?: string }
   | { type: "raw_log"; content: string }
@@ -102,14 +156,23 @@ export type ProviderEvent =
       contextTotalTokens: number;
     };
 
+/** Private copies of an agent's profile instructions; never profile sync sources. */
+export interface SessionInstructionFiles {
+  claudeMdPath: string;
+  toolsMdPath: string;
+}
+
 /** Configuration passed to a provider adapter to create a session. */
 export interface ProviderSessionConfig {
   prompt: string;
   systemPrompt: string;
+  instructionFiles?: SessionInstructionFiles;
   model: string;
   role: string;
   agentId: string;
   taskId: string;
+  /** Claim epoch stamped by the server when this attempt was claimed or started. */
+  claimEpoch?: number;
   apiUrl: string;
   apiKey: string;
   cwd: string;
@@ -123,16 +186,38 @@ export interface ProviderSessionConfig {
    */
   resumeSessionId?: string;
   iteration?: number;
+  /**
+   * The runner's session id, the key of the session's request composition
+   * manifests. Adapters with a payload hook (pi, opencode) post theirs under it.
+   */
+  runnerSessionId?: string;
   logFile: string;
   /** Extra CLI args — used by Claude adapter, ignored by others. */
   additionalArgs?: string[];
   /** Resolved environment variables to pass to the spawned process. */
   env?: Record<string, string>;
   /**
+   * W3C trace headers (`traceparent`, `tracestate`) naming the `worker.session`
+   * span. Adapters add them to the swarm MCP server's headers so the API's
+   * `POST /mcp` spans nest under the session. Empty or unset when OTel is off.
+   */
+  traceHeaders?: Record<string, string>;
+  /**
    * Codex OAuth pool slot selected for this task. When set, the Codex adapter
    * uses this slot for token refresh write-back instead of defaulting to slot 0.
    */
   codexSlot?: number;
+  /**
+   * Antigravity OAuth pool slot selected for this task. When set, the
+   * Antigravity adapter loads and materializes that exact slot's token file.
+   */
+  antigravitySlot?: number;
+  /**
+   * Expected 5-character key suffix of the Antigravity account selected for
+   * `antigravitySlot`. Revalidated before launch so an account replacement
+   * between selection and session start never attributes usage to the wrong account.
+   */
+  antigravityKeySuffix?: string;
   /**
    * Resolved reasoning/effort level for this session (task field, when one
    * exists, → agent-scoped `REASONING_EFFORT_OVERRIDE` → undefined). Resolved
@@ -143,6 +228,21 @@ export interface ProviderSessionConfig {
    * (Phase 4).
    */
   reasoningEffort?: ReasoningEffort;
+  /**
+   * Called with the skill name when the adapter loads a skill from the prompt
+   * itself: `resolveSlashSkillPrompt` inlined a leading `/name`, or pi
+   * expanded `/skill:name`. No tool call happens on that path, so the runner
+   * records `skill.invoke` (`via: "prompt"`) from this callback.
+   */
+  onPromptSkill?: (skillName: string) => void;
+  /**
+   * The task's effective `outputSchema`. Codex constrains each turn's final
+   * message with it and re-prompts once when the session ends without a
+   * matching result; other adapters ignore it.
+   */
+  outputSchema?: Record<string, unknown>;
+  /** Caller-supplied, harness-agnostic task metadata (`task.metadata`). */
+  taskMetadata?: Record<string, unknown>;
 }
 
 export type SteerDelivery = { mode: SteerMode; text: string };
@@ -157,6 +257,13 @@ export interface ProviderSession {
   onEvent(listener: (event: ProviderEvent) => void): void;
   waitForCompletion(): Promise<ProviderResult>;
   abort(reason?: string): Promise<void>;
+  /**
+   * Optional. Stop taking input so the session ends after its current turn and
+   * still emits its final report (Claude's `result` carries the cost). The
+   * runner calls it when the task already turned terminal server-side, then
+   * aborts once `RUNNER_TERMINAL_TASK_GRACE_MS` passes. Absent: abort at once.
+   */
+  finishInput?(): void;
   /** Optional. Absent means the provider cannot accept mid-run input. */
   deliverSteering?(delivery: SteerDelivery): Promise<SteerDeliveryResult>;
   /**
@@ -177,6 +284,13 @@ export interface ProviderResult {
   output?: string;
   isError: boolean;
   errorCategory?: string;
+  /**
+   * `harness`: the session ended on an exception the adapter did not trace to
+   * the model provider (MCP or tool transport, the harness's own IPC). Its
+   * text never moves the task to a fallback profile. Unset: a provider
+   * response or the adapter's own error tracking decided the failure.
+   */
+  errorOrigin?: "harness";
   /** Human-readable failure reason built from error tracking. */
   failureReason?: string;
   /**
@@ -184,7 +298,8 @@ export interface ProviderResult {
    * `rate_limit_event` line in the Claude CLI stream. Only set by the Claude
    * adapter when a `status: "rejected"` event is present. Already clamped to
    * [now+60s, now+7d] at the source. The runner uses this as tier-1 of the
-   * three-tier cooldown resolver.
+   * three-tier cooldown resolver. A model-scoped rejection (Fable/Opus/Sonnet
+   * weekly window) never sets this field — see `modelRateLimit` below.
    */
   rateLimitResetAt?: string;
   /**
@@ -193,6 +308,22 @@ export interface ProviderResult {
    * Best-effort and informational; consumers must tolerate it being absent.
    */
   rateLimitWindows?: RateLimitWindowTelemetry;
+  providerAccount?: ProviderAccountTelemetry;
+  rateLimitReplacements?: RateLimitReplacement[];
+  /**
+   * A rejected model-scoped weekly window (`seven_day_opus`, `seven_day_sonnet`,
+   * `seven_day_overage_included` — the Fable window) observed in this session.
+   * Set instead of `rateLimitResetAt`: a model-scoped rejection blocks only that
+   * model family on this key, not the whole key. `observedAt` is when the
+   * rejection event arrived; it orders the report against other workers'.
+   */
+  modelRateLimit?: { window: string; model: ModelFamily; resetAt: string; observedAt?: string };
+  /**
+   * Set when the Claude CLI sent a rejected `rate_limit_event` with
+   * `errorCode: "credits_required"`: the key's seat cannot run the model. Not
+   * a rate limit, so `rateLimitResetAt` is never set from that event.
+   */
+  creditsRequired?: { observedAt: string; overageDisabledReason?: string };
   /**
    * Reasoning/effort level the adapter actually applied (Phase 4). `null`
    * means `applyReasoningEffort()` returned `noop` (capability rejected the
@@ -206,6 +337,8 @@ export interface ProviderResult {
 export interface ProviderTraits {
   /** Provider can call MCP tools (store-progress, task-action, skills, slack-reply, etc.) */
   hasMcp: boolean;
+  /** Provider hides MCP tools behind a native tool search. Defaults to false. */
+  hasToolSearch?: boolean;
   /**
    * Provider discovers installed skills on its own — it reads the local skills
    * tree and ambient-injects each skill's name + description into the session
@@ -215,10 +348,18 @@ export interface ProviderTraits {
    * agent never learns they exist. Defaults to true when omitted.
    */
   nativeSkillDiscovery?: boolean;
-  /** Provider runs in the local Docker container with /workspace, identity files, agent-fs, PM2, etc. */
+  /** Provider runs in the local Docker container with /workspace, identity files, agent-fs, etc. */
   hasLocalEnvironment: boolean;
   /** Live steering modes supported by this provider. Absent means none. */
   steerModes?: SteerMode[];
+}
+
+/** Optional result returned by `ProviderAdapter.resolveTaskMetadata`. */
+export interface TaskMetadataResolution {
+  /** Metadata keys recognized by this adapter. */
+  handledKeys?: string[];
+  /** Non-fatal error or warning messages to log before starting the session. */
+  warnings?: string[];
 }
 
 /** Main contract for a harness provider adapter. */
@@ -226,6 +367,17 @@ export interface ProviderAdapter {
   readonly name: string;
   readonly traits: ProviderTraits;
   createSession(config: ProviderSessionConfig): Promise<ProviderSession>;
+  /** Whether runner prompt preparation should skip checkout-supplied instructions for this task. */
+  skipsRepositoryInstructions?(metadata: ProviderSessionConfig["taskMetadata"]): boolean;
+  /**
+   * Optional. Validate or interpret `task.metadata` before `createSession`.
+   * Adapters that omit this method ignore task metadata; the runner logs an
+   * error and fails safe when unsupported harness hints are present.
+   */
+  resolveTaskMetadata?(
+    metadata: Record<string, unknown>,
+    config: ProviderSessionConfig,
+  ): Promise<TaskMetadataResolution | undefined> | TaskMetadataResolution | undefined;
   canResume(sessionId: string): Promise<boolean>;
   formatCommand(commandName: string): string;
 }
@@ -268,6 +420,8 @@ export interface CredStatus {
    * string signals Bedrock mode with `AWS_REGION` unset (no region fabricated).
    */
   bedrockRegion?: string;
+  /** Pi-mono only: the `opencode-go` model ids pi-ai resolves. Undefined for other harnesses. */
+  opencodeGoModels?: string[];
 }
 
 /**

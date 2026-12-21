@@ -6,8 +6,21 @@ import * as z from "zod";
 import { getAgentById, updateAgentProfile } from "@/be/db";
 import { can } from "@/rbac";
 import { createToolRegistrar, swarmToolOutputSchema, toolErr, toolOk } from "@/tools/utils";
-import { type Agent, AgentAvatarSchema, AgentStatusSchema, ProviderNameSchema } from "@/types";
+import {
+  type Agent,
+  AgentAvatarSchema,
+  AgentSlackIconSchema,
+  AgentStatusSchema,
+  ProviderNameSchema,
+} from "@/types";
 import { MAX_PROFILE_FILE_LENGTH } from "@/utils/constants";
+import {
+  HEARTBEAT_MD_PATH,
+  IDENTITY_MD_PATH,
+  SETUP_SCRIPT_PATH,
+  SOUL_MD_PATH,
+  TOOLS_MD_PATH,
+} from "@/utils/profile-paths";
 
 // Loose mirror of AgentSchema for tool output: every field optional, no
 // datetime/uuid format pins, nested blobs collapsed to permissive objects.
@@ -33,6 +46,7 @@ const agentOutputShape = z.looseObject({
   credentialMissing: z.array(z.string()).nullable().optional(),
   credStatus: z.looseObject({}).nullable().optional(),
   avatar: z.looseObject({}).nullable().optional(),
+  slackIcon: z.looseObject({}).nullable().optional(),
   createdAt: z.string().optional(),
   lastUpdatedAt: z.string().optional(),
 });
@@ -152,7 +166,12 @@ export const registerUpdateProfileTool = (server: McpServer) => {
         avatar: AgentAvatarSchema.nullable()
           .optional()
           .describe(
-            "Custom avatar: { type: 'lucide', icon: '<kebab-case-lucide-name>', color?: '#RRGGBB' }. Pass null to reset to the default deterministic icon/color.",
+            "Custom avatar, one of: { type: 'lucide', icon: '<kebab-case-lucide-name>', color?: '#RRGGBB' }; { type: 'url', url: 'https://…' } (https image, no credentials); { type: 'agent-fs', path: '/agents/<id>/avatar.png', orgId?, driveId? } (an image in agent-fs; pass both IDs or neither for the swarm drive). An image that cannot load falls back to the default glyph. Pass null to reset to the default deterministic icon/color.",
+          ),
+        slackIcon: AgentSlackIconSchema.nullable()
+          .optional()
+          .describe(
+            "Slack icon for this agent's messages: { type: 'emoji', emoji: ':owl:' } or { type: 'url', url: 'https://…' }, or { type: 'app' } for the Slack app's own icon. A link Slack cannot load falls back to the Slack app's icon. Pass null to reset to the default.",
           ),
       }),
       outputSchema: swarmToolOutputSchema({
@@ -174,6 +193,7 @@ export const registerUpdateProfileTool = (server: McpServer) => {
         toolsMd,
         heartbeatMd,
         avatar,
+        slackIcon,
       },
       requestInfo,
       _meta,
@@ -228,10 +248,11 @@ export const registerUpdateProfileTool = (server: McpServer) => {
         setupScript === undefined &&
         toolsMd === undefined &&
         heartbeatMd === undefined &&
-        avatar === undefined
+        avatar === undefined &&
+        slackIcon === undefined
       ) {
         return toolErr(
-          "At least one field (name, description, role, capabilities, claudeMd, soulMd, identityMd, setupScript, toolsMd, heartbeatMd, or avatar) must be provided.",
+          "At least one field (name, description, role, capabilities, claudeMd, soulMd, identityMd, setupScript, toolsMd, heartbeatMd, avatar, or slackIcon) must be provided.",
           { data: { yourAgentId: requestInfo.agentId } },
         );
       }
@@ -254,7 +275,7 @@ export const registerUpdateProfileTool = (server: McpServer) => {
 
         // Apply name and profile fields in one DB transaction so validation or
         // update failures cannot leave a partially-applied combined payload.
-        // `avatar` is spread in only when present so `null` (reset) stays
+        // `avatar` and `slackIcon` are spread in only when present so `null` (reset) stays
         // distinguishable from "not provided".
         agent = await updateAgentProfile(
           targetAgentId,
@@ -270,6 +291,7 @@ export const registerUpdateProfileTool = (server: McpServer) => {
             toolsMd,
             heartbeatMd,
             ...(avatar !== undefined ? { avatar } : {}),
+            ...(slackIcon !== undefined ? { slackIcon } : {}),
           },
           {
             changeSource: isUpdatingSelf ? "self_edit" : "lead_coaching",
@@ -314,35 +336,35 @@ export const registerUpdateProfileTool = (server: McpServer) => {
         if (isUpdatingSelf && requestInfo.agentId === process.env.AGENT_ID) {
           if (soulMd !== undefined) {
             try {
-              await Bun.write("/workspace/SOUL.md", soulMd);
+              await Bun.write(SOUL_MD_PATH, soulMd);
             } catch {
               /* ignore */
             }
           }
           if (identityMd !== undefined) {
             try {
-              await Bun.write("/workspace/IDENTITY.md", identityMd);
+              await Bun.write(IDENTITY_MD_PATH, identityMd);
             } catch {
               /* ignore */
             }
           }
           if (setupScript !== undefined) {
             try {
-              await Bun.write("/workspace/start-up.sh", `#!/bin/bash\n${setupScript}\n`);
+              await Bun.write(SETUP_SCRIPT_PATH, `#!/bin/bash\n${setupScript}\n`);
             } catch {
               /* ignore */
             }
           }
           if (toolsMd !== undefined) {
             try {
-              await Bun.write("/workspace/TOOLS.md", toolsMd);
+              await Bun.write(TOOLS_MD_PATH, toolsMd);
             } catch {
               /* ignore */
             }
           }
           if (heartbeatMd !== undefined) {
             try {
-              await Bun.write("/workspace/HEARTBEAT.md", heartbeatMd);
+              await Bun.write(HEARTBEAT_MD_PATH, heartbeatMd);
             } catch {
               /* ignore */
             }
@@ -361,6 +383,7 @@ export const registerUpdateProfileTool = (server: McpServer) => {
         if (toolsMd !== undefined) updatedFields.push("toolsMd");
         if (heartbeatMd !== undefined) updatedFields.push("heartbeatMd");
         if (avatar !== undefined) updatedFields.push("avatar");
+        if (slackIcon !== undefined) updatedFields.push("slackIcon");
 
         const targetLabel = isUpdatingSelf ? "own" : `agent ${targetAgentId}`;
         return toolOk(`Updated ${targetLabel} profile: ${updatedFields.join(", ")}.`, {

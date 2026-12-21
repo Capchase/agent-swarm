@@ -322,6 +322,7 @@ describe("Heartbeat — reroute-decision fallback (DES-523)", () => {
 
     // R1 was terminalized (no longer pending) and a Lead-owned decision exists.
     expect((await getTaskById(r1.id))!.status).not.toBe("pending");
+    expect((await getTaskById(r1.id))!.statusKind).toBe("system");
     const decisions = (await getChildTasks(original.id)).filter(
       (c) => c.taskType === "reroute-decision",
     );
@@ -404,6 +405,7 @@ describe("Heartbeat — reroute-decision fallback (DES-523)", () => {
     ).toBe(0);
     const updated = (await getTaskById(capped.id))!;
     expect(updated.status).toBe("failed");
+    expect(updated.statusKind).toBe("error");
     expect(updated.failureReason).toBe(RESUME_BUDGET_EXHAUSTED_REASON);
   });
 
@@ -453,6 +455,8 @@ describe("Heartbeat — reroute-decision fallback (DES-523)", () => {
       {
         task: "Resume the crashed work on B",
         agentId: agentB.id,
+        routingReason: "reroute_fault",
+        routingNote: "This test explicitly selects the target worker",
         taskType: "resume",
         parentTaskId: original.id,
         allowDuplicate: true,
@@ -549,36 +553,6 @@ describe("Heartbeat — reroute-decision fallback (DES-523)", () => {
     expect(
       (await getChildTasks(original.id)).filter((c) => c.taskType === "reroute-decision").length,
     ).toBe(0);
-  });
-
-  test("a pin at generation MAX-1 escalates (not budget-failed) with next-generation = MAX", async () => {
-    await createAgent({ name: "lead", isLead: true, status: "busy" });
-    const agent = await createAgent({ name: "coder-genmax", isLead: false, status: "idle" });
-    const original = await createTaskExtended("near-cap work", { agentId: agent.id });
-    await startTask(original.id);
-    const r = await createTaskExtended("resume near cap", {
-      agentId: agent.id,
-      parentTaskId: original.id,
-      taskType: "resume",
-      tags: [
-        "auto-resume",
-        "reason:crash_recovery",
-        `${RESUME_GENERATION_TAG_PREFIX}${maxResumeGenerations() - 1}`,
-        CRASH_RECOVERY_PIN_TAG,
-      ],
-    });
-    await supersedeTask(original.id, { reason: "crash", resumeTaskId: r.id });
-    await ageCreatedAtPastGrace(r.id);
-
-    const findings = await codeLevelTriage();
-
-    expect(findings.escalatedReroutes.length).toBe(1);
-    const decision = (await getChildTasks(original.id)).find(
-      (c) => c.taskType === "reroute-decision",
-    );
-    expect(decision).toBeDefined();
-    // generation_next derives from the failed pin (MAX-1) → MAX.
-    expect(decision!.task).toContain(`${RESUME_GENERATION_TAG_PREFIX}${maxResumeGenerations()}`);
   });
 
   // --------------------------------------------------------------------------

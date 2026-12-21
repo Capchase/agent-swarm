@@ -27,6 +27,7 @@
  * but it must be VISIBLE.
  */
 
+import { rename } from "node:fs/promises";
 import { resolveTemplateAsync } from "../prompts/resolver.ts";
 import type { Agent, ProfileExpectedHashes, SwarmEvent } from "../types.ts";
 import { MAX_PROFILE_FILE_LENGTH } from "../utils/constants.ts";
@@ -35,15 +36,28 @@ import {
   type BudgetedIdentityField,
   IDENTITY_FIELD_BUDGETS,
 } from "../utils/identity-field-budget.ts";
+import {
+  HEARTBEAT_MD_PATH,
+  IDENTITY_BASELINES_PATH,
+  IDENTITY_MD_PATH,
+  SETUP_SCRIPT_PATH,
+  SOUL_MD_PATH,
+  TOOLS_MD_PATH,
+  WORKSPACE_CLAUDE_MD_PATH,
+} from "../utils/profile-paths.ts";
 import { scrubSecrets } from "../utils/secret-scrubber.ts";
 import { prependContextPreamble } from "./context-preamble.ts";
 import "./templates.ts";
 
-export const SOUL_MD_PATH = "/workspace/SOUL.md";
-export const IDENTITY_MD_PATH = "/workspace/IDENTITY.md";
-export const TOOLS_MD_PATH = "/workspace/TOOLS.md";
-export const HEARTBEAT_MD_PATH = "/workspace/HEARTBEAT.md";
-export const SETUP_SCRIPT_PATH = "/workspace/start-up.sh";
+export {
+  HEARTBEAT_MD_PATH,
+  IDENTITY_BASELINES_PATH,
+  IDENTITY_MD_PATH,
+  SETUP_SCRIPT_PATH,
+  SOUL_MD_PATH,
+  TOOLS_MD_PATH,
+  WORKSPACE_CLAUDE_MD_PATH,
+};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Identity-file baseline hashes — prevents session-end sync from clobbering
@@ -52,13 +66,14 @@ export const SETUP_SCRIPT_PATH = "/workspace/start-up.sh";
 // Flow:
 //   1. Runner writes DB content → /workspace/*.md at session start.
 //   2. Runner records SHA-256 hashes of the written content (the "baselines").
-//   3. At session end, sync compares current file hash against its baseline.
+//   3. Every sync (session end AND on-edit) compares each file's hash against
+//      its baseline.
 //      - Hash matches → file untouched by the agent → skip sync (preserves
 //        any DB-side edits Lead made during the session).
 //      - Hash differs → agent modified the file → sync it back to DB.
+//   4. After the API accepts a file, its baseline advances to the synced hash,
+//      so a file edited once is not re-sent over a later DB-side edit.
 // ──────────────────────────────────────────────────────────────────────────
-export const IDENTITY_BASELINES_PATH = "/tmp/identity-baselines.json";
-
 export type IdentityBaselines = Record<string, string>;
 
 export function contentSha256(content: string): string {
@@ -145,10 +160,8 @@ const PROFILE_FIELD_DETAILS: Record<
     recoveryGuidance: `Inspect and shrink the live ${IDENTITY_MD_PATH} first, moving durable tail content into memory. After a worker restart, use ${IDENTITY_MD_PATH}.pre-boot-<timestamp>.bak as the fallback copy of the rejected content.`,
   },
   claudeMd: {
-    label:
-      "claudeMd (/workspace/CLAUDE.md for non-Claude harnesses; ~/.claude/CLAUDE.md for Claude)",
-    recoveryGuidance:
-      "Inspect and shrink the live CLAUDE.md source first, moving durable tail content into memory. After a worker restart, non-Claude harnesses can use /workspace/CLAUDE.md.pre-boot-<timestamp>.bak as the fallback copy; Claude's native ~/.claude/CLAUDE.md source is not archived by that boot step.",
+    label: `claudeMd (~/.claude/CLAUDE.md for Claude; ${WORKSPACE_CLAUDE_MD_PATH} for non-Claude harnesses, which Claude excludes from its memory load)`,
+    recoveryGuidance: `Inspect and shrink the live CLAUDE.md source first, moving durable tail content into memory. Claude edits ~/.claude/CLAUDE.md; editing ${WORKSPACE_CLAUDE_MD_PATH} does not reach a Claude session. After a worker restart, non-Claude harnesses can use ${WORKSPACE_CLAUDE_MD_PATH}.pre-boot-<timestamp>.bak as the fallback copy; Claude's native ~/.claude/CLAUDE.md source is not archived by that boot step.`,
   },
   toolsMd: {
     label: `toolsMd (${TOOLS_MD_PATH})`,
@@ -157,7 +170,7 @@ const PROFILE_FIELD_DETAILS: Record<
 };
 
 /** Render one persisted sync rejection through the prompt-template registry. */
-export async function renderProfileSyncRejectionBanner(event: SwarmEvent): Promise<string | null> {
+async function renderProfileSyncRejectionBanner(event: SwarmEvent): Promise<string | null> {
   const data = event.data;
   const field = data?.field;
   const diskSize = data?.diskSize;
@@ -189,42 +202,100 @@ export async function renderProfileSyncRejectionBanner(event: SwarmEvent): Promi
   return result.skipped ? null : result.text;
 }
 
+type LatestProfileSyncEvents = {
+  rejection: SwarmEvent | null;
+  reconciliation: SwarmEvent | null;
+};
+
+const PROFILE_SYNC_REJECTED = "system.profile_sync_rejected";
+const PROFILE_SYNC_RECONCILED = "system.profile_sync_reconciled";
+
+function profileSyncHeaders(config: Pick<ProfileSyncOptions, "agentId" | "apiKey">) {
+  return { Authorization: `Bearer ${config.apiKey}`, "X-Agent-ID": config.agentId };
+}
+
+/**
+ * One request for every field's latest rejection and reconciliation. Returns
+ * null when the API does not confirm `latestPerDataField` (an API that predates
+ * it ignores the parameters), so the caller falls back to per-field lookups.
+ */
+async function fetchLatestProfileSyncEventsBatched(
+  config: Pick<ProfileSyncOptions, "agentId" | "apiUrl" | "apiKey">,
+  fetchImpl: typeof fetch,
+): Promise<LatestProfileSyncEvents[] | null> {
+  const query = new URLSearchParams({
+    events: `${PROFILE_SYNC_REJECTED},${PROFILE_SYNC_RECONCILED}`,
+    dataFields: Object.keys(IDENTITY_FIELD_BUDGETS).join(","),
+    agentId: config.agentId,
+    latestPerDataField: "true",
+  });
+  const response = await fetchImpl(`${config.apiUrl}/api/events?${query}`, {
+    headers: profileSyncHeaders(config),
+  });
+  if (!response.ok) return null;
+  const payload = (await response.json()) as {
+    events?: SwarmEvent[];
+    latestPerDataField?: boolean;
+  };
+  if (payload.latestPerDataField !== true || !Array.isArray(payload.events)) return null;
+  const events = payload.events;
+  const latest = (event: string, field: string) =>
+    events.find((candidate) => candidate.event === event && candidate.data?.field === field) ??
+    null;
+  return (Object.keys(IDENTITY_FIELD_BUDGETS) as BudgetedIdentityField[]).map((field) => ({
+    rejection: latest(PROFILE_SYNC_REJECTED, field),
+    reconciliation: latest(PROFILE_SYNC_RECONCILED, field),
+  }));
+}
+
+/** Legacy path: one `limit=1` lookup per (field, event), for APIs without batching. */
+async function fetchLatestProfileSyncEventsPerField(
+  config: Pick<ProfileSyncOptions, "agentId" | "apiUrl" | "apiKey">,
+  fetchImpl: typeof fetch,
+): Promise<LatestProfileSyncEvents[]> {
+  return await Promise.all(
+    (Object.keys(IDENTITY_FIELD_BUDGETS) as BudgetedIdentityField[]).map(async (field) => {
+      const fetchLatestEvent = async (event: SwarmEvent["event"]): Promise<SwarmEvent | null> => {
+        const query = new URLSearchParams({
+          event,
+          agentId: config.agentId,
+          dataField: field,
+          limit: "1",
+        });
+        const response = await fetchImpl(`${config.apiUrl}/api/events?${query}`, {
+          headers: profileSyncHeaders(config),
+        });
+        if (!response.ok) return null;
+        const payload = (await response.json()) as { events?: SwarmEvent[] };
+        return payload.events?.[0] ?? null;
+      };
+      const [rejection, reconciliation] = await Promise.all([
+        fetchLatestEvent(PROFILE_SYNC_REJECTED),
+        fetchLatestEvent(PROFILE_SYNC_RECONCILED),
+      ]);
+      return { rejection, reconciliation };
+    }),
+  );
+}
+
 /** Fetch every field's latest unresolved rejection before a provider session. */
 export async function fetchProfileSyncRejectionBanner(
-  config: Pick<ProfileSyncOptions, "agentId" | "apiUrl" | "apiKey" | "claudeMdPath">,
+  config: Pick<
+    ProfileSyncOptions,
+    "agentId" | "apiUrl" | "apiKey" | "claudeMdPath" | "skipInstructionMirrors"
+  >,
   fetchImpl: typeof fetch = fetch,
   readFile: FileReader = readFileIfExists,
 ): Promise<string> {
   try {
-    const responses = await Promise.all(
-      (Object.keys(IDENTITY_FIELD_BUDGETS) as BudgetedIdentityField[]).map(async (field) => {
-        const fetchLatestEvent = async (event: SwarmEvent["event"]): Promise<SwarmEvent | null> => {
-          const query = new URLSearchParams({
-            event,
-            agentId: config.agentId,
-            dataField: field,
-            limit: "1",
-          });
-          const response = await fetchImpl(`${config.apiUrl}/api/events?${query}`, {
-            headers: {
-              Authorization: `Bearer ${config.apiKey}`,
-              "X-Agent-ID": config.agentId,
-            },
-          });
-          if (!response.ok) return null;
-          const payload = (await response.json()) as { events?: SwarmEvent[] };
-          return payload.events?.[0] ?? null;
-        };
-        const [rejection, reconciliation] = await Promise.all([
-          fetchLatestEvent("system.profile_sync_rejected"),
-          fetchLatestEvent("system.profile_sync_reconciled"),
-        ]);
-        return { rejection, reconciliation };
-      }),
-    );
-    const latestEvents = responses.flatMap(({ rejection, reconciliation }) =>
-      rejection ? [{ rejection, reconciliation }] : [],
-    );
+    const responses =
+      (await fetchLatestProfileSyncEventsBatched(config, fetchImpl)) ??
+      (await fetchLatestProfileSyncEventsPerField(config, fetchImpl));
+    const latestEvents = responses.flatMap(({ rejection, reconciliation }) => {
+      const field = rejection?.data?.field;
+      if (config.skipInstructionMirrors && (field === "claudeMd" || field === "toolsMd")) return [];
+      return rejection ? [{ rejection, reconciliation }] : [];
+    });
     if (latestEvents.length === 0) return "";
 
     let profile: Record<string, unknown> | null = null;
@@ -233,6 +304,7 @@ export async function fetchProfileSyncRejectionBanner(
         Authorization: `Bearer ${config.apiKey}`,
         "X-Agent-ID": config.agentId,
       },
+      signal: AbortSignal.timeout(2_000),
     });
     if (profileResponse.ok) {
       profile = (await profileResponse.json()) as Record<string, unknown>;
@@ -244,7 +316,7 @@ export async function fetchProfileSyncRejectionBanner(
         soulMd: await readFile(SOUL_MD_PATH),
         identityMd: await readFile(IDENTITY_MD_PATH),
         claudeMd: await readFile(config.claudeMdPath),
-        toolsMd: await readFile(TOOLS_MD_PATH),
+        toolsMd: config.skipInstructionMirrors ? undefined : await readFile(TOOLS_MD_PATH),
       };
     }
 
@@ -274,7 +346,7 @@ export async function fetchProfileSyncRejectionBanner(
 
 export async function prependProfileSyncRejectionBanner(
   prompt: string,
-  config: Pick<ProfileSyncOptions, "agentId" | "apiUrl" | "apiKey" | "claudeMdPath">,
+  config: Parameters<typeof fetchProfileSyncRejectionBanner>[0],
   fetchImpl: typeof fetch = fetch,
   readFile: FileReader = readFileIfExists,
 ): Promise<{ prompt: string; injected: boolean }> {
@@ -284,8 +356,71 @@ export async function prependProfileSyncRejectionBanner(
     : { prompt, injected: false };
 }
 
+/**
+ * Serializes every read-modify-write of IDENTITY_BASELINES_PATH across
+ * processes: the runner, the Claude hook and the pi extension each advance it,
+ * and two unserialized advances drop one another's hashes.
+ */
+export const IDENTITY_BASELINES_LOCK_PATH = `${IDENTITY_BASELINES_PATH}.lock`;
+/** The baselines critical section is one small read and write; wait this long for it. */
+const BASELINES_LOCK_WAIT_MS = 5_000;
+
+/** Profile-file IO, injectable so tests never touch the real workspace. */
+export interface ProfileFileIO {
+  readFile: FileReader;
+  writeFile: FileWriter;
+  /** Lock for baseline updates; defaults to IDENTITY_BASELINES_LOCK_PATH. */
+  baselinesLockPath?: string;
+}
+
+export const PROFILE_FILE_IO: ProfileFileIO = {
+  readFile: readFileIfExists,
+  writeFile: writeFileAtomic,
+};
+
+/**
+ * Replace the baselines at boot. Taken under the baselines lock so an advance
+ * still in flight from an earlier session cannot reapply its pre-boot read; if
+ * the lock is unavailable the boot baselines are written anyway.
+ */
 export async function writeIdentityBaselines(baselines: IdentityBaselines): Promise<void> {
-  await Bun.write(IDENTITY_BASELINES_PATH, JSON.stringify(baselines));
+  const write = () => writeFileAtomic(IDENTITY_BASELINES_PATH, JSON.stringify(baselines));
+  const locked = await withFileLock(IDENTITY_BASELINES_LOCK_PATH, write, {
+    waitMs: BASELINES_LOCK_WAIT_MS,
+  });
+  if (!locked.acquired) await write();
+}
+
+/**
+ * The baselines the runner records at boot: the hash of each DB value the
+ * workspace file now derives from. Empty instructions and HEARTBEAT.md are
+ * valid DB values and are baselined too; otherwise an unchanged empty file
+ * would count as an edit and be sent over a later DB edit. The setup script
+ * is baselined from the entrypoint-composed file.
+ */
+export function bootIdentityBaselines(
+  profile: {
+    soulMd?: string;
+    identityMd?: string;
+    toolsMd?: string;
+    heartbeatMd?: string | null;
+    claudeMd?: string;
+  },
+  setupScriptFile: string | undefined,
+  agentId = "unknown",
+): IdentityBaselines {
+  const baselines: IdentityBaselines = {};
+  if (profile.soulMd) baselines.soulMd = contentSha256(profile.soulMd);
+  if (profile.identityMd) baselines.identityMd = contentSha256(profile.identityMd);
+  if (typeof profile.toolsMd === "string") baselines.toolsMd = contentSha256(profile.toolsMd);
+  if (typeof profile.heartbeatMd === "string") {
+    baselines.heartbeatMd = contentSha256(profile.heartbeatMd);
+  }
+  if (typeof profile.claudeMd === "string") baselines.claudeMd = contentSha256(profile.claudeMd);
+  const setupContent =
+    setupScriptFile === undefined ? null : extractSetupScriptContent(setupScriptFile, agentId);
+  if (setupContent) baselines.setupScript = contentSha256(setupContent);
+  return baselines;
 }
 
 export async function readIdentityBaselines(
@@ -297,6 +432,42 @@ export async function readIdentityBaselines(
     return JSON.parse(raw) as IdentityBaselines;
   } catch {
     return null;
+  }
+}
+
+/**
+ * Record the hashes of profile files the API just accepted: the DB now holds
+ * that content, so the same bytes on disk are no longer an edit. The update
+ * runs under IDENTITY_BASELINES_LOCK_PATH so concurrent syncs never drop each
+ * other's hashes. Best effort: on failure the older baselines stay (logged).
+ */
+export async function advanceIdentityBaselines(
+  synced: Record<string, string>,
+  io: ProfileFileIO = PROFILE_FILE_IO,
+): Promise<void> {
+  if (Object.keys(synced).length === 0) return;
+  const update = async () => {
+    const baselines = (await readIdentityBaselines(io.readFile)) ?? {};
+    for (const [field, content] of Object.entries(synced)) {
+      baselines[field] = contentSha256(content);
+    }
+    await io.writeFile(IDENTITY_BASELINES_PATH, JSON.stringify(baselines));
+  };
+  try {
+    const locked = await withFileLock(
+      io.baselinesLockPath ?? IDENTITY_BASELINES_LOCK_PATH,
+      update,
+      {
+        waitMs: BASELINES_LOCK_WAIT_MS,
+      },
+    );
+    if (locked.acquired) return;
+    // No flock on this platform: nothing else can serialize it, so update anyway.
+    if (locked.reason === "unsupported") return await update();
+    console.warn(`[profile-sync] identity baselines not advanced: lock ${locked.reason}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(scrubSecrets(`[profile-sync] identity baselines not advanced: ${msg}`));
   }
 }
 
@@ -452,15 +623,6 @@ export function planClaudeMdSync(state: {
   if (base === null) return { claudeMd: content, changeSource: "session_sync" };
   return { claudeMd: content, changeSource: "session_sync", expectedHashes: { claudeMd: base } };
 }
-/**
- * Workspace CLAUDE.md — the agent-level instructions file the runner
- * materializes from the `claudeMd` DB field at boot (`runner.ts`) and that the
- * base-prompt truncation notice tells NON-Claude harnesses (codex/pi/opencode)
- * to edit. Distinct from CLAUDE_MD_PATH; this is the FS→DB source for the
- * non-Claude providers that previously had no sync path at all.
- */
-export const WORKSPACE_CLAUDE_MD_PATH = "/workspace/CLAUDE.md";
-
 // Minimum length for SOUL.md and IDENTITY.md to prevent accidental corruption.
 // Mirrors `hook.ts` (raised from 100 to 500 after profile-corruption recurrences
 // where a short test sentinel synced into the real agent's DB row).
@@ -515,6 +677,8 @@ export interface ProfileSyncOptions {
   changeSource?: ProfileChangeSource;
   /** Subset of field groups to sync. Defaults to all three. */
   fields?: ProfileSyncField[];
+  /** Sessions with private instructions do not edit/sync the shared instruction mirrors. */
+  skipInstructionMirrors?: boolean;
   /**
    * Path to read the CLAUDE.md source from. Defaults to CLAUDE_MD_PATH (Claude
    * Code's personal-file path). Non-Claude local harnesses must pass
@@ -526,6 +690,8 @@ export interface ProfileSyncOptions {
   claudeMdLock?: { path?: string; waitMs?: number };
   /** Injectable fetch for tests. Defaults to the global `fetch`. */
   fetchImpl?: typeof fetch;
+  /** Injectable profile-file IO for tests. Defaults to the worker's FS. */
+  io?: ProfileFileIO;
 }
 
 /**
@@ -558,11 +724,20 @@ export interface ProfilePayload {
 export function buildIndependentIdentityPayloads(
   updates: Record<string, string>,
   changeSource: ProfileChangeSource,
+  baselines?: IdentityBaselines | null,
 ): ProfilePayload[] {
-  return Object.entries(updates).map(([field, value]) => ({
-    label: `identity.${field}`,
-    body: { [field]: value, changeSource },
-  }));
+  return Object.entries(updates).map(([field, value]) => {
+    // The baseline is the DB value this file derives from: a newer DB value (a Lead or dreaming edit) wins.
+    const base = baselines?.[field];
+    return {
+      label: `identity.${field}`,
+      body: {
+        [field]: value,
+        changeSource,
+        ...(base ? { expectedHashes: { [field]: base } } : {}),
+      },
+    };
+  });
 }
 
 /**
@@ -603,7 +778,7 @@ export function extractSetupScriptContent(raw: string, agentId = "unknown"): str
  *
  * When `baselines` is provided, skips any field whose content hash matches the
  * baseline (i.e. the file was not modified during the session). This prevents
- * session-end sync from clobbering DB-side edits made by Lead.
+ * a sync from clobbering DB-side edits made by Lead.
  */
 export function buildIdentityPayload(
   files: {
@@ -674,7 +849,7 @@ export function buildIdentityPayload(
 export type FileReader = (path: string) => Promise<string | undefined>;
 
 /** Default file reader — reads from the worker's local FS via Bun. */
-async function readFileIfExists(path: string): Promise<string | undefined> {
+export async function readFileIfExists(path: string): Promise<string | undefined> {
   try {
     const file = Bun.file(path);
     if (!(await file.exists())) return undefined;
@@ -682,6 +857,16 @@ async function readFileIfExists(path: string): Promise<string | undefined> {
   } catch {
     return undefined;
   }
+}
+
+/** Writes a file's text. */
+export type FileWriter = (path: string, content: string) => Promise<void>;
+
+/** Write via a temp file and rename, so a concurrent reader never sees a partial file. */
+async function writeFileAtomic(path: string, content: string): Promise<void> {
+  const tmp = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  await Bun.write(tmp, content);
+  await rename(tmp, path);
 }
 
 /**
@@ -733,11 +918,11 @@ export async function auditProfileDivergences(
  * `fields` selects which groups to include. The file reader is injectable so
  * the field-selection / guard logic can be unit-tested without touching the FS.
  *
- * When `changeSource` is `"session_sync"`, loads baseline hashes written at
- * session start and skips identity fields whose content hasn't changed — this
- * prevents blind-overwriting DB-side edits made by Lead during the session.
- * On-edit syncs (`"self_edit"`) bypass baselines entirely since the agent
- * explicitly changed the file and the new content should propagate.
+ * Loads the baseline hashes and skips identity fields and the setup script
+ * whose content hasn't changed — this prevents blind-overwriting DB-side edits
+ * made by Lead during the session. That holds for on-edit syncs
+ * (`"self_edit"`) too: an edit to one file triggers a sync of every identity
+ * file, and the untouched ones still hold the boot-time copy.
  */
 export async function collectProfilePayloads(
   fields: ProfileSyncField[],
@@ -748,7 +933,7 @@ export async function collectProfilePayloads(
 ): Promise<ProfilePayload[]> {
   const payloads: ProfilePayload[] = [];
 
-  const baselines = changeSource === "session_sync" ? await readIdentityBaselines(readFile) : null;
+  const baselines = await readIdentityBaselines(readFile);
 
   if (fields.includes("identity")) {
     const updates = buildIdentityPayload(
@@ -761,7 +946,7 @@ export async function collectProfilePayloads(
       baselines,
       agentId,
     );
-    payloads.push(...buildIndependentIdentityPayloads(updates, changeSource));
+    payloads.push(...buildIndependentIdentityPayloads(updates, changeSource, baselines));
   }
 
   if (fields.includes("claude")) {
@@ -788,7 +973,7 @@ export async function collectProfilePayloads(
     const raw = await readFile(SETUP_SCRIPT_PATH);
     if (raw !== undefined) {
       const content = extractSetupScriptContent(raw, agentId);
-      if (content !== null) {
+      if (content !== null && baselines?.setupScript !== contentSha256(content)) {
         payloads.push({ label: "setup", body: { setupScript: content, changeSource } });
       }
     }
@@ -800,12 +985,13 @@ export async function collectProfilePayloads(
 /**
  * POST a single profile update. NON-FATAL but VISIBLE: a non-2xx response or a
  * thrown error is logged (scrubbed) and swallowed so it never fails the task,
- * but — unlike the original copies — it is never silently ignored.
+ * but — unlike the original copies — it is never silently ignored. Resolves to
+ * whether the API accepted it.
  */
 export async function postProfileUpdate(
   opts: Pick<ProfileSyncOptions, "agentId" | "apiUrl" | "apiKey" | "fetchImpl">,
   payload: ProfilePayload,
-): Promise<void> {
+): Promise<false | Record<string, unknown>> {
   const doFetch = opts.fetchImpl ?? fetch;
   try {
     const resp = await doFetch(`${opts.apiUrl}/api/agents/${opts.agentId}/profile`, {
@@ -829,11 +1015,79 @@ export async function postProfileUpdate(
           `[profile-sync] ${payload.label} sync failed: HTTP ${resp.status}${detail ? ` — ${detail}` : ""}`,
         ),
       );
+      return false;
     }
+    return await profileOf(resp);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(scrubSecrets(`[profile-sync] ${payload.label} sync errored: ${msg}`));
+    return false;
   }
+}
+
+/** The agent profile an accepted update answers with; `{}` when the body isn't JSON. */
+export async function profileOf(resp: Response): Promise<Record<string, unknown>> {
+  try {
+    const body = (await resp.json()) as unknown;
+    return body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+const IDENTITY_FILE_PATHS: Record<string, string> = {
+  soulMd: SOUL_MD_PATH,
+  identityMd: IDENTITY_MD_PATH,
+  toolsMd: TOOLS_MD_PATH,
+  heartbeatMd: HEARTBEAT_MD_PATH,
+};
+
+/**
+ * After an accepted identity update: a field the API dropped because the DB moved
+ * on since the file's baseline (a Lead or dreaming edit) is written back to its
+ * workspace file, so the agent continues from the DB value instead of a stale copy.
+ * Returns the content each sent field now has in the DB, for the baselines.
+ */
+export async function adoptDroppedIdentityFields(
+  payload: ProfilePayload,
+  profile: Record<string, unknown>,
+  io: Pick<ProfileFileIO, "writeFile"> = PROFILE_FILE_IO,
+): Promise<Record<string, string>> {
+  const synced = baselineFieldsOf(payload);
+  const guarded = (payload.body.expectedHashes ?? {}) as Record<string, string>;
+  for (const [field, sent] of Object.entries(synced)) {
+    const dbValue = profile[field];
+    const path = IDENTITY_FILE_PATHS[field];
+    if (!guarded[field] || !path || typeof dbValue !== "string" || dbValue === sent) continue;
+    try {
+      await io.writeFile(path, dbValue);
+      synced[field] = dbValue;
+      console.warn(
+        `[profile-sync] ${field}: the DB changed since this file was loaded; kept the DB value and refreshed ${path}`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        scrubSecrets(`[profile-sync] ${field}: could not refresh ${path} from the DB: ${msg}`),
+      );
+      delete synced[field];
+    }
+  }
+  return synced;
+}
+
+/**
+ * The baseline-tracked profile fields a payload carried. Only for payloads sent
+ * outside the CLAUDE.md lock: the hook-owned personal CLAUDE.md keeps its own
+ * lineage record, but an unconditional CLAUDE.md sync (the workspace copy, or a
+ * self_edit) is tracked by its baseline like every other file.
+ */
+function baselineFieldsOf(payload: ProfilePayload): Record<string, string> {
+  const fields: Record<string, string> = {};
+  for (const [field, value] of Object.entries(payload.body)) {
+    if (field !== "changeSource" && typeof value === "string") fields[field] = value;
+  }
+  return fields;
 }
 
 /**
@@ -847,7 +1101,10 @@ export async function postProfileUpdate(
  */
 export async function syncProfileFilesToServer(opts: ProfileSyncOptions): Promise<void> {
   const changeSource = opts.changeSource ?? "session_sync";
-  const fields = opts.fields ?? ["identity", "claude", "setup"];
+  const requestedFields = opts.fields ?? ["identity", "claude", "setup"];
+  const fields = opts.skipInstructionMirrors
+    ? requestedFields.filter((field) => field !== "claude")
+    : requestedFields;
 
   const claudeMdPath = opts.claudeMdPath ?? CLAUDE_MD_PATH;
   // The personal file is rewritten together with its lineage record by the
@@ -857,16 +1114,22 @@ export async function syncProfileFilesToServer(opts: ProfileSyncOptions): Promis
     fields.includes("claude") && syncsHookOwnedClaudeMd(claudeMdPath, changeSource);
   const unlockedFields = claudeUnderLock ? fields.filter((f) => f !== "claude") : fields;
 
+  const io = opts.io ?? PROFILE_FILE_IO;
   const payloads = await collectProfilePayloads(
     unlockedFields,
     changeSource,
-    readFileIfExists,
+    opts.skipInstructionMirrors
+      ? (path) => (path === TOOLS_MD_PATH ? Promise.resolve(undefined) : io.readFile(path))
+      : io.readFile,
     claudeMdPath,
     opts.agentId,
   );
+  const synced: Record<string, string> = {};
   for (const payload of payloads) {
-    await postProfileUpdate(opts, payload);
+    const profile = await postProfileUpdate(opts, payload);
+    if (profile) Object.assign(synced, await adoptDroppedIdentityFields(payload, profile, io));
   }
+  await advanceIdentityBaselines(synced, io);
 
   if (claudeUnderLock) {
     const { path: lockPath = CLAUDE_MD_LOCK_PATH, waitMs = RUNNER_LOCK_WAIT_MS } =
@@ -878,7 +1141,7 @@ export async function syncProfileFilesToServer(opts: ProfileSyncOptions): Promis
         const claude = await collectProfilePayloads(
           ["claude"],
           changeSource,
-          readFileIfExists,
+          io.readFile,
           claudeMdPath,
           opts.agentId,
         );

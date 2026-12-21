@@ -3,23 +3,45 @@ import { WebSocket, WebSocketServer } from "ws";
 import { removeAwarenessStates } from "y-protocols/awareness";
 import { z } from "zod";
 import { getPage } from "../be/db";
-import { findUserById } from "../be/users";
-import { resolveHttpRequestAuth } from "../http/auth";
+import { findUserById, isLiveUserToken } from "../be/users";
+import { isActiveUser, resolveHttpRequestAuth } from "../http/auth";
 import { getApiKey } from "../utils/api-key";
 import { extractAndVerifyCookie } from "../utils/page-session";
+import {
+  authUser,
+  authUserId,
+  type HttpRequestAuth,
+  isOperatorAuth,
+} from "../utils/request-auth-context";
 import { scrubSecrets } from "../utils/secret-scrubber";
-import { authorizeRoomNamespace, resolveRoomNamespace } from "./auth";
+import { registerSessionTokenConnection } from "../utils/session-token-connections";
+import { userAccessTopic } from "./access-topics";
+import {
+  authorizeRoomNamespace,
+  resolveRoomNamespace,
+  sessionAccessTopic,
+  sessionPresenceRoot,
+} from "./auth";
 import { realtimeBus } from "./bus";
+import {
+  addWorkerSubscription,
+  channelTopic,
+  removeWorkerSubscription as unregisterWorkerSubscription,
+} from "./channels";
 import { RoomOperationSchema } from "./document";
 import {
   applyRoomUpdate,
   changeRoom,
+  getActiveRoom,
   getRoom,
   type LiveRoom,
   resetRoom,
   roomTopic,
   roomView,
 } from "./rooms";
+import { redeemRealtimeTicket } from "./tickets";
+
+export { channelTopic, listSubscribedWorkerAgents } from "./channels";
 
 const nameSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
 const messageSchema = z.object({
@@ -54,16 +76,104 @@ type Identity = {
   pageId?: string;
   userId?: string;
   isOperator?: boolean;
+  dashboardUserId?: string;
 };
 type Viewer = { userId: string; name: string; kind: "user" | "guest" | "agent" };
+type AuthenticatedConnection = {
+  identity: Identity;
+  me: Viewer;
+  runtimeId?: string;
+  expiresAt: number | undefined;
+  sessionToken?: { tokenId: string; check: () => Promise<void> };
+};
 
 function header(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
   return Array.isArray(value) ? value[0] : value;
 }
 
-async function authenticate(req: IncomingMessage) {
+function identityFromHttpAuth(
+  req: IncomingMessage,
+  auth: HttpRequestAuth & { dashboardUserId?: string },
+): AuthenticatedConnection {
+  if (auth.kind === "controller") throw new Error("Controller tokens cannot use realtime");
+  if (auth.kind === "agent") {
+    const agentId = header(req, "x-agent-id");
+    const runtimeId = header(req, "x-runtime-instance-id");
+    if (agentId !== undefined && agentId !== auth.agentId)
+      throw new Error("X-Agent-ID does not match token");
+    if (auth.runtimeId && runtimeId !== undefined && runtimeId !== auth.runtimeId)
+      throw new Error("X-Runtime-Instance-ID does not match token");
+  }
+  const agentId =
+    auth.kind === "agent"
+      ? auth.agentId
+      : isOperatorAuth(auth)
+        ? header(req, "x-agent-id")
+        : undefined;
+  const user = authUser(auth);
+  const userId = authUserId(auth);
+  const userTokenId = auth.kind === "user" ? auth.tokenId : undefined;
+  const guestId = `guest-${crypto.randomUUID()}`;
+  return {
+    runtimeId:
+      auth.kind === "agent" && auth.runtimeId
+        ? auth.runtimeId
+        : header(req, "x-runtime-instance-id"),
+    identity: {
+      agentId,
+      sourceTaskId:
+        auth.kind === "agent" ? (auth.taskId ?? undefined) : header(req, "x-source-task-id"),
+      userId,
+      isOperator: isOperatorAuth(auth),
+      dashboardUserId: isOperatorAuth(auth) ? auth.dashboardUserId : undefined,
+    } satisfies Identity,
+    me: {
+      userId: userId ?? agentId ?? guestId,
+      name: user ? user.name : (agentId ?? `Guest ${guestId.slice(-6)}`),
+      kind: user ? "user" : agentId ? "agent" : "guest",
+    } as Viewer,
+    expiresAt: auth.kind === "agent" ? Date.parse(auth.expiresAt) : undefined,
+    ...(auth.kind === "agent"
+      ? {
+          sessionToken: {
+            tokenId: auth.tokenId,
+            check: async () => {
+              const current = await resolveHttpRequestAuth(req, getApiKey(), {
+                touchSessionToken: false,
+              });
+              if (current?.kind !== "agent" || current.tokenId !== auth.tokenId)
+                throw new Error("Session token revoked or expired");
+            },
+          },
+        }
+      : userTokenId && userId
+        ? {
+            sessionToken: {
+              tokenId: userTokenId,
+              check: async () => {
+                if (!(await isLiveUserToken(userTokenId, userId)))
+                  throw new Error("User token revoked or expired");
+              },
+            },
+          }
+        : {}),
+  };
+}
+
+async function authenticate(req: IncomingMessage): Promise<AuthenticatedConnection> {
+  const auth = await resolveHttpRequestAuth(req, getApiKey());
+  if (auth?.kind === "controller") throw new Error("Controller tokens cannot use realtime");
   const url = new URL(req.url ?? "/", "http://localhost");
+  const ticket = url.searchParams.get("ticket");
+  if (ticket) {
+    const auth = redeemRealtimeTicket(ticket);
+    if (!auth) throw new Error("Authentication required");
+    const connection = identityFromHttpAuth(req, auth);
+    // The ticket outlives the request that minted it: re-check the token it came from.
+    await connection.sessionToken?.check();
+    return connection;
+  }
   const pageId = url.searchParams.get("pageId");
   if (pageId) {
     // Browser credentials must never authorize cross-origin socket requests.
@@ -72,8 +182,7 @@ async function authenticate(req: IncomingMessage) {
       throw new Error("Invalid page origin");
     const page = await getPage(pageId);
     if (!page) throw new Error("Page not found");
-    const cookie = await extractAndVerifyCookie(req);
-    const session = cookie?.pageId === pageId ? cookie : null;
+    const session = await extractAndVerifyCookie(req, pageId);
     if (!session && page.authMode !== "public") throw new Error("Page session required");
     if (session?.uid && (await findUserById(session.uid))?.status !== "active")
       throw new Error("Viewer is inactive");
@@ -88,39 +197,21 @@ async function authenticate(req: IncomingMessage) {
       expiresAt: session ? session.exp * 1000 : undefined,
     };
   }
-  const auth = await resolveHttpRequestAuth(req, getApiKey());
   if (!auth) throw new Error("Authentication required");
-  const agentId = auth.kind === "operator" ? header(req, "x-agent-id") : undefined;
-  const guestId = `guest-${crypto.randomUUID()}`;
-  return {
-    identity: {
-      agentId,
-      sourceTaskId: header(req, "x-source-task-id"),
-      userId: auth.kind === "user" ? auth.userId : undefined,
-      isOperator: auth.kind === "operator",
-    } satisfies Identity,
-    me: {
-      userId: auth.kind === "user" ? auth.userId : (agentId ?? guestId),
-      name: auth.kind === "user" ? auth.user.name : (agentId ?? `Guest ${guestId.slice(-6)}`),
-      kind: auth.kind === "user" ? "user" : agentId ? "agent" : "guest",
-    } as Viewer,
-    expiresAt: undefined,
-  };
-}
-
-function channelTopic(namespace: string, name: string): string {
-  return `channel:${JSON.stringify([namespace, name])}`;
+  return identityFromHttpAuth(req, auth);
 }
 
 export function attachRealtimeTransport(server: Server): () => void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 3 * 1024 * 1024 });
   let pendingUpgrades = 0;
   let closing = false;
-  // The dedicated path bypasses HTTP proxying. Authentication precedes upgrade.
+  // Authentication precedes upgrade on both direct and proxied paths.
   const onUpgrade = (req: IncomingMessage, socket: import("node:stream").Duplex, head: Buffer) => {
+    const path = req.url?.split("?")[0];
+    if (path === "/api/controllers/connect") return;
     if (
       closing ||
-      req.url?.split("?")[0] !== "/@swarm/realtime" ||
+      (path !== "/@swarm/realtime" && path !== "/api/realtime") ||
       wss.clients.size + pendingUpgrades >= 1000
     ) {
       socket.destroy();
@@ -136,7 +227,7 @@ export function attachRealtimeTransport(server: Server): () => void {
           socket.destroy();
           return;
         }
-        return wss.handleUpgrade(req, socket, head, (ws) => connect(ws, auth));
+        return wss.handleUpgrade(req, socket, head, (ws) => connect(ws, auth, auth.runtimeId));
       }, rejectUpgrade)
       .catch(rejectUpgrade)
       .finally(() => {
@@ -155,9 +246,65 @@ export function attachRealtimeTransport(server: Server): () => void {
   };
 }
 
-function connect(ws: WebSocket, auth: Awaited<ReturnType<typeof authenticate>>): void {
+/** Pause delivery during access checks and discard results superseded by a newer change. */
+function watchAccess(
+  topic: string,
+  authorize: () => Promise<string | null>,
+  evict: (reason: string) => void,
+  resume?: () => void,
+) {
+  let admitted = false;
+  let pending: Promise<string | null> | undefined;
+  const recheck = () => (pending = authorize());
+  const unsubscribe = realtimeBus.subscribe(topic, () => {
+    const check = recheck();
+    void check.then((denied) => {
+      if (!admitted || check !== pending) return;
+      if (denied) evict(denied);
+      else {
+        pending = undefined;
+        resume?.();
+      }
+    });
+  });
+  return {
+    suspended: () => !admitted || pending !== undefined,
+    stop: () => {
+      unsubscribe();
+      pending = undefined;
+    },
+    async admit(): Promise<string | null> {
+      // Check again once the listener is live. A change during the original
+      // admission check or while a room loads can otherwise go unnoticed.
+      for (let check: Promise<string | null> | undefined = recheck(); check; check = pending) {
+        const denied = await check;
+        if (check !== pending) continue;
+        if (denied) return denied;
+        pending = undefined;
+      }
+      admitted = true;
+      return null;
+    },
+  };
+}
+
+function connect(
+  ws: WebSocket,
+  auth: Awaited<ReturnType<typeof authenticate>>,
+  runtimeId?: string,
+): void {
+  const unregisterToken = auth.sessionToken
+    ? registerSessionTokenConnection(auth.sessionToken.tokenId, () =>
+        ws.close(1008, "Session token revoked"),
+      )
+    : undefined;
+  void auth.sessionToken?.check().catch(() => ws.close(1008, "Session token revoked or expired"));
   const rooms = new Map<string, { room: LiveRoom; version: number; stop: () => void }>();
   const channels = new Map<string, () => void>();
+  const { userId } = auth.identity;
+  const userTopic = userId ? userAccessTopic(userId) : undefined;
+  const isForeignUserNamespace = (namespace: string) =>
+    namespace.startsWith("user:") && namespace !== `user:${userId}`;
   const pending = new Map<number, number>();
   const clientId = crypto.getRandomValues(new Uint32Array(1))[0]!;
   let seq = 0;
@@ -166,6 +313,15 @@ function connect(ws: WebSocket, auth: Awaited<ReturnType<typeof authenticate>>):
   let queuedMessages = 0;
   let alive = true;
   let closed = false;
+  let workerAgentId: string | undefined;
+
+  const removeWorkerSubscription = () => {
+    if (!workerAgentId) return;
+    const agentId = workerAgentId;
+    workerAgentId = undefined;
+    unregisterWorkerSubscription(agentId, ws);
+    realtimeBus.publish("worker.socket.disconnected", { agentId, runtimeId });
+  };
 
   const send = (payload: Record<string, unknown>) => {
     if (ws.readyState !== WebSocket.OPEN) return;
@@ -194,11 +350,21 @@ function connect(ws: WebSocket, auth: Awaited<ReturnType<typeof authenticate>>):
     rooms.delete(key);
   };
   const checkSession = async () => {
-    if (auth.expiresAt && Date.now() >= auth.expiresAt) throw new Error("Page session expired");
+    await auth.sessionToken?.check();
+    if (auth.expiresAt && Date.now() >= auth.expiresAt)
+      throw new Error(auth.sessionToken ? "Session token expired" : "Page session expired");
     if (auth.identity.pageId && !(await getPage(auth.identity.pageId)))
       throw new Error("Page no longer exists");
-    if (auth.identity.userId && (await findUserById(auth.identity.userId))?.status !== "active")
+    if (auth.identity.userId && !isActiveUser(await findUserById(auth.identity.userId)))
       throw new Error("Viewer is inactive");
+  };
+  const checkUserAccess = async (namespace: string, operation: "join" | "subscribe") => {
+    await checkSession();
+    return await authorizeRoomNamespace(namespace, auth.identity, operation);
+  };
+  const unsubscribeChannel = (topic: string) => {
+    channels.get(topic)?.();
+    channels.delete(topic);
   };
 
   const handle = async (raw: string) => {
@@ -227,8 +393,16 @@ function connect(ws: WebSocket, auth: Awaited<ReturnType<typeof authenticate>>):
       const resolved = await resolveRoomNamespace(msg.namespace, auth.identity);
       if ("error" in resolved) throw new Error(resolved.error);
       const namespace = resolved.namespace;
-      const write = ["update", "change", "reset", "presence", "publish"].includes(msg.op);
-      const denied = await authorizeRoomNamespace(namespace, auth.identity, write);
+      if (namespace.startsWith("presence:comb:") && msg.name !== "default") {
+        throw new Error("Comb presence uses the default room");
+      }
+      if (namespace.startsWith("presence:session:") && msg.name !== "default") {
+        throw new Error("Session presence uses the default room");
+      }
+      if (namespace.startsWith("presence:app:") && msg.name !== "default") {
+        throw new Error("App presence uses the default room");
+      }
+      const denied = await authorizeRoomNamespace(namespace, auth.identity, msg.op, msg.name);
       if (denied) throw new Error(typeof denied === "string" ? denied : "Forbidden");
       if (closed) return;
       const key = roomTopic(namespace, msg.name);
@@ -236,17 +410,44 @@ function connect(ws: WebSocket, auth: Awaited<ReturnType<typeof authenticate>>):
         const topic = channelTopic(namespace, msg.name);
         if (!channels.has(topic)) {
           if (channels.size >= 100) throw new Error("Channel limit exceeded");
-          channels.set(
-            topic,
-            realtimeBus.subscribe(topic, (data) =>
-              send({ type: "channel", name: msg.name, namespace, data }),
-            ),
-          );
+          const access =
+            userTopic && (namespace.startsWith("app:") || isForeignUserNamespace(namespace))
+              ? watchAccess(
+                  userTopic,
+                  () =>
+                    checkUserAccess(namespace, "subscribe").catch(() => "User access check failed"),
+                  (error) => {
+                    unsubscribeChannel(topic);
+                    send({ type: "error", name: msg.name, namespace, error });
+                  },
+                )
+              : undefined;
+          const stop = realtimeBus.subscribe(topic, (data) => {
+            // Channels are transient notifications, so events during the access check are dropped.
+            if (!access?.suspended()) send({ type: "channel", name: msg.name, namespace, data });
+          });
+          channels.set(topic, () => {
+            stop();
+            access?.stop();
+          });
+          if (access) {
+            const denied = await access.admit();
+            if (closed) return;
+            if (denied) {
+              unsubscribeChannel(topic);
+              throw new Error(denied);
+            }
+          }
+          if (namespace.startsWith("worker:")) {
+            workerAgentId = auth.identity.agentId!;
+            addWorkerSubscription(workerAgentId, ws);
+            realtimeBus.publish("worker.socket.connected", { agentId: workerAgentId, runtimeId });
+          }
         }
       } else if (msg.op === "unsubscribe") {
         const topic = channelTopic(namespace, msg.name);
-        channels.get(topic)?.();
-        channels.delete(topic);
+        unsubscribeChannel(topic);
+        if (namespace.startsWith("worker:")) removeWorkerSubscription();
       } else if (msg.op === "publish") {
         if (Buffer.byteLength(JSON.stringify(msg.data) ?? "null") > 64 * 1024)
           throw new Error("Channel payload exceeds 64 KiB");
@@ -261,46 +462,106 @@ function connect(ws: WebSocket, auth: Awaited<ReturnType<typeof authenticate>>):
             room = await getRoom(namespace, msg.name, msg.schemaVersion, { create: false });
           } catch (error) {
             if (!(error instanceof Error) || error.message !== "room does not exist") throw error;
-            const creationDenied = await authorizeRoomNamespace(namespace, auth.identity, true);
+            // Creating a room is a write. Comb and session presence rooms take
+            // only presence operations, so they check creation as a join.
+            const creationDenied = await authorizeRoomNamespace(
+              namespace,
+              auth.identity,
+              namespace.startsWith("presence:comb:") ||
+                namespace.startsWith("presence:session:") ||
+                namespace.startsWith("presence:app:")
+                ? "join"
+                : true,
+            );
             if (creationDenied) throw new Error(creationDenied);
             if (closed) return;
             room = await getRoom(namespace, msg.name, msg.schemaVersion);
           }
           if (closed) return;
+          const sendDeleted = () => {
+            send({ type: "deleted", name: msg.name, namespace });
+            leave(key);
+          };
+          const restorePresence = (current: LiveRoom) => {
+            const joined = rooms.get(key);
+            if (!joined || joined.room === current) return;
+            const data = joined.room.awareness.getStates().get(clientId)?.data ?? {};
+            joined.room = current;
+            current.awareness.states.set(clientId, { ...auth.me, data });
+            current.awareness.meta.set(clientId, { clock: 1, lastUpdated: Date.now() });
+            publishPresence(current);
+          };
+          const sessionRoot = sessionPresenceRoot(namespace);
+          const accessTopic = sessionRoot
+            ? sessionAccessTopic(sessionRoot)
+            : namespace.startsWith("presence:app:") || isForeignUserNamespace(namespace)
+              ? userTopic
+              : undefined;
+          const access = accessTopic
+            ? watchAccess(
+                accessTopic,
+                () =>
+                  sessionRoot
+                    ? authorizeRoomNamespace(namespace, auth.identity, "join").catch(
+                        () => "Session access check failed",
+                      )
+                    : checkUserAccess(namespace, "join").catch(() => "User access check failed"),
+                (error) => {
+                  leave(key);
+                  send({ type: "error", name: msg.name, namespace, error });
+                },
+                () => {
+                  const joined = rooms.get(key);
+                  if (!joined) return;
+                  const current = getActiveRoom(namespace, msg.name);
+                  if (!current) return sendDeleted();
+                  send({ ...roomView(current, joined.version), type: "room" });
+                  if (joined.room !== current) restorePresence(current);
+                  else {
+                    send({
+                      type: "presence",
+                      name: msg.name,
+                      namespace,
+                      peers: [...current.awareness.getStates().values()],
+                    });
+                  }
+                },
+              )
+            : undefined;
           const stopRoom = realtimeBus.subscribe(key, (event) => {
+            if (access?.suspended()) return;
             const view = event as ReturnType<typeof roomView> & { type: string };
             const type = view.type;
-            if (type === "deleted") {
-              send({ type: "deleted", name: msg.name, namespace });
-              leave(key);
-              return;
-            }
+            if (type === "deleted") return sendDeleted();
             send({ ...view, type: "room", stale: view.schemaVersion !== msg.schemaVersion });
             if (type === "reset") {
-              const data = rooms.get(key)?.room.awareness.getStates().get(clientId)?.data ?? {};
-              void getRoom(namespace, msg.name, msg.schemaVersion)
-                .then((current) => {
-                  const joined = rooms.get(key);
-                  if (!joined || closed) return;
-                  joined.room = current;
-                  current.awareness.states.set(clientId, { ...auth.me, data });
-                  current.awareness.meta.set(clientId, { clock: 1, lastUpdated: Date.now() });
-                  publishPresence(current);
-                })
-                .catch(() => ws.close(1011, "Room reset failed"));
+              queueMicrotask(() => {
+                const current = getActiveRoom(namespace, msg.name);
+                if (current) restorePresence(current);
+              });
             }
           });
-          const stopPresence = realtimeBus.subscribe(`presence:${key}`, (peers) =>
-            send({ type: "presence", name: msg.name, namespace, peers }),
-          );
+          const stopPresence = realtimeBus.subscribe(`presence:${key}`, (peers) => {
+            if (access?.suspended()) return;
+            send({ type: "presence", name: msg.name, namespace, peers });
+          });
           rooms.set(key, {
             room,
             version: msg.schemaVersion,
             stop: () => {
               stopRoom();
               stopPresence();
+              access?.stop();
             },
           });
+          if (access) {
+            const denied = await access.admit();
+            if (closed) return;
+            if (denied) {
+              leave(key);
+              throw new Error(denied);
+            }
+          }
           room.awareness.states.set(clientId, { ...auth.me, data: {} });
           room.awareness.meta.set(clientId, { clock: 1, lastUpdated: Date.now() });
           publishPresence(room);
@@ -318,6 +579,7 @@ function connect(ws: WebSocket, auth: Awaited<ReturnType<typeof authenticate>>):
         const joined = rooms.get(key);
         if (!joined) throw new Error("Join the room first");
         const room = await getRoom(namespace, msg.name, joined.version);
+        if (closed || rooms.get(key) !== joined) throw new Error("Join the room first");
         joined.room = room;
         if (msg.op === "update") {
           if (
@@ -382,13 +644,22 @@ function connect(ws: WebSocket, auth: Awaited<ReturnType<typeof authenticate>>):
   });
   ws.on("error", () => ws.close(1011, "Connection failed"));
   const timer = setInterval(() => {
-    if (!alive || (auth.expiresAt && Date.now() >= auth.expiresAt)) {
-      ws.close(1008, "Session expired or peer unavailable");
+    if (!alive) {
+      ws.close(1008, "Peer unavailable");
+      return;
+    }
+    if (auth.expiresAt && Date.now() >= auth.expiresAt) {
+      ws.close(1008, auth.sessionToken ? "Session token expired" : "Page session expired");
       return;
     }
     alive = false;
     ws.ping();
-    void checkSession().catch(() => ws.close(1008, "Session no longer valid"));
+    void checkSession().catch(() =>
+      ws.close(
+        1008,
+        auth.sessionToken ? "Session token revoked or expired" : "Session no longer valid",
+      ),
+    );
     for (const { room } of rooms.values()) {
       const meta = room.awareness.meta.get(clientId);
       if (meta) meta.lastUpdated = Date.now();
@@ -396,11 +667,13 @@ function connect(ws: WebSocket, auth: Awaited<ReturnType<typeof authenticate>>):
   }, 15_000);
   timer.unref();
   ws.on("close", () => {
+    unregisterToken?.();
     closed = true;
     clearInterval(timer);
     for (const key of rooms.keys()) leave(key);
     for (const stop of channels.values()) stop();
     channels.clear();
+    removeWorkerSubscription();
   });
   send({ type: "hello", me: auth.me });
 }

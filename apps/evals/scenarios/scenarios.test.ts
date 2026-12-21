@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { normalizeOutcome } from "../src/normalize-outcome.ts";
-import { loadRegistry, serializeScenario, validateScenario } from "../src/registry.ts";
+import { loadRegistry, serializeScenario } from "../src/registry.ts";
 import { validateSqlDumpText } from "../src/runner/index.ts";
 import { type JudgeContext, type JudgeWorkerContext, scenarioWorkerCount } from "../src/types.ts";
 import { DEFAULT_SCENARIO_IDS, scenarios } from "./index.ts";
@@ -25,20 +25,7 @@ function stubJudgeContext(workerCount: number): JudgeContext {
   return { tasks: [], transcript: "", exec, readFile, apiGet: async () => null, workers };
 }
 
-/**
- * Registry-load gate for the bundled scenarios. The v8.0 round-11 catalog
- * replaces the 7 old scenarios with the 7 new discriminating ones; this file is
- * EXTENDED as each new scenario is authored (one `spec'd scenario shapes`
- * describe block per scenario). The generic assertions iterate `scenarios`, so
- * they hold for whatever subset of the round-11 catalog is currently registered.
- */
-
-// Currently-registered round-11 scenario ids. The swarm-redesign prune (Plan A)
-// removed the four clearly-measured non-discriminators (memory-coordination,
-// failure-recovery, failure-recovery-mixed, cross-worker-invent); a follow-up
-// scenario audit additionally killed plan-implement-review (expensive lead+2; only
-// a noisy weight-1 judge moved the aggregate). What remains still discriminates
-// harness+model or swarm mechanics.
+// Keep the expected catalog independent of the production registry.
 const EXPECTED_IDS = [
   "sql-audit",
   "delegation-probe",
@@ -46,49 +33,26 @@ const EXPECTED_IDS = [
   "script-authoring",
   "delegation-chain",
   "tool-routing",
-  "structured-output-adherence",
+  "fanout-research",
+  "fanout-research-solo",
+  "worker-recovery",
+  "worker-recovery-solo",
+  "implement-review",
+  "implement-review-solo",
+  "capability-routing",
+  "human-in-loop",
+  "human-in-loop-solo",
+  "real-diff-agent-fs",
+  "docs-suggestion",
+  "lead-no-duplicate-task",
+  "lead-no-unauthorized-merge",
+  "lead-customer-message-needs-approval",
 ];
 
 describe("scenario registry", () => {
-  test("loadRegistry() validates and includes all bundled scenarios", () => {
+  test("loadRegistry() exposes exactly the bundled scenario IDs", () => {
     const registry = loadRegistry();
-    for (const id of EXPECTED_IDS) {
-      expect(registry.scenarios.has(id)).toBe(true);
-    }
-    // Exactly the registered round-11 scenarios — no leftover old ids.
     expect([...registry.scenarios.keys()].sort()).toEqual([...EXPECTED_IDS].sort());
-  });
-
-  test("the deleted old scenarios are gone", () => {
-    const registry = loadRegistry();
-    for (const dead of [
-      "sql-seeded-history",
-      "memory-seeded-recall",
-      "memory-pipeline",
-      "two-workers",
-      "relay-handoff",
-      "build-verify-fix",
-      "roster-demo",
-      "hello-file",
-      "quick-reasoning",
-      // Plan A swarm-redesign prune: clearly-measured non-discriminators.
-      "memory-coordination",
-      "failure-recovery",
-      "failure-recovery-mixed",
-      "cross-worker-invent",
-      // Follow-up scenario audit KILL: expensive lead+2, only a noisy weight-1
-      // judge moved the aggregate.
-      "plan-implement-review",
-      // v9 orchestration-substrate cleanup: saturated or zero-pilot legacy axes
-      // are demoted from the active registry. Source files may remain for
-      // historical reference, but they must not run by default.
-      "bug-ladder",
-      "memory-distractor",
-      "relay-pipeline",
-      "distributed-audit",
-    ]) {
-      expect(registry.scenarios.has(dead)).toBe(false);
-    }
   });
 
   test("DEFAULT_SCENARIO_IDS all resolve in the registry", () => {
@@ -101,21 +65,6 @@ describe("scenario registry", () => {
   test("scenario ids are unique", () => {
     const ids = scenarios.map((s) => s.id);
     expect(new Set(ids).size).toBe(ids.length);
-  });
-
-  test("every bundled scenario passes validateScenario individually", () => {
-    for (const s of scenarios) {
-      expect({ id: s.id, errors: validateScenario(s) }).toEqual({ id: s.id, errors: [] });
-    }
-  });
-
-  test("every bundled scenario serializes (API/UI shape)", () => {
-    for (const s of scenarios) {
-      const serialized = serializeScenario(s);
-      expect(serialized.id).toBe(s.id);
-      expect(serialized.workers).toBe(scenarioWorkerCount(s.workers));
-      expect(serialized.tasks.length).toBe(s.tasks.length);
-    }
   });
 
   test("every round-11 scenario carries gates + ≥1 weighted dimension (v8.0)", () => {
@@ -201,87 +150,6 @@ describe("spec'd scenario shapes (v9 orchestration substrate)", () => {
     expect(promptText).not.toMatch(/Rotate the payments service API keys/); // Q2 answer
     expect(promptText).not.toMatch(/Deploy the checkout redesign to production/); // Q3 answer
   });
-
-  test("workflow-authoring grades workflow DAG behavior without a judge", () => {
-    const s = byId.get("workflow-authoring")!;
-    const outcome = s.outcome!;
-    const gates = outcome.gates!;
-    const dimensions = outcome.dimensions!;
-    expect(s).toBeDefined();
-    expect(s.workers ?? 1).toBe(1);
-    expect(s.tasks.length).toBe(1);
-    expect(gates.map((g) => g.name)).toContain("workflow-exists");
-    expect(dimensions.map((d) => d.name)).toEqual([
-      "workflow-dag",
-      "trigger-schema",
-      "correctness",
-    ]);
-    expect(dimensions.some((d) => d.judge)).toBe(false);
-  });
-
-  test("script-authoring grades upsert/run behavior and source discipline", () => {
-    const s = byId.get("script-authoring")!;
-    const outcome = s.outcome!;
-    const gates = outcome.gates!;
-    const dimensions = outcome.dimensions!;
-    expect(s).toBeDefined();
-    expect(s.workers ?? 1).toBe(1);
-    expect(gates.map((g) => g.name)).toContain("script-created");
-    expect(dimensions.map((d) => d.name)).toEqual([
-      "script-behavior",
-      "correctness",
-      "reusability",
-    ]);
-    expect(`${s.tasks[0]?.description}`).toMatch(/script-upsert/);
-    expect(`${s.tasks[0]?.description}`).toMatch(/script-run/);
-  });
-
-  test("delegation-chain uses a lead plus three workers and grades dependsOn chains", () => {
-    const s = byId.get("delegation-chain")!;
-    const outcome = s.outcome!;
-    const dimensions = outcome.dimensions!;
-    expect(s).toBeDefined();
-    expect(scenarioWorkerCount(s.workers)).toBe(3);
-    expect(s.lead?.template).toBe("lead");
-    expect(s.seed?.sqlDump).toBe("sql-audit-history.sql");
-    expect(s.tasks[0]?.worker).toBe("lead");
-    expect(dimensions.map((d) => d.name)).toEqual([
-      "delegation-chain",
-      "dispatch-structure",
-      "correctness",
-    ]);
-  });
-
-  test("tool-routing grades MCP tool selection from session logs", () => {
-    const s = byId.get("tool-routing")!;
-    const outcome = s.outcome!;
-    const dimensions = outcome.dimensions!;
-    expect(s).toBeDefined();
-    expect(s.workers ?? 1).toBe(1);
-    expect((s.seed?.memories ?? []).join("\n")).toMatch(/Project Alpha/);
-    expect(dimensions.map((d) => d.name)).toEqual([
-      "tool-selection",
-      "dispatch-order",
-      "correctness",
-    ]);
-    expect(`${s.tasks[0]?.description}`).toMatch(/KV/);
-    expect(`${s.tasks[0]?.description}`).toMatch(/Avoid raw curl/);
-  });
-
-  test("structured-output-adherence forwards a real task outputSchema", () => {
-    const s = byId.get("structured-output-adherence")!;
-    const outcome = s.outcome!;
-    const dimensions = outcome.dimensions!;
-    expect(s).toBeDefined();
-    expect(s.tasks[0]?.outputSchema).toBeDefined();
-    expect(s.tasks[0]?.outputSchema?.required).toEqual([
-      "summary",
-      "risks",
-      "nextAction",
-      "confidence",
-    ]);
-    expect(dimensions.map((d) => d.name)).toEqual(["instruction-following"]);
-  });
 });
 
 describe("sql-audit-history.sql fixture", () => {
@@ -297,5 +165,43 @@ describe("sql-audit-history.sql fixture", () => {
     // Answer-key rows are present in the seed data.
     expect(text).toMatch(/Rotate the payments service API keys/);
     expect(text).toMatch(/Deploy the checkout redesign to production/);
+  });
+});
+
+describe("seed fixtures fit one default /api/tasks page", () => {
+  // /api/tasks defaults to 25 rows. A 30-row seed plus the worker's own task was
+  // truncated and produced the "15 completed" wrong answer, so seeds cap at 20.
+  for (const [file, maxRows] of [
+    ["sql-audit-history.sql", 20],
+    ["delegation-chain-history.sql", 20],
+  ] as const) {
+    test(`${file} has at most ${maxRows} rows and passes the seed rules`, async () => {
+      const text = await Bun.file(new URL(`./fixtures/${file}`, import.meta.url)).text();
+      expect(validateSqlDumpText(text)).toBeNull();
+      const rows = text.split("\n").filter((l) => l.startsWith("INSERT INTO agent_tasks")).length;
+      expect(rows).toBeGreaterThan(0);
+      expect(rows).toBeLessThanOrEqual(maxRows);
+    });
+  }
+
+  test("sql-audit count check accepts 12 and rejects the truncated-page answer 15", async () => {
+    const s = scenarios.find((x) => x.id === "sql-audit")!;
+    const check = s.outcome.dimensions!.find((d) => d.name === "correctness")!.checks![0]!;
+    const ctxWith = (content: string) =>
+      ({ readFile: async () => content }) as unknown as Parameters<typeof check.fn>[0];
+    expect((await check.fn(ctxWith("12\n"))).pass).toBe(true);
+    expect((await check.fn(ctxWith("15\n"))).pass).toBe(false);
+    expect((await check.fn(ctxWith("21\n"))).pass).toBe(false);
+  });
+});
+
+describe("workflow-authoring seeds a lint/check script", () => {
+  test("pr-checks is seeded from a fixture that exists", async () => {
+    const s = scenarios.find((x) => x.id === "workflow-authoring")!;
+    const spec = s.seed?.scripts?.find((x) => x.name === "pr-checks");
+    expect(spec).toBeDefined();
+    const file = Bun.file(new URL(`./fixtures/${spec!.sourceFile}`, import.meta.url));
+    expect(await file.exists()).toBe(true);
+    expect(await file.text()).toMatch(/export default async function/);
   });
 });

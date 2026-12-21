@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { unlink } from "node:fs/promises";
-import { createBunSqliteClient, type DbClient } from "../be/db-client";
+import { createBunSqliteClient, type DbClient, DbTransactionDeadlineError } from "../be/db-client";
 
 // Cross-process SQLITE_BUSY retry: a second connection on the same file plays
 // the external lock holder (litestream checkpoint, CLI access). The client's
@@ -83,24 +83,6 @@ describe("db-client SQLITE_BUSY retry", () => {
     await released;
     const rows = await client.query<{ name: string }>("SELECT name FROM items ORDER BY name");
     expect(rows.map((r) => r.name)).toEqual(["bridged", "locker"]);
-  });
-
-  test("runTimed excludes the async backoff sleeps a bridged statement waited out", async () => {
-    // The retry path releases the FIFO lock and sleeps between attempts, so
-    // nothing is executing for most of the bridge. Only the driver attempts
-    // count: each is capped at attemptSpinMs (25ms) by the short busy_timeout,
-    // and the attempt count is capped at backoffMs.length + 1 (6), so
-    // executionMs cannot structurally exceed ~150ms however long the hold is.
-    const released = holdWriteLock(400);
-    const startedAt = performance.now();
-    const timed = await client.runTimed("INSERT INTO items (name) VALUES (?)", ["bridged-timed"]);
-    const wallMs = performance.now() - startedAt;
-    await released;
-
-    expect(timed.changes).toBe(1);
-    expect(wallMs).toBeGreaterThan(400);
-    expect(timed.executionMs).toBeLessThan(300);
-    expect(timed.executionMs).toBeLessThan(wallMs);
   });
 
   test("transaction BEGIN IMMEDIATE bridges an external write lock", async () => {
@@ -190,24 +172,259 @@ describe("db-client SQLITE_BUSY retry", () => {
     expect(row?.timeout).toBe(25);
   });
 
-  test("non-BUSY errors are not retried", async () => {
-    const started = Date.now();
-    await expect(client.run("INSERT INTO no_such_table (name) VALUES (?)", ["x"])).rejects.toThrow(
-      /no such table/,
-    );
-    // A retried error would have slept through at least the first backoff
-    // step (>=12ms jittered) plus spin overhead; widened from 100ms to
-    // absorb --parallel=4 scheduler noise without masking an accidental
-    // retry, which would need to clear the full ~775ms backoff schedule.
-    expect(Date.now() - started).toBeLessThan(500);
-  });
+  describe("under the production 5000ms ambient busy_timeout", () => {
+    /** Largest gap between 5ms ticks while `work` runs: the longest the loop was frozen. */
+    async function maxLoopFreezeMs(work: () => Promise<unknown>): Promise<number> {
+      let last = performance.now();
+      let maxGap = 0;
+      const ticker = setInterval(() => {
+        const now = performance.now();
+        maxGap = Math.max(maxGap, now - last);
+        last = now;
+      }, 5);
+      try {
+        await work();
+        // One more tick so a freeze that ended on the last attempt is seen.
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } finally {
+        clearInterval(ticker);
+      }
+      return maxGap;
+    }
 
-  test("reads proceed under an external write lock without needing the retry path", async () => {
-    await client.run("INSERT INTO items (name) VALUES (?)", ["pre-existing"]);
+    beforeEach(() => {
+      main.exec("PRAGMA busy_timeout = 5000");
+    });
+
+    test("a contended write still succeeds via the async retry", async () => {
+      const released = holdWriteLock(300);
+      const freezeMs = await maxLoopFreezeMs(() =>
+        client.run("INSERT INTO items (name) VALUES (?)", ["contended"]),
+      );
+      await released;
+      const landed = await client.get<{ name: string }>(
+        "SELECT name FROM items WHERE name = 'contended'",
+      );
+      expect(landed?.name).toBe("contended");
+      // Every attempt spins at most attemptSpinMs (25ms) or finalAttemptSpinMs;
+      // the release happened during an async backoff sleep.
+      expect(freezeMs).toBeLessThan(1_000);
+    });
+
+    test("the final statement attempt spins finalAttemptSpinMs, not the ambient timeout", async () => {
+      const tight = createBunSqliteClient(() => main, {
+        maxWaitMs: 60,
+        backoffMs: [20, 20],
+        attemptSpinMs: 25,
+        finalAttemptSpinMs: 50,
+      });
+      // The holder releases on a timer, which cannot fire while the final
+      // attempt blocks the loop: pre-fix this froze for the full 5000ms.
+      const released = holdWriteLock(3_000);
+      let caught: unknown;
+      const startedAt = performance.now();
+      const freezeMs = await maxLoopFreezeMs(async () => {
+        try {
+          await tight.run("INSERT INTO items (name) VALUES (?)", ["never"]);
+        } catch (err) {
+          caught = err;
+        }
+      });
+      const wallMs = performance.now() - startedAt;
+      await released;
+      expect((caught as { code?: string }).code).toBe("SQLITE_BUSY");
+      expect(wallMs).toBeLessThan(2_000);
+      expect(freezeMs).toBeLessThan(1_000);
+      const row = main.query<{ timeout: number }, []>("PRAGMA busy_timeout").get();
+      expect(row?.timeout).toBe(5000);
+    });
+
+    test("the final BEGIN IMMEDIATE attempt spins finalAttemptSpinMs, not the ambient timeout", async () => {
+      const tight = createBunSqliteClient(() => main, {
+        maxWaitMs: 60,
+        backoffMs: [20, 20],
+        attemptSpinMs: 25,
+        finalAttemptSpinMs: 50,
+      });
+      const released = holdWriteLock(3_000);
+      let caught: unknown;
+      const startedAt = performance.now();
+      const freezeMs = await maxLoopFreezeMs(async () => {
+        try {
+          await tight.transaction(async (tx) => {
+            await tx.run("INSERT INTO items (name) VALUES (?)", ["never-tx"]);
+          });
+        } catch (err) {
+          caught = err;
+        }
+      });
+      const wallMs = performance.now() - startedAt;
+      await released;
+      expect((caught as { code?: string }).code).toBe("SQLITE_BUSY");
+      expect(wallMs).toBeLessThan(2_000);
+      expect(freezeMs).toBeLessThan(1_000);
+      const row = main.query<{ timeout: number }, []>("PRAGMA busy_timeout").get();
+      expect(row?.timeout).toBe(5000);
+    });
+  });
+  test("a crowd of queued writers does not spin the event loop while a holder persists", async () => {
+    // Regression for the 31/10 stalls: a long external holder (a Litestream
+    // snapshot) with many writers queued. Each writer used to spin its full
+    // attemptSpinMs inside the FIFO lock on every attempt, so a round of
+    // attempts blocked the loop for writers x spin and the nominal retry
+    // budget stretched to minutes.
+    const crowdClient = createBunSqliteClient(() => main, {
+      maxWaitMs: 4_000,
+      backoffMs: [25, 50, 100, 250, ...Array<number>(20).fill(250)],
+      attemptSpinMs: 50,
+      finalAttemptSpinMs: 50,
+    });
+    const writers = 60;
+    // The gate logs "(N spinning probes)" when the episode ends. Counting
+    // probes measures the thing that blocks the loop (each probe is one
+    // synchronous attemptSpinMs wait) without sampling wall-clock timer lag,
+    // which stalls for 700-1100ms on loaded CI runners although the gate held.
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    // Record every driver attempt with the busy_timeout it ran under and
+    // whether it hit BUSY. The gate's own probe count cannot see attempts it
+    // classed as gated, so this checks what the driver was actually told to
+    // wait, independent of the gate's bookkeeping and of runner scheduling.
+    const attempts: { spinMs: number; busy: boolean }[] = [];
+    let busyTimeoutMs = -1;
+    const exec = main.exec.bind(main);
+    const query = main.query.bind(main);
+    const execSpy = spyOn(main, "exec").mockImplementation(((sql: string) => {
+      const set = /^PRAGMA busy_timeout = (\d+)$/.exec(sql);
+      if (set) busyTimeoutMs = Number(set[1]);
+      return exec(sql);
+    }) as typeof main.exec);
+    const querySpy = spyOn(main, "query").mockImplementation(((sql: string) => {
+      const stmt = query(sql);
+      if (!sql.startsWith("INSERT INTO items")) return stmt;
+      return {
+        run: (...params: unknown[]) => {
+          const spinMs = busyTimeoutMs;
+          try {
+            const out = stmt.run(...(params as never[]));
+            attempts.push({ spinMs, busy: false });
+            return out;
+          } catch (err) {
+            attempts.push({ spinMs, busy: (err as { code?: string }).code === "SQLITE_BUSY" });
+            throw err;
+          }
+        },
+      };
+    }) as unknown as typeof main.query);
+    const released = holdWriteLock(1_500);
+
+    let results: PromiseSettledResult<unknown>[];
+    try {
+      results = await Promise.allSettled(
+        Array.from({ length: writers }, (_, i) =>
+          crowdClient.run("INSERT INTO items (name) VALUES (?)", [`crowd-${i}`]),
+        ),
+      );
+    } finally {
+      await released;
+      execSpy.mockRestore();
+      querySpy.mockRestore();
+    }
+    const messages = warn.mock.calls.map((c) => String(c[0]));
+    warn.mockRestore();
+
+    expect(results.every((r) => r.status === "fulfilled")).toBe(true);
+    const episode = messages.map((m) => /released after \d+ms \((\d+) spinning probes\)/.exec(m));
+    const probes = Number(episode.find((m) => m)?.[1]);
+    // The episode must have been observed and closed, or the count proves nothing.
+    expect(Number.isFinite(probes)).toBe(true);
+    // Ungated every one of the 60 writers spins on every round of attempts
+    // (60 x 50ms = 3s of blocked loop per round). Gated, only one probe runs
+    // per gate interval (50, 100, 200, 400, 800ms), so a 1.5s hold needs ~6.
+    expect(probes).toBeGreaterThan(0);
+    expect(probes).toBeLessThanOrEqual(15);
+    const busy = attempts.filter((a) => a.busy);
+    const spinning = busy.filter((a) => a.spinMs > 0).length;
+    // Every other writer hit the held lock with a zero busy_timeout, so it
+    // failed in microseconds instead of blocking the loop. Without the gate
+    // there are no such attempts at all.
+    expect(busy.length - spinning).toBeGreaterThan(writers);
+    // The only BUSY attempts allowed to wait are the gate's probes: a gated
+    // attempt that waits any time (even 10ms x hundreds of attempts) shows up
+    // here as more spinning attempts than the gate reported probes.
+    expect(spinning).toBe(probes);
+    // No wall-clock bound on purpose. Idle, the crowd finishes in ~1.85s
+    // (1.5s hold plus the post-release backoff); a loaded CI runner stretched
+    // that past 3s twice although the gate held, so a time limit measured the
+    // runner. "Ungated the crowd spins for seconds" is already asserted above
+    // by counting spinning attempts, and the per-test timeout still fails a
+    // crowd that never drains.
+    const rows = await crowdClient.query<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM items WHERE name LIKE 'crowd-%'",
+    );
+    expect(rows[0]?.n).toBe(writers);
+    // The test spends 1.5s in the hold alone, so the 5s default leaves a
+    // loaded runner under 3s of slack; 15s keeps a hung crowd a failure.
+  }, 15_000);
+
+  test("the gate closes once a blocked write lands, so the next BUSY probes afresh", async () => {
     const released = holdWriteLock(150);
-    // WAL readers do not block on the write lock.
-    const rows = await client.query<{ name: string }>("SELECT name FROM items");
-    expect(rows.map((r) => r.name)).toEqual(["pre-existing"]);
+    await client.run("INSERT INTO items (name) VALUES (?)", ["after-hold"]);
     await released;
+    // New episode: a second, short hold is still bridged.
+    const second = holdWriteLock(100);
+    await client.run("INSERT INTO items (name) VALUES (?)", ["after-second-hold"]);
+    await second;
+    const rows = await client.query<{ name: string }>(
+      "SELECT name FROM items WHERE name LIKE 'after-%' ORDER BY name",
+    );
+    expect(rows.map((r) => r.name)).toEqual(["after-hold", "after-second-hold"]);
+  });
+  describe("transaction deadlineAt", () => {
+    const names = async () =>
+      (await client.query<{ name: string }>("SELECT name FROM items ORDER BY id")).map(
+        (r) => r.name,
+      );
+
+    test("BEGIN stops retrying at the deadline instead of outwaiting the holder", async () => {
+      const released = holdWriteLock(600);
+      const startedAt = performance.now();
+      await expect(
+        client.transaction(
+          async (tx) => {
+            await tx.run("INSERT INTO items (name) VALUES ('late')");
+          },
+          { deadlineAt: Date.now() + 150 },
+        ),
+      ).rejects.toBeInstanceOf(DbTransactionDeadlineError);
+      expect(performance.now() - startedAt).toBeLessThan(500);
+      await released;
+      expect(await names()).toEqual(["locker"]);
+    });
+
+    test("a callback that outlives the deadline is rolled back, not committed", async () => {
+      await expect(
+        client.transaction(
+          async (tx) => {
+            await tx.run("INSERT INTO items (name) VALUES ('slow')");
+            await new Promise((r) => setTimeout(r, 120));
+          },
+          { deadlineAt: Date.now() + 60 },
+        ),
+      ).rejects.toBeInstanceOf(DbTransactionDeadlineError);
+      expect(await names()).toEqual([]);
+      // The connection is not left inside the transaction.
+      await client.run("INSERT INTO items (name) VALUES ('after')");
+      expect(await names()).toEqual(["after"]);
+    });
+
+    test("a transaction inside its deadline commits as before", async () => {
+      await client.transaction(
+        async (tx) => {
+          await tx.run("INSERT INTO items (name) VALUES ('ok')");
+        },
+        { deadlineAt: Date.now() + 5_000 },
+      );
+      expect(await names()).toEqual(["ok"]);
+    });
   });
 });

@@ -53,7 +53,7 @@ A Kapso webhook fired on the swarm's provisioned WhatsApp number. Load the \`kap
 registerTemplate({
   eventType: "task.worker.completed",
   header: "",
-  defaultBody: `Worker task completed \u2014 review needed.
+  defaultBody: `Worker task completed.
 
 Agent: {{agent_name}}
 Original task created by agent {{creator_agent}}
@@ -62,10 +62,11 @@ Task: "{{task_desc}}"
 Output:
 {{output_summary}}{{follow_up_instructions}}
 
-IMPORTANT: Do NOT re-delegate or re-answer the original request. The worker has already handled it. Your job is ONLY to:
-1. Review the output above
-2. Do not relay the worker's raw output to Slack; the engine owns the thread tree and outcome card
-3. Complete this follow-up task
+The worker has handled the original request, so do not re-delegate or re-answer it.
+1. Follow the creator's instructions above, when there are any.
+2. Act only when the result needs a decision or a next step. A person waiting on a thread reads your \`output\` as the answer, so carry every deliverable link there.
+3. Do not relay the worker's raw output to Slack; the engine owns the thread tree and outcome card.
+4. Complete this follow-up task.
 
 Use \`get-task-details\` with taskId "{{task_id}}" for full details.`,
   variables: [
@@ -78,6 +79,29 @@ Use \`get-task-details\` with taskId "{{task_id}}" for full details.`,
       description: "Optional per-task instructions from followUpConfig for this completion",
     },
     { name: "task_id", description: "Original task ID" },
+  ],
+  category: "task_lifecycle",
+});
+
+registerTemplate({
+  eventType: "task.worker.slack_card_blocked",
+  header: "",
+  defaultBody: `
+
+\u26a0\ufe0f Result card NOT posted: {{reason}}. The engine found no Slack ask in this worker's parent or dispatch chain, so it will not post this follow-up's output to the thread. If the thread waits for the result, post it with \`slack-reply\`.`,
+  variables: [{ name: "reason", description: "Why the engine will not post the outcome card" }],
+  category: "task_lifecycle",
+});
+
+registerTemplate({
+  eventType: "task.worker.chain_rejected",
+  header: "",
+  defaultBody: `
+
+The worker completed with chainedTaskId {{chained_task_id}} to say its result continues in that task. The engine rejected it because {{reason}}, so this follow-up was created. Check whether the work really continues somewhere.`,
+  variables: [
+    { name: "chained_task_id", description: "The chainedTaskId passed to store-progress" },
+    { name: "reason", description: "Why the engine did not accept the chained task" },
   ],
   category: "task_lifecycle",
 });
@@ -106,6 +130,25 @@ Continue your work based on the human's input.`,
       name: "responses",
       description: "Formatted questions and human responses",
     },
+  ],
+  category: "task_lifecycle",
+});
+
+registerTemplate({
+  eventType: "hitl.timeout",
+  header: "",
+  defaultBody: `Your approval request ({{request_id}}) timed out with no answer.
+
+Title: {{title}}
+Deadline: {{expires_at}}
+Reason: {{reason}}
+
+No human responded before the deadline. Decide how to continue without this input.`,
+  variables: [
+    { name: "request_id", description: "The approval request ID" },
+    { name: "title", description: "Title of the approval request" },
+    { name: "expires_at", description: "The deadline that passed, ISO 8601" },
+    { name: "reason", description: "The resolutionReason stored on the request" },
   ],
   category: "task_lifecycle",
 });
@@ -197,6 +240,8 @@ Use the crashed agent's identity above as context for who was on it and what kin
 
 Dispatch via \`send-task\` with ALL of:
 - an explicit \`agentId\` (the chosen worker) — REQUIRED. If you omit it, \`send-task\` auto-routes to the original task's agent, which is the dead worker, and the work re-strands.
+- \`routingReason: "reroute_fault"\`
+- \`routingNote\`: explain why this worker is the right recovery target (at least 10 characters after trim, maximum 200)
 - \`taskType: "resume"\`
 - the tag \`resume-generation:{{generation_next}}\`
 - \`parentTaskId: {{original_task_id}}\`
@@ -251,7 +296,7 @@ Required capabilities: {{required_capabilities}}{{artifacts_block}}
 
 This task has been sitting unassigned because no currently-registered agent matches its required role/capabilities. Pick an agent to take this work over and RE-DELEGATE it — do NOT execute it yourself.
 
-Dispatch via \`send-task\` with an explicit \`agentId\` (REQUIRED — omitting it re-pools the work under the same affinity tag and it will starve again) and \`parentTaskId: {{original_task_id}}\`.
+Dispatch via \`send-task\` with an explicit \`agentId\` (REQUIRED — omitting it re-pools the work under the same affinity tag and it will starve again), \`routingReason: "overflow"\`, a \`routingNote\` explaining the worker choice (at least 10 characters after trim, maximum 200), and \`parentTaskId: {{original_task_id}}\`.
 
 This work will NOT fall back to the unassigned pool — you are the only re-delegation path.`,
   variables: [

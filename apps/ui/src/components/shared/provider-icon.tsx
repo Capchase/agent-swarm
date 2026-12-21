@@ -1,6 +1,7 @@
 import type { ReactElement, SVGProps } from "react";
 import type { ProviderIconKey } from "@/lib/agent-runtime-models";
 import { cn } from "@/lib/utils";
+import { AmpMark } from "./amp-mark";
 
 type IconProps = Omit<SVGProps<SVGSVGElement>, "viewBox" | "fill" | "xmlns" | "children">;
 
@@ -50,11 +51,78 @@ function AmazonBedrockIcon(props: IconProps) {
   );
 }
 
+function NanIcon(props: IconProps) {
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, provider label provides accessible name
+    <svg aria-hidden {...ICON_BASE} {...props}>
+      {/* A number sign struck through: "not a number". */}
+      <rect x="7" y="3" width="2" height="18" rx="1" />
+      <rect x="15" y="3" width="2" height="18" rx="1" />
+      <rect x="3" y="7" width="18" height="2" rx="1" />
+      <rect x="3" y="15" width="18" height="2" rx="1" />
+      <rect x="11" y="-1.5" width="2" height="27" rx="1" transform="rotate(45 12 12)" />
+    </svg>
+  );
+}
+
+function HelmcodeIcon(props: IconProps) {
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, provider label provides accessible name
+    <svg aria-hidden {...ICON_BASE} {...props}>
+      {/* A ship's wheel: evokes a helm. */}
+      <path d="M12 4.5a7.5 7.5 0 1 1 0 15a7.5 7.5 0 1 1 0-15zm0 2.2a5.3 5.3 0 1 0 0 10.6a5.3 5.3 0 1 0 0-10.6z" />
+      <circle cx="12" cy="12" r="2.5" />
+      <rect x="11" y="1" width="2" height="22" rx="1" />
+      <rect x="11" y="1" width="2" height="22" rx="1" transform="rotate(45 12 12)" />
+      <rect x="11" y="1" width="2" height="22" rx="1" transform="rotate(90 12 12)" />
+      <rect x="11" y="1" width="2" height="22" rx="1" transform="rotate(135 12 12)" />
+    </svg>
+  );
+}
+
+// Z.ai logo mark: the glyph of Z.ai's published brand asset
+// (public/provider-logos/zai.svg), drawn in currentColor.
+function ZaiCodingPlanIcon(props: IconProps) {
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, provider label provides accessible name
+    <svg aria-hidden {...ICON_BASE} {...props}>
+      <path d="M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z" />
+    </svg>
+  );
+}
+
+function VercelIcon(props: IconProps) {
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, provider label provides accessible name
+    <svg aria-hidden {...ICON_BASE} {...props}>
+      <path d="M12 3 24 24H0L12 3z" />
+    </svg>
+  );
+}
+
+function GoogleIcon(props: IconProps) {
+  return (
+    // biome-ignore lint/a11y/noSvgWithoutTitle: decorative icon, provider label provides accessible name
+    <svg aria-hidden {...ICON_BASE} {...props}>
+      <path d="M23 12.245c0-.905-.075-1.565-.236-2.25h-10.54v4.083h6.186c-.124 1.014-.797 2.542-2.294 3.569l-.021.136 3.332 2.53.23.022C21.779 18.417 23 15.593 23 12.245z" />
+      <path d="M12.225 23c3.03 0 5.574-.978 7.433-2.665l-3.542-2.688c-.948.648-2.22 1.1-3.891 1.1a6.745 6.745 0 01-6.386-4.572l-.132.011-3.465 2.628-.045.124C4.043 20.531 7.835 23 12.225 23z" />
+      <path d="M5.84 14.175A6.65 6.65 0 015.463 12c0-.758.138-1.491.361-2.175l-.006-.147-3.508-2.67-.115.054A10.831 10.831 0 001 12c0 1.772.436 3.447 1.197 4.938l3.642-2.763z" />
+      <path d="M12.225 5.253c2.108 0 3.529.892 4.34 1.638l3.167-3.031C17.787 2.088 15.255 1 12.225 1 7.834 1 4.043 3.469 2.197 7.062l3.63 2.763a6.77 6.77 0 016.398-4.572z" />
+    </svg>
+  );
+}
+
 const ICON_BY_PROVIDER: Record<ProviderIconKey, (p: IconProps) => ReactElement> = {
   anthropic: AnthropicIcon,
+  google: GoogleIcon,
   openai: OpenAIIcon,
   openrouter: OpenRouterIcon,
+  vercel: VercelIcon,
   "amazon-bedrock": AmazonBedrockIcon,
+  amp: AmpMark,
+  nan: NanIcon,
+  helmcode: HelmcodeIcon,
+  "zai-coding-plan": ZaiCodingPlanIcon,
 };
 
 export interface ProviderIconProps extends IconProps {

@@ -1,6 +1,11 @@
 import type { AutomationIntegrationId, ScheduledTask, Workflow } from "@/types";
-import { getDbClient } from "./db";
-import { getOAuthApp, getOAuthTokens } from "./db-queries/oauth";
+import { isSlackConfigured } from "../slack/config";
+import { isEnvFlagEnabled } from "../utils/env-flag";
+import { scrubSecrets } from "../utils/secret-scrubber";
+import { emitRunFinished, scheduleIdFromTriggerData } from "./db/workflow-runs";
+import { getOAuthApp, hasOAuthTokens } from "./db-queries/oauth";
+import { scrubJsonValue } from "./scrub-json";
+import { getStorage } from "./storage";
 
 export type AutomationKind = "schedule" | "workflow";
 export type AutomationState = "running" | "needs_setup";
@@ -130,13 +135,13 @@ function automationUrl(input: AutomationPreflightInput): string {
 }
 
 const INTEGRATION_FIX_URL: Record<AutomationIntegrationId, string> = {
-  slack: "/settings/integrations/slack",
-  github: "/settings/integrations/github",
-  linear: "/settings/integrations/linear",
-  jira: "/settings/integrations/jira",
-  agentmail: "/settings/integrations/agentmail",
-  gsc: "/settings/integrations/gsc",
-  agentfs: "/settings/integrations/agentfs",
+  slack: "/integrations/slack",
+  github: "/integrations/github",
+  linear: "/integrations/linear",
+  jira: "/integrations/jira",
+  agentmail: "/integrations/agentmail",
+  gsc: "/integrations/gsc",
+  agentfs: "/integrations/agentfs",
 };
 
 // Requiring one of these bindings is the persisted signal that the v4 matrix
@@ -251,10 +256,6 @@ export function renderAutomationTokens<T>(value: T, params: Record<string, unkno
   return render(value) as T;
 }
 
-function enabled(flag: string | undefined): boolean {
-  return flag !== "true" && flag !== "1";
-}
-
 function present(value: string | undefined): boolean {
   return !!value?.trim();
 }
@@ -262,8 +263,8 @@ function present(value: string | undefined): boolean {
 /** Shared integration truth used by both runtime preflight and GET /status. */
 export async function getAutomationSetupStates(): Promise<AutomationSetupStates> {
   const [linearTokens, jiraTokens, jiraApp] = await Promise.all([
-    getOAuthTokens("linear"),
-    getOAuthTokens("jira"),
+    hasOAuthTokens("linear"),
+    hasOAuthTokens("jira"),
     getOAuthApp("jira"),
   ]);
   let jiraCloudId = false;
@@ -281,12 +282,9 @@ export async function getAutomationSetupStates(): Promise<AutomationSetupStates>
     present(process.env.GSC_SERVICE_ACCOUNT_JSON);
 
   return {
-    slack:
-      enabled(process.env.SLACK_DISABLE) &&
-      present(process.env.SLACK_BOT_TOKEN) &&
-      present(process.env.SLACK_APP_TOKEN)
-        ? "verified"
-        : "unverified",
+    // Credential presence is configuration evidence, not proof that inbound
+    // Slack traffic has been observed successfully.
+    slack: isSlackConfigured() ? "configured" : "unverified",
     github:
       present(process.env.GITHUB_WEBHOOK_SECRET) &&
       present(process.env.GITHUB_APP_ID) &&
@@ -297,7 +295,7 @@ export async function getAutomationSetupStates(): Promise<AutomationSetupStates>
     jira: jiraTokens && jiraCloudId ? "verified" : "unverified",
     gsc: gscConfigured ? "verified" : "unverified",
     agentmail:
-      enabled(process.env.AGENTMAIL_DISABLE) && present(process.env.AGENTMAIL_API_KEY)
+      !isEnvFlagEnabled("AGENTMAIL_DISABLE", false) && present(process.env.AGENTMAIL_API_KEY)
         ? "verified"
         : "unverified",
     agentfs:
@@ -320,15 +318,11 @@ export function workflowPreflightInput(workflow: Workflow): AutomationPreflightI
 
 /** Load only the setup metadata needed by the globally polled status endpoint. */
 export async function listEnabledAutomationPreflightInputs(): Promise<AutomationPreflightInput[]> {
-  const rows = await getDbClient().query<AutomationPreflightRow>(
-    `SELECT id, name, 'schedule' AS kind, params, requiredParams, requires
-     FROM scheduled_tasks
-     WHERE enabled = 1
-     UNION ALL
-     SELECT id, name, 'workflow' AS kind, params, requiredParams, requires
-     FROM workflows
-     WHERE enabled = 1`,
-  );
+  const { repos } = getStorage();
+  const rows: AutomationPreflightRow[] = [
+    ...(await repos.schedules.listEnabledPreflightRows()),
+    ...(await repos.workflows.listEnabledPreflightRows()),
+  ];
   return rows.map((row) => ({
     id: row.id,
     name: row.name,
@@ -344,75 +338,118 @@ function utcDayBounds(now: Date): { start: string; end: string } {
   return { start: start.toISOString(), end: new Date(start.getTime() + 86_400_000).toISOString() };
 }
 
+/**
+ * True when `runId` is the workflow's only setup-failure run so far this UTC
+ * day, top-level or child. Call it in the transaction that inserted `runId`:
+ * transactions serialize on the write lock, so of several concurrent failures
+ * exactly one sees no other and alerts.
+ */
+export async function isFirstWorkflowPreflightFailureToday(
+  workflowId: string,
+  runId: string,
+  now: Date = new Date(),
+): Promise<boolean> {
+  const bounds = utcDayBounds(now);
+  return !(await getStorage().repos.workflows.hasOtherSetupFailureRun(
+    workflowId,
+    runId,
+    bounds.start,
+    bounds.end,
+  ));
+}
+
 /** Record at most one copy of the same setup failure on a schedule per UTC day. */
 export async function recordSchedulePreflightFailure(
   scheduleId: string,
   failureReason: string,
   now: Date = new Date(),
 ): Promise<boolean> {
-  return await getDbClient().transaction(async (tx) => {
-    const row = await tx.get<{ lastErrorAt: string | null; lastErrorMessage: string | null }>(
-      "SELECT lastErrorAt, lastErrorMessage FROM scheduled_tasks WHERE id = ?",
-      [scheduleId],
-    );
+  // Scrub before the same-day dedup compare: the stored message is scrubbed,
+  // so a raw reason would never match it and the dedup would stop working.
+  const message = scrubSecrets(failureReason);
+  const schedules = getStorage().repos.schedules;
+  return await getStorage().transaction(async () => {
+    const row = await schedules.getLastError(scheduleId);
     if (!row) return false;
     if (
-      row.lastErrorMessage === failureReason &&
+      row.lastErrorMessage === message &&
       row.lastErrorAt?.slice(0, 10) === now.toISOString().slice(0, 10)
     ) {
       return false;
     }
-    await tx.run(
-      `UPDATE scheduled_tasks
-       SET lastErrorAt = ?, lastErrorMessage = ?, lastUpdatedAt = ?
-       WHERE id = ?`,
-      [now.toISOString(), failureReason, now.toISOString(), scheduleId],
-    );
+    await schedules.setLastError(scheduleId, {
+      at: now.toISOString(),
+      message,
+      now: now.toISOString(),
+    });
     return true;
   });
 }
 
-/** Create and finish at most one failed preflight run per workflow and UTC day. */
+/**
+ * Create and finish at most one failed top-level preflight run per workflow,
+ * schedule (or unscheduled trigger), and UTC day. `recorded` is true when the
+ * caller should alert: this call inserted the run and no other setup failure
+ * run of the workflow (across any schedule or child run) came first today.
+ */
 export async function recordWorkflowPreflightFailure(input: {
   workflowId: string;
   triggerType: "schedule" | "manual" | "event" | "api";
   triggerData: unknown;
   failureReason: string;
   createdBy?: string;
+  scheduleId?: string;
   now?: Date;
-}): Promise<string> {
+}): Promise<{ runId: string; recorded: boolean }> {
   const now = input.now ?? new Date();
   const bounds = utcDayBounds(now);
-  return await getDbClient().transaction(async (tx) => {
-    const existing = await tx.get<{ id: string }>(
-      `SELECT id FROM workflow_runs
-       WHERE workflowId = ? AND status = 'failed'
-         AND error LIKE 'needs_setup:%'
-         AND startedAt >= ? AND startedAt < ?
-       ORDER BY startedAt ASC LIMIT 1`,
-      [input.workflowId, bounds.start, bounds.end],
+  const workflows = getStorage().repos.workflows;
+  const scheduleId =
+    input.scheduleId ??
+    (input.triggerType === "schedule" ? scheduleIdFromTriggerData(input.triggerData) : null);
+  return await getStorage().transaction(async () => {
+    // Scope top-level setup-failure reuse by schedule so distinct schedules
+    // hitting the same broken workflow each retain their own failed run row,
+    // while `isFirstWorkflowPreflightFailureToday` still deduplicates alerts
+    // once per workflow per UTC day.
+    const existingId = await workflows.findFirstTopLevelSetupFailureRunId(
+      input.workflowId,
+      bounds.start,
+      bounds.end,
+      scheduleId,
     );
-    if (existing) return existing.id;
+    if (existingId) return { runId: existingId, recorded: false };
 
     const runId = crypto.randomUUID();
     const timestamp = now.toISOString();
-    await tx.run(
-      `INSERT INTO workflow_runs
-         (id, workflowId, status, triggerType, triggerData, error, created_by,
-          startedAt, lastUpdatedAt, finishedAt)
-       VALUES (?, ?, 'failed', ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        runId,
-        input.workflowId,
-        input.triggerType,
-        input.triggerData === undefined ? null : JSON.stringify(input.triggerData),
-        input.failureReason,
-        input.createdBy ?? null,
-        timestamp,
-        timestamp,
-        timestamp,
-      ],
-    );
-    return runId;
+    await workflows.insertFailedRun({
+      id: runId,
+      workflowId: input.workflowId,
+      triggerType: input.triggerType,
+      triggerData: input.triggerData === undefined ? null : scrubJsonValue(input.triggerData),
+      error: scrubSecrets(input.failureReason),
+      createdBy: input.createdBy ?? null,
+      now: timestamp,
+      scheduleId,
+    });
+    emitRunFinished(runId, input.workflowId, "failed");
+    // Claimed in this transaction, which also sees every child failure run
+    // committed before it: concurrent failures alert exactly once a day.
+    return {
+      runId,
+      recorded: await isFirstWorkflowPreflightFailureToday(input.workflowId, runId, now),
+    };
   });
+}
+
+/** Integration flags shared by onboarding and the checklist. */
+export function setupIntegrationFlags(setup: AutomationSetupStates) {
+  return {
+    slack: setup.slack === "configured",
+    github: Boolean(process.env.GITHUB_TOKEN?.trim()) || setup.github === "verified",
+    gitlab: Boolean(process.env.GITLAB_TOKEN?.trim()),
+    bitbucket: Boolean(process.env.BITBUCKET_TOKEN?.trim()),
+    linear: setup.linear === "verified",
+    jira: setup.jira === "verified",
+  };
 }

@@ -1,0 +1,396 @@
+import { Check, CircleAlert } from "lucide-react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { type ReactNode, useCallback, useMemo, useRef, useState } from "react";
+import type { ApprovalQuestion, ApprovalRequest } from "@/api/types";
+import { FadeIn } from "@/components/shared/fade-in";
+import {
+  KeyHint,
+  useFinePointer,
+  useKeyboardShortcuts,
+} from "@/components/shared/questions/keyboard";
+import { otherChoice, useOptionPickers } from "@/components/shared/questions/option-pickers";
+import { QuestionCard } from "@/components/shared/questions/question-card";
+import { optionValues, QuestionField } from "@/components/shared/questions/question-field";
+import { SubmitBar } from "@/components/shared/questions/submit-bar";
+import type { StatusTone } from "@/components/shared/status-icon";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { answerHint, answerProgress, isAnswered } from "@/lib/approval-format";
+import { type DetailShortcut, matchDetailShortcut } from "@/lib/approval-shortcuts";
+import { cn } from "@/lib/utils";
+
+export type QuestionFlowValues = Record<string, unknown>;
+
+/** SubmitBar hides Discard for any request that is not pending. */
+const NO_DISCARD: Pick<ApprovalRequest, "status" | "workflowRunId"> = {
+  status: "approved",
+  workflowRunId: null,
+};
+
+function keyHintFor(question: ApprovalQuestion) {
+  if (question.type === "multi-select") return "1–9 · Space";
+  if (question.type === "text") return "↵ to type";
+  return null;
+}
+
+/**
+ * The Approvals answer flow (`pages/approval-requests/[id]/page.tsx`) for
+ * short in-product forms: the QuestionCard + QuestionField stack, the amber
+ * beam on the first open question, J/K/1-9/Enter keys, the SubmitBar with its
+ * ticking counter, and a fade swap to `done` once `onSubmit` resolves.
+ *
+ * Keys listen only while the pointer or focus is inside the flow, because
+ * several flows can be mounted at once. Focus wins over hover: a hovered flow
+ * yields its keys while focus sits inside another flow.
+ */
+export function QuestionFlow({
+  questions,
+  initialValues = {},
+  footer,
+  done,
+  onSubmit,
+  onChange,
+  foldAnswered,
+  submitLabel,
+  embedded = false,
+}: {
+  questions: ApprovalQuestion[];
+  /** Pre-filled answers (for example a website from the email domain). Read on mount. */
+  initialValues?: QuestionFlowValues;
+  /** Shown under the cards, above the submit bar (consent copy, a perk). */
+  footer?: ReactNode;
+  /** The view after a successful submit. */
+  done?: (values: QuestionFlowValues) => ReactNode;
+  /**
+   * Sends the answers. The submit bar spins while it is pending. A rejection
+   * shows its message in the submit bar and keeps the answers.
+   */
+  onSubmit: (values: QuestionFlowValues) => Promise<void>;
+  /** Every answer change before submit (not called for `initialValues`). */
+  onChange?: (values: QuestionFlowValues) => void;
+  /** Fold answered cards to one line. Approvals does this above 5 questions. */
+  foldAnswered?: boolean;
+  /** The submit button text. Unset, it reads "Submit" (or "Submit · reject"). */
+  submitLabel?: string;
+  /**
+   * Inside a host card: one question per tab (no strip for a single question),
+   * flat question bodies, and the submit bar as the card footer.
+   */
+  embedded?: boolean;
+}) {
+  const reduceMotion = useReducedMotion();
+  const finePointer = useFinePointer();
+  const [responses, setResponses] = useState<QuestionFlowValues>(initialValues);
+  const [attempted, setAttempted] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const [collapsedOverride, setCollapsedOverride] = useState<Record<string, boolean>>({});
+  const [cursors, setCursors] = useState<Record<string, number>>({});
+  const pickers = useOptionPickers();
+  const [submitting, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const [focusWithin, setFocusWithin] = useState(false);
+  const cards = useRef<(HTMLElement | null)[]>([]);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  const compact = !embedded && (foldAnswered ?? questions.length > 5);
+  const tabbed = embedded && questions.length > 1;
+  const progress = useMemo(() => answerProgress(questions, responses), [questions, responses]);
+  const firstOpenIndex = useMemo(
+    () => questions.findIndex((question) => !isAnswered(question, responses[question.id])),
+    [questions, responses],
+  );
+  const targetIndex = activeIndex >= 0 ? activeIndex : Math.max(firstOpenIndex, 0);
+
+  const focusCard = useCallback(
+    (index: number) => {
+      setActiveIndex(index);
+      const go = () => {
+        const card = cards.current[index];
+        if (!card) return;
+        card.focus({ preventScroll: true });
+        card.scrollIntoView({ block: "nearest", behavior: reduceMotion ? "auto" : "smooth" });
+      };
+      // A tab panel stays hidden until the tab switch renders, and a hidden card takes no focus.
+      if (tabbed) requestAnimationFrame(go);
+      else go();
+    },
+    [reduceMotion, tabbed],
+  );
+
+  const isCollapsed = (question: ApprovalQuestion, index: number): boolean | null => {
+    if (!compact || !isAnswered(question, responses[question.id])) return null;
+    return collapsedOverride[question.id] ?? index !== activeIndex;
+  };
+
+  const handleSubmit = async () => {
+    if (submitting || submitted) return;
+    if (progress.blockedReason) {
+      setAttempted(true);
+      const firstBlocked = questions.findIndex((question) =>
+        Boolean(answerHint(question, responses[question.id])),
+      );
+      if (firstBlocked >= 0) focusCard(firstBlocked);
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onSubmit(responses);
+      setSubmitted(true);
+      setActiveIndex(-1);
+    } catch (e) {
+      setError(e instanceof Error && e.message ? e.message : "Could not send. Try again.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const update = (next: QuestionFlowValues) => {
+    setResponses(next);
+    setError(null);
+    onChange?.(next);
+  };
+
+  const answer = (index: number, value: unknown, advance: boolean) => {
+    const next = { ...responses, [questions[index].id]: value };
+    update(next);
+    if (!advance) return;
+    const after = questions.findIndex((q, i) => i > index && !isAnswered(q, next[q.id]));
+    if (after >= 0) focusCard(after);
+  };
+
+  const onShortcut = (action: DetailShortcut): boolean | undefined => {
+    // Every enabled flow hears the key, and the first to handle it prevents
+    // the rest. A hovered flow passes when the focused element belongs to
+    // another flow, so the focused one answers.
+    const focusedFlow = (document.activeElement as HTMLElement | null)?.closest(
+      "[data-question-flow]",
+    );
+    if (focusedFlow && focusedFlow !== rootRef.current) return false;
+    const n = questions.length;
+    const question = questions[targetIndex];
+    switch (action.type) {
+      case "next":
+        focusCard(activeIndex < 0 ? targetIndex : Math.min(activeIndex + 1, n - 1));
+        return;
+      case "prev":
+        focusCard(activeIndex < 0 ? targetIndex : Math.max(activeIndex - 1, 0));
+        return;
+      case "help":
+      case "back":
+        return false;
+      case "leave-field": {
+        const card = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>(
+          "[data-question-index]",
+        );
+        (document.activeElement as HTMLElement | null)?.blur();
+        card?.focus({ preventScroll: true });
+        return;
+      }
+      case "submit":
+        void handleSubmit();
+        return;
+      case "expand": {
+        if (!question) return false;
+        const collapsed = isCollapsed(question, targetIndex);
+        if (collapsed === null) return false;
+        setCollapsedOverride((prev) => ({ ...prev, [question.id]: !collapsed }));
+        return;
+      }
+    }
+    if (submitting || !question) return false;
+    const values = optionValues(question);
+    switch (action.type) {
+      case "approve":
+      case "reject":
+        if (question.type !== "approval") return false;
+        answer(targetIndex, { approved: action.type === "approve" }, true);
+        return;
+      case "other":
+      case "pick": {
+        const value = action.type === "other" ? otherChoice(question) : values[action.index];
+        if (value === undefined) return false;
+        if (question.type === "boolean") answer(targetIndex, value === "yes", true);
+        else if (question.type === "single-select")
+          // Other opens its text field: stay on this question.
+          answer(
+            targetIndex,
+            pickers.pick(question, responses[question.id], value),
+            value !== otherChoice(question),
+          );
+        else if (question.type === "multi-select") {
+          answer(targetIndex, pickers.pick(question, responses[question.id], value), false);
+          setCursors((prev) => ({ ...prev, [question.id]: values.indexOf(value) }));
+          setActiveIndex(targetIndex);
+        } else return false;
+        return;
+      }
+      case "cursor": {
+        if (question.type !== "multi-select" || values.length === 0) return false;
+        const current = cursors[question.id] ?? -1;
+        const next = (current + action.delta + values.length) % values.length;
+        setCursors((prev) => ({ ...prev, [question.id]: next }));
+        setActiveIndex(targetIndex);
+        return;
+      }
+      case "toggle": {
+        if (question.type !== "multi-select" || values.length === 0) return false;
+        const cursor = Math.max(cursors[question.id] ?? 0, 0);
+        answer(targetIndex, pickers.pick(question, responses[question.id], values[cursor]), false);
+        setCursors((prev) => ({ ...prev, [question.id]: cursor }));
+        setActiveIndex(targetIndex);
+        return;
+      }
+      case "edit": {
+        if (question.type !== "text" && question.type !== "config") return false;
+        cards.current[targetIndex]?.querySelector<HTMLElement>("input, textarea")?.focus();
+        setActiveIndex(targetIndex);
+        return;
+      }
+    }
+    return false;
+  };
+
+  // The flow's own dialog or popover (the identity modal, the bell) does not block its keys.
+  useKeyboardShortcuts(
+    matchDetailShortcut,
+    onShortcut,
+    !submitted && (hovered || focusWithin),
+    rootRef,
+  );
+
+  const cardsList = questions.map((question, index) => {
+    const response = responses[question.id];
+    const collapsed = isCollapsed(question, index);
+    const focused = index === activeIndex;
+    const showKeys = finePointer && index === targetIndex;
+    const answered = isAnswered(question, response);
+    const hint = question.id in responses || attempted ? answerHint(question, response) : null;
+    const tone: StatusTone = answered ? "done" : hint ? "error" : "dirty";
+    const label = answered
+      ? "Answered"
+      : (hint ?? (question.required ? "Needs an answer" : "Optional"));
+    const hintText = showKeys ? keyHintFor(question) : null;
+    return (
+      <QuestionCard
+        key={question.id}
+        ref={(el) => {
+          cards.current[index] = el;
+        }}
+        question={question}
+        index={index}
+        statusTone={tone}
+        statusLabel={label}
+        focused={focused}
+        beam={!embedded && !submitting && index === firstOpenIndex}
+        plain={embedded}
+        collapsed={collapsed}
+        onToggleCollapsed={() =>
+          setCollapsedOverride((prev) => ({ ...prev, [question.id]: !collapsed }))
+        }
+        answer={response}
+        hint={hint}
+        keyHint={hintText ? <KeyHint className="px-1.5">{hintText}</KeyHint> : null}
+        onActivate={() => setActiveIndex(index)}
+      >
+        <QuestionField
+          question={question}
+          value={response}
+          onChange={(value) => answer(index, value, false)}
+          disabled={submitting}
+          cursor={focused ? (cursors[question.id] ?? -1) : -1}
+          pickRef={pickers.refFor(question.id)}
+          showKeys={showKeys}
+          onSubmitShortcut={handleSubmit}
+        />
+      </QuestionCard>
+    );
+  });
+
+  const questionsView = tabbed ? (
+    <Tabs value={String(targetIndex)} onValueChange={(value) => setActiveIndex(Number(value))}>
+      <TabsList variant="line" aria-label="Questions" className="mx-4 mt-3 flex-wrap">
+        {questions.map((question, index) => {
+          const answered = isAnswered(question, responses[question.id]);
+          const flagged =
+            !answered &&
+            (question.id in responses || attempted) &&
+            Boolean(answerHint(question, responses[question.id]));
+          return (
+            <TabsTrigger
+              key={question.id}
+              value={String(index)}
+              aria-label={`Question ${index + 1}${answered ? ", answered" : flagged ? ", needs a fix" : ""}`}
+              className="min-w-11 flex-none font-mono tabular-nums"
+            >
+              {index + 1}
+              {answered ? (
+                <Check aria-hidden className="size-3.5 text-status-success-strong" />
+              ) : flagged ? (
+                <CircleAlert aria-hidden className="size-3.5 text-status-error-strong" />
+              ) : null}
+            </TabsTrigger>
+          );
+        })}
+      </TabsList>
+      {cardsList.map((card, index) => (
+        // Mounted while hidden: a half-typed answer and its card ref survive a tab switch.
+        <TabsContent
+          key={questions[index].id}
+          value={String(index)}
+          forceMount
+          className="data-[state=inactive]:hidden"
+        >
+          {card}
+        </TabsContent>
+      ))}
+    </Tabs>
+  ) : (
+    cardsList
+  );
+
+  return (
+    <div
+      ref={rootRef}
+      data-question-flow=""
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      onFocus={() => setFocusWithin(true)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+          setFocusWithin(false);
+      }}
+    >
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div
+          key={submitted ? "done" : "answering"}
+          exit={{ opacity: 0, transition: { duration: 0.12 } }}
+          className="flex flex-col"
+        >
+          {submitted ? (
+            <FadeIn className="flex flex-col gap-3">{done?.(responses)}</FadeIn>
+          ) : (
+            <>
+              <FadeIn className={cn("flex flex-col", !embedded && "gap-3")}>
+                {questionsView}
+                {footer}
+              </FadeIn>
+              <SubmitBar
+                request={NO_DISCARD}
+                progress={progress}
+                submitting={submitting}
+                discarding={false}
+                error={error}
+                onSubmit={handleSubmit}
+                onDiscard={() => {}}
+                label={submitLabel}
+                embedded={embedded}
+              />
+            </>
+          )}
+        </motion.div>
+      </AnimatePresence>
+    </div>
+  );
+}

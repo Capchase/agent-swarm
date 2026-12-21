@@ -7,11 +7,11 @@
  * Mirrors the memory boot-reembed pattern (src/be/memory/boot-reembed.ts).
  */
 
-import { getDbClient } from "@/be/db";
+import { getStorage } from "@/be/storage";
 import type { ScriptScope } from "@/types";
 import { embeddingProvider, embedScript } from "./embeddings";
 
-type ScriptRow = {
+export type ScriptRow = {
   id: string;
   name: string;
   scope: ScriptScope;
@@ -26,18 +26,26 @@ type ScriptRow = {
   isScratch: number;
   typeChecked: number;
   fsMode: "none" | "workspace-rw";
+  executor: "native" | "quickjs" | null;
   createdByAgentId: string | null;
+  updatedByAgentId: string | null;
+  created_by: string | null;
+  updated_by: string | null;
   createdAt: string;
   updatedAt: string;
 };
 
-function toScriptRecord(row: ScriptRow) {
+export function toScriptRecord(row: ScriptRow) {
   return {
     ...row,
     scopeId: row.scopeId ?? null,
     isScratch: row.isScratch === 1,
     typeChecked: row.typeChecked === 1,
+    executor: row.executor ?? null,
     createdByAgentId: row.createdByAgentId ?? null,
+    updatedByAgentId: row.updatedByAgentId ?? null,
+    createdBy: row.created_by ?? null,
+    updatedBy: row.updated_by ?? null,
   };
 }
 
@@ -45,17 +53,9 @@ export async function runBootReembedScripts(): Promise<void> {
   const provider = embeddingProvider();
   const expectedBytes = provider.dimensions * Float32Array.BYTES_PER_ELEMENT;
 
-  const missing = await getDbClient().query<ScriptRow>(
-    `SELECT s.* FROM scripts s
-     LEFT JOIN script_embeddings e ON e.scriptId = s.id
-     WHERE s.isScratch = 0 AND e.scriptId IS NULL`,
-  );
-
-  const wrongDim = await getDbClient().query<ScriptRow>(
-    `SELECT s.* FROM scripts s
-     JOIN script_embeddings e ON e.scriptId = s.id
-     WHERE s.isScratch = 0 AND length(e.embedding) != ${expectedBytes}`,
-  );
+  const scripts = getStorage().repos.scripts;
+  const missing = (await scripts.listScriptsMissingEmbedding()) as ScriptRow[];
+  const wrongDim = (await scripts.listScriptsWithEmbeddingSizeNot(expectedBytes)) as ScriptRow[];
 
   if (missing.length === 0 && wrongDim.length === 0) {
     return;
@@ -95,13 +95,7 @@ export async function runBootReembedScripts(): Promise<void> {
     }
   }
 
-  const afterWrongDim =
-    (
-      await getDbClient().get<{ count: number }>(
-        `SELECT COUNT(*) as count FROM script_embeddings
-         WHERE length(embedding) != ${expectedBytes}`,
-      )
-    )?.count ?? 0;
+  const afterWrongDim = await scripts.countEmbeddingsWithSizeNot(expectedBytes);
 
   console.log(
     `[boot-reembed-scripts] complete: embedded=${embedded} failed=${failed} remaining_wrong_dim=${afterWrongDim}`,

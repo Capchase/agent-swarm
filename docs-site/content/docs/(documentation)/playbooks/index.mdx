@@ -1,6 +1,8 @@
 ---
 title: Playbooks
-description: Ten production playbooks for running an agent swarm — feature development, prospecting, content, UX audits, customer support, code health, code-health reports, DORA metrics, cross-source reports, and self-documenting releases. Real flows, real schedules, real agents.
+description: Nineteen production playbooks for running an agent swarm — feature development, prospecting, content, UX audits, customer support, code health, code-health reports, DORA metrics, cross-source reports, self-documenting releases, open-prompt motion-graphics videos, email domain health monitoring, Open Oncall incident response with provider failover, PR review with small-model triage, a Linear delivery loop that drives issues to merged pull requests, goals that iterate until a check passes, a Slack reply gate that keeps Lead out of thread banter, and a PR timeline app that puts pull requests, CI and the swarm agents on them on one screen. Real flows, real schedules, real agents.
+agent:
+  offer: false
 ---
 
 These playbooks document reusable ways to run an agent swarm in production. Each one corresponds to a "Known Use Case" from the [agent-swarm README](https://github.com/desplega-ai/agent-swarm) and gives you the same three things:
@@ -25,7 +27,7 @@ Every skill referenced in a playbook is tagged with one of three sources:
 
 Agent links always point at the matching [official template](https://templates.agent-swarm.dev/official) so new swarm users can clone the template as a starting point.
 
-## The ten playbooks
+## The nineteen playbooks
 
 - [Feature Development](/docs/playbooks/feature-development) — Slack/Linear request → research → plan → implementation PR → review → merge.
 - [Lead Prospecting](/docs/playbooks/lead-prospecting) — Daily discovery + drafting + scheduling, with a human approval gate before sending.
@@ -41,6 +43,21 @@ Need lighter static scans too? The same Code Health playbook also notes `weekly-
 </Callout>
 - [Reports from Multiple Sources](/docs/playbooks/reports-multiple-sources) — Join your data warehouse, analytics, billing, search, and observability into one swarm.
 - [Self-Documenting & Release Reports](/docs/playbooks/self-documenting-release-reports) — Auto-update docs, generate release notes, render release videos with [Remotion](https://www.remotion.dev/) + browser captures.
+- [Open-Prompt Showreel Videos](/docs/playbooks/open-prompt-showreel) — One open prompt to a Claude Code worker on Opus at max effort: design-led motion-graphics videos with every number read live from a named source, the full toolchain setup, and the TLA+ races showreel as the worked example.
+- [Email Domain Health](/docs/playbooks/email-domain-health) — Daily SPF, DKIM, DMARC, MX and blocklist checks on two DNS-over-HTTPS resolvers, a scored test send, bounce rate, run history in a Swarm App, and alerts only when something gets worse.
+- [Open Oncall](/docs/playbooks/open-oncall) — PagerDuty or any alert to root cause in Slack, one-click approval, a fix PR, and automatic failover across Claude, Codex and OpenCode when a provider is down.
+- [PR Review](/docs/playbooks/pr-review) — Clairic and Jev triage every hunk of a pull request against its claims, and one cheap agent reviews only the flagged batches, for about $0.02 a PR.
+- [Linear Delivery Loop](/docs/playbooks/linear-delivery-loop) — A five-minute tick moves each enrolled Linear issue one step: agents implement, fix CI and answer review, a reviewer agent approves the head commit, and a human approves before GitHub merges.
+- [Software Factory](/docs/playbooks/software-factory) — Label a GitHub issue and four agent stations classify, plan, implement and review it into a draft PR, with a red-CI fixer capped at two attempts and a daily backlog sweep.
+- [Goals](/docs/playbooks/goals) — State an objective and a check a script can decide; the swarm iterates until the check passes, holds the result, and reopens work when the metric regresses.
+- [Slack Reply Gate](/docs/playbooks/slack-reply-gate) — A catalog extension asks Jev or Clef whether a Slack thread reply is meant for Lead, and drops the wake-up when it is not. Shadow first, then enforce.
+- [PR Timeline App](/docs/playbooks/pr-timeline-app) — Every open and recently merged PR on one timeline, with its CI, merge queue, build and deploy, the swarm tasks on it and the workflows it triggered. One script, one HTML page, one App.
+
+[Small tech team operating model](/docs/playbooks/use-cases/small-tech-team-operating-model) turns these playbooks into a rollout order and an ownership table for a team of twenty or fewer.
+
+## Small-company workflows
+
+- [Small-Company Workflows](/docs/playbooks/small-company-workflows) — Agent Swarm can coordinate recurring cross-team work at companies up to 100 (tech teams up to 20) in designs on documented playbooks, with a person's approval.
 
 ## Hot patterns
 

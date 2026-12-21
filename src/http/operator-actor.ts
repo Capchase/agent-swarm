@@ -18,6 +18,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { fingerprintApiKey, type IdentityActor } from "../be/users";
 import { getApiKey } from "../utils/api-key";
 import { getRequestAuth } from "../utils/request-auth-context";
+import { verifyTokenEquality } from "../workflows/triggers";
+import { authUserId, isOperatorAuth, rejectGuest } from "./request-principal";
 import { jsonError } from "./utils";
 
 /**
@@ -41,25 +43,23 @@ function extractBearer(req: IncomingMessage): string | null {
  * the request when this returns null.
  */
 export function getOperatorActor(req: IncomingMessage, res: ServerResponse): IdentityActor | null {
+  if (rejectGuest(req, res)) return null;
   const auth = getRequestAuth(req);
-  if (auth?.kind === "user") {
-    return { kind: "user", id: auth.userId };
+  const userId = authUserId(auth);
+  if (userId) {
+    const tokenId = auth?.kind === "user" ? auth.tokenId : undefined;
+    return tokenId ? { kind: "user", id: userId, tokenId } : { kind: "user", id: userId };
   }
-  if (auth?.kind === "operator") {
+  if (isOperatorAuth(auth)) {
     return { kind: "operator", id: auth.fingerprint };
   }
 
   const rawKey = extractBearer(req);
   const swarmKey = getApiKey();
 
-  // If no key is configured server-side, the public-route guard already
-  // skipped the bearer check. We still need *some* fingerprint for the audit
-  // event — fall back to a stable placeholder so callers see consistent shapes.
-  if (!swarmKey) {
-    return { kind: "operator", id: fingerprintApiKey("") };
-  }
-
-  if (!rawKey || rawKey !== swarmKey) {
+  // With no swarm key configured there is no operator credential to match, so
+  // a non-user caller (such as an agent session token) is refused here too.
+  if (!swarmKey || !rawKey || !verifyTokenEquality(swarmKey, rawKey)) {
     jsonError(res, "Unauthorized", 401);
     return null;
   }

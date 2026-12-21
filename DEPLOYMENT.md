@@ -6,6 +6,8 @@ This guide covers all deployment options for Agent Swarm.
 
 - [Kubernetes and Helm](https://docs.agent-swarm.dev/docs/guides/kubernetes) — API ingress, dashboard access, and CORS diagnostics
 - [Docker Compose (Recommended)](#docker-compose-recommended)
+- [agent-env full stack](./deploy/agent-env/README.md) — API, dashboard, 2 Claude workers and agent-fs in one `agent-env up`, optionally behind a public preview
+- [Postgres storage engine (optional)](#postgres-storage-engine-optional)
 - [Docker Worker](#docker-worker)
 - [Server Deployment (systemd)](#server-deployment-systemd)
 - [Graceful Shutdown & Task Resume](#graceful-shutdown--task-resume)
@@ -14,7 +16,6 @@ This guide covers all deployment options for Agent Swarm.
 - [GitHub App Integration](#github-app-integration)
 - [Sentry Integration](#sentry-integration)
 - [System Prompts](#system-prompts)
-- [Service Registry (PM2)](#service-registry-pm2)
 - [Publishing (Maintainers)](#publishing-maintainers)
 - [Self-Hosted SSO](#self-hosted-sso)
 
@@ -36,13 +37,13 @@ The easiest way to deploy a full swarm with API, workers, and lead agent.
 
 ### Prerequisites
 
-- Docker & Docker Compose installed
+- Docker & Docker Compose installed (rootless Podman with a Compose provider also works; see [Rootless Podman](https://docs.agent-swarm.dev/docs/guides/podman-rootless))
 - One supported harness credential from the table below
 - An API key (any secret string you choose — all services share this key)
 
 ### Quick Start
 
-**Step 1:** Copy the example compose file.
+**Step 1:** Copy the example compose file. [`docker-compose.example.yml`](https://github.com/desplega-ai/agent-swarm/blob/main/docker-compose.example.yml) is the reference deployment. Deploy every agent in it by default (1 lead and 11 workers, see [What's Included](#whats-included)), and remove agents only when you have a reason to.
 
 ```bash
 cp docker-compose.example.yml docker-compose.yml
@@ -55,6 +56,9 @@ cp docker-compose.example.yml docker-compose.yml
 API_KEY=your-secret-api-key
 HARNESS_PROVIDER=claude
 CLAUDE_CODE_OAUTH_TOKEN=your-oauth-token   # Or configure another provider below
+AGENT_SWARM_VERSION=1.150.0                # Pin a release. Blank tracks `:latest` — see Step 4
+MINIO_ROOT_USER=agentfs                    # MinIO login, also agent-fs's storage key
+MINIO_ROOT_PASSWORD=                       # Run `openssl rand -hex 24` and paste here
 
 # ---- Optional ----
 GITHUB_TOKEN=your-github-token             # For git operations inside agents
@@ -72,28 +76,45 @@ Choose one provider for the whole example fleet:
 | OpenRouter | `pi` | `OPENROUTER_API_KEY` and a `MODEL_OVERRIDE` such as `openrouter/anthropic/claude-sonnet-4-5` |
 | AWS Bedrock (alpha) | `pi` | `AWS_REGION`, `MODEL_OVERRIDE=amazon-bedrock/<model-id>`, and AWS access keys or `AWS_PROFILE` |
 
-Alpha: session summaries, memory rating, spend tracking and model tiers may be missing on Bedrock. See [model providers and gateways](https://docs.agent-swarm.dev/docs/guides/provider-auth/model-gateways) and [what each provider supports](https://docs.agent-swarm.dev/docs/guides/harness-configuration#supported-providers).
+Alpha: session summaries, memory rating, spend tracking and model tiers may be missing on Bedrock. See [model providers and gateways](https://docs.agent-swarm.dev/docs/guides/provider-auth/model-gateways) and [what each provider supports](https://docs.agent-swarm.dev/docs/guides/harness-configuration#supported-harnesses).
 
 > **Tip:** Claude users can pass multiple OAuth tokens for load balancing: `CLAUDE_CODE_OAUTH_TOKEN=token1,token2,token3`.
 
-**Step 3:** Generate stable UUIDs for each agent. The example compose file has placeholder UUIDs — replace them with your own so that agent identity persists across restarts.
+**Step 3:** Optionally set agent ID overrides in `.env`.
+
+Leave the Docker Compose agent ID variables blank to generate a UUID on first boot and reuse it across restarts. Each service stores its ID in `/workspace/personal/.agent-id` on its own volume.
+
+To retain an existing identity, set the service's override in `.env` (for example, `LEAD_AGENT_ID` or `WORKER_1_AGENT_ID`). An explicit override takes precedence over the saved ID and is persisted to the same file. See `.env.docker.example` for all override variables.
+
+Removing personal volumes also removes generated IDs.
+
+**Step 4:** Pin the image version.
+
+`AGENT_SWARM_VERSION` in `.env` drives the tag for the API and every agent service. Leaving it blank resolves to `:latest`, which is rebuilt and moved on **every commit to `main`** — it is not a release. A version tag is published only when the release version changes. Because the example sets `pull_policy: always`, an unpinned deployment can move to a newer build on any `up -d` or container restart, which lets the API and the agents drift onto different code.
+
+Pin a version from [releases](https://github.com/desplega-ai/agent-swarm/releases) and confirm every service resolved the same tag:
 
 ```bash
-# Generate UUIDs (run once per agent)
-uuidgen  # lead
-uuidgen  # worker-1
-uuidgen  # worker-2
+docker compose config | grep -E 'image: .*(agent-swarm|agent-swarm-worker):'
 ```
 
-Edit `docker-compose.yml` and replace the `AGENT_ID` values for each service with your generated UUIDs.
+Changing this value later is an upgrade, not a restart. Migrations are forward-only, so re-pinning to an older tag does **not** roll back a schema change — only a database backup taken before the upgrade does. Back it up (see [Volumes & Persistence](#volumes--persistence)), then:
 
-**Step 4:** Start the swarm.
+```bash
+docker compose pull      # explicit: a moved tag is not re-pulled unless pull_policy is always
+docker compose up -d
+docker compose images    # confirm what is actually running
+```
+
+Verify with `/health` **and** a completed task, not `/health` alone. On Kubernetes the chart pins images through its `appVersion`; pass `--version` to `helm upgrade` or it moves to the newest published chart.
+
+**Step 5:** Start the swarm.
 
 ```bash
 docker compose up -d
 ```
 
-**Step 5:** Verify everything is running.
+**Step 6:** Verify everything is running.
 
 ```bash
 # Check all services are up
@@ -114,10 +135,11 @@ All services in the docker-compose files include `platform: linux/amd64` to avoi
 
 The example `docker-compose.yml` sets up:
 
-- **API service** (port 3013) — MCP HTTP server with SQLite database
-- **1 Lead agent** — Coordinator that delegates tasks to workers
-- **2 Worker agents** — Provider-powered agents that execute tasks
-- **3 Content agents** (optional) — Specialized workers for content writing, reviewing, and strategy, each bootstrapped from a template via `TEMPLATE_ID`
+- **API service** (port 3013) — MCP HTTP server with SQLite database (or Postgres, see [Postgres storage engine](#postgres-storage-engine-optional))
+- **12 agent services: 1 lead and 11 workers covering all 11 official templates**, each bootstrapped via `TEMPLATE_ID`:
+  - **1 lead** — Coordinator that delegates tasks to workers
+  - **2 coders** — Worker replicas that execute coding tasks
+  - **9 specialized workers** — `content-writer`, `content-reviewer`, `content-strategist`, `researcher`, `reviewer`, `tester`, `forward-deployed-engineer`, `ux-principles`, and `discoverability-optimizer`
 
 ### Volumes & Persistence
 
@@ -126,7 +148,7 @@ The swarm uses Docker named volumes to persist data across restarts and upgrades
 ```
 Docker Volume            → Container Path        → What It Stores
 ─────────────────────────────────────────────────────────────────────
-swarm_api                → /app                  → SQLite DB (agent-swarm-db.sqlite)
+swarm_api_data           → /app/data             → SQLite DB (agent-swarm-db.sqlite)
 swarm_logs               → /logs                 → Session logs (all agents share this)
 swarm_shared             → /workspace/shared     → Shared workspace (all agents read/write)
 swarm_lead               → /workspace/personal   → Lead agent's private workspace
@@ -139,7 +161,34 @@ swarm_content_strategist → /workspace/personal   → Content strategist's priv
 
 **How it works:**
 
-- **`swarm_api`** — The most critical volume. Contains the SQLite database with all tasks, agents, schedules, and configuration, plus auto-generated secrets such as `.page-session-secret`. **Back this up regularly.** Losing this volume means losing swarm state and invalidates existing authenticated page sessions.
+- **`swarm_api_data`** — The most critical volume. Contains the SQLite database with all tasks, agents, schedules, and configuration, plus auto-generated secrets such as `.page-session-secret`. **Back this up regularly.** Losing this volume means losing swarm state and invalidates existing authenticated page sessions.
+
+#### Migrating from the `/app` mount
+
+Installs created before this change mount `swarm_api` at `/app` instead of `swarm_api_data` at `/app/data`. **Fix this — it silently breaks upgrades.**
+
+A Docker named volume copies image content only on *first* population, then shadows that path forever. Mounting `/app` therefore freezes everything the image ships there — `migrations/`, `package.json`, `extensions/`, `scripts-runtime/`, `script-types/`, `typescript-lib/`, `vendored-openapi/` — at install time. The compiled binary lives outside `/app` (`/usr/local/bin/agent-swarm-api`), so **the code upgrades while its migrations do not**. The API then queries columns and tables that no migration in its frozen directory ever created, and every affected write fails with `SQLiteError: table … has no column named …`.
+
+It is undetectable from the outside: `/health` reads the stale `/app/package.json`, so it reports the *old* version and stays green while newer code runs.
+
+Detect it by comparing the running container against its own image:
+
+```bash
+docker compose exec api sh -c 'ls /app/migrations | wc -l; grep \"version\" /app/package.json'
+docker run --rm --entrypoint sh ghcr.io/desplega-ai/agent-swarm:<your tag> \
+  -c 'ls /app/migrations | wc -l; grep \"version\" /app/package.json'
+```
+
+Differing counts or versions confirm the shadowing. Migrate with a one-time copy — only `/app/data` needs to persist:
+
+```bash
+docker compose down
+docker run --rm -v swarm_api:/old -v swarm_api_data:/new alpine \
+  sh -c 'cp -a /old/data/. /new/ && ls -la /new'   # expect agent-swarm-db.sqlite
+docker compose up -d
+```
+
+Keep the old `swarm_api` volume until the upgraded install is verified, then delete it. Worker volumes are unaffected — they mount `/workspace/*` and `/logs`, which is intended agent state.
 - **`swarm_logs`** — Shared by all agent containers. Each agent writes session logs here. Useful for debugging but not critical — can be recreated.
 - **`swarm_shared`** — A workspace visible to all agents. Each agent creates subdirectories under `/workspace/shared/{thoughts,memory,downloads,misc}/$AGENT_ID`. Agents can read each other's files but conventionally only write to their own subdirectory.
 - **`swarm_<agent>`** (personal volumes) — Each agent gets an isolated workspace at `/workspace/personal` for its own files. Not visible to other agents.
@@ -147,14 +196,36 @@ swarm_content_strategist → /workspace/personal   → Content strategist's priv
 **Backup:**
 
 ```bash
-# Back up the API database and persisted page-session secret
-docker run --rm -v swarm_api:/app -v $(pwd):/backup alpine \
-  sh -c 'cp /app/agent-swarm-db.sqlite /backup/agent-swarm-db-backup.sqlite && if [ -f /app/.page-session-secret ]; then cp /app/.page-session-secret /backup/page-session-secret.backup; fi'
+# Back up the API database, its WAL sidecars, and the persisted page-session secret
+docker run --rm -v swarm_api_data:/data -v $(pwd):/backup alpine \
+  sh -c 'cp -a /data/. /backup/swarm-api-data-backup/'
 ```
+
+> **Note:** The API volume is `swarm_api_data`, mounted at `/app/data`. Installs created before that change mount `swarm_api` at `/app` — substitute that name and use `-v swarm_api:/old` with `cp -a /old/data/.`. See [Migrating from the `/app` mount](#migrating-from-the-app-mount).
+
+### Postgres storage engine (optional)
+
+The API runs on SQLite by default. Set `DATABASE_URL` to a `postgres://` URL to run it on Postgres (16 or later, 18 recommended) with pgvector instead. Nothing changes for an install that does not set it.
+
+```bash
+# .env
+POSTGRES_PASSWORD=<strong password>
+docker compose -f docker-compose.example.yml -f docker-compose.postgres.yml --env-file .env up -d
+```
+
+- One API process per database on both engines. A second API on the same Postgres database stops with a clear error.
+- Keep the `swarm_api_data` volume: it holds the encryption key file and the page-session secret.
+- `db-query` needs a restricted reader role and `DATABASE_QUERY_URL`; without it the tool is off on Postgres.
+- Back up Postgres with your provider or `pg_dump`. Litestream is for SQLite only.
+- Move an existing SQLite database with `agent-swarm db-copy --from <file> --to <url>`.
+
+Setup, the reader role, the cutover procedure and the limits: [runbooks/postgres.md](./runbooks/postgres.md). Helm: `database.url` or `database.existingSecret` ([Kubernetes guide](https://docs.agent-swarm.dev/docs/guides/kubernetes)).
 
 ### Database retention
 
-`SESSION_LOG_RETENTION_DAYS`, `AGENT_LOG_RETENTION_DAYS`, and `EVENTS_RETENTION_DAYS` are disabled until you set them. Each value permanently deletes rows older than its window. Start with `DB_RETENTION_DRY_RUN=true`, confirm the exact would-delete count through the `agentswarm.db.retention.backlog` metric and `GET /api/metrics`, then enable one table at a time.
+**New installs start with retention on.** On the boot that creates the database, the server stores `SESSION_LOG_RETENTION_DAYS=30`, `SCRIPT_RUNS_RETENTION_DAYS=30`, `EVENTS_RETENTION_DAYS=90`, `AGENT_LOG_RETENTION_DAYS=90`, `WORKFLOW_RUNS_RETENTION_DAYS=30`, `SESSION_TOKENS_RETENTION_DAYS=7` and `CONTEXT_VERSIONS_KEEP_LATEST=100` as global config rows, and rows past those limits are permanently deleted. Delete a key in Settings → Configuration to turn its sweep off; the server never stores it again. To start without a default, set the key in the environment before the first boot: `0` keeps the sweep off, and a valid value applies as is. An install that already exists is not changed on upgrade, and the next paragraph describes it.
+
+`SESSION_LOG_RETENTION_DAYS`, `AGENT_LOG_RETENTION_DAYS`, `EVENTS_RETENTION_DAYS`, `SCRIPT_RUNS_RETENTION_DAYS`, `WORKFLOW_RUNS_RETENTION_DAYS`, `SESSION_TOKENS_RETENTION_DAYS`, and `CONTEXT_VERSIONS_KEEP_LATEST` are disabled until you set them. Each `*_RETENTION_DAYS` value permanently deletes rows older than its window. `CONTEXT_VERSIONS_KEEP_LATEST` is a count, not a window: it keeps that many newest `context_versions` rows per agent and field and deletes older profile history, never the newest version. `SCRIPT_RUNS_RETENTION_DAYS` deletes only finished script runs and their journal, never a running or paused run or a run with an idempotency key. `WORKFLOW_RUNS_RETENTION_DAYS` measures terminal run age from completion, keeps trees with live or recent descendants, and removes steps and unreferenced snapshots with expired runs. Tasks and accepted trigger deduplication survive; old run links return 404. Its dry-run count is the currently deletable tree frontier, which grows as parents are removed. `SESSION_TOKENS_RETENTION_DAYS` deletes session tokens revoked or expired more than that many days ago; auth already rejects them. Start with `DB_RETENTION_DRY_RUN=true`, confirm the exact would-delete count through the `agentswarm.db.retention.backlog` metric and `GET /api/metrics`, then enable one table at a time.
 
 The sweep reads three tuning values on every tick: `DB_RETENTION_TICK_BUDGET_MS` (default `30000`, range `1000`–`300000`), `DB_RETENTION_CATCHUP_INTERVAL_MS` (default `60000`, range `5000`–`3600000`), and `DB_RETENTION_MAX_STATEMENT_MS` (default `250`, range `25`–`5000`). See [runbooks/db-retention.md](./runbooks/db-retention.md) before activation.
 
@@ -189,7 +260,8 @@ Run individual Claude workers in containers.
 ### Pull from Registry
 
 ```bash
-docker pull ghcr.io/desplega-ai/agent-swarm-worker:latest
+# Pin a release. `:latest` is rebuilt on every commit to `main` and is not a release.
+docker pull ghcr.io/desplega-ai/agent-swarm-worker:1.150.0
 
 # Slim variant for CI/E2E (all four harnesses, no playwright/postgres/redis/glab
 # or dev toolchain — see docs-site "Published Artifacts" for the full matrix)
@@ -208,27 +280,30 @@ bun run docker:build:worker
 # Slim variant (CI/E2E)
 bun run docker:build:worker:slim
 
-# Override the pinned Claude Code version (default: 2.1.246)
+# Override the pinned Claude Code version (default: 2.1.353)
 docker build -f Dockerfile.worker --build-arg CLAUDE_CODE_VERSION=2.2.0 -t agent-swarm-worker .
 ```
 
 Current worker-image defaults in `Dockerfile.worker`:
 
-- `CLAUDE_CODE_VERSION=2.1.246`
-- `PI_CODING_AGENT_VERSION=0.84.3`
-- `CODEX_VERSION=0.149.1`
-- `OPENCODE_VERSION=1.18.23`
-- `OPENCODE_SDK_VERSION=1.18.23`
+- `CLAUDE_CODE_VERSION=2.1.353`
+- `PI_CODING_AGENT_VERSION=1.9.1`
+- `CODEX_VERSION=0.179.0`
+- `OPENCODE_VERSION=2.6.6` (installs `@opencode/cli` and `@opencode/sdk`)
 
 The image also sets `DISABLE_AUTOUPDATER=1` so Claude Code stays on the pinned version instead of self-updating at runtime.
 
-The worker image now also ships PostgreSQL 16 server binaries (`initdb`, `pg_ctl`, `psql`, `pg_stat_statements`) for local backend or integration-style test setups. They stay dormant unless you opt in with `SWARM_DEP_POSTGRES_ENABLED=true`, which runs [`scripts/init-local-postgres.sh`](./scripts/init-local-postgres.sh) from the entrypoint. The helper defaults to `localhost:5433` and can be tuned with `LOCAL_POSTGRES_DATA_DIR`, `LOCAL_POSTGRES_PORT`, `LOCAL_POSTGRES_USER`, `LOCAL_POSTGRES_PASSWORD`, and `LOCAL_POSTGRES_DB`.
+The worker image now also ships PostgreSQL 18 server binaries (`initdb`, `pg_ctl`, `psql`, `pg_stat_statements`) for local backend or integration-style test setups. They stay dormant unless you opt in with `SWARM_DEP_POSTGRES_ENABLED=true`, which runs [`scripts/init-local-postgres.sh`](./scripts/init-local-postgres.sh) from the entrypoint. The helper defaults to `localhost:5433` and can be tuned with `LOCAL_POSTGRES_DATA_DIR`, `LOCAL_POSTGRES_PORT`, `LOCAL_POSTGRES_USER`, `LOCAL_POSTGRES_PASSWORD`, and `LOCAL_POSTGRES_DB`.
+
+Set a non-empty `LOCAL_POSTGRES_PASSWORD` in the worker environment before enabling PostgreSQL. The helper has no password default and reapplies the supplied value to existing clusters on every invocation. Configure password-using clients with that value; loopback binding and local trust authentication are unchanged.
 
 The worker image also now bundles the Ubuntu runtime libraries Playwright's Chromium binary needs at launch time, so `agent-browser` / browser-automation tasks no longer need an extra per-agent `apt` bootstrap just to start the bundled browser.
 
 Both `Dockerfile` and `Dockerfile.worker` now copy the repository `templates/` directory into the image, so system-default skills and templates are available inside compiled deployments without an extra post-build sync step.
 
-Workers also ship a best-effort `install-repo-hooks.sh` helper at `/usr/local/bin/install-repo-hooks.sh`. When a repo is registered with `hooks: { enabled: true }`, the runner invokes that helper after cloning or refreshing the repo so repository-local git hooks can be bootstrapped automatically inside the worker checkout.
+Workers also ship a best-effort `install-repo-hooks.sh` helper at `/usr/local/bin/install-repo-hooks.sh`. When a repo is registered with `hooks: { enabled: true }`, the runner invokes that helper after cloning or refreshing the repo so repository-local git hooks can be bootstrapped automatically inside the worker checkout. For Husky, the helper runs `npm install --ignore-scripts`, then the repo's local `husky` for version 9 and later or `husky install` for earlier versions. Only the lead, the operator key or a dashboard user holding the admin-only `repo.exec-config.write` verb may change a repo's `url`, `clonePath` or `hooks`.
+
+The entrypoint also sets a system `init.templateDir` whose `pre-push` shim reaches clones outside the registered clone path (for example a `mktemp -d` checkout). The shim runs prek only when prek is installed, the checkout has a `prek.toml` or `.pre-commit-config.yaml`, and `origin` is an auto-cloned repo registered with hooks enabled. Otherwise it exits 0. `install-repo-hooks.sh` replaces the shim with prek's own hook.
 
 ### Run
 
@@ -294,7 +369,6 @@ The Docker worker image uses a multi-stage build with two publishable targets:
 
 - **Languages**: Python 3, Node.js 22, Bun
 - **Build tools**: gcc, g++, make, cmake
-- **Process manager**: PM2 (for background services)
 - **CLI tools**: GitHub CLI (`gh`), GitLab CLI (`glab`), sqlite3
 - **Agent tools**: `wts` (git worktree manager)
 - **Utilities**: git, git-lfs, vim, nano, jq, curl, wget, ssh, fuse3
@@ -448,6 +522,21 @@ When a worker starts, it:
    - Previous progress (if any was saved)
    - Notification that this is a resumed task
 
+### API drain
+
+Off by default. Set `API_DRAIN_MAX_MS` (for example `30000`) to turn it on. With it on, the API does not close the moment it gets SIGTERM. It first drains:
+
+1. It keeps serving, but dispatches no new work: HTTP `/api/poll`, MCP `poll-task`, and `task-action` claim and accept all refuse. Creating tasks still works.
+2. It adds `X-Swarm-Draining: 1` to every response.
+3. A worker that sees the header supersedes each in-flight task right away (reason `graceful_shutdown`, the same resume follow-up as the worker's SIGTERM handoff) and takes no new work. It still exits on its own SIGTERM.
+4. The API closes when every task it saw in flight on a live worker has left `in_progress`, or after `API_DRAIN_MAX_MS` (default `0`, which means no drain; max `120000`). With nothing in flight it closes at once.
+
+Orchestrators such as Docker Compose stop the API and the workers together, so a worker's SIGTERM handoff can run after the API is gone and the task falls through to the heartbeat sweep. The drain makes the handoff happen while the API is still up.
+
+Enable it where the API and the workers are stopped together. It also applies to an API-only restart: while it is on, every live worker supersedes its in-flight tasks when the API gets SIGTERM, tasks that would otherwise have kept running. Leave it off for local dev and for API-only rolls.
+
+Keep the API's `stop_grace_period` above `API_DRAIN_MAX_MS` plus the time the API needs to close (a few seconds). Workers older than this feature do not hand off on the header, so the API waits the full cap when they hold tasks.
+
 ### Best Practices
 
 - **Use stable Agent IDs** - Set explicit `AGENT_ID` for each worker to enable resume after restarts
@@ -456,16 +545,22 @@ When a worker starts, it:
 
 ---
 
+## Memory defaults
+
+API retrieval defaults enable hybrid search and graph expansion, with `MEMORY_DEMOTION_FLOOR=0.5` demoting only memories the agents rated wrong (`1.0` disables demotion). On the API and workers, unset `MEMORY_RATERS` enables `implicit-citation,explicit-self`; set it explicitly empty to disable all raters. The `llm` rater remains opt-in. Without embedding credentials, search falls back to full-text search, then recency when full-text search is unavailable.
+
+The bundled agent-fs service uses version 0.18.56. Provisioning seeds agent display names for readable file ownership.
+
 ## Environment Variables
 
-> For the complete reference of all environment variables, see [docs/ENVS.md](./docs/ENVS.md).
+> For the complete reference of all environment variables, see [environment variables reference](https://docs.agent-swarm.dev/docs/reference/environment-variables).
 
 ### Docker Worker Variables
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `HARNESS_PROVIDER` | No | Fleet harness: `claude` (default), `codex` for OpenAI, or `pi` for OpenRouter and AWS Bedrock (alpha). |
-| `CLAUDE_CODE_OAUTH_TOKEN` | One of four | Claude Code OAuth token (run `claude setup-token`). Supports comma-separated values for [multi-credential load balancing](./docs/ENVS.md#multi-credential-support). `ANTHROPIC_API_KEY` is also accepted for Claude. |
+| `HARNESS_PROVIDER` | No | Fleet harness: `claude`, `codex` for OpenAI, or `pi` for OpenRouter and AWS Bedrock (alpha). Defaults to `pi` when `OPENROUTER_API_KEY` is set and neither `ANTHROPIC_API_KEY` nor `CLAUDE_CODE_OAUTH_TOKEN` is set; otherwise `claude`. |
+| `CLAUDE_CODE_OAUTH_TOKEN` | One of four | Claude Code OAuth token (run `claude setup-token`). Supports comma-separated values for [multi-credential load balancing](https://docs.agent-swarm.dev/docs/reference/environment-variables#multi-credential-support). `ANTHROPIC_API_KEY` is also accepted for Claude. |
 | `OPENAI_API_KEY` | One of four | OpenAI credential for the `codex` harness. Also enables workflow LLM nodes and optional memory embeddings. |
 | `OPENROUTER_API_KEY` | One of four | OpenRouter credential for the `pi` harness and workflow LLM nodes. Use `OPENROUTER_BASE_URL` for a compatible gateway. |
 | `AWS_REGION` | One of four | Region for AWS Bedrock (alpha). Also set `MODEL_OVERRIDE=amazon-bedrock/<model-id>` and provide the standard AWS credential chain. Alpha: session summaries, memory rating, spend tracking and model tiers may be missing on Bedrock. |
@@ -476,9 +571,8 @@ When a worker starts, it:
 | `AGENT_NAME` | No | Display name for the agent (auto-generated if not set) |
 | `MCP_BASE_URL` | No | MCP server URL (default: `http://host.docker.internal:3013`) |
 | `WORKER_API_READY_TIMEOUT_SECONDS` | No | Positive-integer deadline for the entrypoint to reach `${MCP_BASE_URL}/health` before provider setup (default: `90`). This bootstrap-only setting must be present in the container environment. |
-| `MULTI_RUNTIME_ENABLED` | No | Allow multiple worker processes to serve one logical `AGENT_ID` (default: `false`). Set consistently on the API server and every worker; shared-agent runtimes need compatible workspace state. |
+| `MULTI_RUNTIME_ENABLED` | No | Allow multiple worker processes to serve one logical `AGENT_ID` (default: `true`). Set consistently on the API server and every worker; shared-agent runtimes need compatible workspace state. |
 | `SESSION_ID` | No | Log folder name (auto-generated if not provided) |
-| `YOLO` | No | Continue on errors (default: `false`) |
 | `SYSTEM_PROMPT` | No | Custom system prompt text |
 | `SYSTEM_PROMPT_FILE` | No | Path to system prompt file |
 | `STARTUP_SCRIPT_STRICT` | No | Exit on startup script failure (default: `false`) |
@@ -488,7 +582,6 @@ When a worker starts, it:
 | `LEAD_PORT` | No | Host port for lead service (default: `3020`). Example — adjust to your setup. In isolated network namespaces all services can share the same port. |
 | `WORKER1_PORT` | No | Host port for worker-1 service (default: `3021`). Example — see `LEAD_PORT`. |
 | `WORKER2_PORT` | No | Host port for worker-2 service (default: `3022`). Example — see `LEAD_PORT`. |
-| `PM2_HOME` | No | PM2 state directory (default: `/workspace/.pm2`) |
 | `GITHUB_TOKEN` | No | GitHub token for git operations |
 | `GITHUB_EMAIL` | No | Git commit email (default: `worker-agent@desplega.ai`) |
 | `GITHUB_NAME` | No | Git commit name (default: `Worker Agent`) |
@@ -507,7 +600,8 @@ When a worker starts, it:
 | `APP_URL` | Dashboard URL for Slack message links | - |
 | `ENV` | Environment mode (`development` adds prefix to Slack agent names) | - |
 | `SCHEDULER_INTERVAL_MS` | Polling interval for scheduled tasks | `10000` |
-| `MULTI_RUNTIME_ENABLED` | Track multiple worker runtime instances independently for one logical agent. Set consistently on the API server and every worker. | `false` |
+| `API_DRAIN_MAX_MS` | Max wait (ms) for workers to hand off in-flight tasks when the API stops. Off by default; set it (e.g. `30000`, max `120000`) to turn the drain on. See [API drain](#api-drain) | `0` |
+| `MULTI_RUNTIME_ENABLED` | Track multiple worker runtime instances independently for one logical agent. Set consistently on the API server and every worker. | `true` |
 | `RUNTIME_STALE_THRESHOLD_MIN` | Minutes without runtime traffic before an active runtime stops counting and the heartbeat sweep retires it. | `5` |
 | `DATABASE_PATH` | SQLite database file path | `./agent-swarm-db.sqlite` |
 | `MIGRATIONS_DIR` | Directory for packaged `.sql` migrations in compiled-binary deployments. Bun virtual-filesystem paths select this directory explicitly; a missing or empty directory stops a fresh database from booting without its baseline schema. Docker sets it to `/app/migrations`. | - |
@@ -516,7 +610,7 @@ When a worker starts, it:
 | `OPENAI_API_KEY` | OpenAI key for memory embeddings (optional) | - |
 | `CAPABILITIES` | Comma-separated capability flags gating which MCP tool groups the server registers | `core,task-pool,scripts,config,mcp,profiles,scheduling,memory,workflows,pages,metrics,kv,slack,tracker,skills,repo` |
 
-> **Capabilities:** `services`, `prompt-templates`, `messaging`, `swarm-x`, `agentmail`, and `kapso` are **disabled by default** — add them to `CAPABILITIES` to enable. Setting `CAPABILITIES` replaces the whole default list (it is not additive). **Upgrade seed:** if an explicit `CAPABILITIES` env value is present and no global swarm-config `CAPABILITIES` row exists, boot backfills the previously always-registered groups (`core`, `config`, `scripts`, `mcp`, `slack`, `tracker`, `skills`, `repo`) into an auto-seeded, operator-editable swarm-config row so legacy explicit lists don't silently lose those tools. Edit or delete that row to take full control — once it exists the seed never touches it again. The value can also be stored as a global swarm-config entry, which overrides the env var at server creation. Capability flags shape the externally exposed MCP tool list only — they are not feature kill-switches: the scripts SDK bridge always sees the full tool surface (governed by its own allowlist), and HTTP REST routes are generally not gated. See [MCP.md](./MCP.md) for the tool-to-capability mapping.
+> **Capabilities:** `prompt-templates`, `messaging`, `swarm-x`, `agentmail`, and `kapso` are **disabled by default** — add them to `CAPABILITIES` to enable. Setting `CAPABILITIES` replaces the whole default list (it is not additive). **Upgrade seed:** if an explicit `CAPABILITIES` env value is present and no global swarm-config `CAPABILITIES` row exists, boot backfills the previously always-registered groups (`core`, `config`, `scripts`, `mcp`, `slack`, `tracker`, `skills`, `repo`) into an auto-seeded, operator-editable swarm-config row so legacy explicit lists don't silently lose those tools. Edit or delete that row to take full control — once it exists the seed never touches it again. The value can also be stored as a global swarm-config entry, which overrides the env var at server creation. Capability flags shape the externally exposed MCP tool list only — they are not feature kill-switches: the scripts SDK bridge always sees the full tool surface (governed by its own allowlist), and HTTP REST routes are generally not gated. See [MCP.md](./MCP.md) for the tool-to-capability mapping.
 
 > **Split / Helm deploys:** In topologies where `MCP_BASE_URL` points at an internal/cluster address (e.g. a Kubernetes Service DNS name reachable only inside the cluster), set `PUBLIC_MCP_BASE_URL` to the public ingress origin. OAuth redirect URIs and webhook URLs handed to external providers (Linear, Jira, GitHub) are built from `PUBLIC_MCP_BASE_URL` when it is set, falling back to `MCP_BASE_URL` otherwise.
 
@@ -536,7 +630,7 @@ bun run src/cli.tsx codex-login --api-url https://your-swarm.example.com --api-k
 
 That command completes the browser OAuth flow locally and stores the credential in the swarm API config store. The default behavior picks the next free pool slot (`codex_oauth_0`, `codex_oauth_1`, ...), and you can pin a specific slot with `--slot <n>` for any integer from `0` through `100`. Then restart codex workers. On boot, `docker-entrypoint.sh` enumerates the stored `codex_oauth_<slot>` entries from the API and writes the selected credential to `/home/worker/.codex/auth.json` automatically.
 
-Pool health is coordinated centrally. Task-time revalidation and the locked `POST /api/oauth/keep-warm/codex` sweep use the same refresh-lock path, so rarely-used slots can still refresh on a roughly weekly cadence without racing the runner. If OpenAI rejects a refresh, the worker now fails fast with the upstream auth error instead of silently starting Codex on a stale pool auth file.
+Pool health is coordinated centrally. Task-time revalidation and the locked `POST /api/oauth/keep-warm/codex` sweep use the same refresh-lock path, so rarely-used slots still refresh every 5 days (`CODEX_OAUTH_KEEP_WARM_MAX_AGE_HOURS`) without racing the runner. If OpenAI rejects a refresh, the worker now fails fast with the upstream auth error instead of silently starting Codex on a stale pool auth file.
 
 Worker requirements for this path:
 
@@ -562,8 +656,10 @@ request cannot finish within the grace period.
 
 The image still registers `agent-swarm codex-hook` for `SessionStart`,
 `PostToolUse`, and `Stop` in `/etc/codex/requirements.toml` for legacy
-`codex exec` sessions. App-server sessions disable that hook to avoid duplicate
-steering delivery. No shared app-server daemon is required; task continuity
+`codex exec` sessions. App-server sessions disable steering delivery in the
+hook to avoid duplicates. The image also registers it for `PreToolUse` (`Bash` and
+`apply_patch` calls), in every session mode, to block `gh pr create|edit` when the PR body for a public repo
+carries internal identifiers and to report native calls to extensions with `toolSources: ["native"]`. No shared app-server daemon is required; task continuity
 uses the swarm context preamble.
 
 ---
@@ -578,16 +674,46 @@ Files shared with the bot, and files fetched by task-scoped `slack-read` or `sla
 
 1. Create a Slack App at https://api.slack.com/apps (or import `slack-manifest.json` from the repo root)
 2. Enable Socket Mode (for real-time events without public webhooks)
-3. Enable Interactivity and Assistant View
+3. Enable Interactivity and Agent View
 4. Add required scopes: `app_mentions:read`, `assistant:write`, `channels:history`, `channels:manage`, `channels:read`, `chat:write`, `chat:write.customize`, `chat:write.public`, `commands`, `files:read`, `files:write`, `groups:history`, `groups:read`, `groups:write`, `im:history`, `im:read`, `im:write`, `mpim:history`, `mpim:read`, `mpim:write`, `reactions:write`, `users:read`
-   After changing scopes in `slack-manifest.json`, apply the updated manifest to the Slack app and reinstall the app to the workspace for the changes to take effect.
-5. Subscribe to bot events: `app_mention`, `assistant_thread_started`, `assistant_thread_context_changed`, `message.channels`, `message.groups`, `message.im`, `message.mpim`
+   After changing scopes or event subscriptions in `slack-manifest.json`, apply the updated manifest to the Slack app and reinstall the app to the workspace for the changes to take effect.
+5. Subscribe to bot events: `app_mention`, `assistant_thread_started`, `assistant_thread_context_changed`, `entity_details_requested`, `message.channels`, `message.groups`, `message.im`, `message.mpim`
 6. Install to workspace and copy tokens
 
 ### Configuration
 
+Set `SLACK_MODE=http` to receive Slack over signed HTTP instead of Socket Mode. The
+API serves one request URL, `POST /api/integrations/slack/events`, for events, slash
+commands and interactivity. It needs `SLACK_BOT_TOKEN` and `SLACK_SIGNING_SECRET`, never
+reads `SLACK_APP_TOKEN`, and opens no socket. Each request is verified (HMAC v0 over the
+raw body, timestamp within 5 minutes) before any work; a delivery for another workspace
+is refused with 403, and events are stored before the 200, so a Slack retry never
+creates a second task. HTTP mode is also the way to run several swarms against one
+Slack app without Socket Mode cross-delivery. Invalid mode values leave Slack
+unavailable and never fall back to a socket.
+
+In the Slack app manifest, set `settings.socket_mode_enabled: false` and point the
+request URLs at your public API (`<API>` is the swarm's public base URL):
+
+```json
+{
+  "features": {
+    "slash_commands": [
+      { "command": "/agent-swarm-status", "url": "<API>/api/integrations/slack/events", "description": "Check status of available agents", "should_escape": false },
+      { "command": "/agent-swarm-help", "url": "<API>/api/integrations/slack/events", "description": "Show help for using the Agent Swarm bot", "should_escape": false }
+    ]
+  },
+  "settings": {
+    "event_subscriptions": { "request_url": "<API>/api/integrations/slack/events" },
+    "interactivity": { "is_enabled": true, "request_url": "<API>/api/integrations/slack/events" },
+    "socket_mode_enabled": false
+  }
+}
+```
+
 ```bash
-# Required for Slack
+# Socket Mode (default)
+SLACK_MODE=socket
 SLACK_BOT_TOKEN=xoxb-...      # Bot User OAuth Token
 SLACK_APP_TOKEN=xapp-...      # App-Level Token (Socket Mode)
 SLACK_SIGNING_SECRET=...      # Signing Secret (optional for Socket Mode)
@@ -595,23 +721,33 @@ SLACK_SIGNING_SECRET=...      # Signing Secret (optional for Socket Mode)
 # Disable Slack (if not using)
 SLACK_DISABLE=true
 
-# Optional: one persistent task tree plus streamed outcome cards (default: false)
+# One persistent task tree plus streamed outcome cards (default: true)
 # SLACK_RENDER_V2=true
+
+# Optional: Populate Work Object flexpanes (default: false)
+# SLACK_WORK_OBJECTS_ENABLED=true
 
 # Optional: Filter allowed users
 SLACK_ALLOWED_EMAIL_DOMAINS=company.com,partner.com  # Comma-separated email domains
 SLACK_ALLOWED_USER_IDS=U12345678,U87654321           # Comma-separated user IDs to always allow
 
-# Optional: Additive thread buffering (batch non-mention thread messages)
-# ADDITIVE_SLACK=true
+# Optional: Keep the bot out of external Slack Connect channels (default: false)
+# Alerts go to SLACK_ALERTS_CHANNEL.
+# SLACK_BLOCK_EXTERNAL_CHANNELS=true
+
+# Optional: Additive thread buffering (batch non-mention thread messages, default: true)
+# ADDITIVE_SLACK=false
 # ADDITIVE_SLACK_BUFFER_MS=10000
 
 # Optional: Require @mention for thread follow-up routing (default: false)
 # By default, replies to swarm-started thread roots also auto-route as follow-ups.
 # SLACK_THREAD_FOLLOWUP_REQUIRE_MENTION=true
 
-# Optional: steer an in-progress task from buffered Slack thread replies.
-# Values: lead | all. Unset/off preserves normal follow-up task routing.
+# Optional: Wake on thread replies that @mention another user, not the bot (default: false)
+# SLACK_THREAD_WAKE_ON_ANY_MESSAGE=true
+
+# Steer an in-progress task from Slack thread replies (default: lead).
+# Values: off | lead | all. Explicit off preserves normal follow-up task routing.
 # SLACK_THREAD_STEERING=lead
 # SLACK_THREAD_STEERING_MODE=queue  # queue (default) | steer
 
@@ -619,11 +755,36 @@ SLACK_ALLOWED_USER_IDS=U12345678,U87654321           # Comma-separated user IDs 
 # 0/false/off/no keeps `-p`; 1/true/on/yes forces stream-json input.
 # CLAUDE_QUEUE_STEERING=off
 
-# Task steering is disabled by default. Set `true`/`1` (API + worker containers)
-# to enable steering MCP/UI surfaces and worker delivery. History reads, in-flight
+# Task steering is enabled by default. Set `false`/`0` (API + worker containers)
+# to disable steering MCP/UI surfaces and worker delivery. History reads, in-flight
 # worker callbacks, and terminal promotion work regardless.
 # STEERING_ENABLED=true
 ```
+
+### Work Object flexpanes (opt-in)
+
+Set `SLACK_WORK_OBJECTS_ENABLED=true` on the API to handle `entity_details_requested` with `entity.presentDetails`. The default is off. Apply the updated `slack-manifest.json` and reinstall the Slack app as described above, and enable Work Object Previews in the Slack app settings.
+
+The supported reference is `external_ref: { "type": "task", "id": "<full task UUID>" }` with `entity_type: "slack#/entities/task"` and `url: "<APP_URL>/tasks/<full task UUID>"`. The pane reads the task's current title, description, status, assignee, timestamps, and result/failure/progress. It respects the Slack user filters below and only serves tasks whose `slackChannelId` matches the requesting event's channel. Forwarded cards in other channels and tasks without Slack context receive a restricted view. Unknown references (including file, item, and content_item references), missing tasks, and lookup failures receive explicit error views.
+
+This flag enables the details handler; task notifications continue to use their existing rendering. To test manually after applying the manifest, reinstalling, and enabling the flag:
+
+1. Choose an existing Slack task and its original channel. Using the app's bot token, post a test card with `chat.postMessage` in that channel, with `text` and this `metadata` (replace the placeholders):
+
+   ```json
+   {
+     "entities": [{
+       "entity_type": "slack#/entities/task",
+       "external_ref": { "type": "task", "id": "<task UUID>" },
+       "url": "<APP_URL>/tasks/<task UUID>",
+       "entity_payload": { "attributes": { "title": { "text": "Task flexpane test" } } }
+     }]
+   }
+   ```
+
+2. Click the card and confirm the pane shows the task's current data. Refresh after the task changes and confirm it updates. If no `entity_details_requested` event arrives, record that outcome: Slack's [implementation guide](https://docs.slack.dev/messaging/work-objects-implementation/#flexpane-implementation) documents the flexpane through unfurls and does not explicitly guarantee event delivery for postMessage-only cards. Adding link unfurls requires a separate decision and implementation.
+3. Post a card with an unknown reference, then click it and confirm an error view replaces the spinner. A task from another channel must show a restricted view.
+4. Unset the flag (and reload the API configuration or restart) to disable details handling.
 
 ### User Filtering
 
@@ -642,7 +803,7 @@ Enable GitHub webhooks for automated task creation from PR reviews and issue ass
 
 ### Setup
 
-1. Create a GitHub App at https://github.com/settings/apps/new
+1. Create a GitHub App at https://github.com/settings/apps/new (GitHub Enterprise Server: `https://<host>/settings/apps/new`, and set `GITHUB_URL=https://<host>` on the API and every worker; see the GitHub integration docs)
 2. Set webhook URL to your server: `https://your-server.com/github/webhook`
 3. Generate a webhook secret
 4. (Optional) Generate a private key for bot reactions
@@ -677,7 +838,7 @@ GITHUB_APP_PRIVATE_KEY=base64-encoded-key
 
 ### Bot Reactions
 
-If GitHub App credentials are provided, the bot can react to comments/issues to acknowledge receipt. Additionally, a 👀 reaction is automatically added to the originating GitHub entity (comment, issue, PR, or review) when an agent picks up a GitHub-sourced task.
+If GitHub App credentials are provided, the bot reacts with 👀 to the comment, issue, PR, or review that pinged it. Without an App, it uses `GITHUB_TOKEN` (a PAT with write access to issues and pull requests) and the reaction appears as that user. Additionally, a 👀 reaction is automatically added to the originating GitHub entity (comment, issue, PR, or review) when an agent picks up a GitHub-sourced task.
 
 ---
 
@@ -769,49 +930,6 @@ docker run --rm -it \
 
 - CLI flags > Environment variables
 - Inline text (`SYSTEM_PROMPT`) > File (`SYSTEM_PROMPT_FILE`)
-
----
-
-## Service Registry (PM2)
-
-Workers can run background services on port 3000 using PM2. Services are registered for discovery and auto-restart.
-
-### PM2 Commands
-
-```bash
-pm2 start /workspace/app/server.js --name my-api  # Start a service
-pm2 stop|restart|delete my-api                     # Manage services
-pm2 logs [name]                                    # View logs
-pm2 list                                           # Show running processes
-```
-
-### MCP Tools
-
-- `register-service` - Register service for discovery and auto-restart
-- `unregister-service` - Remove from registry
-- `list-services` - Find services exposed by other agents
-- `update-service-status` - Update health status
-
-### Starting a New Service
-
-```bash
-# 1. Start your service with PM2
-pm2 start /workspace/myapp/server.js --name my-api
-
-# 2. Register it (via MCP tool)
-# register-service script="/workspace/myapp/server.js"
-
-# 3. Mark healthy when ready
-# update-service-status name="my-api" status="healthy"
-```
-
-### Service URL Pattern
-
-`https://{agentId}.{SWARM_URL}`
-
-### Health Checks
-
-Implement a `/health` endpoint returning 200 OK for monitoring.
 
 ---
 

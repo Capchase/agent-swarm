@@ -9,12 +9,15 @@
  * until the 071 migration renames it.
  */
 
+import { scrubSecrets } from "../../utils/secret-scrubber.js";
+import { swarmApiFetch } from "../../utils/swarm-api-fetch.js";
 import { deriveCodexKeySuffix } from "./auth-json.js";
-import { refreshAccessToken } from "./flow.js";
+import { redactTokens, refreshAccessToken } from "./flow.js";
 import type { CodexOAuthCredentials } from "./types.js";
 
 /** Legacy single-credential key — kept for backwards-compat fallback reads. */
 const CODEX_OAUTH_KEY_LEGACY = "codex_oauth";
+export const MAX_CODEX_OAUTH_SLOT = 100;
 
 /**
  * How long a slot's refresh lock stays valid before another caller may steal
@@ -102,6 +105,30 @@ export class CodexOAuthRefreshError extends Error {
 }
 
 /**
+ * Build the `failureReason` for a pool-slot OAuth revalidation failure
+ * (`resolveCodexAuthMode` in codex-adapter.ts, and the pi ChatGPT
+ * subscription path in `subscription.ts`).
+ *
+ * Wording matters: every variant carries `[auth-error]`, but the runner's
+ * `isCodexAuthFailureReason` counts only a confirmed refresh rejection toward
+ * the auth-failure bench (2 in a row). A lock-wait timeout ("waiting for the
+ * refresh lock") and any other thrown error (refresh-lock HTTP or network
+ * failure, config-store persistence failure: "not a confirmed auth
+ * rejection") are excluded as transient, so an outage does NOT bench a
+ * healthy login.
+ */
+export function buildPoolRevalidationFailureReason(err: unknown, slot: number): string {
+  if (err instanceof CodexOAuthRefreshError) {
+    if (err.reason === "lock_timeout") {
+      return `[auth-error] Codex pool slot ${slot} [...${err.keySuffix}] revalidation failed: timed out waiting for the refresh lock — transient, will retry on next task.`;
+    }
+    return `[auth-error] Codex pool slot ${slot} [...${err.keySuffix}] revalidation failed: refresh rejected (${err.status ?? "unknown status"} ${scrubSecrets(err.body ?? "")}) — credential likely revoked; re-run codex-login for this slot.`;
+  }
+  const message = scrubSecrets(err instanceof Error ? err.message : String(err));
+  return `[auth-error] Codex pool slot ${slot} revalidation failed (not a confirmed auth rejection, transient): ${message}`;
+}
+
+/**
  * Acquire the cross-process refresh lock for a Codex OAuth slot via the API
  * server's `oauth_refresh_locks` table (migration 077). Worker-side code
  * can't reach that table directly (no `bun:sqlite`/`be/db` imports), so this
@@ -117,14 +144,18 @@ async function acquireCodexRefreshLock(
   slot: number,
 ): Promise<string | null> {
   const key = codexOAuthKeyForSlot(slot);
-  const res = await fetch(`${apiUrl}/api/oauth/refresh-locks/${encodeURIComponent(key)}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
+  const res = await swarmApiFetch(
+    apiUrl,
+    `${apiUrl}/api/oauth/refresh-locks/${encodeURIComponent(key)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ ttlMs: REFRESH_LOCK_TTL_MS }),
     },
-    body: JSON.stringify({ ttlMs: REFRESH_LOCK_TTL_MS }),
-  });
+  );
 
   if (res.status === 409) return null;
   if (!res.ok) {
@@ -147,7 +178,7 @@ async function releaseCodexRefreshLock(
 ): Promise<void> {
   const key = codexOAuthKeyForSlot(slot);
   try {
-    await fetch(`${apiUrl}/api/oauth/refresh-locks/${encodeURIComponent(key)}`, {
+    await swarmApiFetch(apiUrl, `${apiUrl}/api/oauth/refresh-locks/${encodeURIComponent(key)}`, {
       method: "DELETE",
       headers: {
         "Content-Type": "application/json",
@@ -171,6 +202,7 @@ export function codexOAuthKeyForSlot(slot: number): string {
 /**
  * Load all stored Codex OAuth credential slots from the config store.
  * Returns slots sorted by slot index (ascending).
+ * HTTP and network failures return an empty pool unless `throwOnError` is set.
  *
  * Backwards-compat: during a rolling upgrade the control plane may still
  * only expose the legacy single-row `codex_oauth` key (pre-071-migration).
@@ -187,17 +219,24 @@ export function codexOAuthKeyForSlot(slot: number): string {
 export async function loadAllCodexOAuthSlots(
   apiUrl: string,
   apiKey: string,
+  options: { throwOnError?: boolean } = {},
 ): Promise<Array<{ slot: number; creds: CodexOAuthCredentials }>> {
   let res: Response;
   try {
-    res = await fetch(`${apiUrl}/api/config/resolved?includeSecrets=true`, {
+    res = await swarmApiFetch(apiUrl, `${apiUrl}/api/config/resolved?includeSecrets=true`, {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
-  } catch {
+  } catch (err) {
+    if (options.throwOnError) throw err;
     return [];
   }
 
-  if (!res.ok) return [];
+  if (!res.ok) {
+    if (options.throwOnError) {
+      throw new Error(`Failed to load Codex OAuth slots: HTTP ${res.status}`);
+    }
+    return [];
+  }
 
   const data = (await res.json()) as { configs: Array<{ key: string; value: string }> };
   const slotPattern = /^codex_oauth_(\d+)$/;
@@ -237,24 +276,98 @@ export async function storeCodexOAuth(
   slot = 0,
 ): Promise<void> {
   const key = codexOAuthKeyForSlot(slot);
-  const res = await fetch(`${apiUrl}/api/config`, {
-    method: "PUT",
+  // The request carries the tokens, so a transport error or the store's reply
+  // may echo them. Every error leaving here is rebuilt from redacted text,
+  // with no `cause` pointing back at the raw one.
+  const redact = (text: string) => redactTokens(text, [creds.access, creds.refresh]);
+  let res: Response;
+  try {
+    res = await swarmApiFetch(apiUrl, `${apiUrl}/api/config`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        scope: "global",
+        key,
+        value: JSON.stringify(creds),
+        isSecret: true,
+        description: `Codex ChatGPT OAuth credentials slot ${slot} (stored by codex-login)`,
+      }),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to store ${key} config: ${redact(message)}`);
+  }
+
+  if (!res.ok) {
+    const text = redact(await res.text().catch(() => ""));
+    throw new Error(`Failed to store ${key} config: HTTP ${res.status} ${text}`);
+  }
+}
+
+/**
+ * Persist credentials this caller just refreshed under the slot's refresh
+ * lock. Goes through `PUT /api/codex-oauth/slots/{slot}/credentials`, which
+ * accepts a registered agent's own key, unlike `PUT /api/config` (lead only
+ * for agents). The server refuses the write (409) unless `lockOwner` still
+ * holds the lock. Errors are redacted like {@link storeCodexOAuth}.
+ */
+export async function storeRefreshedCodexOAuth(
+  apiUrl: string,
+  apiKey: string,
+  creds: CodexOAuthCredentials,
+  slot: number,
+  lockOwner: string,
+): Promise<void> {
+  const key = codexOAuthKeyForSlot(slot);
+  const redact = (text: string) => redactTokens(text, [creds.access, creds.refresh]);
+  let res: Response;
+  try {
+    res = await swarmApiFetch(apiUrl, `${apiUrl}/api/codex-oauth/slots/${slot}/credentials`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({ lockOwner, credentials: creds }),
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to store ${key} config: ${redact(message)}`);
+  }
+
+  if (!res.ok) {
+    const text = redact(await res.text().catch(() => ""));
+    throw new Error(`Failed to store ${key} config: HTTP ${res.status} ${text}`);
+  }
+}
+
+/**
+ * Delete the slot's stored credentials while holding its refresh lock (see
+ * the quarantine note in {@link getValidCodexOAuth}). Uses the same
+ * agent-writable route as {@link storeRefreshedCodexOAuth}.
+ */
+export async function quarantineCodexOAuthSlot(
+  apiUrl: string,
+  apiKey: string,
+  slot: number,
+  lockOwner: string,
+): Promise<void> {
+  const res = await swarmApiFetch(apiUrl, `${apiUrl}/api/codex-oauth/slots/${slot}/credentials`, {
+    method: "DELETE",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify({
-      scope: "global",
-      key,
-      value: JSON.stringify(creds),
-      isSecret: true,
-      description: `Codex ChatGPT OAuth credentials slot ${slot} (stored by codex-login)`,
-    }),
+    body: JSON.stringify({ lockOwner }),
   });
-
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`Failed to store ${key} config: HTTP ${res.status} ${text}`);
+    throw new Error(
+      `Failed to quarantine ${codexOAuthKeyForSlot(slot)}: HTTP ${res.status} ${text}`,
+    );
   }
 }
 
@@ -267,7 +380,7 @@ export async function loadCodexOAuth(
 
   let res: Response;
   try {
-    res = await fetch(`${apiUrl}/api/config/resolved?includeSecrets=true`, {
+    res = await swarmApiFetch(apiUrl, `${apiUrl}/api/config/resolved?includeSecrets=true`, {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
   } catch {
@@ -302,7 +415,7 @@ export async function loadCodexOAuth(
 export async function deleteCodexOAuth(apiUrl: string, apiKey: string, slot = 0): Promise<void> {
   const key = codexOAuthKeyForSlot(slot);
 
-  const res = await fetch(`${apiUrl}/api/config/resolved?includeSecrets=true`, {
+  const res = await swarmApiFetch(apiUrl, `${apiUrl}/api/config/resolved?includeSecrets=true`, {
     headers: { Authorization: `Bearer ${apiKey}` },
   });
 
@@ -312,7 +425,7 @@ export async function deleteCodexOAuth(apiUrl: string, apiKey: string, slot = 0)
   const entry = data.configs?.find((c) => c.key === key);
   if (!entry) return;
 
-  await fetch(`${apiUrl}/api/config/${entry.id}`, {
+  await swarmApiFetch(apiUrl, `${apiUrl}/api/config/${entry.id}`, {
     method: "DELETE",
     headers: { Authorization: `Bearer ${apiKey}` },
   });
@@ -334,7 +447,11 @@ export async function persistCodexOAuth(
   try {
     await storeCodexOAuth(apiUrl, apiKey, creds, slot);
   } catch (err) {
-    console.error("[codex-oauth] persistCodexOAuth failed (non-fatal):", err);
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(
+      "[codex-oauth] persistCodexOAuth failed (non-fatal):",
+      redactTokens(message, [creds.access, creds.refresh]),
+    );
   }
 }
 
@@ -363,7 +480,7 @@ export async function persistCodexOAuth(
  * once it was issued more than that long ago (see {@link isStaleByAge}) — on
  * top of the near-expiry skew above, not instead of it. This is how the
  * locked keep-warm sweep (`POST /api/oauth/keep-warm/codex`) reuses this same
- * function to refresh slots proactively (~weekly, `maxAgeMs` ≈ 7 days) rather
+ * function to refresh slots proactively (`maxAgeMs` default 5 days) rather
  * than waiting for a task to draw a slot within `REFRESH_SKEW_MS` of expiry.
  * Default behavior (opts omitted) is unchanged.
  *
@@ -403,7 +520,7 @@ export async function getValidCodexOAuth(
         throw new CodexOAuthRefreshError(
           slot,
           "lock_timeout",
-          deriveCodexKeySuffix(creds.access, creds.accountId),
+          deriveCodexKeySuffix(creds.access, creds.accountId, slot),
         );
       }
       await sleep(REFRESH_LOCK_POLL_MS);
@@ -424,7 +541,7 @@ export async function getValidCodexOAuth(
         throw new CodexOAuthRefreshError(
           slot,
           "refresh_rejected",
-          deriveCodexKeySuffix(lockedCreds.access, lockedCreds.accountId),
+          deriveCodexKeySuffix(lockedCreds.access, lockedCreds.accountId, slot),
           result.status,
           result.error,
         );
@@ -443,7 +560,7 @@ export async function getValidCodexOAuth(
       // replays it, triggering exactly the family revocation this lock
       // exists to prevent. Let the error propagate instead of swallowing it.
       try {
-        await storeCodexOAuth(apiUrl, apiKey, refreshed, slot);
+        await storeRefreshedCodexOAuth(apiUrl, apiKey, refreshed, slot, owner);
       } catch (persistErr) {
         // `lockedCreds.refresh` is already single-use/rotated with OpenAI —
         // it can never be exchanged again. If we can't durably store the new
@@ -453,7 +570,7 @@ export async function getValidCodexOAuth(
         // now-consumed old refresh token. Best-effort: a delete failure here
         // leaves the corrupted state, but we still surface the original
         // persist error so this call treats the slot as unusable.
-        await deleteCodexOAuth(apiUrl, apiKey, slot).catch((deleteErr) => {
+        await quarantineCodexOAuthSlot(apiUrl, apiKey, slot, owner).catch((deleteErr) => {
           console.error(
             `[codex-oauth] Failed to quarantine slot ${slot} after persist failure (non-fatal):`,
             deleteErr,

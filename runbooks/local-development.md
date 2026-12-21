@@ -17,29 +17,39 @@ Bun auto-loads `.env`. Don't use `dotenv`.
 | Var | Default | Notes |
 |---|---|---|
 | `AGENT_SWARM_API_KEY` (preferred) / `API_KEY` (legacy) | `123123` | Auth header `Authorization: Bearer …`. `AGENT_SWARM_API_KEY` wins when both are set — prefer it when exporting in your shell profile so the CLI works from any cwd without colliding with other tools' `API_KEY`. |
-| `RBAC_ENABLED` | unset (off) | Set `=true` to gate REST calls authenticated with `aswt_` user tokens at HTTP admission against the user's RBAC role grants. Operator key and agent calls are unaffected. |
+| `RBAC_ENABLED` | `true` | Gates REST calls authenticated with `aswt_` user tokens at HTTP admission against the user's RBAC role grants. Operator key and agent calls are unaffected. |
+| `RUNTIME_TOKEN_TTL_HOURS` | `168` | Runtime token lifetime in hours, greater than zero and at most 168. Applies to new tokens. |
 | `MCP_BASE_URL` | `http://localhost:3013` | Internal/worker-facing API base the workers/UI hit |
 | `PUBLIC_MCP_BASE_URL` | falls back to `MCP_BASE_URL` | Public origin for OAuth redirect URIs + webhook URLs. No action needed locally — leave unset and it defaults to `MCP_BASE_URL`. Only relevant in split deploys where `MCP_BASE_URL` is an internal/cluster address. |
 | `APP_URL` | `http://localhost:5274` | Dashboard URL |
+| `CORS_ALLOWED_ORIGINS` | built-in list (dashboard on 5274, portless UI, hosted domains) | Credentialed CORS allowlist. With `NODE_ENV=development` (`start:http`, `dev:http`) any `http://localhost:<port>`, `127.0.0.1` or `[::1]` origin is allowed too, so a dashboard dev server on another port needs no config. |
 | `SLACK_DISABLE` / `GITHUB_DISABLE` / `JIRA_DISABLE` / `LINEAR_DISABLE` | unset | Set `=true` to disable each integration |
 | `SLACK_ALLOW_DEV_SOCKET_MODE` | unset (off) | Explicitly allow a `NODE_ENV=development` API process to open Slack Socket Mode. `start:http` is blocked by default even when ambient Slack tokens exist. |
-| `SLACK_THREAD_STEERING` | unset (off) | Opt-in Slack thread steering: `lead` targets the latest in-progress lead task; `all` targets the latest active task. Other values preserve follow-up task routing. |
+| `SLACK_THREAD_STEERING` | `lead` | Slack thread steering: `lead` targets the latest in-progress lead task; `all` targets the latest active task. Other values preserve follow-up task routing. |
 | `SLACK_THREAD_STEERING_MODE` | `queue` | `steer` requests interrupt semantics; every other value queues and unsupported interrupts degrade. |
 | `CLAUDE_QUEUE_STEERING` | unset (probe) | Raw Claude queue steering gate. Unset probes for stock Claude Code `>=2.1.205`; `0\|false\|off\|no` forces the legacy `-p` path; `1\|true\|on\|yes` forces stream-json input. |
-| `STEERING_ENABLED` | unset (disabled) | Set to `true` or `1` (on the API **and** worker containers) to enable task steering globally — its MCP/UI surfaces and worker delivery polling only exist when this is on. Read-only message history, worker delivery callbacks already in flight, and terminal-status promotion work regardless so existing rows remain auditable and drain safely. Can also be set as a global `swarm_config` entry. |
+| `STEERING_ENABLED` | `true` | Task steering is enabled globally; set `false` or `0` on the API **and** worker containers to opt out — its MCP/UI surfaces and worker delivery polling only exist when this is on. Read-only message history, worker delivery callbacks already in flight, and terminal-status promotion work regardless so existing rows remain auditable and drain safely. Can also be set as a global `swarm_config` entry. |
 | `HEARTBEAT_STEERING_GRACE_MIN` | `5` | Minutes a fresh pending steering message defers heartbeat stall remediation before normal crash recovery resumes. |
 | `SCRIPTS_ONLY_MCP` | unset (full surface) | Set `=true` on the API **and** agent containers as a global override to trim the external MCP surface to the 8 script tools ("code-mode") — all other swarm ops go through `script-run` + the scripts SDK. Per-agent `swarm_config` rows can enable the mode without setting this environment variable. See [docs-site guide "Scripts-only mode"](../docs-site/content/docs/(documentation)/guides/scripts-only-mode.mdx). |
 | `TRUST_BODY_REQUESTED_BY_USER_ID` | unset (ON) | When on (default), `POST /api/tasks` may attribute a task to a body-supplied `requestedByUserId` (validated against a real user row) when no authenticated/owned-task identity is available — this is what lets the UI attribute tasks under a shared operator key. **Set `=false` in deployments where holders of the shared/operator API key are not all equally trusted** — with it on, any such caller can attribute a task to any user by choosing that body value (PR #939's anti-spoofing behavior). |
-| `CONTEXT_MODE_DISABLED` | unset (enabled) | Set `=true` to opt a worker out of context-mode. Default-enabled — the worker image bakes in context-mode, and the Claude/Codex/OpenCode adapters wire it in unless this is `true`. |
+| `CONTEXT_MODE_DISABLED` | unset | Deprecated and ignored: context-mode is removed. Safe to leave set. The Claude and Codex adapters always disable a context-mode plugin left over from an older image (`enabledPlugins` / `plugins` override). |
 | `HARNESS_PROVIDER` | `claude` | `claude`, `pi`, `codex`, `devin`, or `claude-managed` |
+| `AGENT_SWARM_TEST_MODE` | `false` | Disposable e2e stacks only. Set `true` or `1` on both API and worker containers at boot: worker polling and workflow wait/retry ticks use 50 ms instead of 2000/5000 ms, and a full worker slot waits at most 50 ms. New time waits cap `durationMs` at 50 ms. Event timeouts and retry backoffs do not change; the worker budget-refusal backoff follows the accelerated worker poll interval. Deployment env only, never a `swarm_config` row. |
 | `TEMPLATE_ID` | unset | e.g. `official/coder` |
 | `TEMPLATE_REGISTRY_URL` | `https://templates.agent-swarm.dev` | |
+| `DESPLEGA_TELEMETRY_ENDPOINT` | `https://proxy.desplega.sh/v1/events` | Telemetry sink. A test knob, read once at boot and honoured only for https origins or http on loopback; reserved from `swarm_config` writes. The black-box suite points it at a mock so `telemetry.enabled` never leaves the machine. |
+| `CODEX_OAUTH_DEVICE_BASE_URL` | `https://auth.openai.com` | Codex device-login host. A test knob honoured only for a loopback http origin; reserved from `swarm_config` writes. The black-box suite fixes a free port at boot and binds its stand-in there. |
 
 `HARNESS_PROVIDER=codex` requires `OPENAI_API_KEY` **or** `~/.codex/auth.json` **or** ChatGPT OAuth via `codex-login`. ChatGPT OAuth is stored server-side as the global `codex_oauth` config entry; codex workers restore it into `~/.codex/auth.json` at boot.
 
 `HARNESS_PROVIDER=devin` requires `DEVIN_API_KEY` (prefix `cog_*`) and `DEVIN_ORG_ID` (prefix `org-*`). Optional: `DEVIN_POLL_INTERVAL_MS` (default 15000), `DEVIN_ACU_COST_USD` (default 2.25), `DEVIN_MAX_ACU_LIMIT` (per-session ACU cap, sent to Devin API and shown in UI budget bar), `DEVIN_API_BASE_URL` (override for testing). Repos are configured via the task's `vcsRepo` field — no env var needed. See `.env.docker-devin.example` for a full template.
 
 `AGENT_SWARM_API_KEY` / `API_KEY` and `SECRETS_ENCRYPTION_KEY` are reserved — they cannot be stored in `swarm_config`.
+
+Runtime tokens are `aseph_` bearer tokens bound to one agent and runtime, with access to that agent's resolved secrets.
+Repo-scoped secrets are not delivered to non-lead runtime-token workers in v1.
+Lead tokens retain `config.read.secrets`, and ACP tokens retain the global default scope.
+They replace the swarm key only for supervisor-provisioned runtimes, and runtime revocation also revokes their task tokens.
 
 SSRF guards on script-connection URL fetches (OpenAPI spec URLs, OAuth
 discovery, authorize/token URLs) **fail closed**: private/loopback and plain
@@ -66,6 +76,18 @@ Full guides:
 - [docs-site/.../integrations/linear.mdx](../docs-site/content/docs/(documentation)/integrations/linear.mdx)
 
 OAuth token refresh behavior and local smoke testing: [runbooks/oauth-tokens.md](./oauth-tokens.md).
+
+## Files (Comb) and agent-fs
+
+Files in the dashboard (Comb) needs `AGENT_FS_API_URL`. Unset, `COMB_ENABLED` defaults on when `AGENT_FS_PUBLIC_URL` is set or the proxy is on. `COMB_ENABLED=false` turns it off. There is no browser-reachability check anymore. The browser address of agent-fs is `AGENT_FS_PUBLIC_URL` when it is set (direct browser access), else `<PUBLIC_MCP_BASE_URL>/agentfs` through the API proxy (`AGENT_FS_PROXY`, on by default with `AGENT_FS_API_URL`). With the proxy explicitly off and no public URL, Comb stays off unless `COMB_ENABLED=true`, and then the browser gets `AGENT_FS_API_URL` itself.
+
+Each browser gets its own named agent-fs key with no click: the dashboard calls `POST /api/fs/keys` (label `Swarm dashboard · <browser> on <OS> · <date>`) when it has no saved key or agent-fs rejects the saved one, and keeps the key in localStorage. The swarm stores none of these keys. A key that a browser already holds keeps working. An agent-fs older than 0.18.17 answers `501`, and Files falls back to the paste-key form. Local QA: run `ghcr.io/desplega-ai/agent-fs:0.18.17` on a free port and set `AGENT_FS_API_URL` to it.
+
+File links: with `APP_URL` set, agents and task attachments link files to `APP_URL/file/~/<org>/<drive>/<path>` by default (attachments also need Comb on). Without `APP_URL`, they use the live app (`AGENT_FS_LIVE_URL`), with `?apiUrl=<AGENT_FS_PUBLIC_URL>` when that URL is set. `AGENT_FS_LINK_TARGET=dashboard|live` overrides the default. `APP_URL` is in the reloadable set, so a global `swarm_config` row reaches running workers at their next poll. Set `APP_URL` in `.env` to your local dashboard (for example `http://localhost:5274`) to get dashboard links in local runs.
+
+## Chat SDK channel
+
+With `CHAT_SDK_ENABLED=true`, the API starts the Chat SDK adapters in `CHAT_SDK_ADAPTERS` at boot, in the background. Each adapter calls its platform API while it initializes (Telegram `getMe`, Slack `auth.test`, Discord Gateway login), so the API host needs outbound network to those platforms. Webhook-mode adapters also need a public HTTPS `PUBLIC_MCP_BASE_URL`; point it at a tunnel in dev. Telegram `mode: "polling"` and Slack `mode: "socket"` need no public URL. For tests and local QA without real platforms, set the env-only `CHAT_SDK_API_URL_OVERRIDES` (for example `{"telegram":"http://127.0.0.1:<port>"}` with `bun scripts/dev/telegram-bot-api-mock.ts`). Full guide: [docs-site/.../integrations/chat-sdk.mdx](../docs-site/content/docs/(documentation)/integrations/chat-sdk.mdx).
 
 ## Secrets encryption
 
@@ -114,6 +136,8 @@ When a swarm task has `vcsRepo` set, the adapter passes it to Anthropic via the 
 }
 ```
 
+`vcsRepo` must be `owner/repo` shorthand or an `https://github.com/<owner>/<repo>` URL (optional `.git`, no user info, no port). The adapter refuses every other URL, so the token is never paired with another host.
+
 Anthropic's sandbox clones the repo into `/workspace/<repo-name>` before the agent runs. The SDK requires `authorization_token` on the resource; supply it one of two ways:
 
 **Option A — vault (recommended for prod):** the operator creates a vault entry in their Anthropic account holding a GitHub PAT, then sets the vault ID in the worker env:
@@ -146,6 +170,30 @@ Non-portless fallback: `bun run start:http`.
 curl -H "Authorization: Bearer 123123" http://localhost:3013/api/agents
 curl -H "Authorization: Bearer 123123" -H "X-Agent-ID: <uuid>" http://localhost:3013/mcp
 ```
+
+## Helper credentials
+
+`scripts/e2e-workflow-test.sh` and `scripts/seed-api-keys.sh` require the running
+server's key through exported `AGENT_SWARM_API_KEY` (preferred) or `API_KEY`.
+The seed helper also accepts the key as its second argument, which takes precedence.
+These Bash helpers do not load `.env` themselves. Missing or empty credentials fail
+before any API request.
+
+`scripts/scripts-api-smoke.sh` requires the same explicit key when `SWARM_BASE_URL`
+points to an existing server. Without `SWARM_BASE_URL`, it starts its own server
+and generates a random per-run key when none is supplied, passing that key to both
+the server and every authenticated client request.
+
+The optional worker PostgreSQL helper requires a non-empty exported
+`LOCAL_POSTGRES_PASSWORD` whenever `SWARM_DEP_POSTGRES_ENABLED=true`, or when
+running `scripts/init-local-postgres.sh` manually as root. Set it in the worker's
+environment before startup, for example `export LOCAL_POSTGRES_PASSWORD="$(openssl rand -hex 24)"`.
+Configure password-using clients with that same value. Each invocation applies it
+to the configured role, including existing clusters, so a previous default is
+replaced and a changed value rotates the password. Missing credentials fail before
+initialization or startup. The helper still binds to `127.0.0.1` (port `5433` by
+default) and retains local socket and loopback trust authentication; local clients
+can continue connecting without a password.
 
 ## Docker Compose
 

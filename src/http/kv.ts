@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   countKv,
   deleteKv,
-  getAgentById,
+  getAgentHeader,
   getKv,
   getTaskById,
   incrKv,
@@ -11,11 +11,22 @@ import {
   listKv,
   upsertKv,
 } from "../be/db";
+import { canAccessUserNamespace } from "../be/rbac-roles";
+import { MAX_KV_BODY_BYTES } from "../kv-limits";
 import { mcpOverflowAuthError } from "../kv-overflow";
-import { reservedNamespaceError, reservedRoomKeyError } from "../kv-reserved-namespaces";
+import {
+  privateNamespaceError,
+  requiresLeadToWrite,
+  reservedNamespaceError,
+  reservedRoomKeyError,
+  scrubReservedRead,
+} from "../kv-reserved-namespaces";
+import { hasKvViewArgs, resolveKvView } from "../kv-view";
 import { can } from "../rbac";
 import { agentContextKey, pageContextKey } from "../tasks/context-key";
 import { KvEntrySchema, KvKeySchema, KvNamespaceSchema, KvValueTypeSchema } from "../types";
+import { getRequestAuth } from "../utils/request-auth-context";
+import { authUserId, requestPrincipal } from "./request-principal";
 import { route } from "./route-def";
 import { BODY_TOO_LARGE, enforceContentLengthCap, jsonError } from "./utils";
 
@@ -39,10 +50,6 @@ import { BODY_TOO_LARGE, enforceContentLengthCap, jsonError } from "./utils";
  * cookie. The kv handler treats it as the highest-priority namespace source
  * and overrides anything in the URL/body so pages can't escape their namespace.
  */
-
-// 2 MiB cap on PUT bodies. Pre-flighted via Content-Length; the parsed JSON
-// body itself is enforced too (`value` size ≤ MAX_KV_BODY_BYTES after stringify).
-const MAX_KV_BODY_BYTES = 2 * 1024 * 1024;
 
 // `limit` upper bound on list endpoints. Anything higher gets clamped silently
 // — callers should paginate via offset.
@@ -69,12 +76,34 @@ const kvListQuerySchema = z.object({
   offset: z.coerce.number().int().nonnegative().optional(),
 });
 
+// Targeted read of one entry: dot path into a JSON value + offset/limit page.
+// Unbounded by design: these routes back ctx.swarm.kv_get inside the script
+// sandbox; the model-facing kv-get MCP tool applies its own size cap.
+const kvGetQuerySchema = z.object({
+  path: z.string().max(1024).optional(),
+  offset: z.coerce.number().int().nonnegative().optional(),
+  limit: z.coerce.number().int().positive().optional(),
+});
+
+const kvViewSchema = z.object({
+  path: z.string(),
+  type: z.enum(["object", "array", "string", "number", "boolean", "null"]),
+  total: z.number().int().nonnegative().optional(),
+  offset: z.number().int().nonnegative().optional(),
+  returned: z.number().int().nonnegative().optional(),
+  nextOffset: z.number().int().nonnegative().nullable().optional(),
+});
+
+// With path/offset/limit, `value` is the resolved slice and `view` describes it.
+const kvEntryViewSchema = KvEntrySchema.extend({ view: kvViewSchema.optional() });
+
 // ─── Routes ──────────────────────────────────────────────────────────────────
 
 const RESPONSES_GET = {
-  200: { description: "KV entry", schema: KvEntrySchema },
+  200: { description: "KV entry (or a path/offset/limit view of it)", schema: kvEntryViewSchema },
+  403: { description: "Caller may not read this namespace" },
   404: { description: "KV entry not found or expired" },
-  400: { description: "Validation error or unresolvable namespace" },
+  400: { description: "Validation error, unresolvable namespace, or invalid view path" },
 } as const;
 
 const RESPONSES_PUT = {
@@ -96,6 +125,7 @@ const kvListResponseSchema = z.object({
 const RESPONSES_LIST = {
   200: { description: "KV entries in the resolved namespace", schema: kvListResponseSchema },
   400: { description: "Validation error or unresolvable namespace" },
+  403: { description: "Caller may not read this namespace" },
 } as const;
 
 // Header-resolved (key in path)
@@ -106,6 +136,7 @@ const getKvHeader = route({
   summary: "Get a KV entry by key (namespace resolved from request headers)",
   tags: ["KV"],
   params: z.object({ key: KvKeySchema }),
+  query: kvGetQuerySchema,
   responses: RESPONSES_GET,
 });
 
@@ -117,6 +148,7 @@ const putKvHeader = route({
   tags: ["KV"],
   params: z.object({ key: KvKeySchema }),
   body: kvSetBodySchema,
+  maxBodyBytes: MAX_KV_BODY_BYTES,
   responses: RESPONSES_PUT,
   rbac: { permission: "kv.write.any" },
 });
@@ -145,6 +177,7 @@ const incrKvHeader = route({
   tags: ["KV"],
   params: z.object({ key: KvKeySchema }),
   body: kvIncrBodySchema,
+  maxBodyBytes: MAX_KV_BODY_BYTES,
   responses: RESPONSES_PUT,
   rbac: { permission: "kv.write.any" },
 });
@@ -167,6 +200,7 @@ const getKvExplicit = route({
   summary: "Get a KV entry by explicit namespace + key",
   tags: ["KV"],
   params: z.object({ namespace: KvNamespaceSchema, key: KvKeySchema }),
+  query: kvGetQuerySchema,
   responses: RESPONSES_GET,
 });
 
@@ -178,6 +212,7 @@ const putKvExplicit = route({
   tags: ["KV"],
   params: z.object({ namespace: KvNamespaceSchema, key: KvKeySchema }),
   body: kvSetBodySchema,
+  maxBodyBytes: MAX_KV_BODY_BYTES,
   responses: RESPONSES_PUT,
   rbac: { permission: "kv.write.any" },
 });
@@ -205,6 +240,7 @@ const incrKvExplicit = route({
   tags: ["KV"],
   params: z.object({ namespace: KvNamespaceSchema, key: KvKeySchema }),
   body: kvIncrBodySchema,
+  maxBodyBytes: MAX_KV_BODY_BYTES,
   responses: RESPONSES_PUT,
   rbac: { permission: "kv.write.any" },
 });
@@ -319,7 +355,7 @@ async function buildAuthCtx(req: IncomingMessage): Promise<AuthCtx> {
   const pageId = singleHeader(req, "x-page-id");
   let isLead = false;
   if (callerAgentId) {
-    const agent = await getAgentById(callerAgentId);
+    const agent = await getAgentHeader(callerAgentId);
     isLead = agent?.isLead === true;
   }
   return { callerAgentId, hasPageHeader: pageId !== undefined && pageId !== "", isLead };
@@ -334,6 +370,7 @@ async function buildAuthCtx(req: IncomingMessage): Promise<AuthCtx> {
  *     The proxy injects the page id and we re-derive the expected namespace
  *     from that header; anything else is 403.
  *   - `task:agent:<X>` where X ≠ caller → 403 unless caller is lead.
+ *   - a lead-only family (`usecase:*`) → 403 unless the caller is a lead agent.
  *   - everything else → allow (any authenticated caller).
  */
 function authorizeWrite(
@@ -358,6 +395,17 @@ function authorizeWrite(
     // matches the page id. Belt-and-braces: if it doesn't, refuse.
     return null;
   }
+  if (requiresLeadToWrite(namespace)) {
+    const allowed =
+      ctx.callerAgentId != null &&
+      can({
+        principal: { kind: "agent", agentId: ctx.callerAgentId, isLead: ctx.isLead },
+        verb: "kv.write.any",
+        resource: { kind: "kv-namespace", namespace },
+        source: "http",
+      }).allow;
+    if (!allowed) return { status: 403, message: "writes to this namespace require lead" };
+  }
   if (namespace.startsWith("task:agent:")) {
     // A missing caller identity can never own a namespace nor be lead — same
     // denial as before (no separate "agent not found" branch).
@@ -377,12 +425,40 @@ function authorizeWrite(
   return null;
 }
 
-function authorizeRead(
+async function authorizeRead(
+  req: IncomingMessage,
   namespace: string,
   ctx: AuthCtx,
-): { status: number; message: string } | null {
-  const overflowAuthErr = mcpOverflowAuthError(namespace, ctx.callerAgentId);
-  return overflowAuthErr ? { status: 403, message: overflowAuthErr } : null;
+): Promise<{ status: number; message: string } | null> {
+  const readErr =
+    privateNamespaceError(namespace, { isLead: ctx.isLead }) ??
+    mcpOverflowAuthError(namespace, ctx.callerAgentId);
+  if (readErr) return { status: 403, message: readErr };
+  if (!(await canAccessUserNamespace(namespace, authUserId(getRequestAuth(req))))) {
+    return { status: 403, message: "Reading another user's KV namespace requires full access" };
+  }
+  // `apps:<appId>` holds app rows: apply the app row GET routes' admission and check.
+  if (namespace === "apps" || namespace.startsWith("apps:")) {
+    const principal = await requestPrincipal(req, ctx.callerAgentId, {
+      unauthenticatedFallback: "anonymous-agent",
+    });
+    const verb =
+      principal.kind === "user" &&
+      principal.grant &&
+      !principal.grant.grantsAll &&
+      !principal.grant.verbs.has("app.use") &&
+      principal.grant.verbs.has("app.read")
+        ? "app.read"
+        : "app.use";
+    const decision = can({
+      principal,
+      verb,
+      resource: { kind: "app", appId: namespace.slice("apps:".length) },
+      source: "http",
+    });
+    if (!decision.allow) return { status: 403, message: `Forbidden: ${decision.reason}` };
+  }
+  return null;
 }
 
 function encodeValueOrError(
@@ -471,7 +547,7 @@ export async function handleKv(
     if (!ns) return true;
     const key = decodeKvSegment(res, parsed.params.key, "key");
     if (!key) return true;
-    return sendGet(req, res, ns, key, getKvExplicit.respond);
+    return sendGet(req, res, ns, key, parsed.query, getKvExplicit.respond);
   }
   if (putKvExplicit.match(req.method, pathSegments)) {
     if (enforceContentLengthCap(req, res, MAX_KV_BODY_BYTES) === BODY_TOO_LARGE) return true;
@@ -511,7 +587,7 @@ export async function handleKv(
     }
     const key = decodeKvSegment(res, parsed.params.key, "key");
     if (!key) return true;
-    return sendGet(req, res, ns, key, getKvHeader.respond);
+    return sendGet(req, res, ns, key, parsed.query, getKvHeader.respond);
   }
   if (putKvHeader.match(req.method, pathSegments)) {
     if (enforceContentLengthCap(req, res, MAX_KV_BODY_BYTES) === BODY_TOO_LARGE) return true;
@@ -638,9 +714,10 @@ async function sendGet(
   res: ServerResponse,
   namespace: string,
   key: string,
+  query: z.infer<typeof kvGetQuerySchema>,
   respond: GetKvRespond,
 ): Promise<boolean> {
-  const authErr = authorizeRead(namespace, await buildAuthCtx(req));
+  const authErr = await authorizeRead(req, namespace, await buildAuthCtx(req));
   if (authErr) {
     jsonError(res, authErr.message, authErr.status);
     return true;
@@ -648,6 +725,16 @@ async function sendGet(
   const entry = await getKv(namespace, key);
   if (!entry) {
     jsonError(res, "not found", 404);
+    return true;
+  }
+  entry.value = scrubReservedRead(namespace, entry.value);
+  if (hasKvViewArgs(query)) {
+    const view = resolveKvView(entry.value, query);
+    if (!view.ok) {
+      jsonError(res, view.error, 400);
+      return true;
+    }
+    respond(res, 200, { ...entry, value: view.value, view: view.view });
     return true;
   }
   respond(res, 200, entry);
@@ -731,7 +818,7 @@ async function sendList(
   query: z.infer<typeof kvListQuerySchema>,
   respond: ListKvRespond,
 ): Promise<boolean> {
-  const authErr = authorizeRead(namespace, await buildAuthCtx(req));
+  const authErr = await authorizeRead(req, namespace, await buildAuthCtx(req));
   if (authErr) {
     jsonError(res, authErr.message, authErr.status);
     return true;
@@ -739,7 +826,10 @@ async function sendList(
   const limit = Math.min(query.limit ?? 100, MAX_KV_LIST_LIMIT);
   const offset = query.offset ?? 0;
   const prefix = query.prefix && query.prefix.length > 0 ? query.prefix : undefined;
-  const entries = await listKv(namespace, { prefix, limit, offset });
+  const entries = (await listKv(namespace, { prefix, limit, offset })).map((entry) => ({
+    ...entry,
+    value: scrubReservedRead(namespace, entry.value),
+  }));
   const total = await countKv(namespace, { prefix });
   respond(res, 200, { entries, total, namespace });
   return true;

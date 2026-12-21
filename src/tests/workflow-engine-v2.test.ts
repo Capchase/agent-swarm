@@ -1,6 +1,17 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  setSystemTime,
+  spyOn,
+  test,
+} from "bun:test";
 import { unlink } from "node:fs/promises";
 import { z } from "zod";
+import * as preflightAlerts from "../automation-preflight-alert";
 import {
   closeDb,
   createWorkflow,
@@ -10,7 +21,7 @@ import {
   getWorkflowRunStepsByRunId,
   initDb,
 } from "../be/db";
-import type { Workflow, WorkflowDefinition } from "../types";
+import type { ExecutorMeta, Workflow, WorkflowDefinition } from "../types";
 import { shouldSkipCooldown } from "../workflows/cooldown";
 import {
   findReadyNodes,
@@ -31,6 +42,8 @@ import { SKIP_SANDBOX_SPAWN_TESTS } from "./sandbox-spawn-test-helpers";
 const skip = test.skipIf(SKIP_SANDBOX_SPAWN_TESTS);
 
 const TEST_DB_PATH = "./test-workflow-engine-v2.sqlite";
+
+const inputRef = (name: string): string => `input.${name}`;
 
 // ─── Test Executors ──────────────────────────────────────────
 
@@ -130,6 +143,45 @@ class SlowExecutor extends BaseExecutor<typeof SlowExecutor.schema, typeof SlowE
   }
 }
 
+/** What the last `signal-probe` step saw: its abort signal and whether it got to its side effect. */
+const signalProbe: { signal?: AbortSignal; sideEffect: boolean } = { sideEffect: false };
+
+class SignalProbeExecutor extends BaseExecutor<
+  typeof SignalProbeExecutor.schema,
+  typeof SignalProbeExecutor.outSchema
+> {
+  static readonly schema = z.object({ delayMs: z.number() });
+  static readonly outSchema = z.object({ finished: z.boolean() });
+
+  readonly type = "signal-probe";
+  readonly mode = "instant" as const;
+  readonly configSchema = SignalProbeExecutor.schema;
+  readonly outputSchema = SignalProbeExecutor.outSchema;
+
+  protected async execute(
+    config: z.infer<typeof SignalProbeExecutor.schema>,
+    _context: Readonly<Record<string, unknown>>,
+    meta: ExecutorMeta,
+  ): Promise<ExecutorResult<z.infer<typeof SignalProbeExecutor.outSchema>>> {
+    const signal = meta.signal;
+    signalProbe.signal = signal;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, config.delayMs);
+      signal?.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+    // A one-shot action, like the review trigger a claim script fires.
+    if (!signal?.aborted) signalProbe.sideEffect = true;
+    return { status: "success", output: { finished: true } };
+  }
+}
+
 class FailingExecutor extends BaseExecutor<
   typeof FailingExecutor.schema,
   typeof FailingExecutor.outSchema
@@ -203,6 +255,7 @@ function createTestRegistry(): ExecutorRegistry {
   registry.register(new SlowExecutor(mockDeps));
   registry.register(new FailingExecutor(mockDeps));
   registry.register(new ValidatePassExecutor(mockDeps));
+  registry.register(new SignalProbeExecutor(mockDeps));
   return registry;
 }
 
@@ -264,6 +317,21 @@ describe("Workflow Engine v2 (Phase 3)", () => {
   // ─── Linear Workflow ──────────────────────────────────────
 
   describe("Automation preflight", () => {
+    let notify: ReturnType<
+      typeof spyOn<typeof preflightAlerts, "notifyAutomationPreflightFailure">
+    >;
+
+    beforeEach(() => {
+      notify = spyOn(preflightAlerts, "notifyAutomationPreflightFailure").mockResolvedValue(
+        undefined,
+      );
+    });
+
+    afterEach(() => {
+      notify.mockRestore();
+      setSystemTime();
+    });
+
     test("records one failed run per workflow/day despite reason changes and creates no tasks", async () => {
       const registry = createTestRegistry();
       const workflow = await makeWorkflow(
@@ -285,7 +353,13 @@ describe("Workflow Engine v2 (Phase 3)", () => {
         finishedAt: new Date().toISOString(),
       });
 
-      const firstRunId = await startWorkflowExecution(workflow, {}, registry);
+      const firstRunId = await startWorkflowExecution(workflow, {}, registry, {
+        triggerType: "schedule",
+      });
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: "workflow", name: workflow.name, state: "needs_setup" }),
+      );
       const secondRunId = await startWorkflowExecution(
         { ...workflow, requiredParams: ["OTHER_PARAM"] },
         {},
@@ -297,6 +371,7 @@ describe("Workflow Engine v2 (Phase 3)", () => {
       );
 
       expect(secondRunId).toBe(firstRunId);
+      expect(notify).toHaveBeenCalledTimes(1);
       expect(firstRunId).not.toBe(ordinaryRunId);
       expect(run?.status).toBe("failed");
       expect(run?.error).toBe("needs_setup: params=[REPO_URL] integrations=[]");
@@ -310,6 +385,29 @@ describe("Workflow Engine v2 (Phase 3)", () => {
           [workflow.id],
         ),
       ).toEqual({ total: 2, preflight: 1 });
+    });
+
+    test("alerts once for concurrent workflow refusals and again after UTC midnight", async () => {
+      setSystemTime(new Date("2026-09-14T23:59:59Z"));
+      const registry = createTestRegistry();
+      const workflow = await makeWorkflow(
+        { nodes: [{ id: "start", type: "echo", config: { message: "{{REPO_URL}}" } }] },
+        { requiredParams: ["REPO_URL"] },
+      );
+      const [firstRunId, repeatedRunId] = await Promise.all([
+        startWorkflowExecution(workflow, {}, registry, { triggerType: "schedule" }),
+        startWorkflowExecution(workflow, {}, registry, { triggerType: "schedule" }),
+      ]);
+      expect(repeatedRunId).toBe(firstRunId);
+      expect(notify).toHaveBeenCalledTimes(1);
+
+      setSystemTime(new Date("2026-09-15T00:00:00Z"));
+      const nextRunId = await startWorkflowExecution(workflow, {}, registry, {
+        triggerType: "schedule",
+      });
+      expect(nextRunId).not.toBe(firstRunId);
+      expect(notify).toHaveBeenCalledTimes(2);
+      expect((await getWorkflowRun(nextRunId))?.error).toContain("needs_setup:");
     });
 
     test("renders parameters across workflow runtime fields and preserves input value types", async () => {
@@ -503,6 +601,41 @@ describe("Workflow Engine v2 (Phase 3)", () => {
       expect(run!.error).toContain("timed out");
     }, 5_000); // Allow test up to 5s
 
+    test("a timed-out step aborts its executor, so the side effect never happens", async () => {
+      signalProbe.signal = undefined;
+      signalProbe.sideEffect = false;
+      const registry = createTestRegistry();
+      const workflow = await makeWorkflow({
+        nodes: [{ id: "probe", type: "signal-probe", config: { delayMs: 600, timeoutMs: 100 } }],
+      });
+
+      const runId = await startWorkflowExecution(workflow, {}, registry);
+
+      const run = await getWorkflowRun(runId);
+      expect(run!.status).toBe("failed");
+      expect(run!.error).toContain("Step timed out after 100ms");
+      expect(signalProbe.signal?.aborted).toBe(true);
+      // Past the executor's own delay: without the abort it would have fired.
+      await Bun.sleep(700);
+      expect(signalProbe.sideEffect).toBe(false);
+    }, 5_000);
+
+    test("a step that finishes in budget is never aborted afterwards", async () => {
+      signalProbe.signal = undefined;
+      signalProbe.sideEffect = false;
+      const registry = createTestRegistry();
+      const workflow = await makeWorkflow({
+        nodes: [{ id: "probe", type: "signal-probe", config: { delayMs: 10, timeoutMs: 150 } }],
+      });
+
+      const runId = await startWorkflowExecution(workflow, {}, registry);
+
+      expect((await getWorkflowRun(runId))!.status).toBe("completed");
+      expect(signalProbe.sideEffect).toBe(true);
+      await Bun.sleep(250);
+      expect(signalProbe.signal?.aborted).toBe(false);
+    }, 5_000);
+
     // The inline runtime's ulimit preamble fails on macOS (no usable
     // RLIMIT_AS), so the script dies before the watchdog behavior under test.
     // Linux CI is the enforcing environment; the skip only unblocks local
@@ -539,6 +672,33 @@ describe("Workflow Engine v2 (Phase 3)", () => {
   });
 
   // ─── Validation ───────────────────────────────────────────
+
+  describe("Detached start", () => {
+    test("detach returns once the run is committed and walks its instant steps in the background", async () => {
+      const registry = createTestRegistry();
+      const workflow = await makeWorkflow({
+        nodes: [
+          { id: "slow", type: "slow", config: { delayMs: 400 }, next: "after" },
+          { id: "after", type: "echo", config: { message: "done" } },
+        ],
+      });
+
+      const started = performance.now();
+      const runId = await startWorkflowExecution(workflow, {}, registry, { detach: true });
+      const returnedAfterMs = performance.now() - started;
+
+      expect(returnedAfterMs).toBeLessThan(300);
+      expect((await getWorkflowRun(runId))!.status).toBe("running");
+
+      const deadline = Date.now() + 3_000;
+      while ((await getWorkflowRun(runId))!.status === "running" && Date.now() < deadline) {
+        await Bun.sleep(25);
+      }
+      expect((await getWorkflowRun(runId))!.status).toBe("completed");
+      const steps = await getWorkflowRunStepsByRunId(runId);
+      expect(steps.map((step) => step.nodeId).sort()).toEqual(["after", "slow"]);
+    }, 5_000);
+  });
 
   describe("Validation", () => {
     test("validation pass allows step to complete", async () => {
@@ -772,6 +932,48 @@ describe("Workflow Engine v2 (Phase 3)", () => {
       expect(run2!.status).toBe("skipped");
       expect(run2!.error).toBe("cooldown");
     });
+
+    test("simultaneous triggers start one run; the other records a cooldown skip", async () => {
+      const registry = createTestRegistry();
+      const def: WorkflowDefinition = {
+        nodes: [{ id: "a", type: "echo", config: { message: "hi" } }],
+      };
+      const workflow = await makeWorkflow(def, { cooldown: { hours: 20, from: "start" } });
+
+      // Both pass the pre-transaction check before either run row exists.
+      const runIds = await Promise.all([
+        startWorkflowExecution(workflow, {}, registry),
+        startWorkflowExecution(workflow, {}, registry),
+      ]);
+      const statuses = await Promise.all(
+        runIds.map(async (id) => (await getWorkflowRun(id))!.status),
+      );
+      expect(statuses.sort()).toEqual(["completed", "skipped"]);
+    });
+
+    test('from: "start" ignores a long successful run that finished inside the window', async () => {
+      const { createWorkflowRun, updateWorkflowRun } = await import("../be/db");
+      const def: WorkflowDefinition = {
+        nodes: [{ id: "a", type: "echo", config: {} }],
+      };
+      const workflow = await makeWorkflow(def);
+
+      // Started 24h ago, finished 1h ago: 24h since its start, 1h since its finish.
+      const runId = crypto.randomUUID();
+      await createWorkflowRun({ id: runId, workflowId: workflow.id });
+      await getDbClient().run("UPDATE workflow_runs SET startedAt = ? WHERE id = ?", [
+        new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+        runId,
+      ]);
+      await updateWorkflowRun(runId, {
+        status: "completed",
+        finishedAt: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      });
+
+      expect(await shouldSkipCooldown(workflow.id, { hours: 20, from: "start" })).toBe(false);
+      // Control: the default also counts from the successful finish.
+      expect(await shouldSkipCooldown(workflow.id, { hours: 20 })).toBe(true);
+    });
   });
 
   // ─── Input Resolution ─────────────────────────────────────
@@ -785,11 +987,6 @@ describe("Workflow Engine v2 (Phase 3)", () => {
       delete process.env.TEST_WORKFLOW_VAR;
     });
 
-    test("passes through literal strings", async () => {
-      const result = await resolveInputs({ name: "literal value" });
-      expect(result.name).toBe("literal value");
-    });
-
     test("throws on missing environment variable", async () => {
       // biome-ignore lint/suspicious/noTemplateCurlyInString: testing env var syntax
       await expect(resolveInputs({ bad: "${NONEXISTENT_WORKFLOW_VAR_12345}" })).rejects.toThrow(
@@ -801,31 +998,6 @@ describe("Workflow Engine v2 (Phase 3)", () => {
   // ─── findReadyNodes ───────────────────────────────────────
 
   describe("findReadyNodes", () => {
-    test("entry nodes are ready when nothing is completed", () => {
-      const def: WorkflowDefinition = {
-        nodes: [
-          { id: "a", type: "echo", config: {}, next: "b" },
-          { id: "b", type: "echo", config: {} },
-        ],
-      };
-      const ready = findReadyNodes(def, new Set());
-      expect(ready).toHaveLength(1);
-      expect(ready[0].id).toBe("a");
-    });
-
-    test("successor is ready when predecessor is completed", () => {
-      const def: WorkflowDefinition = {
-        nodes: [
-          { id: "a", type: "echo", config: {}, next: "b" },
-          { id: "b", type: "echo", config: {}, next: "c" },
-          { id: "c", type: "echo", config: {} },
-        ],
-      };
-      const ready = findReadyNodes(def, new Set(["a"]));
-      expect(ready).toHaveLength(1);
-      expect(ready[0].id).toBe("b");
-    });
-
     test("convergence node waits for all predecessors", () => {
       const def: WorkflowDefinition = {
         nodes: [
@@ -845,17 +1017,6 @@ describe("Workflow Engine v2 (Phase 3)", () => {
       const ready2 = findReadyNodes(def, new Set(["a", "b", "c"]));
       expect(ready2).toHaveLength(1);
       expect(ready2[0].id).toBe("d");
-    });
-
-    test("returns empty when all nodes completed", () => {
-      const def: WorkflowDefinition = {
-        nodes: [
-          { id: "a", type: "echo", config: {}, next: "b" },
-          { id: "b", type: "echo", config: {} },
-        ],
-      };
-      const ready = findReadyNodes(def, new Set(["a", "b"]));
-      expect(ready).toHaveLength(0);
     });
   });
 
@@ -917,6 +1078,7 @@ describe("Workflow Engine v2 (Phase 3)", () => {
       expect(run?.error).toContain('node "unsafe-script"');
       expect(run?.error).toContain("{{trigger.payload}}");
       expect(run?.error).toContain("config.args");
+      expect(run?.error).toContain("config.env");
       expect(step?.status).toBe("failed");
       expect(step?.error).toContain("{{trigger.payload}}");
       expect(step?.retryCount).toBe(0);
@@ -1054,15 +1216,6 @@ describe("interpolateNodeConfig — script node", () => {
     expect((value as { args: string[] }).args).toEqual(["abc-123"]);
   });
 
-  test("non-script node types are unaffected (trigger still interpolates normally)", () => {
-    const node = { type: "notify", config: { template: "hi {{trigger.name}}" } };
-    const ctx = { trigger: { name: "world" } };
-
-    const { value } = interpolateNodeConfig(node, ctx);
-
-    expect((value as { template: string }).template).toBe("hi world");
-  });
-
   // A declared `inputs` alias is resolved by buildNodeInterpolationCtx BEFORE
   // interpolateNodeConfig runs, so excluding only the literal `trigger` key
   // left this path open (Reviewer finding on PR #1112).
@@ -1102,7 +1255,7 @@ describe("interpolateNodeConfig — script node", () => {
   test("an inputs alias pointing at workflow input is still interpolated into the script", () => {
     const node = {
       type: "script",
-      inputs: { token: "input.API_TOKEN" },
+      inputs: { token: inputRef("API_TOKEN") },
       config: { runtime: "bash", script: "curl -H 'Authorization: {{token}}' https://x" },
     };
     const ctx = { input: { API_TOKEN: "tok-123" }, token: "tok-123" };

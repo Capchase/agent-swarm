@@ -1,0 +1,4709 @@
+{
+  "_migrations": {
+    "name": {
+      "exempt": "migration file name"
+    },
+    "applied_at": {
+      "exempt": "timestamp"
+    },
+    "checksum": {
+      "exempt": "hash or digest"
+    }
+  },
+  "active_sessions": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "triggerType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "inboxMessageId": {
+      "exempt": "identifier"
+    },
+    "taskDescription": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "startedAt": {
+      "exempt": "timestamp"
+    },
+    "lastHeartbeatAt": {
+      "exempt": "timestamp"
+    },
+    "runnerSessionId": {
+      "exempt": "identifier"
+    },
+    "providerSessionId": {
+      "exempt": "identifier"
+    },
+    "runtimeInstanceId": {
+      "exempt": "identifier"
+    }
+  },
+  "agent_fs_object_webhooks": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "orgId": {
+      "exempt": "identifier"
+    },
+    "driveId": {
+      "exempt": "identifier"
+    },
+    "subscriptionId": {
+      "exempt": "identifier"
+    },
+    "url": {
+      "exempt": "receiver URL built from MCP_BASE_URL and the row id; must match what agent-fs stores"
+    },
+    "secretCiphertext": {
+      "exempt": "ciphertext"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "lastError": "scrubbed",
+    "claimedAt": {
+      "exempt": "timestamp"
+    },
+    "attemptedAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "agent_history": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agent_id": {
+      "exempt": "identifier"
+    },
+    "event": {
+      "exempt": "enum or fixed-format value"
+    },
+    "actor_ref": {
+      "exempt": "identifier"
+    },
+    "reason": "scrubbed",
+    "snapshot_json": {
+      "exempt": "byte-exact agents-row snapshot; restore reinserts it"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    }
+  },
+  "agent_log": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "eventType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "oldValue": "scrubbed",
+    "newValue": "scrubbed",
+    "metadata": "scrubbed",
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "agent_mcp_servers": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "mcpServerId": {
+      "exempt": "identifier"
+    },
+    "installedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "agent_memory": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "name": "scrubbed",
+    "content": "scrubbed",
+    "summary": "scrubbed",
+    "source": {
+      "exempt": "enum or fixed-format value"
+    },
+    "sourceTaskId": {
+      "exempt": "identifier"
+    },
+    "sourcePath": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "tags": "scrubbed",
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "accessedAt": {
+      "exempt": "timestamp"
+    },
+    "expiresAt": {
+      "exempt": "timestamp"
+    },
+    "embeddingModel": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "contextKey": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "agent_memory_edge": {
+    "from_id": {
+      "exempt": "identifier"
+    },
+    "to_id": {
+      "exempt": "identifier"
+    },
+    "type": {
+      "exempt": "enum or fixed-format value"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "agent_memory_version": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "memory_id": {
+      "exempt": "identifier"
+    },
+    "content": "scrubbed",
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "intent": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "operation": {
+      "exempt": "enum or fixed-format value"
+    },
+    "changedByAgentId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "agent_profiles": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "payload": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "agent_skills": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "skillId": {
+      "exempt": "identifier"
+    },
+    "installedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "agent_tasks": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "creatorAgentId": {
+      "exempt": "identifier"
+    },
+    "task": "scrubbed",
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "statusKind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "source": {
+      "exempt": "enum or fixed-format value"
+    },
+    "taskType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "tags": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "dependsOn": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "onDependencyFailed": {
+      "exempt": "enum or fixed-format value"
+    },
+    "offeredTo": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "offeredAt": {
+      "exempt": "timestamp"
+    },
+    "acceptedAt": {
+      "exempt": "timestamp"
+    },
+    "rejectionReason": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "slackChannelId": {
+      "exempt": "identifier"
+    },
+    "slackThreadTs": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "slackUserId": {
+      "exempt": "identifier"
+    },
+    "mentionMessageId": {
+      "exempt": "identifier"
+    },
+    "mentionChannelId": {
+      "exempt": "identifier"
+    },
+    "vcsProvider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "vcsRepo": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "vcsEventType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "vcsAuthor": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "vcsUrl": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "parentTaskId": {
+      "exempt": "identifier"
+    },
+    "dispatchedByTaskId": {
+      "exempt": "identifier"
+    },
+    "claudeSessionId": {
+      "exempt": "identifier"
+    },
+    "agentmailInboxId": {
+      "exempt": "identifier"
+    },
+    "agentmailMessageId": {
+      "exempt": "identifier"
+    },
+    "agentmailThreadId": {
+      "exempt": "identifier"
+    },
+    "model": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scheduleId": {
+      "exempt": "identifier"
+    },
+    "workflowRunId": {
+      "exempt": "identifier"
+    },
+    "workflowRunStepId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "finishedAt": {
+      "exempt": "timestamp"
+    },
+    "failureReason": "scrubbed",
+    "output": "scrubbed",
+    "progress": "scrubbed",
+    "notifiedAt": {
+      "exempt": "timestamp"
+    },
+    "dir": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "outputSchema": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "metadata": "scrubbed",
+    "originChain": {
+      "exempt": "identifier"
+    },
+    "credentialKeySuffix": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "credentialKeyType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "requestedByUserId": {
+      "exempt": "identifier"
+    },
+    "vcsNodeId": {
+      "exempt": "identifier"
+    },
+    "swarmVersion": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "contextKey": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "providerMeta": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "followUpConfig": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "harnessVariant": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "harnessVariantMeta": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "modelTier": {
+      "exempt": "enum or fixed-format value"
+    },
+    "slackProgressMessageTs": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "slackTreeRootMessageTs": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "effort": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "routingAffinity": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "title": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "slackTriggerMessageTs": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "routing_reason": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "routing_note": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "pool_wake_at": {
+      "exempt": "timestamp"
+    },
+    "runtime_instance_id": {
+      "exempt": "identifier"
+    },
+    "routing_source": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "deferredAt": {
+      "exempt": "timestamp"
+    },
+    "deferredUntil": {
+      "exempt": "timestamp"
+    },
+    "resolvedModel": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "modelSource": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "modelAlias": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "resolvedEffort": {
+      "exempt": "enum"
+    },
+    "profile": {
+      "exempt": "enum or fixed-format value"
+    },
+    "resolvedProfile": {
+      "exempt": "enum or fixed-format value"
+    },
+    "modelGroup": {
+      "exempt": "enum or fixed-format value"
+    },
+    "fallbackHops": {
+      "exempt": "JSON hop list written by the API: profile names, an error-class enum, ISO times, and profile-check row text (var names and 5-character key suffixes only)"
+    },
+    "slackParticipants": {
+      "exempt": "JSON participant list written by the API: Slack user ids, users.id identifiers, a trust enum and booleans"
+    },
+    "sourceStepId": {
+      "exempt": "identifier"
+    },
+    "sourceScriptRunId": {
+      "exempt": "identifier"
+    },
+    "deferredWait": {
+      "exempt": "JSON wait descriptor written by the API: a kind enum, a provider id, an event enum, a GitHub owner/name repo and a PR number"
+    }
+  },
+  "agentmail_inbox_mappings": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "inboxId": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "inboxEmail": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "agents": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "role": {
+      "exempt": "enum or fixed-format value"
+    },
+    "capabilities": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "claudeMd": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "soulMd": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "identityMd": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "setupScript": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "toolsMd": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "lastActivityAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "heartbeatMd": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "credentialMissing": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "harness_provider": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "cred_status": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "avatar": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "slack_icon": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "modelTierOverrides": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "harnessCliVersion": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "runtime_pool_id": {
+      "exempt": "runtime pool identifier"
+    },
+    "runtime_provision_retry_at": {
+      "exempt": "timestamp"
+    },
+    "sourceAgentProfileId": {
+      "exempt": "identifier"
+    }
+  },
+  "api_key_status": {
+    "detectedPlanRaw": "scrubbed",
+    "id": {
+      "exempt": "identifier"
+    },
+    "keyType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "keySuffix": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scopeId": {
+      "exempt": "identifier"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "rateLimitedUntil": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "lastUsedAt": {
+      "exempt": "timestamp"
+    },
+    "lastRateLimitAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "providerAccount": "scrubbed",
+    "spendCap": {
+      "exempt": "enum or fixed-format value"
+    },
+    "rateLimitWindows": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "plan": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "planSource": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "lastAuthFailureAt": {
+      "exempt": "timestamp"
+    },
+    "lastSeatMismatchAt": {
+      "exempt": "timestamp"
+    },
+    "lastSeatMismatchModel": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "lastValidationError": {
+      "exempt": "enum or fixed-format value"
+    },
+    "lastValidationFailedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "app_user_config": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "appId": {
+      "exempt": "identifier"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "values": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "app_versions": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "appId": {
+      "exempt": "identifier"
+    },
+    "snapshot": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "changedByAgentId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "approval_requests": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "title": "scrubbed",
+    "workflowRunId": {
+      "exempt": "identifier"
+    },
+    "workflowRunStepId": {
+      "exempt": "identifier"
+    },
+    "sourceTaskId": {
+      "exempt": "identifier"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "resolvedBy": {
+      "exempt": "identifier"
+    },
+    "resolutionReason": "scrubbed",
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "approvals": "scrubbed"
+  },
+  "apps": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "definition": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "asset_key_history": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "entity_type": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "entity_id": {
+      "exempt": "identifier"
+    },
+    "previous_key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "new_key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "changed_by": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "changed_at": {
+      "exempt": "timestamp"
+    }
+  },
+  "asset_key_mappings": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "provider_id": {
+      "exempt": "identifier"
+    },
+    "provider_org_id": {
+      "exempt": "identifier"
+    },
+    "provider_drive_id": {
+      "exempt": "identifier"
+    },
+    "provider_key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "source_entity_type": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "source_entity_id": {
+      "exempt": "identifier"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "automation_savings_daily": {
+    "day": { "exempt": "timestamp" },
+    "jobKind": { "exempt": "enum or fixed-format value" },
+    "jobId": { "exempt": "identifier" },
+    "jobKey": { "exempt": "workflow name without the retired suffix" },
+    "jobName": { "exempt": "workflow name" },
+    "subKind": { "exempt": "enum or fixed-format value" },
+    "computedAt": { "exempt": "timestamp" }
+  },
+  "automation_savings_days": {
+    "day": { "exempt": "timestamp" },
+    "jobKind": { "exempt": "enum or fixed-format value" },
+    "computedAt": { "exempt": "timestamp" }
+  },
+  "automation_savings_links": {
+    "day": { "exempt": "timestamp" },
+    "parentJobId": { "exempt": "identifier" },
+    "childKind": { "exempt": "enum or fixed-format value" },
+    "childJobId": { "exempt": "workflow id or script name" },
+    "linkKind": { "exempt": "enum or fixed-format value" },
+    "computedAt": { "exempt": "timestamp" }
+  },
+  "budget_refusal_notifications": {
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "date": {
+      "exempt": "timestamp"
+    },
+    "agent_id": {
+      "exempt": "identifier"
+    },
+    "cause": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "follow_up_task_id": {
+      "exempt": "identifier"
+    }
+  },
+  "budgets": {
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scope_id": {
+      "exempt": "identifier"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "channel_activity_cursors": {
+    "channelId": {
+      "exempt": "identifier"
+    },
+    "lastSeenTs": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "channel_messages": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "channelId": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "content": "scrubbed",
+    "replyToId": {
+      "exempt": "identifier"
+    },
+    "mentions": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "channel_read_state": {
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "channelId": {
+      "exempt": "identifier"
+    },
+    "lastReadAt": {
+      "exempt": "timestamp"
+    },
+    "processing_since": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "channels": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "type": {
+      "exempt": "enum or fixed-format value"
+    },
+    "createdBy": {
+      "exempt": "identifier"
+    },
+    "participants": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "codex_oauth_device_flows": {
+    "flow_id": {
+      "exempt": "identifier"
+    },
+    "state": {
+      "exempt": "ciphertext"
+    }
+  },
+  "connector_codes": {
+    "code_hash": {
+      "exempt": "hash or digest"
+    },
+    "user_id": {
+      "exempt": "identifier"
+    },
+    "label": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "actor_kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "actor_id": {
+      "exempt": "identifier"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "expires_at": {
+      "exempt": "timestamp"
+    },
+    "used_at": {
+      "exempt": "timestamp"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    }
+  },
+  "context_versions": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "field": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "content": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "changeSource": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "changedByAgentId": {
+      "exempt": "identifier"
+    },
+    "changeReason": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "previousVersionId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "deferred_event_waits": {
+    "scheduleId": {
+      "exempt": "identifier"
+    },
+    "source": {
+      "exempt": "provider id, matched against a registered adapter at defer time"
+    },
+    "event": {
+      "exempt": "enum or fixed-format value"
+    },
+    "matchKey": {
+      "exempt": "canonical form of match values the adapter validated at defer time"
+    },
+    "matchJson": {
+      "exempt": "match values the adapter validated at defer time (fixed format, no free text)"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "firedBy": {
+      "exempt": "enum or fixed-format value"
+    },
+    "childTaskId": {
+      "exempt": "identifier"
+    },
+    "resolvedAt": {
+      "exempt": "timestamp"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "deferred_task_wait_members": {
+    "scheduleId": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "deferred_task_waits": {
+    "scheduleId": {
+      "exempt": "identifier"
+    },
+    "eventName": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "firedBy": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "childTaskId": {
+      "exempt": "identifier"
+    },
+    "resolvedAt": {
+      "exempt": "timestamp"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "mode": {
+      "exempt": "enum or fixed-format value"
+    }
+  },
+  "events": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "category": {
+      "exempt": "enum or fixed-format value"
+    },
+    "event": {
+      "exempt": "enum or fixed-format value"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "source": {
+      "exempt": "enum or fixed-format value"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "sessionId": {
+      "exempt": "identifier"
+    },
+    "parentEventId": {
+      "exempt": "identifier"
+    },
+    "data": "scrubbed",
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "extension_assets": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "extensionId": {
+      "exempt": "identifier"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "assetId": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "seededHash": {
+      "exempt": "hash or digest"
+    },
+    "state": {
+      "exempt": "enum or fixed-format value"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "extension_files": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "extensionId": {
+      "exempt": "identifier"
+    },
+    "path": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "content": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "extension_permissions": {
+    "extensionId": {
+      "exempt": "identifier"
+    },
+    "operation": {
+      "exempt": "enum or fixed-format value"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "extension_run_credentials": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "tokenHash": {
+      "exempt": "hash or digest"
+    },
+    "extensionId": {
+      "exempt": "identifier"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "sourceStepId": {
+      "exempt": "identifier"
+    },
+    "sourceScriptRunId": {
+      "exempt": "identifier"
+    },
+    "objectChain": {
+      "exempt": "JSON array of origin chain entries written by the API from the workflow run; re-entry checks compare it byte-exact"
+    },
+    "expiresAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "extension_runs": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "extensionId": {
+      "exempt": "identifier"
+    },
+    "event": {
+      "exempt": "enum or fixed-format value"
+    },
+    "action": {
+      "exempt": "enum or fixed-format value"
+    },
+    "message": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "subject": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "extension_versions": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "extensionId": {
+      "exempt": "identifier"
+    },
+    "manifestJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "filesJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "changedByAgentId": {
+      "exempt": "identifier"
+    },
+    "changedAt": {
+      "exempt": "timestamp"
+    },
+    "changeReason": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "identityMode": {
+      "exempt": "enum or fixed-format value"
+    }
+  },
+  "extensions": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "runtime": {
+      "exempt": "enum or fixed-format value"
+    },
+    "manifestJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "configJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "lastError": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "createdByAgentId": {
+      "exempt": "identifier"
+    },
+    "identityMode": {
+      "exempt": "enum or fixed-format value"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "harness_model_support": {
+    "harness": {
+      "exempt": "enum or fixed-format value"
+    },
+    "cliVersion": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "modelId": {
+      "exempt": "identifier"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "error": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "human_free_reclassify_queue": {
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    }
+  },
+  "inbox_item_state": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "userId": {
+      "exempt": "identifier"
+    },
+    "itemType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "itemId": {
+      "exempt": "identifier"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "snoozeUntil": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "dismissedAt": {
+      "exempt": "timestamp"
+    },
+    "doneAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "readAt": {
+      "exempt": "timestamp"
+    },
+    "lastReadAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "inbox_messages": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "content": "scrubbed",
+    "source": {
+      "exempt": "enum or fixed-format value"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "slackChannelId": {
+      "exempt": "identifier"
+    },
+    "slackThreadTs": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "slackUserId": {
+      "exempt": "identifier"
+    },
+    "matchedText": "scrubbed",
+    "delegatedToTaskId": {
+      "exempt": "identifier"
+    },
+    "responseText": "scrubbed",
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "kv_entries": {
+    "namespace": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "value": {
+      "exempt": "byte-exact KV contract: scripts store hashes and payloads that must round-trip"
+    },
+    "value_type": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "mcp_servers": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "ownerAgentId": {
+      "exempt": "identifier"
+    },
+    "transport": {
+      "exempt": "enum or fixed-format value"
+    },
+    "command": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "args": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "url": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "headers": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "envConfigKeys": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "headerConfigKeys": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "authMethod": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "extraAuthorizeParams": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "memory_link": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "from_memory_id": {
+      "exempt": "identifier"
+    },
+    "linkType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "targetKind": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "targetId": {
+      "exempt": "identifier"
+    },
+    "resolver": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "sourceText": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "metadata": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "memory_rating": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "memoryId": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "source": {
+      "exempt": "enum or fixed-format value"
+    },
+    "reasoning": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "contextKey": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "model": {
+      "exempt": "enum or fixed-format value"
+    }
+  },
+  "memory_retrieval": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "sessionId": {
+      "exempt": "identifier"
+    },
+    "memoryId": {
+      "exempt": "identifier"
+    },
+    "retrievedAt": {
+      "exempt": "timestamp"
+    },
+    "contextKey": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "intent": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "eventType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "retrievalId": {
+      "exempt": "identifier"
+    },
+    "retrievalSource": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "metric_versions": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "metricId": {
+      "exempt": "identifier"
+    },
+    "snapshot": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "changedByAgentId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "metrics": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "slug": {
+      "exempt": "enum or fixed-format value"
+    },
+    "title": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "definition": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "model_alias_resolutions": {
+    "alias": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "previousModel": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "newModel": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "model_catalog": {
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "modelId": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "family": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "releaseDate": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "reasoningOptions": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "pricing": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "providerName": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "model_catalog_meta": {
+    "etag": {
+      "exempt": "hash or digest"
+    },
+    "lastModified": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "model_catalog_overlay": {
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "modelId": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "family": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "releaseDate": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "reasoningOptions": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "pricing": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "reason": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "verifiedBy": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "oauth_apps": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "displayName": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "clientId": {
+      "exempt": "identifier"
+    },
+    "clientSecret": {
+      "exempt": "credential store: the value must round-trip byte-exact"
+    },
+    "authorizeUrl": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "tokenUrl": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "revocationUrl": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "userinfoUrl": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "redirectUri": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "scopes": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "scopeSeparator": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "tokenAuthStyle": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "tokenBodyFormat": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "extraParamsJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "source": {
+      "exempt": "enum or fixed-format value"
+    },
+    "mcpServerId": {
+      "exempt": "identifier"
+    },
+    "metadata": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "oauth_authorizations": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "appId": {
+      "exempt": "identifier"
+    },
+    "label": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "userId": {
+      "exempt": "identifier"
+    },
+    "accountEmail": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "identityJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "accessToken": {
+      "exempt": "credential store: the value must round-trip byte-exact"
+    },
+    "refreshToken": {
+      "exempt": "credential store: the value must round-trip byte-exact"
+    },
+    "tokenType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "expiresAt": {
+      "exempt": "timestamp"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "lastErrorMessage": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "lastRefreshedAt": {
+      "exempt": "timestamp"
+    },
+    "connectedByUserId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "oauth_pending": {
+    "state": {
+      "exempt": "enum or fixed-format value"
+    },
+    "appId": {
+      "exempt": "identifier"
+    },
+    "label": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "flow": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "codeVerifier": {
+      "exempt": "credential store: the value must round-trip byte-exact"
+    },
+    "nonce": {
+      "exempt": "ciphertext"
+    },
+    "redirectUri": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "finalRedirect": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "userId": {
+      "exempt": "identifier"
+    },
+    "contextJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "oauth_refresh_locks": {
+    "lockKey": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "owner": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "expiresAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "page_versions": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "pageId": {
+      "exempt": "identifier"
+    },
+    "snapshot": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "changedByAgentId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "pages": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "slug": {
+      "exempt": "enum or fixed-format value"
+    },
+    "title": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "contentType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "authMode": {
+      "exempt": "enum or fixed-format value"
+    },
+    "passwordHash": {
+      "exempt": "hash or digest"
+    },
+    "body": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "needsCredentials": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "theme": {
+      "exempt": "enum or fixed-format value"
+    },
+    "theme_tokens": {
+      "exempt": "JSON map of page token names to CSS values that importThemeTokens (src/themes/import.ts) normalizes and checks"
+    }
+  },
+  "permission_audit": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "ts": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "principalType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "principalId": {
+      "exempt": "identifier"
+    },
+    "originatorUserId": {
+      "exempt": "identifier"
+    },
+    "verb": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "resourceType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "resourceId": {
+      "exempt": "identifier"
+    },
+    "decision": {
+      "exempt": "enum or fixed-format value"
+    },
+    "reason": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "source": {
+      "exempt": "enum or fixed-format value"
+    }
+  },
+  "pricing": {
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "model": {
+      "exempt": "enum or fixed-format value"
+    },
+    "token_class": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "primitive_objects": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "orgId": {
+      "exempt": "identifier"
+    },
+    "driveId": {
+      "exempt": "identifier"
+    },
+    "path": {
+      "exempt": "agent-fs file path; must round-trip byte-exact to address the file"
+    },
+    "title": "scrubbed",
+    "ownerAgentId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "deletedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "principal_roles": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "principalType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "principalId": {
+      "exempt": "identifier"
+    },
+    "roleId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "prompt_template_history": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "templateId": {
+      "exempt": "identifier"
+    },
+    "body": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "state": {
+      "exempt": "enum or fixed-format value"
+    },
+    "changedBy": {
+      "exempt": "identifier"
+    },
+    "changedAt": {
+      "exempt": "timestamp"
+    },
+    "changeReason": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "prompt_templates": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "eventType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scopeId": {
+      "exempt": "identifier"
+    },
+    "state": {
+      "exempt": "enum or fixed-format value"
+    },
+    "body": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdBy": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "role_permissions": {
+    "roleId": {
+      "exempt": "identifier"
+    },
+    "verb": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "roles": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "sections": {
+      "exempt": "enum or fixed-format value"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "routing_decisions": {
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "selected_agent_id": {
+      "exempt": "identifier"
+    },
+    "captured_at": {
+      "exempt": "timestamp"
+    },
+    "worker_statuses": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "continuity_candidates": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "runtime_instances": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agent_id": {
+      "exempt": "identifier"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "metadata": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "last_seen_at": {
+      "exempt": "timestamp"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "pool_id": {
+      "exempt": "identifier"
+    },
+    "controller_id": {
+      "exempt": "identifier"
+    },
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "provision_requested_at": {
+      "exempt": "timestamp"
+    },
+    "idle_since": {
+      "exempt": "timestamp"
+    },
+    "lease_expires_at": {
+      "exempt": "timestamp"
+    },
+    "external_handle": {
+      "exempt": "provider handle must round trip byte exact"
+    },
+    "provision_error": "scrubbed"
+  },
+  "scheduled_tasks": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": "scrubbed",
+    "cronExpression": {
+      "exempt": "enum or fixed-format value"
+    },
+    "taskTemplate": "scrubbed",
+    "taskType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "tags": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "targetAgentId": {
+      "exempt": "identifier"
+    },
+    "lastRunAt": {
+      "exempt": "timestamp"
+    },
+    "nextRunAt": {
+      "exempt": "timestamp"
+    },
+    "createdByAgentId": {
+      "exempt": "identifier"
+    },
+    "timezone": {
+      "exempt": "enum or fixed-format value"
+    },
+    "lastErrorAt": {
+      "exempt": "timestamp"
+    },
+    "lastErrorMessage": "scrubbed",
+    "model": {
+      "exempt": "enum or fixed-format value"
+    },
+    "modelTier": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scheduleType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "targetType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "workflowId": {
+      "exempt": "identifier"
+    },
+    "scriptName": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "scriptArgs": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "params": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "requiredParams": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "requires": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "parentTaskId": {
+      "exempt": "identifier"
+    },
+    "requestedRunAt": {
+      "exempt": "timestamp"
+    },
+    "profile": {
+      "exempt": "enum or fixed-format value"
+    },
+    "modelGroup": {
+      "exempt": "enum or fixed-format value"
+    },
+    "updatedByAgentId": {
+      "exempt": "identifier"
+    }
+  },
+  "script_apis": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "scriptId": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "authMode": {
+      "exempt": "enum or fixed-format value"
+    },
+    "bearerTokenEncrypted": {
+      "exempt": "ciphertext"
+    },
+    "label": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "lastUsedAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "script_connections": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "slug": {
+      "exempt": "enum or fixed-format value"
+    },
+    "display_name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scope_id": {
+      "exempt": "identifier"
+    },
+    "base_url": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "base_url_source": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "allowed_hosts_json": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "credential_binding_id": {
+      "exempt": "identifier"
+    },
+    "openapi_spec_source_kind": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "openapi_spec_source": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "openapi_spec_json": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "openapi_spec_etag": {
+      "exempt": "hash or digest"
+    },
+    "openapi_spec_fetched_at": {
+      "exempt": "timestamp"
+    },
+    "mcp_server_id": {
+      "exempt": "identifier"
+    },
+    "generated_types": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "generated_runtime_json": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "generated_at": {
+      "exempt": "timestamp"
+    },
+    "generation_error": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "auth_type": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "auth_config_key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "auth_authorization_id": {
+      "exempt": "identifier"
+    },
+    "auth_param_name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "auth_template_override": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "auth_hosts_override_json": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "script_credential_bindings": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "config_key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "allowed_hosts_json": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "header_template": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "query_template": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scope_id": {
+      "exempt": "identifier"
+    },
+    "source": {
+      "exempt": "enum or fixed-format value"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "auth_kind": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "oauth_authorization_id": {
+      "exempt": "identifier"
+    },
+    "managed_by_connection_id": {
+      "exempt": "identifier"
+    }
+  },
+  "script_embeddings": {
+    "scriptId": {
+      "exempt": "identifier"
+    },
+    "embeddingModel": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "embeddedText": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "embeddedAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "script_run_journal": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "runId": {
+      "exempt": "identifier"
+    },
+    "stepKey": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "stepType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "config": "scrubbed",
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "result": {
+      "sealed": "the harness replays it verbatim as the step return, so upsertScriptRunJournalStep seals it. Readers: getScriptRunJournalStep (replay route, exact), listScriptRunJournalSteps (redacted)"
+    },
+    "error": "scrubbed",
+    "startedAt": {
+      "exempt": "timestamp"
+    },
+    "completedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "script_run_sources": {
+    "hash": {
+      "exempt": "hash or digest"
+    },
+    "source": {
+      "exempt": "executable source, stored and served byte-exact; runtime writers refuse embedded secrets via src/be/scripts/source-secrets.ts, and migration preserves existing source verbatim"
+    }
+  },
+  "script_runs": {
+    "sourceHash": {
+      "exempt": "hash or digest"
+    },
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "scriptName": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "source": {
+      "exempt": "executable source, stored and served byte-exact. Writers refuse a source that embeds a registered secret value or matches a gitleaks rule (src/be/scripts/source-secrets.ts: script-upsert, inline script-run, durable launch); rows written before the check are left as they are"
+    },
+    "args": {
+      "sealed": "createScriptRun seals durable-run args (the supervisor relaunches from the exact value); recordInlineScriptRun stores scrubbed JSON. Readers: getScriptRunExecutionArgs (exact), rowToScriptRun (redacted)"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "startedAt": {
+      "exempt": "timestamp"
+    },
+    "finishedAt": {
+      "exempt": "timestamp"
+    },
+    "output": "scrubbed",
+    "error": "scrubbed",
+    "last_heartbeat_at": {
+      "exempt": "timestamp"
+    },
+    "idempotencyKey": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "requestedByUserId": {
+      "exempt": "identifier"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "apiEndpointId": {
+      "exempt": "identifier"
+    },
+    "sourceTaskId": {
+      "exempt": "identifier"
+    },
+    "followUpGuard": {
+      "exempt": "enum or fixed-format value"
+    },
+    "sourceStepId": {
+      "exempt": "identifier"
+    },
+    "parentScriptRunId": {
+      "exempt": "identifier"
+    },
+    "workflowRunId": {
+      "exempt": "identifier"
+    },
+    "scheduleId": {
+      "exempt": "identifier"
+    },
+    "objectScriptId": {
+      "exempt": "identifier"
+    },
+    "objectId": {
+      "exempt": "object identity; must round-trip byte-exact for the (objectScriptId, objectId) index; rowToScriptRun scrubs it on read"
+    },
+    "objectMethod": {
+      "exempt": "method name that matched the script's signature allowlist"
+    }
+  },
+  "script_versions": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "scriptId": {
+      "exempt": "identifier"
+    },
+    "source": {
+      "exempt": "executable source, stored and served byte-exact. Writers refuse a source that embeds a registered secret value or matches a gitleaks rule (src/be/scripts/source-secrets.ts: script-upsert, inline script-run, durable launch); rows written before the check are left as they are"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "intent": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "signatureJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "changedByAgentId": {
+      "exempt": "identifier"
+    },
+    "changedAt": {
+      "exempt": "timestamp"
+    },
+    "changeReason": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "scripts": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scopeId": {
+      "exempt": "identifier"
+    },
+    "source": {
+      "exempt": "executable source, stored and served byte-exact. Writers refuse a source that embeds a registered secret value or matches a gitleaks rule (src/be/scripts/source-secrets.ts: script-upsert, inline script-run, durable launch); rows written before the check are left as they are"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "intent": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "signatureJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "contentHash": {
+      "exempt": "hash or digest"
+    },
+    "fsMode": {
+      "exempt": "enum or fixed-format value"
+    },
+    "executor": {
+      "exempt": "enum or fixed-format value"
+    },
+    "createdByAgentId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "updatedAt": {
+      "exempt": "timestamp"
+    },
+    "argsJsonSchema": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "updatedByAgentId": {
+      "exempt": "identifier"
+    }
+  },
+  "seed_state": {
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "seededHash": {
+      "exempt": "hash or digest"
+    },
+    "seededAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "services": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "url": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "healthCheckPath": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "script": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "cwd": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "interpreter": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "args": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "env": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "metadata": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "session_costs": {
+    "credentialKeyType": { "exempt": "credential type identifier" },
+    "credentialKeySuffix": { "exempt": "credential suffix identifier" },
+    "harness": { "exempt": "enum or fixed-format value" },
+    "id": {
+      "exempt": "identifier"
+    },
+    "sessionId": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "model": {
+      "exempt": "enum or fixed-format value"
+    },
+    "costSource": {
+      "exempt": "enum or fixed-format value"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "modelBreakdown": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "session_logs": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "sessionId": {
+      "exempt": "identifier"
+    },
+    "cli": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "content": "scrubbed",
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "reasoningKind": {
+      "exempt": "enum or fixed-format value"
+    }
+  },
+  "session_shares": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "rootTaskId": {
+      "exempt": "identifier"
+    },
+    "userId": {
+      "exempt": "identifier"
+    },
+    "access": {
+      "exempt": "enum or fixed-format value"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "revokedAt": {
+      "exempt": "timestamp"
+    },
+    "revokedBy": {
+      "exempt": "identifier"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "session_members": {
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "rootId": {
+      "exempt": "identifier"
+    }
+  },
+  "session_summaries": {
+    "rootId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "source": {
+      "exempt": "enum or fixed-format value"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "requestedByUserId": {
+      "exempt": "identifier"
+    },
+    "scheduleId": {
+      "exempt": "identifier"
+    },
+    "taskType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "slackChannelId": {
+      "exempt": "identifier"
+    },
+    "contextKey": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "lastActivityAt": {
+      "exempt": "timestamp"
+    },
+    "latestStatus": {
+      "exempt": "enum or fixed-format value"
+    },
+    "lastHumanAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "session_tokens": {
+    "runtimeId": {
+      "exempt": "identifier"
+    },
+    "parentRuntimeId": {
+      "exempt": "identifier"
+    },
+    "controllerId": {
+      "exempt": "identifier"
+    },
+    "parentTokenId": {
+      "exempt": "identifier"
+    },
+    "id": {
+      "exempt": "identifier"
+    },
+    "tokenHash": {
+      "exempt": "hash or digest"
+    },
+    "tokenPreview": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "expiresAt": {
+      "exempt": "timestamp"
+    },
+    "revokedAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUsedAt": {
+      "exempt": "timestamp"
+    },
+    "sourceStepId": {
+      "exempt": "identifier"
+    },
+    "sourceScriptRunId": {
+      "exempt": "identifier"
+    },
+    "objectChain": {
+      "exempt": "JSON array of scriptId:objectId pairs written by the API; re-entry checks compare it byte-exact"
+    }
+  },
+  "skill_files": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "skillId": {
+      "exempt": "identifier"
+    },
+    "path": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "content": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "mimeType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "skill_invocations": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "skillId": {
+      "exempt": "identifier"
+    },
+    "skillName": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "sessionId": {
+      "exempt": "identifier"
+    },
+    "harness": {
+      "exempt": "enum or fixed-format value"
+    },
+    "via": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "eventId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "skills": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "content": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "type": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "ownerAgentId": {
+      "exempt": "identifier"
+    },
+    "sourceUrl": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "sourceRepo": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "sourcePath": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "sourceBranch": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "sourceHash": {
+      "exempt": "hash or digest"
+    },
+    "allowedTools": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "model": {
+      "exempt": "enum or fixed-format value"
+    },
+    "effort": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "context": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "agent": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "lastFetchedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "lastInvokedAt": {
+      "exempt": "timestamp"
+    },
+    "createdByAgentId": {
+      "exempt": "identifier"
+    },
+    "updatedByAgentId": {
+      "exempt": "identifier"
+    }
+  },
+  "slack_inbound_receipts": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "dedup_key": {
+      "exempt": "identifier"
+    },
+    "transport": {
+      "exempt": "enum or fixed-format value"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "payload_type": {
+      "exempt": "enum or fixed-format value"
+    },
+    "api_app_id": {
+      "exempt": "identifier"
+    },
+    "event_id": {
+      "exempt": "identifier"
+    },
+    "payload_ciphertext": {
+      "exempt": "ciphertext"
+    },
+    "retry_reason": {
+      "exempt": "enum or fixed-format value"
+    },
+    "state": {
+      "exempt": "enum or fixed-format value"
+    },
+    "outcome_code": {
+      "exempt": "enum or fixed-format value"
+    },
+    "error_code": {
+      "exempt": "enum or fixed-format value"
+    },
+    "received_at": {
+      "exempt": "timestamp"
+    },
+    "available_at": {
+      "exempt": "timestamp"
+    },
+    "claimed_at": {
+      "exempt": "timestamp"
+    },
+    "completed_at": {
+      "exempt": "timestamp"
+    },
+    "last_duplicate_at": {
+      "exempt": "timestamp"
+    },
+    "payload_erased_at": {
+      "exempt": "timestamp"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "slack_messages": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "context_key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "channel_id": {
+      "exempt": "identifier"
+    },
+    "thread_ts": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "ts": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "permalink": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "finalized_at": {
+      "exempt": "timestamp"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "conclusion_kind": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "deferral_resolved_at": {
+      "exempt": "timestamp"
+    },
+    "deferral_abandoned_at": {
+      "exempt": "timestamp"
+    },
+    "delivery_abandoned_at": {
+      "exempt": "timestamp"
+    },
+    "delivery_last_error": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "closed_at": {
+      "exempt": "timestamp"
+    },
+    "merged_into_id": {
+      "exempt": "identifier"
+    },
+    "rendered_finished_at": {
+      "exempt": "timestamp"
+    }
+  },
+  "slack_relay_obligations": {
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "delivered_at": {
+      "exempt": "timestamp"
+    },
+    "last_attempt_at": {
+      "exempt": "timestamp"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "slack_render_v2_state": {
+    "reconcile_cursors": { "exempt": "JSON of internal pagination identifiers" },
+    "task_tree_enabled_at": { "exempt": "timestamp" },
+    "activated_at": {
+      "exempt": "timestamp"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "delegation_activated_at": {
+      "exempt": "timestamp"
+    }
+  },
+  "swarm_config": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "scope": {
+      "exempt": "enum or fixed-format value"
+    },
+    "scopeId": {
+      "exempt": "identifier"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "value": {
+      "exempt": "credential store: the value must round-trip byte-exact"
+    },
+    "envPath": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "swarm_repos": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "url": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "clonePath": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "defaultBranch": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "guidelines": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "hooks": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "task_attachments": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "agent_id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "url": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "path": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "page_id": {
+      "exempt": "identifier"
+    },
+    "mime_type": {
+      "exempt": "enum or fixed-format value"
+    },
+    "sha256": {
+      "exempt": "hash or digest"
+    },
+    "intent": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "agent_fs_org_id": {
+      "exempt": "identifier"
+    },
+    "agent_fs_drive_id": {
+      "exempt": "identifier"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "provider_id": {
+      "exempt": "identifier"
+    },
+    "provider_key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "capabilities": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "task_citations": {
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "ref": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "label": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "quote": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "resolved_url": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "verified": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "verifies": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "task_context_snapshots": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "sessionId": {
+      "exempt": "identifier"
+    },
+    "eventType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "compactTrigger": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "contextFormula": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "task_steering_messages": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "body": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "mode": {
+      "exempt": "enum or fixed-format value"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "delivered_mode": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "source": {
+      "exempt": "enum or fixed-format value"
+    },
+    "created_by_kind": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by_user_id": {
+      "exempt": "identifier"
+    },
+    "created_by_agent_id": {
+      "exempt": "identifier"
+    },
+    "promoted_task_id": {
+      "exempt": "identifier"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "delivered_at": {
+      "exempt": "timestamp"
+    },
+    "handled_at": {
+      "exempt": "timestamp"
+    },
+    "handled_note": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "attachments": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "task_templates": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "title": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "prompt": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "payload": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "category": {
+      "exempt": "enum or fixed-format value"
+    },
+    "tags": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "task_ui_action_runs": {
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "action_id": {
+      "exempt": "enum or fixed-format value"
+    },
+    "surface": {
+      "exempt": "enum or fixed-format value"
+    },
+    "slack_user_id": {
+      "exempt": "identifier"
+    },
+    "result_task_id": {
+      "exempt": "identifier"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "locked_until": {
+      "exempt": "timestamp"
+    },
+    "last_run_at": {
+      "exempt": "timestamp"
+    },
+    "last_error": "scrubbed",
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "task_ui_specs": {
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "catalog": {
+      "exempt": "enum or fixed-format value"
+    },
+    "spec": "scrubbed",
+    "actions": "scrubbed",
+    "fallback_text": "scrubbed",
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "tracker_agent_mapping": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "externalUserId": {
+      "exempt": "identifier"
+    },
+    "agentName": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "tracker_sync": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "entityType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "providerEntityType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "swarmId": {
+      "exempt": "identifier"
+    },
+    "externalId": {
+      "exempt": "identifier"
+    },
+    "externalIdentifier": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "externalUrl": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "lastSyncedAt": {
+      "exempt": "timestamp"
+    },
+    "lastSyncOrigin": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "lastDeliveryId": {
+      "exempt": "identifier"
+    },
+    "syncDirection": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "user_external_ids": {
+    "kind": {
+      "exempt": "enum or fixed-format value"
+    },
+    "externalId": {
+      "exempt": "identifier"
+    },
+    "userId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "user_favorites": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "favoriteScope": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "userId": {
+      "exempt": "identifier"
+    },
+    "itemType": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "itemId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "user_identity_events": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "userId": {
+      "exempt": "identifier"
+    },
+    "eventType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "actor": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "beforeJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "afterJson": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "user_tokens": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "userId": {
+      "exempt": "identifier"
+    },
+    "label": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "tokenHash": {
+      "exempt": "hash or digest"
+    },
+    "expiresAt": {
+      "exempt": "timestamp"
+    },
+    "tokenPreview": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUsedAt": {
+      "exempt": "timestamp"
+    },
+    "revokedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "users": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "email": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "role": {
+      "exempt": "enum or fixed-format value"
+    },
+    "notes": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "emailAliases": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "preferredChannel": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "timezone": {
+      "exempt": "enum or fixed-format value"
+    },
+    "metadata": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "mergedIntoUserId": { "exempt": "identifier" },
+    "avatar": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "wait_states": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "workflowRunId": {
+      "exempt": "identifier"
+    },
+    "workflowRunStepId": {
+      "exempt": "identifier"
+    },
+    "mode": {
+      "exempt": "enum or fixed-format value"
+    },
+    "eventName": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "eventScope": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    }
+  },
+  "workflow_run_definitions": {
+    "hash": {
+      "exempt": "hash or digest"
+    },
+    "snapshot": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "workflow_run_steps": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "runId": {
+      "exempt": "identifier"
+    },
+    "nodeId": {
+      "exempt": "identifier"
+    },
+    "nodeType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "input": "scrubbed",
+    "output": "scrubbed",
+    "output_replay": {
+      "sealed": "updateWorkflowRunStep seals the exact output that rehydration, dedup, convergence and recovery replay into downstream nodes; the boot sweep seals legacy rows before redacting output. Readers: step replay view (exact, the default), runs API and get-workflow-run (display, the scrubbed output column)"
+    },
+    "error": "scrubbed",
+    "startedAt": {
+      "exempt": "timestamp"
+    },
+    "finishedAt": {
+      "exempt": "timestamp"
+    },
+    "nextRetryAt": {
+      "exempt": "timestamp"
+    },
+    "idempotencyKey": {
+      "exempt": "byte-exact idempotency key (runId:nodeId:iteration) behind a UNIQUE index"
+    },
+    "diagnostics": "scrubbed",
+    "nextPort": {
+      "exempt": "routing port name read back byte-exact to pick successors"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "workflow_runs": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "workflowId": {
+      "exempt": "identifier"
+    },
+    "originChain": {
+      "exempt": "identifier"
+    },
+    "status": {
+      "exempt": "enum or fixed-format value"
+    },
+    "triggerData": "scrubbed",
+    "context": "scrubbed",
+    "context_replay": {
+      "sealed": "updateWorkflowRun seals the exact ctx that resume, retry and recovery rebuild from (resolved secret.* inputs included); the boot sweep seals legacy rows before redacting context. Readers: getWorkflowRun replay view (exact, the default), runs API and get-workflow-run (display, the scrubbed context column)"
+    },
+    "error": "scrubbed",
+    "startedAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "finishedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "triggerType": {
+      "exempt": "enum or fixed-format value"
+    },
+    "parentStepId": {
+      "exempt": "identifier"
+    },
+    "triggeredByAgentId": {
+      "exempt": "identifier"
+    },
+    "definitionHash": {
+      "exempt": "hash or digest"
+    },
+    "sourceStepId": {
+      "exempt": "identifier"
+    },
+    "principal": {
+      "exempt": "server-built WorkflowRunPrincipal JSON: agent ids plus the workflow name, which workflows.name already exempts"
+    },
+    "scheduleId": {
+      "exempt": "identifier"
+    }
+  },
+  "workflow_versions": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "workflowId": {
+      "exempt": "identifier"
+    },
+    "snapshot": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "changedByAgentId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "workflows": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "definition": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "triggers": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "cooldown": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "input": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "createdByAgentId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "triggerSchema": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "dir": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "vcs_repo": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "key": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "params": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "requiredParams": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "requires": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "updatedByAgentId": {
+      "exempt": "identifier"
+    }
+  },
+  "runtime_controllers": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "exempt": "controller name must round trip byte exact"
+    },
+    "kind": {
+      "exempt": "enum"
+    },
+    "placement": {
+      "exempt": "enum"
+    },
+    "config": {
+      "exempt": "target configuration must round trip byte exact"
+    },
+    "secret_config": {
+      "exempt": "AES-GCM ciphertext"
+    },
+    "status": {
+      "exempt": "enum"
+    },
+    "last_seen_at": {
+      "exempt": "timestamp"
+    },
+    "last_error": {
+      "pending": "health status written by later supervisor steps"
+    },
+    "last_error_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    }
+  },
+  "runtime_cache_releases": {
+    "id": { "exempt": "cleanup job id" },
+    "pool_id": { "exempt": "retained pool identity" },
+    "controller_id": { "exempt": "controller foreign key" },
+    "owner_id": { "exempt": "swarm owner identity" },
+    "cache_key": { "exempt": "provider cache identity" },
+    "runtime_ids": { "exempt": "JSON array of runtimes that must stop before release" },
+    "state": { "exempt": "cleanup state enum" },
+    "last_error": "scrubbed",
+    "created_at": { "exempt": "timestamp" },
+    "updated_at": { "exempt": "timestamp" },
+    "created_by": { "exempt": "audit principal foreign key" },
+    "updated_by": { "exempt": "audit principal foreign key" }
+  },
+  "runtime_pools": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "exempt": "pool name must round trip byte exact"
+    },
+    "kind": {
+      "exempt": "enum"
+    },
+    "placements": {
+      "exempt": "JSON controller identifiers"
+    },
+    "image": {
+      "exempt": "provider image reference"
+    },
+    "lifecycle": {
+      "exempt": "enum"
+    },
+    "delivery": {
+      "exempt": "enum"
+    },
+    "env": {
+      "exempt": "worker environment must round trip byte exact"
+    },
+    "resources": {
+      "exempt": "JSON resource settings"
+    },
+    "cache": {
+      "exempt": "JSON cache mount path and server-owned generation key"
+    },
+    "workspace": {
+      "exempt": "JSON workspace mount path, slot count and size"
+    },
+    "identity": {
+      "exempt": "workload identity name, a provider account reference"
+    },
+    "resolved_image": {
+      "exempt": "provider artifact reference"
+    },
+    "circuit_open_until": {
+      "exempt": "timestamp"
+    },
+    "last_error": {
+      "pending": "health status written by later supervisor steps"
+    },
+    "last_error_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    }
+  },
+  "chat_state_kv": {
+    "key": {
+      "exempt": "identifier"
+    },
+    "value": {
+      "exempt": "byte-exact Chat SDK StateAdapter contract: serialized SDK state must round-trip"
+    }
+  },
+  "chat_subscriptions": {
+    "thread_id": {
+      "exempt": "identifier"
+    },
+    "created_at": {
+      "exempt": "timestamp"
+    }
+  },
+  "chat_locks": {
+    "thread_id": {
+      "exempt": "identifier"
+    },
+    "token": {
+      "exempt": "identifier"
+    }
+  },
+  "chat_lists": {
+    "key": {
+      "exempt": "identifier"
+    },
+    "value": {
+      "exempt": "byte-exact Chat SDK StateAdapter contract: serialized SDK state must round-trip"
+    }
+  },
+  "chat_queue": {
+    "thread_id": {
+      "exempt": "identifier"
+    },
+    "entry": {
+      "exempt": "byte-exact Chat SDK StateAdapter contract: serialized SDK state must round-trip"
+    }
+  },
+  "chat_relay_obligations": {
+    "task_id": {
+      "exempt": "identifier"
+    },
+    "delivered_at": {
+      "exempt": "timestamp"
+    },
+    "last_attempt_at": {
+      "exempt": "timestamp"
+    },
+    "given_up_at": {
+      "exempt": "timestamp"
+    },
+    "last_error": "scrubbed",
+    "created_at": {
+      "exempt": "timestamp"
+    },
+    "updated_at": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "model_profiles": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "exempt": "enum or fixed-format value"
+    },
+    "harness": {
+      "exempt": "enum or fixed-format value"
+    },
+    "model": {
+      "exempt": "enum or fixed-format value"
+    },
+    "effort": {
+      "exempt": "enum"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "seededFrom": {
+      "exempt": "enum or fixed-format value"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    },
+    "credentialAllowlist": {
+      "exempt": "JSON of credential var names to 5-character key suffixes"
+    },
+    "fallbacks": {
+      "exempt": "JSON array of profile names"
+    }
+  },
+  "model_groups": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "name": {
+      "exempt": "enum or fixed-format value"
+    },
+    "description": {
+      "pending": "unassigned: no batch yet scrubs this writer"
+    },
+    "seededFrom": {
+      "exempt": "enum or fixed-format value"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "model_group_members": {
+    "groupId": {
+      "exempt": "identifier"
+    },
+    "profileName": {
+      "exempt": "enum or fixed-format value"
+    }
+  },
+  "task_idempotency_keys": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "principal": {
+      "exempt": "identifier (user:/agent:/controller:<id> or operator)"
+    },
+    "keyHash": {
+      "exempt": "hash or digest"
+    },
+    "requestFingerprint": {
+      "exempt": "hash or digest"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "task_batch_idempotency_keys": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "principal": {
+      "exempt": "identifier (user:/agent:/controller:<id> or operator)"
+    },
+    "keyHash": {
+      "exempt": "hash or digest"
+    },
+    "requestFingerprint": {
+      "exempt": "hash or digest"
+    },
+    "entriesJson": {
+      "exempt": "JSON array of task UUIDs and symbolic plan keys (identifiers only)"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "workflow_idempotency_keys": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "principal": {
+      "exempt": "identifier (user:/agent:/controller:<id> or operator)"
+    },
+    "operation": {
+      "exempt": "enum or fixed-format value"
+    },
+    "targetId": {
+      "exempt": "identifier"
+    },
+    "keyHash": {
+      "exempt": "hash or digest"
+    },
+    "requestFingerprint": {
+      "exempt": "hash or digest"
+    },
+    "workflowId": {
+      "exempt": "identifier"
+    },
+    "runId": {
+      "exempt": "identifier"
+    },
+    "responseBody": {
+      "sealed": "recordAcceptedWorkflowOperation seals the original HTTP response of an Idempotency-Key create or trigger (a create's workflow snapshot can hold literal inputs); tombstoneWorkflowIdempotencyKeys clears it when the workflow is deleted. Reader: findAcceptedWorkflowOperation, replaying that exact response to the same caller"
+    },
+    "resourceDeletedAt": {
+      "exempt": "timestamp"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "request_composition": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "taskId": {
+      "exempt": "identifier"
+    },
+    "agentId": {
+      "exempt": "identifier"
+    },
+    "sessionId": {
+      "exempt": "identifier"
+    },
+    "provider": {
+      "exempt": "enum or fixed-format value"
+    },
+    "model": {
+      "exempt": "identifier"
+    },
+    "source": {
+      "exempt": "enum"
+    },
+    "parts": {
+      "exempt": "size manifest: JSON of enum kinds, template ids, code-fixed labels and integer char/token counts; no prompt text"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    }
+  },
+  "improvements": {
+    "id": { "exempt": "identifier" },
+    "text": "scrubbed",
+    "email": { "exempt": "email address validated by the route schema" },
+    "status": { "exempt": "status enum" },
+    "source": { "exempt": "source enum" },
+    "requested_by_agent_id": { "exempt": "agent identifier" },
+    "approved_by": { "exempt": "user id or the literal operator" },
+    "approved_at": { "exempt": "timestamp" },
+    "sent_at": { "exempt": "timestamp" },
+    "proxy_id": { "exempt": "proxy-generated identifier" },
+    "proxy_error": "scrubbed",
+    "created_at": { "exempt": "timestamp" },
+    "updated_at": { "exempt": "timestamp" },
+    "created_by": { "exempt": "audit principal foreign key" },
+    "updated_by": { "exempt": "audit principal foreign key" }
+  },
+  "checklist_items": {
+    "id": {
+      "exempt": "identifier"
+    },
+    "scope": {
+      "exempt": "enum"
+    },
+    "userId": {
+      "exempt": "identifier"
+    },
+    "kind": {
+      "exempt": "enum"
+    },
+    "label": "scrubbed",
+    "href": "scrubbed",
+    "meta": "scrubbed",
+    "status": {
+      "exempt": "enum"
+    },
+    "statusChangedAt": {
+      "exempt": "timestamp"
+    },
+    "statusChangedBy": {
+      "exempt": "identifier"
+    },
+    "statusReason": "scrubbed",
+    "nudgedAt": {
+      "exempt": "timestamp"
+    },
+    "nudgedTaskId": {
+      "exempt": "identifier"
+    },
+    "createdAt": {
+      "exempt": "timestamp"
+    },
+    "lastUpdatedAt": {
+      "exempt": "timestamp"
+    },
+    "created_by": {
+      "exempt": "identifier"
+    },
+    "updated_by": {
+      "exempt": "identifier"
+    }
+  },
+  "import_items": {
+    "sourceId": { "exempt": "identifier" },
+    "kind": { "exempt": "enum or fixed-format value" },
+    "itemKey": { "pending": "unassigned: no batch yet scrubs this writer" },
+    "entityId": { "exempt": "identifier" },
+    "createdAt": { "exempt": "timestamp" },
+    "updatedAt": { "exempt": "timestamp" }
+  },
+  "import_pending_assignments": {
+    "sourceId": { "exempt": "identifier" },
+    "agentKey": { "pending": "unassigned: no batch yet scrubs this writer" },
+    "agentId": { "exempt": "identifier" },
+    "agentName": { "pending": "unassigned: no batch yet scrubs this writer" },
+    "instructions": { "pending": "unassigned: no batch yet scrubs this writer" },
+    "instructionsHash": { "exempt": "hash or digest" },
+    "skillKeys": { "exempt": "JSON array of import item keys" },
+    "createdAt": { "exempt": "timestamp" }
+  },
+  "user_merge_jobs": {
+    "id": { "exempt": "identifier" },
+    "sourceUserId": { "exempt": "identifier" },
+    "targetUserId": { "exempt": "identifier" },
+    "status": { "exempt": "enum or fixed-format value" },
+    "phase": { "exempt": "enum or fixed-format value" },
+    "progress": { "exempt": "JSON object of row counts keyed by phase" },
+    "error": "scrubbed",
+    "nextAttemptAt": { "exempt": "timestamp" },
+    "createdAt": { "exempt": "timestamp" },
+    "startedAt": { "exempt": "timestamp" },
+    "finishedAt": { "exempt": "timestamp" },
+    "created_by": { "exempt": "identifier" },
+    "updated_by": { "exempt": "identifier" }
+  },
+  "mcp_event_subscriptions": {
+    "id": { "exempt": "identifier" },
+    "userId": { "exempt": "identifier" },
+    "tokenId": { "exempt": "identifier" },
+    "eventName": { "exempt": "enum or fixed-format value" },
+    "argumentsJson": {
+      "exempt": "canonical JSON of validated subscription arguments (an optional task id)"
+    },
+    "url": { "exempt": "client-supplied callback URL, must round-trip byte-exact for delivery" },
+    "secretSealed": { "exempt": "ciphertext (encryptSecret)" },
+    "previousSecretSealed": { "exempt": "ciphertext (encryptSecret)" },
+    "previousSecretUntil": { "exempt": "timestamp" },
+    "verifiedAt": { "exempt": "timestamp" },
+    "expiresAt": { "exempt": "timestamp" },
+    "lastDeliveryAt": { "exempt": "timestamp" },
+    "lastError": { "exempt": "enum or fixed-format value" },
+    "failedSince": { "exempt": "timestamp" },
+    "createdAt": { "exempt": "timestamp" },
+    "updatedAt": { "exempt": "timestamp" },
+    "created_by": { "exempt": "identifier" },
+    "updated_by": { "exempt": "identifier" }
+  }
+}

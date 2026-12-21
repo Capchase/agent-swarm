@@ -1,4 +1,5 @@
 import type { SlackMessage } from "@desplega.ai/slack-mock";
+import { sql } from "../db";
 import { asRecord, expect, expectStatus, pollUntil } from "../http";
 import type { ScenarioContext } from "../run";
 
@@ -49,7 +50,7 @@ export async function enableSlackDelegation(ctx: ScenarioContext): Promise<void>
   // before any scenario creates the tasks that depend on it.
   const activated = await pollUntil(() => {
     const row = ctx.db.get<{ delegation_activated_at: string | null }>(
-      "SELECT delegation_activated_at FROM slack_render_v2_state WHERE id = 1",
+      sql`SELECT delegation_activated_at FROM slack_render_v2_state WHERE id = 1`,
     );
     return row?.delegation_activated_at != null;
   }, 15_000);
@@ -68,39 +69,48 @@ export async function enableSlackDelegation(ctx: ScenarioContext): Promise<void>
  * unreachable (see run.ts's ordering comment on the slackDelegation* block).
  */
 export async function enableSlackRenderV2Only(ctx: ScenarioContext): Promise<void> {
-  expectStatus(
-    await ctx.api("PUT", "/api/config", {
-      body: {
-        scope: "global",
-        scopeId: null,
-        key: "SLACK_RENDER_V2",
-        value: "true",
-        isSecret: false,
-      },
-    }),
-    [200],
-    "enable SLACK_RENDER_V2 for flag-off-delegation e2e",
-  );
+  const configResponse = await ctx.api("GET", "/api/config?scope=global");
+  expectStatus(configResponse, [200], "list global config while confirming delegation is off");
+  const configs = asRecord(configResponse.json).configs;
+  expect(Array.isArray(configs), "Config list has no configs array");
+  if (
+    !configs
+      .map(asRecord)
+      .some((config) => config.key === "SLACK_RENDER_V2" && config.value === "true")
+  ) {
+    expectStatus(
+      await ctx.api("PUT", "/api/config", {
+        body: {
+          scope: "global",
+          scopeId: null,
+          key: "SLACK_RENDER_V2",
+          value: "true",
+          isSecret: false,
+        },
+      }),
+      [200],
+      "enable SLACK_RENDER_V2 for flag-off-delegation e2e",
+    );
+    // Restart consumes the saved config without leaving a debounced reload pending.
+    await ctx.restartSut();
+  }
+  await ctx.slack.waitForConnection(60_000);
   const activated = await pollUntil(() => {
     const row = ctx.db.get<{ activated_at: string | null }>(
-      "SELECT activated_at FROM slack_render_v2_state WHERE id = 1",
+      sql`SELECT activated_at FROM slack_render_v2_state WHERE id = 1`,
     );
     return row?.activated_at != null;
   }, 15_000);
   expect(activated, "Slack render v2 never activated within 15 seconds");
 
   const state = ctx.db.get<{ delegation_activated_at: string | null }>(
-    "SELECT delegation_activated_at FROM slack_render_v2_state WHERE id = 1",
+    sql`SELECT delegation_activated_at FROM slack_render_v2_state WHERE id = 1`,
   );
   expect(
     state?.delegation_activated_at == null,
     "SLACK_RENDER_V2_DELEGATION is already activated — this scenario must run before any flag-on delegation scenario",
   );
 
-  const configResponse = await ctx.api("GET", "/api/config?scope=global");
-  expectStatus(configResponse, [200], "list global config while confirming delegation is off");
-  const configs = asRecord(configResponse.json).configs;
-  expect(Array.isArray(configs), "Config list has no configs array");
   expect(
     !configs
       .map(asRecord)
@@ -124,6 +134,20 @@ export async function settleWorkerFollowUp(
   leadId: string,
   childTaskId: string,
 ): Promise<void> {
+  const followUpId = await findWorkerFollowUp(ctx, leadId, childTaskId);
+  await claim(ctx, leadId, followUpId);
+  await finish(ctx, leadId, followUpId, {
+    status: "completed",
+    output: "Reviewed the delegated result — looks good.",
+  });
+}
+
+/** The id of the Lead's worker-completion follow-up for `childTaskId`. */
+export async function findWorkerFollowUp(
+  ctx: ScenarioContext,
+  leadId: string,
+  childTaskId: string,
+): Promise<string> {
   let followUpId: string | undefined;
   const found = await pollUntil(async () => {
     const response = await ctx.api("GET", `/api/tasks?agentId=${leadId}&fields=full&limit=50`);
@@ -140,11 +164,7 @@ export async function settleWorkerFollowUp(
     found && followUpId,
     `No worker-completion follow-up for child ${childTaskId} within 15 seconds`,
   );
-  await claim(ctx, leadId, followUpId as string);
-  await finish(ctx, leadId, followUpId as string, {
-    status: "completed",
-    output: "Reviewed the delegated result — looks good.",
-  });
+  return followUpId as string;
 }
 
 /** Creates a delegated child task under `parentTaskId`, inheriting the parent's Slack thread. */
@@ -155,7 +175,7 @@ export async function createChildTask(
   task: string,
 ): Promise<string> {
   const response = await ctx.api("POST", "/api/tasks", {
-    body: { task, agentId: workerId, parentTaskId, source: "api" },
+    body: { task, routingReason: "human_pinned", agentId: workerId, parentTaskId, source: "api" },
   });
   expectStatus(response, [201], `create delegated child under ${parentTaskId}`);
   const childId = asRecord(response.json).id;
@@ -244,18 +264,27 @@ export async function waitForBotReply(
 }
 
 /**
+ * How long an absence assertion watches a Slack thread: 3 watcher ticks, at least 10 s.
+ * 30 s at the API's 10 s default tick, 10 s (10 passes) at the runner's 1 s tick, so a
+ * `--sut-env SLACK_TASK_WATCHER_INTERVAL_MS=...` override keeps the window honest.
+ */
+export function slackAbsenceWindowMs(ctx: ScenarioContext): number {
+  const tick = Number(ctx.sutEnv.SLACK_TASK_WATCHER_INTERVAL_MS);
+  return Math.max(10_000, 3 * (Number.isInteger(tick) && tick > 0 ? tick : 10_000));
+}
+
+/**
  * Asserts a message matching `needle` never lands in the thread within
- * `timeoutMs`. Calibrated against slack-delegation-child-result.ts's
- * `waitForOutcome(ctx, message.ts, childOutput)` call, which uses this same
- * default (30s) to see the flag-on child card land — using it here too means
- * absence is a real assertion bounded by the watcher's own tick cadence, not
- * a race that just happens to return before the card would have appeared.
+ * `timeoutMs`. The default window spans several watcher ticks
+ * (`slackAbsenceWindowMs`), so absence is a real assertion bounded by the
+ * watcher's own cadence, not a race that just happens to return before the
+ * card would have appeared.
  */
 export async function waitForOutcomeAbsence(
   ctx: ScenarioContext,
   threadTs: string,
   needle: string,
-  timeoutMs = 30_000,
+  timeoutMs = slackAbsenceWindowMs(ctx),
 ): Promise<void> {
   const appeared = await pollUntil(
     () =>
@@ -345,4 +374,127 @@ export async function waitForOutcome(
       `task outcome in C0GENERAL0 thread ${threadTs}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+/**
+ * A deferral shows no wake-up time anywhere in the thread: the time is a
+ * ceiling, not an estimate. `timeZone` is the zone a card would have used.
+ */
+export function expectNoChannelWakeTime(
+  ctx: ScenarioContext,
+  threadTs: string,
+  label: string,
+  deferredUntil: string,
+  timeZone = "UTC",
+): void {
+  const visible = JSON.stringify(
+    ctx.slack
+      .messages("general")
+      .filter((message) => message.ts === threadTs || message.thread_ts === threadTs)
+      .map((message) => [message.text, message.blocks]),
+  );
+  const clock = new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(new Date(deferredUntil));
+  for (const [what, pattern] of [
+    ["an `at the latest` ceiling", /at the latest/],
+    ["a stored-card wake-up day", /\b(?:today|tomorrow|on \d{2}-\d{2}) at\b/],
+    ["a check-back line", /Checking back/],
+    ["a resumes-by line", /resumes by/],
+    ["the wake-up time", new RegExp(`\\b${clock}\\b`)],
+  ] as const) {
+    const match = visible.match(pattern);
+    expect(!match, `${label} Slack thread showed ${what}: ${JSON.stringify(match?.[0])}`);
+  }
+}
+
+/**
+ * Optional pause between steps, so a live recording of the mock's web UI
+ * shows each card state long enough to read. Zero in CI.
+ */
+const slackPaceMs = Number(process.env.E2E_SLACK_PACE_MS ?? 0);
+
+/** When paced, `step` is printed as `E2E_SLACK_STEP <step>` for a recorder to sync on. */
+export function slackPace(step?: string): Promise<void> {
+  if (slackPaceMs <= 0) return Promise.resolve();
+  if (step) console.log(`E2E_SLACK_STEP ${step}`);
+  return Bun.sleep(slackPaceMs);
+}
+
+/**
+ * When paced, print a live-view URL of the mock (`E2E_SLACK_UI <url>`) and
+ * pause, so a recorder can open it before the next step. A no-op in CI.
+ */
+export async function announceLiveView(ctx: ScenarioContext, path: string): Promise<void> {
+  if (slackPaceMs <= 0) return;
+  console.log(`E2E_SLACK_UI ${ctx.slack.baseUrl.replace(/\/$/, "")}${path}`);
+  await slackPace();
+}
+
+/**
+ * The transport-neutral mention round trip on the built-in Slack: mention, eyes reaction,
+ * threaded bot reply, one pending `source: slack` task with its thread key and channel
+ * label, then claim and finish for the outcome message and the check reaction. It drives
+ * `ctx.slack`, so a caller on another transport passes `{ ...ctx, slack: otherMock }`
+ * after its own connection checks.
+ */
+export async function runSlackMentionFlow(
+  ctx: ScenarioContext,
+  leadName: string,
+  options: { pinLead?: boolean } = {},
+): Promise<void> {
+  const leadId = await registerLead(ctx, leadName);
+  // `swarm#<id>` pins the task to this lead: a scenario that runs late in the suite meets
+  // older leads, some busy, and routing may hand the task to one of them.
+  const message = await ask(
+    ctx,
+    `${options.pinLead ? `swarm#${leadId} ` : ""}say hello from the E2E worker`,
+  );
+  ctx.markThread("mention", "C0GENERAL0", message.ts);
+  await waitForEyes(ctx, message.ts);
+
+  const reply = await waitForBotReply(ctx, message.ts);
+  expect(
+    reply.thread_ts === message.ts,
+    `Bot replied in general on thread ${String(reply.thread_ts)}, expected ${message.ts}`,
+  );
+
+  const task = await findSlackTask(ctx, message.ts);
+  const taskId = String(task.id);
+  expect(task.status === "pending", `Slack task ${taskId} is ${String(task.status)}, not pending`);
+
+  const row = ctx.db.get<{ source: string; key: string }>(
+    sql`SELECT source, "key" FROM agent_tasks WHERE id = ${taskId}`,
+  );
+  expect(
+    row?.source === "slack",
+    `agent_tasks row for ${taskId} has source ${row?.source ?? "<missing row>"}`,
+  );
+  expect(
+    row?.key === `shared/slack/${"C0GENERAL0".toLowerCase()}/thread:${message.ts}/`,
+    `agent_tasks row for ${taskId} has key ${row?.key ?? "<missing row>"}`,
+  );
+
+  expect(
+    await pollUntil(async () => {
+      const response = await ctx.api("GET", "/api/session-tree");
+      const tree = response.json as { labels?: Record<string, string> };
+      return response.status === 200 && tree.labels?.["shared/slack/c0general0/"] === "#general";
+    }, 10_000),
+    "Session tree did not return the mock channel label",
+  );
+
+  await claim(ctx, leadId, taskId);
+  const output = "Hello from the E2E worker.";
+  await finish(ctx, leadId, taskId, { status: "completed", output });
+
+  const outcome = await waitForOutcome(ctx, message.ts, output);
+  expect(
+    outcome.bot_id === ctx.slack.bot.botId,
+    `Outcome message came from ${String(outcome.bot_id)}, expected the bot`,
+  );
+  await waitForReaction(ctx, message.ts, "white_check_mark");
 }

@@ -17,7 +17,7 @@
  *      org/drive and credentials
  *   4. missing files and wrong drives both block attachment + task writes
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import { unlink } from "node:fs/promises";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -33,7 +33,9 @@ import {
   startTask,
   upsertSwarmConfig,
 } from "../be/db";
+import { getTaskCitations } from "../be/task-citations";
 import { registerStoreProgressTool } from "../tools/store-progress";
+import malformedOutput from "./fixtures/store-progress-malformed-output.json";
 
 const TEST_DB_PATH = "./test-store-progress-attachments-handler.sqlite";
 const ORIGINAL_FETCH = globalThis.fetch;
@@ -137,6 +139,84 @@ describe("store-progress handler — attachments insert path", () => {
     };
   }
 
+  test("salvages the literal 59811b57 output and registers both URL attachments", async () => {
+    const task = await createTaskExtended("salvage leaked tool parameters", { agentId });
+    await startTask(task.id);
+    const result = (await buildServer().handler(
+      { taskId: task.id, status: "completed", output: malformedOutput.output },
+      buildMeta(),
+    )) as StoreProgressResult;
+
+    expect(result.structuredContent.success).toBe(true);
+    const saved = await getTaskById(task.id);
+    expect(saved?.output).toBe(malformedOutput.output.split("</output>")[0]);
+    expect(saved?.output?.endsWith("reposted clean.")).toBe(true);
+    const attachments = await getTaskAttachments(task.id);
+    expect(attachments).toHaveLength(2);
+    expect(attachments.every((a) => a.kind === "url")).toBe(true);
+    expect(attachments.map((a) => a.url).sort()).toEqual([
+      "https://api.desplega.agent-swarm.dev/p/556b11781dbb40bf9b1eb1b3315adae6",
+      "https://x.com/desplegalabs/status/2100595056939827590",
+    ]);
+    expect(attachments.find((a) => a.isPrimary)?.name).toBe("X reply in the Jev thread");
+  });
+
+  test("preserves clean output byte-for-byte", async () => {
+    const output = "The output is ready: 2 < 3.\n  Keep this whitespace.  ";
+    const task = await createTaskExtended("clean output control", { agentId });
+    await startTask(task.id);
+    const result = (await buildServer().handler(
+      { taskId: task.id, status: "completed", output },
+      buildMeta(),
+    )) as StoreProgressResult;
+    expect(result.structuredContent.success).toBe(true);
+    expect((await getTaskById(task.id))?.output).toBe(output);
+    expect(await getTaskAttachments(task.id)).toHaveLength(0);
+  });
+
+  test.each([
+    ["invalid JSON", '</output>\n<parameter name="attachments">[broken'],
+    ["invalid attachment schema", '</output><parameter name="attachments">[{"kind":"url"}]'],
+    ["unknown parameter", '</output><parameter name="status">"failed"'],
+    ["bare opener", '<parameter name="progress">Not JSON'],
+  ])("strips %s without losing the clean result", async (_name, tail) => {
+    const task = await createTaskExtended("unrecoverable tail", { agentId });
+    await startTask(task.id);
+    const warning = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = (await buildServer().handler(
+        { taskId: task.id, status: "completed", output: `Clean result.${tail}` },
+        buildMeta(),
+      )) as StoreProgressResult;
+      expect(result.structuredContent.success).toBe(true);
+      expect((await getTaskById(task.id))?.output).toBe("Clean result.");
+      expect((await getTaskById(task.id))?.status).toBe("completed");
+      expect(await getTaskAttachments(task.id)).toHaveLength(0);
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(warning.mock.calls[0]?.[0]).not.toContain(tail);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  test("recovered agent-fs pointers still require ordinary scope verification", async () => {
+    const task = await createTaskExtended("verify recovered pointer", { agentId });
+    await startTask(task.id);
+    const result = (await buildServer().handler(
+      {
+        taskId: task.id,
+        status: "completed",
+        output:
+          'Done.</output><parameter name="attachments">[{"kind":"agent-fs","name":"missing.md","path":"/missing.md"}]',
+      },
+      buildMeta(),
+    )) as StoreProgressResult;
+    expect(result.structuredContent.success).toBe(false);
+    expect(result.structuredContent.message).toContain("both orgId and driveId must resolve");
+    expect((await getTaskById(task.id))?.status).toBe("in_progress");
+    expect(await getTaskAttachments(task.id)).toHaveLength(0);
+  });
+
   test("inserts attachment row on an in-progress task (baseline)", async () => {
     const task = await createTaskExtended("handler in-progress baseline", {
       agentId,
@@ -228,36 +308,44 @@ describe("store-progress handler — attachments insert path", () => {
     expect(requestedAgentFsUrls).toEqual([
       "https://agent-fs.test/orgs/org-abc/drives/drive-xyz/files/thoughts/doc.md/raw",
     ]);
-  });
 
-  test("agent-fs attachment without a resolvable org/drive hard-fails before registration", async () => {
-    await getDbClient().run("DELETE FROM swarm_config");
-    const task = await createTaskExtended("handler agent-fs without org/drive", {
-      agentId,
-      source: "mcp",
-      priority: 50,
+    // An agent without its own key never verifies with a global or API key.
+    const keyless = await createAgent({
+      name: "Handler Attachments Keyless Worker",
+      description: "Agent without an agent-scoped agent-fs key",
+      role: "worker",
+      isLead: false,
+      status: "busy",
+      maxTasks: 1,
+      capabilities: [],
     });
-    await startTask(task.id);
-
-    const tool = buildServer();
-    const result = (await tool.handler(
+    for (const key of ["API_AGENT_FS_API_KEY", "AGENT_FS_API_KEY"]) {
+      await upsertSwarmConfig({ scope: "global", key, value: "global-key", isSecret: true });
+    }
+    const keylessTask = await createTaskExtended("keyless agent-fs attachment", {
+      agentId: keyless.id,
+    });
+    await startTask(keylessTask.id);
+    requestedAgentFsUrls = [];
+    const refused = (await tool.handler(
       {
-        taskId: task.id,
+        taskId: keylessTask.id,
         attachments: [
-          {
-            kind: "agent-fs",
-            name: "legacy.md",
-            path: "/thoughts/legacy.md",
-          },
+          { kind: "agent-fs", name: "doc.md", path: "/doc.md", orgId: "org-abc", driveId: "d" },
         ],
       },
-      buildMeta(),
+      {
+        sessionId: `session-${crypto.randomUUID()}`,
+        requestInfo: { headers: { "x-agent-id": keyless.id } },
+      },
     )) as StoreProgressResult;
-
-    expect(result.structuredContent.success).toBe(false);
-    expect(result.structuredContent.message).toContain("both orgId and driveId must resolve");
-    const rows = await getTaskAttachments(task.id);
-    expect(rows).toHaveLength(0);
+    expect(requestedAgentFsUrls).toEqual([]);
+    expect(refused.structuredContent.success).toBe(false);
+    expect(refused.structuredContent.message).toContain("AGENT_FS_API_KEY of its own");
+    expect(await getTaskAttachments(keylessTask.id)).toHaveLength(0);
+    await getDbClient().run(
+      "DELETE FROM swarm_config WHERE scope = 'global' AND key IN ('API_AGENT_FS_API_KEY', 'AGENT_FS_API_KEY')",
+    );
   });
 
   describe("agent-fs orgId/driveId auto-resolve from swarm config", () => {
@@ -404,6 +492,8 @@ describe("store-progress handler — attachments insert path", () => {
       expect(result.structuredContent.success).toBe(false);
       expect(result.structuredContent.message).toContain("driveId=correct-drive");
       expect(result.structuredContent.message).toContain("File not found");
+      // The other-drive hint is for citations: an attachment has no url-link form to name.
+      expect(result.structuredContent.message).not.toContain('use kind "url"');
       const rows = await getTaskAttachments(task.id);
       expect(rows).toHaveLength(0);
       expect((await getTaskById(task.id))?.status).toBe("in_progress");
@@ -585,6 +675,87 @@ describe("store-progress handler — attachments insert path", () => {
     });
   });
 
+  describe("links people cannot open", () => {
+    const envKeys = ["AGENT_FS_DEFAULT_ORG_ID", "AGENT_FS_DEFAULT_DRIVE_ID"] as const;
+    const savedEnv = envKeys.map((key) => process.env[key]);
+
+    beforeAll(async () => {
+      // The citation link and the drive lookup both use the default drive.
+      process.env.AGENT_FS_DEFAULT_ORG_ID = "org";
+      process.env.AGENT_FS_DEFAULT_DRIVE_ID = "drive";
+      await upsertSwarmConfig({ scope: "global", key: "AGENT_FS_DEFAULT_ORG_ID", value: "org" });
+      await upsertSwarmConfig({
+        scope: "global",
+        key: "AGENT_FS_DEFAULT_DRIVE_ID",
+        value: "drive",
+      });
+    });
+
+    afterAll(() => {
+      envKeys.forEach((key, i) => {
+        if (savedEnv[i] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[i];
+      });
+    });
+
+    async function completeWithCitation(ref: string) {
+      const task = await createTaskExtended(`cite ${ref}`, { agentId });
+      await startTask(task.id);
+      const result = (await buildServer().handler(
+        {
+          taskId: task.id,
+          status: "completed",
+          output: "Results are in [citation:1].",
+          citations: [{ index: 1, kind: "agent-fs", ref }],
+        },
+        buildMeta(),
+      )) as StoreProgressResult;
+      return { task, result };
+    }
+
+    test("refuses an agent-fs citation whose path is not in the drive", async () => {
+      requestedAgentFsUrls = [];
+      const { task, result } = await completeWithCitation("/workspace/shared/genuinely-absent.md");
+      expect(requestedAgentFsUrls).toEqual([
+        "https://agent-fs.test/orgs/org/drives/drive/files/workspace/shared/genuinely-absent.md/raw",
+      ]);
+      expect(result.structuredContent.success).toBe(false);
+      expect(result.structuredContent.message).toContain("citation 1 does not resolve");
+      expect(result.structuredContent.message).toContain("agent-fs write <path> --file <local>");
+      expect((await getTaskById(task.id))?.status).toBe("in_progress");
+      expect(await getTaskCitations(task.id)).toHaveLength(0);
+    });
+
+    test("accepts an agent-fs citation whose path is in the drive", async () => {
+      const { task, result } = await completeWithCitation("/reports/results.json");
+      expect(result.structuredContent.success).toBe(true);
+      expect((await getTaskById(task.id))?.status).toBe("completed");
+      expect((await getTaskCitations(task.id)).map((c) => c.resolvedUrl)).toEqual([
+        expect.stringContaining("/file/~/org/drive/reports/results.json"),
+      ]);
+    });
+
+    test("keeps a shared-fs attachment and warns that people cannot open it", async () => {
+      const task = await createTaskExtended("worker-volume attachment", { agentId });
+      await startTask(task.id);
+      const result = (await buildServer().handler(
+        {
+          taskId: task.id,
+          attachments: [
+            { kind: "shared-fs", name: "Lib.antt", path: "/workspace/shared/eval/Lib.antt" },
+          ],
+        },
+        buildMeta(),
+      )) as StoreProgressResult;
+      expect(result.structuredContent.success).toBe(true);
+      expect(result.content.map((c) => c.text).join("\n")).toContain(
+        'Attachment "Lib.antt" is a shared-fs path on the worker volume',
+      );
+      const [row] = await getTaskAttachments(task.id);
+      expect(row?.providerId).toBe("shared-fs");
+    });
+  });
+
   test("status='completed' on a terminal task still no-ops but attachments append", async () => {
     // Lead's other shape: re-issue completion with attachments piggy-backed.
     // The no-op short-circuit must still fire for the status write (no
@@ -618,34 +789,5 @@ describe("store-progress handler — attachments insert path", () => {
     const rows = await getTaskAttachments(task.id);
     expect(rows.length).toBe(1);
     expect(rows[0].url).toBe("https://example.com/retry");
-  });
-
-  test("successful completion returns a bounded confirmation for an oversized task", async () => {
-    const oversizedTaskText = "H".repeat(58_661);
-    const task = await createTaskExtended(oversizedTaskText, {
-      agentId,
-      source: "mcp",
-      priority: 50,
-    });
-    await startTask(task.id);
-
-    const tool = buildServer();
-    const result = (await tool.handler(
-      {
-        taskId: task.id,
-        status: "completed",
-        output: "O".repeat(4_023),
-      },
-      buildMeta(),
-    )) as StoreProgressResult;
-
-    const wireChars = JSON.stringify(result).length;
-    expect(wireChars).toBeLessThan(1_000);
-    expect(result.structuredContent.task).toEqual({
-      id: task.id,
-      status: "completed",
-      finishedAt: expect.any(String),
-    });
-    expect(JSON.stringify(result)).not.toContain(oversizedTaskText);
   });
 });

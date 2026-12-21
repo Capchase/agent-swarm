@@ -60,9 +60,58 @@ describe("script SDK allowlist", () => {
 
   test("runtime proxy rejects non-allowlisted tools before fetch", async () => {
     const sdk = createSwarmSdk({} as SwarmConfig);
-    await expect(sdk.join_swarm({})).rejects.toThrow(
-      "Tool 'join_swarm' is not exposed to scripts (lifecycle/cred tool)",
-    );
+    await expect(sdk.get_oauth_access_token({})).rejects.toMatchObject({
+      name: "SwarmToolError",
+      code: "not_exposed",
+      message: expect.stringContaining(
+        "Tool 'get_oauth_access_token' is not exposed to scripts (lifecycle/cred tool)",
+      ),
+    });
+    // A respelled exposed tool is unknown, not excluded, and names the method to call.
+    await expect(sdk.join_swarm({})).rejects.toMatchObject({
+      code: "unknown_tool",
+      suggestions: ["agent_join"],
+    });
+  });
+
+  test("savings calibration is REST-only: reachable from scripts, not an MCP tool or bridge entry", async () => {
+    const requests: { method: string; path: string; body: unknown }[] = [];
+    const httpServer = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        requests.push({
+          method: req.method,
+          path: new URL(req.url).pathname,
+          body: req.method === "POST" ? await req.json() : undefined,
+        });
+        return Response.json({ ok: true });
+      },
+    });
+    const config = new SwarmConfig({
+      system: {
+        apiKey: { value: "sdk-test-key", isSecret: true },
+        agentId: { value: "sdk-test-agent", isSecret: false },
+        mcpBaseUrl: { value: `http://127.0.0.1:${httpServer.port}`, isSecret: false },
+      },
+      user: {},
+    });
+    const sdk = createSwarmSdk(config);
+    try {
+      await sdk.savings_calibrationGet();
+      await sdk.savings_calibrationRun({ days: 7, apply: true });
+      expect(requests).toEqual([
+        { method: "GET", path: "/api/savings/calibration", body: undefined },
+        { method: "POST", path: "/api/savings/calibration", body: { days: 7, apply: true } },
+      ]);
+    } finally {
+      httpServer.stop(true);
+    }
+    // Neither an MCP tool nor an allowlist entry, so the workflow capability list and the bridge skip them.
+    for (const name of ["savings_calibrationGet", "savings_calibrationRun"]) {
+      expect((SDK_ALLOWLIST as readonly string[]).includes(name)).toBe(false);
+      expect(isMcpToolAllowedForScripts(name)).toBe(false);
+      expect(name in registeredTools).toBe(false);
+    }
   });
 
   test("workflow_listRuns sends bounded pagination defaults and rejects an excessive limit", async () => {
@@ -92,6 +141,84 @@ describe("script SDK allowlist", () => {
 
       await expect(sdk.workflow_listRuns({ workflowId: "workflow-1", limit: 101 })).rejects.toThrow(
         "between 1 and 100",
+      );
+    } finally {
+      httpServer.stop(true);
+    }
+  });
+
+  test("workflow_getRun forwards fields to the run route and rejects an unknown value", async () => {
+    const requests: URL[] = [];
+    const httpServer = Bun.serve({
+      port: 0,
+      fetch(req) {
+        requests.push(new URL(req.url));
+        return Response.json({ run: { id: "run-1" }, steps: [] });
+      },
+    });
+    const config = new SwarmConfig({
+      system: {
+        apiKey: { value: "sdk-test-key", isSecret: true },
+        agentId: { value: "sdk-test-agent", isSecret: false },
+        mcpBaseUrl: { value: `http://127.0.0.1:${httpServer.port}`, isSecret: false },
+      },
+      user: {},
+    });
+    const sdk = createSwarmSdk(config);
+
+    try {
+      await sdk.workflow_getRun({ id: "run-1", fields: "slim" });
+      await sdk.workflow_getRun({ id: "run-1" });
+      expect(requests.map((url) => url.pathname)).toEqual([
+        "/api/workflow-runs/run-1",
+        "/api/workflow-runs/run-1",
+      ]);
+      expect(requests[0]?.searchParams.get("fields")).toBe("slim");
+      // Omitted `fields` sends no query, so the route keeps its full default.
+      expect(requests[1]?.search).toBe("");
+
+      await expect(sdk.workflow_getRun({ id: "run-1", fields: "tiny" })).rejects.toThrow(
+        '`fields` must be "full" or "slim"',
+      );
+      expect(requests).toHaveLength(2);
+    } finally {
+      httpServer.stop(true);
+    }
+  });
+
+  test("approval_cancel posts to the cancel route with the reason", async () => {
+    let request: { method: string; path: string; body: unknown } | undefined;
+    const httpServer = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        request = {
+          method: req.method,
+          path: new URL(req.url).pathname,
+          body: await req.json(),
+        };
+        return Response.json({ alreadyCancelled: false, runCancelled: false });
+      },
+    });
+    const config = new SwarmConfig({
+      system: {
+        apiKey: { value: "sdk-test-key", isSecret: true },
+        agentId: { value: "sdk-test-agent", isSecret: false },
+        mcpBaseUrl: { value: `http://127.0.0.1:${httpServer.port}`, isSecret: false },
+      },
+      user: {},
+    });
+    const sdk = createSwarmSdk(config);
+
+    try {
+      const requestId = crypto.randomUUID();
+      await sdk.approval_cancel({ requestId, reason: "done" });
+      expect(request).toEqual({
+        method: "POST",
+        path: `/api/approval-requests/${requestId}/cancel`,
+        body: { reason: "done" },
+      });
+      await expect(sdk.approval_cancel({} as { requestId: string })).rejects.toThrow(
+        "approval_cancel requires string `requestId`",
       );
     } finally {
       httpServer.stop(true);
@@ -161,18 +288,17 @@ describe("script SDK allowlist", () => {
     }
   });
 
-  test("KV delete names share the existing delete tool mapping", () => {
-    expect(mcpToolNameForSdkMethod("kv_delete")).toBe("kv-delete");
-    expect(mcpToolNameForSdkMethod("kv_del")).toBe("kv-delete");
-  });
-
-  test("task_storeProgress forwards force to the finish endpoint", async () => {
-    let requestBody: Record<string, unknown> | undefined;
+  test("task_storeProgress forwards the whole completion payload to the store-progress tool", async () => {
+    let request: { method: string; path: string; body: Record<string, unknown> } | undefined;
     const httpServer = Bun.serve({
       port: 0,
       async fetch(req) {
-        requestBody = (await req.json()) as Record<string, unknown>;
-        return Response.json({ success: true, alreadyFinished: true });
+        request = {
+          method: req.method,
+          path: new URL(req.url).pathname,
+          body: (await req.json()) as Record<string, unknown>,
+        };
+        return Response.json({ success: true, message: "Task marked as completed." });
       },
     });
     const config = new SwarmConfig({
@@ -186,41 +312,35 @@ describe("script SDK allowlist", () => {
     const sdk = createSwarmSdk(config);
 
     try {
-      await sdk.task_storeProgress({
-        taskId: "task-1",
+      const args = {
+        taskId: "5f0f0f0f-1111-4111-8111-111111111111",
         status: "completed",
-        output: "corrected",
+        output: "Shipped it [citation:1]",
+        attachments: [
+          { kind: "url", url: "https://example.com/report.md", name: "report.md", isPrimary: true },
+        ],
+        citations: [
+          { index: 1, kind: "url", ref: "https://example.com/report.md", label: "Report" },
+        ],
+        learning: "When a script finishes a task, send the artifacts with it.",
+        persistMemory: true,
         force: true,
-      });
-      expect(requestBody).toEqual({
-        status: "completed",
-        output: "corrected",
-        force: true,
-      });
+      };
+      await sdk.task_storeProgress(args);
+      // No REST shortcut: the tool receives the caller's payload verbatim, so a
+      // completion field cannot be dropped by a stale body list here.
+      expect(request?.method).toBe("POST");
+      expect(request?.path).toBe("/api/mcp-bridge");
+      expect(request?.body).toEqual({ tool: "store-progress", args });
     } finally {
       httpServer.stop(true);
     }
-  });
-
-  test("isMcpToolAllowedForScripts rejects non-mapped MCP names", () => {
-    // SDK method names (underscores) are not MCP names — must be rejected
-    expect(isMcpToolAllowedForScripts("workflow_trigger")).toBe(false);
-    expect(isMcpToolAllowedForScripts("slack_post")).toBe(false);
-    // Completely unknown tool names
-    expect(isMcpToolAllowedForScripts("tool-does-not-exist")).toBe(false);
-    expect(isMcpToolAllowedForScripts("start-worker")).toBe(false);
-  });
-
-  test("bundled swarm-sdk.d.ts uses triggerData (not input) for workflow_trigger", async () => {
-    const types = await Bun.file("src/scripts-runtime/types/swarm-sdk.d.ts").text();
-    expect(types).toContain("workflow_trigger(args: { id: string; triggerData?");
-    expect(types).not.toContain("workflow_trigger(args: { id: string; input?");
   });
 });
 
 describe("mcp-bridge allowlist gate", () => {
   const TEST_DB_PATH = "./test-sdk-allowlist-bridge.sqlite";
-  const API_KEY = "test-mcp-bridge-key-1234567890";
+  const API_KEY = "example-test-mcp-bridge-key-1234567890";
   let prevApiKey: string | undefined;
   let oversizedTaskId: string;
 

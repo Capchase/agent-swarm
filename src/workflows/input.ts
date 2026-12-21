@@ -1,4 +1,6 @@
-import { getSwarmConfigs } from "../be/db";
+import { renderAutomationTokens } from "../be/automation-preflight";
+import { getAgentById, getSwarmConfigs } from "../be/db";
+import { can } from "../rbac/can";
 import { isSensitiveKey } from "../utils/secret-scrubber";
 
 /**
@@ -22,15 +24,38 @@ export async function resolveInputs(
 }
 
 /**
+ * The `${ENV_VAR}` names a workflow may read, from `WORKFLOW_INPUT_ENV_ALLOWLIST`
+ * (comma-separated, blanks ignored). Null means the variable is unset and imposes no
+ * restriction. An explicitly empty list allows no names. Read on every call, so a config
+ * reload applies at once.
+ */
+export function workflowInputEnvAllowlist(): Set<string> | null {
+  const raw = process.env.WORKFLOW_INPUT_ENV_ALLOWLIST;
+  if (raw === undefined) return null;
+  const names = raw
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0);
+  return new Set(names);
+}
+
+/**
  * Resolve a single input value, supporting `${ENV_VAR}` and `secret.NAME`
  * references. A plain string is returned unchanged. Throws if a referenced
- * env var or swarm secret cannot be found.
+ * env var or swarm secret cannot be found, or if `WORKFLOW_INPUT_ENV_ALLOWLIST`
+ * is set and does not list the env var. This is the only place `${ENV_VAR}` is
+ * resolved: workflow input (`resolveInputs`) and webhook HMAC secrets both come here.
  */
 export async function resolveInputValue(value: string): Promise<string> {
   // Env var reference: ${MY_VAR}
   const envMatch = /^\$\{(.+)\}$/.exec(value);
   if (envMatch?.[1]) {
     const envName = envMatch[1];
+    const allowed = workflowInputEnvAllowlist();
+    // Checked before the read, so a name outside the list never touches process.env.
+    if (allowed && !allowed.has(envName)) {
+      throw new Error(`Environment variable "${envName}" is not in WORKFLOW_INPUT_ENV_ALLOWLIST`);
+    }
     const envValue = process.env[envName];
     if (envValue === undefined) {
       throw new Error(`Environment variable "${envName}" is not set`);
@@ -51,6 +76,44 @@ export async function resolveInputValue(value: string): Promise<string> {
 
   // Literal
   return value;
+}
+
+/**
+ * Input keys whose value `resolveInputValue` reads with the API server's own
+ * authority: `${ENV_VAR}` (server process env) or `secret.NAME` (global secrets).
+ * Writers may store these only with `config.read.secrets`. The run renders
+ * `params` into input before resolving it, so a key counts when its stored or
+ * its param-rendered value is a ref.
+ */
+export function serverRefInputKeys(
+  input: Record<string, unknown> | null | undefined,
+  params?: Record<string, unknown> | null,
+): string[] {
+  if (!input) return [];
+  const rendered = params ? renderAutomationTokens(input, params) : input;
+  const isRef = (v: unknown) =>
+    typeof v === "string" && (/^\$\{(.+)\}$/.test(v) || v.startsWith("secret."));
+  return Object.keys(input).filter((k) => isRef(input[k]) || isRef(rendered[k]));
+}
+
+/** The refusal of server-authority input in a run that acts as an extension. */
+export function extensionServerRefInputMessage(keys: string[]): string {
+  return `Input ${keys.map((k) => `"${k}"`).join(", ")} references an env var or swarm secret (\${VAR} / secret.NAME): a run that acts as an extension never resolves it, because an extension cannot hold config.read.secrets.`;
+}
+
+export function serverRefInputDeniedMessage(keys: string[]): string {
+  return `Input ${keys.map((k) => `"${k}"`).join(", ")} references an env var or swarm secret (\${VAR} / secret.NAME); setting it requires config.read.secrets.`;
+}
+
+/** Whether an agent may store `${ENV_VAR}` / `secret.NAME` workflow input (same gate as get-config). */
+export async function agentMaySetServerRefInput(agentId: string): Promise<boolean> {
+  const agent = await getAgentById(agentId);
+  return can({
+    principal: { kind: "agent", agentId, isLead: agent?.isLead ?? false },
+    verb: "config.read.secrets",
+    resource: { kind: "none" },
+    source: "mcp",
+  }).allow;
 }
 
 /**

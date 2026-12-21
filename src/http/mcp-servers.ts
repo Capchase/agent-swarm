@@ -4,19 +4,24 @@ import {
   createMcpServer,
   deleteMcpServer,
   emitMcpServerConnectedTelemetry,
-  getAgentById,
   getAgentMcpServers,
   getMcpServerById,
   getResolvedConfig,
   installMcpServer,
   listMcpServers,
   uninstallMcpServer,
-  updateMcpServer,
+  type updateMcpServer,
 } from "../be/db";
+import { countMcpServerInstalls } from "../be/db-queries/mcp-servers";
+import { updateMcpServerChecked } from "../be/mcp-server-checked-update";
+import { updateTouchesStdioExecution } from "../be/mcp-server-stdio-gate";
 import { enqueueAdmissionRow } from "../be/rbac-audit";
 import { getUserGrant } from "../be/rbac-roles";
+import { isApiOnlyConfigKey, isInternalConfigKey } from "../be/swarm-config-guard";
 import { ensureMcpToken } from "../oauth/ensure-mcp-token";
 import { assertUrlSafe, publicEndpointSsrfOptions } from "../oauth/mcp-wrapper";
+import { isAntigravityOAuthConfigKey } from "../providers/antigravity-oauth/env-keys";
+import { isCodexOAuthConfigKey } from "../providers/codex-oauth/env-keys";
 import {
   can,
   isRbacEnabled,
@@ -26,6 +31,7 @@ import {
 } from "../rbac";
 import { AgentMcpServerSchema, McpServerSchema, McpServerWithInstallInfoSchema } from "../types";
 import { getRequestAuth } from "../utils/request-auth-context";
+import { agentFirstPrincipal, authUserId, refuseAgentTokenWithout } from "./request-principal";
 import { route } from "./route-def";
 import { jsonError } from "./utils";
 
@@ -61,7 +67,15 @@ const listMcpServersRoute = route({
   responses: {
     200: {
       description: "MCP server list",
-      schema: z.object({ servers: z.array(McpServerSchema), total: z.number() }),
+      schema: z.object({
+        servers: z.array(
+          McpServerSchema.extend({
+            /** Agents with an active install of this server. */
+            installCount: z.number().optional(),
+          }),
+        ),
+        total: z.number(),
+      }),
     },
   },
 });
@@ -103,6 +117,10 @@ const createMcpServerRoute = route({
   responses: {
     201: { description: "MCP server created", schema: z.object({ server: McpServerSchema }) },
     400: { description: "Validation error" },
+    409: {
+      description:
+        "A server with this name already exists in the same scope and owner (mcp_server_name_taken)",
+    },
   },
   rbac: { permission: "mcp-server.create.swarm" },
 });
@@ -208,11 +226,15 @@ const getAgentMcpServersRoute = route({
 
 async function canResolveMcpSecretsForHttpUser(req: IncomingMessage): Promise<boolean> {
   const auth = getRequestAuth(req);
-  if (auth?.kind !== "user") return true;
+  // Task tokens are ACP harness credentials and read no config secrets (as on
+  // /api/config/resolved). The worker resolves installed servers with its own key.
+  if (auth?.kind === "agent" && auth.tokenKind === "task") return false;
+  const userId = authUserId(auth);
+  if (!userId) return true;
   if (!isRbacEnabled()) return true;
 
   const verb: PermissionVerb = "mcp-server.read.secrets";
-  const grant = await getUserGrant(auth.userId);
+  const grant = await getUserGrant(userId);
   const decision =
     grant.grantsAll || grant.verbs.has(verb)
       ? ({ allow: true, verb } as const)
@@ -222,7 +244,7 @@ async function canResolveMcpSecretsForHttpUser(req: IncomingMessage): Promise<bo
           verb,
         } as const);
   enqueueAdmissionRow({
-    userId: auth.userId,
+    userId,
     decision,
     method: req.method,
     route: getAgentMcpServersRoute.def.path,
@@ -241,29 +263,27 @@ function singleHeader(req: IncomingMessage, name: string): string | undefined {
  * cannot use that key to bypass the route's declared RBAC permission.
  */
 async function mcpServerPrincipal(req: IncomingMessage): Promise<RbacPrincipal> {
-  const agentId = singleHeader(req, "x-agent-id");
-  if (agentId) {
-    const agent = await getAgentById(agentId);
-    return { kind: "agent", agentId, isLead: agent?.isLead ?? false };
-  }
-
-  const auth = getRequestAuth(req);
-  if (auth?.kind === "operator") return { kind: "operator" };
-  if (auth?.kind === "user") return { kind: "user", userId: auth.userId };
-  return { kind: "agent", agentId: "", isLead: false };
+  return agentFirstPrincipal(req, singleHeader(req, "x-agent-id"), {
+    unauthenticatedFallback: "anonymous-agent",
+  });
 }
 
-async function ensureMcpServerPermission(
+type McpServerVerb = Extract<
+  PermissionVerb,
+  "mcp-server.create.swarm" | "mcp-server.update.any" | "mcp-server.stdio.write"
+>;
+
+/** The refusal text when the caller may not do this, or null when they may. */
+async function mcpServerPermissionRefusal(
   req: IncomingMessage,
-  res: ServerResponse,
-  verb: Extract<PermissionVerb, "mcp-server.create.swarm" | "mcp-server.update.any">,
+  verb: McpServerVerb,
   resource: RbacResource,
-): Promise<boolean> {
+): Promise<string | null> {
   const principal = await mcpServerPrincipal(req);
   // The shared API key without an agent identity is the HTTP admin context.
   // An X-Agent-ID always takes precedence above, so agents cannot use that key
   // to bypass the permission declared on this route.
-  if (principal.kind === "operator") return true;
+  if (principal.kind === "operator") return null;
 
   const decision = can({
     principal,
@@ -271,8 +291,18 @@ async function ensureMcpServerPermission(
     resource,
     source: "http",
   });
-  if (decision.allow) return true;
-  jsonError(res, `Forbidden: ${decision.reason}`, 403);
+  return decision.allow ? null : `Forbidden: ${decision.reason}`;
+}
+
+async function ensureMcpServerPermission(
+  req: IncomingMessage,
+  res: ServerResponse,
+  verb: McpServerVerb,
+  resource: RbacResource,
+): Promise<boolean> {
+  const refusal = await mcpServerPermissionRefusal(req, verb, resource);
+  if (refusal === null) return true;
+  jsonError(res, refusal, 403);
   return false;
 }
 
@@ -296,7 +326,15 @@ export async function handleMcpServers(
         return true;
       }
 
-      const configs = await getResolvedConfig(parsed.params.id);
+      // API-only and internal rows never leave the API, and Codex OAuth rows carry
+      // the refresh token: none of them resolve into an env var or a header.
+      const configs = (await getResolvedConfig(parsed.params.id)).filter(
+        (c) =>
+          !isApiOnlyConfigKey(c.key) &&
+          !isInternalConfigKey(c.key) &&
+          !isCodexOAuthConfigKey(c.key) &&
+          !isAntigravityOAuthConfigKey(c.key),
+      );
       const configMap = new Map(configs.map((c) => [c.key, c.value]));
 
       const serversWithSecrets = await Promise.all(
@@ -308,11 +346,15 @@ export async function handleMcpServers(
           // Resolve env config keys
           // Supports both array format ["KEY_A", "KEY_B"] (key = config key = element)
           // and object format {"ENV_VAR": "config-key-name"}
+          // Codex OAuth rows never resolve into a stdio env: they carry the
+          // refresh token. Filter on the source config key so an alias
+          // ({"AUTH_BLOB": "codex_oauth_0"}) cannot route around the denylist.
           if (server.envConfigKeys) {
             try {
               const parsed = JSON.parse(server.envConfigKeys);
               if (Array.isArray(parsed)) {
                 for (const key of parsed) {
+                  if (isCodexOAuthConfigKey(key) || isAntigravityOAuthConfigKey(key)) continue;
                   const value = configMap.get(key);
                   if (value !== undefined) {
                     resolvedEnv[key] = value;
@@ -322,6 +364,8 @@ export async function handleMcpServers(
                 for (const [envVar, configKey] of Object.entries(
                   parsed as Record<string, string>,
                 )) {
+                  if (isCodexOAuthConfigKey(configKey) || isAntigravityOAuthConfigKey(configKey))
+                    continue;
                   const value = configMap.get(configKey);
                   if (value !== undefined) {
                     resolvedEnv[envVar] = value;
@@ -412,6 +456,15 @@ export async function handleMcpServers(
       jsonError(res, "MCP server not found", 404);
       return true;
     }
+    if (
+      parsed.body.agentId !== singleHeader(req, "x-agent-id") &&
+      (await refuseAgentTokenWithout(req, res, "mcp-server.install.any", {
+        kind: "agent",
+        agentId: parsed.body.agentId,
+      }))
+    ) {
+      return true;
+    }
 
     try {
       const agentMcpServer = await installMcpServer(parsed.body.agentId, parsed.params.id);
@@ -426,6 +479,15 @@ export async function handleMcpServers(
   if (uninstallMcpServerRoute.match(req.method, pathSegments)) {
     const parsed = await uninstallMcpServerRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
+    if (
+      parsed.params.agentId !== singleHeader(req, "x-agent-id") &&
+      (await refuseAgentTokenWithout(req, res, "mcp-server.uninstall.any", {
+        kind: "agent",
+        agentId: parsed.params.agentId,
+      }))
+    ) {
+      return true;
+    }
 
     const removed = await uninstallMcpServer(parsed.params.agentId, parsed.params.id);
     uninstallMcpServerRoute.respond(res, 200, { success: removed });
@@ -445,7 +507,11 @@ export async function handleMcpServers(
       search: parsed.query.search,
     });
 
-    listMcpServersRoute.respond(res, 200, { servers, total: servers.length });
+    const installs = await countMcpServerInstalls();
+    listMcpServersRoute.respond(res, 200, {
+      servers: servers.map((server) => ({ ...server, installCount: installs.get(server.id) ?? 0 })),
+      total: servers.length,
+    });
     return true;
   }
 
@@ -502,6 +568,10 @@ export async function handleMcpServers(
       await emitMcpServerConnectedTelemetry();
       createMcpServerRoute.respond(res, 201, { server });
     } catch (err) {
+      if (err instanceof Error && err.message.includes("UNIQUE constraint")) {
+        jsonError(res, "mcp_server_name_taken", 409);
+        return true;
+      }
       jsonError(res, err instanceof Error ? err.message : "Create failed", 400);
     }
     return true;
@@ -512,54 +582,61 @@ export async function handleMcpServers(
     const parsed = await updateMcpServerRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
 
-    const existing = await getMcpServerById(parsed.params.id);
-    if (!existing) {
-      jsonError(res, "MCP server not found", 404);
-      return true;
-    }
-    if (
-      !(await ensureMcpServerPermission(req, res, "mcp-server.update.any", {
-        kind: "owned",
-        ownerAgentId: existing.ownerAgentId,
-      }))
-    ) {
-      return true;
-    }
-
-    // Transport-specific validation on update (only if transport is being set)
-    const transport = parsed.body.transport as string | undefined;
-    if (transport === "stdio" && parsed.body.command === undefined) {
-      // Check if existing server already has a command
-      if (existing && !existing.command && !parsed.body.command) {
-        jsonError(res, "command is required for stdio transport", 400);
-        return true;
-      }
-    }
-    if ((transport === "http" || transport === "sse") && parsed.body.url === undefined) {
-      if (existing && !existing.url && !parsed.body.url) {
-        jsonError(res, "url is required for http/sse transport", 400);
-        return true;
-      }
-    }
-
-    try {
-      if (typeof parsed.body.url === "string") {
-        assertUrlSafe(parsed.body.url, publicEndpointSsrfOptions());
-      }
-    } catch (err) {
-      jsonError(res, err instanceof Error ? err.message : "Invalid MCP server URL", 400);
-      return true;
-    }
-
-    const server = await updateMcpServer(
+    // The decisions, the validation against the stored server and the write share one
+    // transaction, so a concurrent edit cannot change what the server runs in between.
+    const result = await updateMcpServerChecked(
       parsed.params.id,
       parsed.body as Parameters<typeof updateMcpServer>[1],
+      async (existing): Promise<{ status: number; message: string } | null> => {
+        const ownerRefusal = await mcpServerPermissionRefusal(req, "mcp-server.update.any", {
+          kind: "owned",
+          ownerAgentId: existing.ownerAgentId,
+        });
+        if (ownerRefusal) return { status: 403, message: ownerRefusal };
+
+        // The owner may edit a server, but not change or turn on the command a stdio one runs.
+        if (updateTouchesStdioExecution(existing, parsed.body)) {
+          const stdioRefusal = await mcpServerPermissionRefusal(req, "mcp-server.stdio.write", {
+            kind: "none",
+          });
+          if (stdioRefusal) return { status: 403, message: stdioRefusal };
+        }
+
+        // Transport-specific validation on update (only if transport is being set)
+        const transport = parsed.body.transport as string | undefined;
+        if (transport === "stdio" && parsed.body.command === undefined && !existing.command) {
+          return { status: 400, message: "command is required for stdio transport" };
+        }
+        if (
+          (transport === "http" || transport === "sse") &&
+          parsed.body.url === undefined &&
+          !existing.url
+        ) {
+          return { status: 400, message: "url is required for http/sse transport" };
+        }
+
+        try {
+          if (typeof parsed.body.url === "string") {
+            assertUrlSafe(parsed.body.url, publicEndpointSsrfOptions());
+          }
+        } catch (err) {
+          return {
+            status: 400,
+            message: err instanceof Error ? err.message : "Invalid MCP server URL",
+          };
+        }
+        return null;
+      },
     );
-    if (!server) {
+    if (result.kind === "not-found") {
       jsonError(res, "MCP server not found", 404);
       return true;
     }
-    updateMcpServerRoute.respond(res, 200, { server });
+    if (result.kind === "refused") {
+      jsonError(res, result.refusal.message, result.refusal.status);
+      return true;
+    }
+    updateMcpServerRoute.respond(res, 200, { server: result.server });
     return true;
   }
 
@@ -567,6 +644,16 @@ export async function handleMcpServers(
   if (deleteMcpServerRoute.match(req.method, pathSegments)) {
     const parsed = await deleteMcpServerRoute.parse(req, res, pathSegments, queryParams);
     if (!parsed) return true;
+    const existing = await getMcpServerById(parsed.params.id);
+    if (
+      existing &&
+      (await refuseAgentTokenWithout(req, res, "mcp-server.delete.any", {
+        kind: "owned",
+        ownerAgentId: existing.ownerAgentId,
+      }))
+    ) {
+      return true;
+    }
 
     const result = await deleteMcpServer(parsed.params.id);
     if (!result.deleted) {

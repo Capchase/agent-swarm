@@ -1,9 +1,22 @@
 import Editor from "@monaco-editor/react";
-import type { ReactNode } from "react";
-import { Streamdown } from "streamdown";
+import {
+  Children,
+  createContext,
+  isValidElement,
+  type ReactNode,
+  useContext,
+  useMemo,
+  useState,
+} from "react";
+import { defaultRehypePlugins, Streamdown } from "streamdown";
+import { useCombLinks } from "@/hooks/use-comb-links";
 import { useTheme } from "@/hooks/use-theme";
 import { cn, normalizeNewlines } from "@/lib/utils";
+import { defineGithubThemes, MONACO_GITHUB_THEME } from "../../lib/monaco-themes";
 import { CopyButton } from "./copy-button";
+import { InAppOrExternalLink } from "./in-app-or-external-link";
+import { MarkdownImage } from "./markdown-image";
+import { SwarmLinkChip, useSwarmLinkPlugins } from "./markdown-link-chip";
 
 // Returns prettified JSON text if `text` parses to an object/array, else null.
 function tryPrettyJson(text: string): string | null {
@@ -58,7 +71,7 @@ export function MonacoCodeBlock({
    * Fill the parent's height and let Monaco own vertical scrolling. Use when
    * the block renders a whole file rather than a snippet: the default height
    * comes from the source newline count, which under `wordWrap` badly
-   * under-measures a long or minified single line — an 80px box with no way to
+   * under-measures a long or minified single line: an 80px box with no way to
    * reach the rest of the content.
    */
   fill?: boolean;
@@ -68,28 +81,44 @@ export function MonacoCodeBlock({
   const lineCount = value.split("\n").length;
   // Size to fit all content; the parent container (tooltip / card / collapsible)
   // already provides a scroll boundary via its own max-h + overflow-auto.
-  // Floor at 80 so a single-line snippet doesn't render a near-empty editor.
-  const height = Math.max(80, lineCount * MONACO_LINE_HEIGHT + MONACO_PADDING);
+  // The source line count is only the first guess: `wordWrap` turns a long
+  // line into several, so Monaco's measured content height replaces it.
+  // The guess floors at 80 so the first paint is not a sliver; once Monaco
+  // measures, the box fits the code (a 2-line diff gets no empty band), with
+  // a 36 px floor so a one-line block still holds the 24 px copy button.
+  const [contentHeight, setContentHeight] = useState<number | null>(null);
+  const height =
+    contentHeight !== null
+      ? Math.max(36, contentHeight)
+      : Math.max(80, lineCount * MONACO_LINE_HEIGHT + MONACO_PADDING);
   return (
     <div
       className={cn(
-        "relative w-full border-y border-border overflow-hidden",
-        fill ? "h-full" : "my-2",
+        "relative w-full overflow-hidden",
+        // A snippet sits on a muted card, as fenced code does in agent-fs;
+        // `[data-monaco-snippet]` in markdown.css clears the editor background
+        // so the card shows through.
+        fill ? "h-full border-y border-border" : "my-3 rounded-md border border-border bg-muted/60",
       )}
       data-monaco-block="markdown-view"
+      data-monaco-snippet={fill ? undefined : ""}
       style={fill ? undefined : { height }}
     >
       <CopyButton value={value} />
       <Editor
         language={resolvedLanguage}
-        theme={theme === "dark" ? "vs-dark" : "vs"}
+        theme={fill ? (theme === "dark" ? "vs-dark" : "vs") : MONACO_GITHUB_THEME[theme]}
+        beforeMount={defineGithubThemes}
         value={value}
         options={{
           readOnly: true,
           minimap: { enabled: false },
           scrollBeyondLastLine: false,
+          // No overview ruler on snippets: it drew a stray mark at the top right
+          // of short blocks. A `fill` editor scrolls, so it keeps its ruler.
+          ...(fill ? {} : { overviewRulerLanes: 0, overviewRulerBorder: false }),
           // Monaco's own scrollbars are disabled so the outer container is the
-          // single source of scroll truth — except in `fill` mode, where the
+          // single source of scroll truth, except in `fill` mode, where the
           // editor owns its viewport and must scroll itself.
           scrollbar: fill
             ? { vertical: "auto", horizontal: "auto", handleMouseWheel: true }
@@ -97,6 +126,8 @@ export function MonacoCodeBlock({
           fontSize: 12,
           lineHeight: MONACO_LINE_HEIGHT,
           lineNumbers: "off",
+          renderLineHighlight: "none",
+          guides: { indentation: false },
           wordWrap: "on",
           folding: false,
           automaticLayout: true,
@@ -104,48 +135,86 @@ export function MonacoCodeBlock({
         }}
         height="100%"
         width="100%"
+        onMount={(editor) => {
+          if (fill) return;
+          setContentHeight(editor.getContentHeight());
+          editor.onDidContentSizeChange((event) => setContentHeight(event.contentHeight));
+        }}
       />
     </div>
   );
 }
 
+function codeText(children: ReactNode): string {
+  return (Array.isArray(children) ? children.join("") : String(children ?? "")).replace(/\n$/, "");
+}
+
 // Streamdown component overrides: route fenced code blocks (anything with a
 // `language-*` className) through Monaco; unwrap the outer <pre> since Monaco
-// brings its own container; keep inline code as a small styled chip.
+// brings its own container; keep inline code as a small styled chip (the
+// shared `inline-code` look in `markdown.css`).
 const STREAMDOWN_COMPONENTS = {
-  code({ className, children, ...rest }: { className?: string; children?: ReactNode }) {
+  code({
+    className,
+    children,
+    node: _node,
+    ...rest
+  }: {
+    className?: string;
+    children?: ReactNode;
+    node?: unknown;
+  }) {
     const m = /language-([\w-]+)/.exec(className ?? "");
-    if (m) {
-      const value = (Array.isArray(children) ? children.join("") : String(children ?? "")).replace(
-        /\n$/,
-        "",
-      );
-      return <MonacoCodeBlock language={m[1]} value={value} />;
-    }
+    if (m) return <MonacoCodeBlock language={m[1]} value={codeText(children)} />;
     return (
-      <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs" {...rest}>
+      <code data-streamdown="inline-code" {...rest}>
         {children}
       </code>
     );
   },
   pre({ children }: { children?: ReactNode }) {
+    // A fence with no language reaches `code` with no `language-*` class,
+    // like inline code, so catch it here: it is still a block.
+    const only = Children.count(children) === 1 ? Children.toArray(children)[0] : null;
+    if (
+      isValidElement<{ className?: string; children?: ReactNode }>(only) &&
+      !/language-/.test(only.props.className ?? "")
+    ) {
+      return <MonacoCodeBlock language="plaintext" value={codeText(only.props.children)} />;
+    }
     return <>{children}</>;
   },
-  // Markdown links always open in a new tab — markdown is rendered inside
-  // dialogs/panels where in-place navigation would lose state.
-  a({ children, href }: { children?: ReactNode; href?: string }) {
-    return (
-      <a
-        href={href}
-        target="_blank"
-        rel="noreferrer"
-        className="text-primary underline underline-offset-2 hover:opacity-80"
-      >
-        {children}
-      </a>
-    );
-  },
+  a: MarkdownLink,
+  img: MarkdownImage,
+  // Links to this swarm render as chips (`useSwarmLinkPlugins`).
+  "swarm-link": SwarmLinkChip,
 };
+
+/** The links one `MarkdownView` opens in the same tab (`sameTabHrefs`). */
+const SameTabHrefs = createContext<ReadonlySet<string> | null>(null);
+
+// Markdown links open in a new tab, because markdown renders inside dialogs and
+// panels where in-place navigation would lose state. Exceptions, in the same
+// tab: an agent-fs link opens the file in Comb while Comb is connected, and
+// the caller's `sameTabHrefs` (the task page's task id links).
+function MarkdownLink({ children, href }: { children?: ReactNode; href?: string }) {
+  const combTo = useCombLinks()(href);
+  const sameTab = useContext(SameTabHrefs);
+  return (
+    <InAppOrExternalLink
+      to={combTo ?? (href && sameTab?.has(href) ? href : null)}
+      href={href}
+      className="md-link"
+    >
+      {children}
+    </InAppOrExternalLink>
+  );
+}
+
+const noHtmlPluginsCache = new WeakMap<
+  ReturnType<typeof useSwarmLinkPlugins>,
+  ReturnType<typeof useSwarmLinkPlugins>
+>();
 
 /**
  * Markdown renderer used across the app. Wraps Streamdown with:
@@ -156,17 +225,30 @@ const STREAMDOWN_COMPONENTS = {
 export function MarkdownView({
   text,
   normalizeSoftBreaks = true,
+  sameTabHrefs,
+  html = true,
 }: {
   text: string;
   /**
    * Whether single newlines are promoted to paragraph breaks (`normalizeNewlines`).
    * Correct for LLM/agent output, which routinely separates paragraphs with one
    * newline. WRONG for hand-authored documents (SKILL.md, schedule task
-   * templates) that hard-wrap prose at ~80 columns — there, promoting every
+   * templates) that hard-wrap prose at ~80 columns: there, promoting every
    * wrap point shatters each paragraph into one-line fragments. Pass `false`
    * for authored documents so standard markdown paragraph rules apply.
    */
   normalizeSoftBreaks?: boolean;
+  /**
+   * In-app paths that open in the same tab (exact `href` match), such as the
+   * task page's task id links. Every other link opens in a new tab.
+   */
+  sameTabHrefs?: ReadonlySet<string>;
+  /**
+   * Render HTML tags in the text (Streamdown's `raw` rehype plugin). Pass
+   * `false` for text a person typed, where `Promise<void>` or `<TaskCard>` is
+   * prose: the tags then show as written instead of vanishing.
+   */
+  html?: boolean;
 }) {
   const pretty = tryPrettyJson(text);
   const body =
@@ -175,5 +257,21 @@ export function MarkdownView({
       : normalizeSoftBreaks
         ? normalizeNewlines(text)
         : text;
-  return <Streamdown components={STREAMDOWN_COMPONENTS}>{body}</Streamdown>;
+  const linkPlugins = useSwarmLinkPlugins();
+  const rehypePlugins = useMemo(() => {
+    if (html) return linkPlugins;
+    let cached = noHtmlPluginsCache.get(linkPlugins);
+    if (!cached) {
+      cached = linkPlugins.filter((plugin) => plugin !== defaultRehypePlugins.raw);
+      noHtmlPluginsCache.set(linkPlugins, cached);
+    }
+    return cached;
+  }, [html, linkPlugins]);
+  const markdown = (
+    <Streamdown mode="static" components={STREAMDOWN_COMPONENTS} rehypePlugins={rehypePlugins}>
+      {body}
+    </Streamdown>
+  );
+  if (!sameTabHrefs) return markdown;
+  return <SameTabHrefs.Provider value={sameTabHrefs}>{markdown}</SameTabHrefs.Provider>;
 }

@@ -14,26 +14,27 @@ All images are multi-arch (`linux/amd64` + `linux/arm64`) and published to GitHu
 | `ghcr.io/desplega-ai/agent-swarm` | `Dockerfile` | API server — compiled binary, migrations, script runtimes. Small by design (~400 MB). |
 | `ghcr.io/desplega-ai/agent-swarm-worker` | `Dockerfile.worker` (target `worker-full`) | Full worker — all four harnesses plus the complete dev environment (see below). |
 | `ghcr.io/desplega-ai/agent-swarm-worker:slim` | `Dockerfile.worker` (target `worker-slim`) | Slim worker for CI and E2E — all four harnesses, none of the heavy extras. |
+| `ghcr.io/desplega-ai/agent-swarm-ui` | `Dockerfile.ui` | Dashboard — the static `apps/ui` build served by unprivileged nginx on port 8080. Tagged `latest`, `{VERSION}` and `sha-{GIT_SHA}` (no `slim` or `prod`). |
 
 ### Tag scheme
 
 | Tag | When pushed | Mutability |
 |---|---|---|
 | `latest` / `slim` | Every push to `main` | Mutable — tracks main |
+| `prod` (API and worker only) | When the hosted swarm deploys: 09:00, 14:00 and 19:00 Europe/Madrid if `main` has new images, after each release, or on manual dispatch | Mutable — what the hosted swarm runs; self-hosters pin a `{VERSION}` instead |
 | `{VERSION}` / `{VERSION}-slim` (e.g. `1.123.0`, `1.123.0-slim`) | Only when `package.json` version changes | Immutable — use for reproducible deploys |
 | `sha-{GIT_SHA}` / `sha-{GIT_SHA}-slim` | Every push to `main` | Immutable — exact commit |
 
 ### Full vs slim worker
 
-Both variants ship all four harness CLIs (Claude Code, Codex, pi, opencode), the compiled `agent-swarm` binary, Node.js, Bun, Python, git, `gh`, `pm2`, the `agent-fs` and `wts` CLIs, and the full skill trees for every harness.
+Both variants ship all four harness CLIs (Claude Code, Codex, pi, opencode), the compiled `agent-swarm` binary, Node.js, Bun, Python, git, `gh`, the `agent-fs` and `wts` CLIs, and the full skill trees for every harness.
 
 The **full** image (default, `latest`) additionally includes:
 
 - Build toolchain: `build-essential`, `cmake`, `gcc`/`g++`, Python dev headers
 - Playwright Chromium + `agent-browser` (browser automation, screenshots, E2E testing)
-- PostgreSQL 16 server + pgvector and Redis server (opt-in local services via `SWARM_DEP_POSTGRES_ENABLED` / `SWARM_DEP_REDIS_ENABLED`)
+- PostgreSQL 18 server + pgvector and Redis server (opt-in local services via `SWARM_DEP_POSTGRES_ENABLED` / `SWARM_DEP_REDIS_ENABLED`)
 - GitLab CLI (`glab`), `sentry-cli`, `localtunnel`, `claude-bridge`
-- context-mode plugins for Claude and Codex (the `ctx_*` hooks)
 - Convenience tools: `vim`, `tmux`, `htop`, `tree`
 
 The **slim** image drops all of the above. On the slim image, `SWARM_DEP_POSTGRES_ENABLED` / `SWARM_DEP_REDIS_ENABLED` and `GITLAB_TOKEN` log a warning at boot instead of activating.
@@ -46,6 +47,7 @@ To build locally:
 bun run docker:build:worker        # full  -> agent-swarm-worker:latest
 bun run docker:build:worker:slim   # slim  -> agent-swarm-worker:slim
 bun run docker:build:api           # API   -> agent-swarm-api:latest
+bun run docker:build:ui            # UI    -> agent-swarm-ui:latest
 ```
 
 ## E2B sandbox templates
@@ -71,4 +73,4 @@ Templates are public. See the [E2B provider guide](/docs/guides/e2b-provider-smo
 
 ## Where publishing happens
 
-`.github/workflows/docker-and-deploy.yml` on pushes to `main`: builds and pushes all three image variants per-arch, merges multi-arch manifests, deploys the production compose, notifies Swarm Cloud of new digests, and — on version bumps — publishes E2B templates, the npm package, the git tag, and the GitHub release. PRs only build the API image, the **slim** worker target, and the evals image as a merge-gate check (`.github/workflows/merge-gate.yml`).
+`.github/workflows/docker-and-deploy.yml` on pushes to `main`: builds and pushes all three image variants per-arch, merges multi-arch manifests, builds and pushes the dashboard image for both platforms in one job, moves `latest` / `slim` to the run's digests, notifies Swarm Cloud of new digests, and — on version bumps — publishes E2B templates, the npm package, the git tag, and the GitHub release. PRs only build the API image, the **slim** worker target, and the evals image as a merge-gate check (`.github/workflows/merge-gate.yml`), plus the dashboard image with a smoke test when its inputs change. `.github/workflows/deploy.yml` deploys the production compose three times a day (09:00, 14:00, 19:00 Europe/Madrid) when `main` has new images, after each release (version bump), and on manual dispatch: it moves API and worker `prod` to the newest commit with both images. A UI-only commit to `main` does not trigger the workflow, so it gets no `sha-` dashboard image; the next release publishes `{VERSION}`.

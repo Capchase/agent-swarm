@@ -13,7 +13,19 @@ const SCENARIOS_DIR = join(import.meta.dir);
 // here that exports zero Scenario objects is a mistake (typo'd export shape, forgotten export,
 // wrong `order`/`run` types) and loadScenarios() throws — this is the "did I actually get wired
 // in" check, and it runs on every invocation, not just in CI.
-const NON_SCENARIO_FILES = new Set(["registry.ts", "slack-helpers.ts"]);
+export const NON_SCENARIO_FILES = new Set([
+  "core-helpers.ts",
+  "extension-helpers.ts",
+  "registry.ts",
+  "platform-helpers.ts",
+  "platformb-helpers.ts",
+  "slack-helpers.ts",
+  "slack-http-helpers.ts",
+  "workflow-helpers.ts",
+  "knowledge-helpers.ts",
+  "script-helpers.ts",
+  "sheets-helpers.ts",
+]);
 
 function isScenario(value: unknown): value is Scenario {
   return (
@@ -32,18 +44,28 @@ function isScenario(value: unknown): value is Scenario {
  * in a specific sequence — see the ordering comments in slack-delegation-flag-off-repro.ts and
  * slack-delegation-child-result.ts.
  */
-export async function loadScenarios(): Promise<Scenario[]> {
-  const files = (await readdir(SCENARIOS_DIR))
+/** Scenario file names (not helpers) in this directory, sorted. */
+export async function scenarioFiles(): Promise<string[]> {
+  return (await readdir(SCENARIOS_DIR))
     .filter((file) => file.endsWith(".ts") && !NON_SCENARIO_FILES.has(file))
     .sort();
+}
+
+/** The Scenario objects one scenario file exports. */
+export async function scenariosIn(file: string): Promise<Scenario[]> {
+  const module = (await import(join(SCENARIOS_DIR, file))) as Record<string, unknown>;
+  return Object.values(module).filter(isScenario);
+}
+
+export async function loadScenarios(): Promise<Scenario[]> {
+  const files = await scenarioFiles();
 
   const scenarios: Scenario[] = [];
   const nameOwners = new Map<string, string>();
   const orderOwners = new Map<number, string>();
 
   for (const file of files) {
-    const module = (await import(join(SCENARIOS_DIR, file))) as Record<string, unknown>;
-    const found = Object.values(module).filter(isScenario);
+    const found = await scenariosIn(file);
     if (found.length === 0) {
       throw new Error(
         `${file} exports no Scenario. If it's a shared helper module, add it to ` +
@@ -66,7 +88,30 @@ export async function loadScenarios(): Promise<Scenario[]> {
       }
       orderOwners.set(scenario.order, scenario.name);
 
+      // .github/workflows/slack-visuals.yml starts on slack-*.ts scenario files only.
+      if (
+        scenario.groups?.some((group) => group.startsWith("visuals-")) &&
+        !file.startsWith("slack-")
+      ) {
+        throw new Error(
+          `"${scenario.name}" (${file}) is in a visuals group. Move it to a slack-*.ts file, ` +
+            "or widen the paths in .github/workflows/slack-visuals.yml.",
+        );
+      }
+
       scenarios.push(scenario);
+    }
+  }
+
+  // A rerun replays `needs` before the scenario, so each one must exist and run earlier.
+  const orderOf = new Map(scenarios.map((scenario) => [scenario.name, scenario.order]));
+  for (const scenario of scenarios) {
+    for (const name of scenario.needs ?? []) {
+      const order = orderOf.get(name);
+      if (order === undefined) throw new Error(`${scenario.name} needs unknown scenario ${name}`);
+      if (order >= scenario.order) {
+        throw new Error(`${scenario.name} needs ${name}, which does not run before it`);
+      }
     }
   }
 

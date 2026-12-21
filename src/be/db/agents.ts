@@ -1,3 +1,5 @@
+import { claimsExtensionActor } from "@desplega/extensions/runtime-operations";
+import type { AgentRow as StorageAgentRow } from "@desplega/storage";
 import type {
   Agent,
   AgentAvatar,
@@ -5,14 +7,19 @@ import type {
   AgentLog,
   AgentLogEventType,
   AgentSkill,
+  AgentSlackIcon,
   AgentStatus,
   AgentTask,
   ProviderName,
   RoutingAffinity,
 } from "../../types";
-import { AgentAvatarSchema } from "../../types";
+import { AgentAvatarSchema, AgentSlackIconSchema } from "../../types";
 import { isEnvFlagEnabled } from "../../utils/env-flag";
-import { getDbClient } from "./runtime";
+import { AGENT_TOUCH_MIN_INTERVAL_MS } from "../api-drain";
+import { memoizedRead } from "../request-memo";
+import { getStorage } from "../storage";
+
+const agentsRepo = () => getStorage().repos.agents;
 
 type AgentDependencies = {
   createLogEntry: (entry: {
@@ -22,6 +29,8 @@ type AgentDependencies = {
     newValue?: string;
   }) => Promise<AgentLog>;
   installSystemDefaultSkillsForAgent: (agentId: string) => Promise<AgentSkill[]>;
+  /** File-import assignments waiting for this agent (src/be/import/pending.ts). */
+  resolvePendingImportAssignments: (agent: { id: string; name: string }) => Promise<boolean>;
 };
 
 let dependencies: AgentDependencies;
@@ -35,35 +44,8 @@ export function configureAgentDependencies(value: AgentDependencies): void {
 // Agent Queries
 // ============================================================================
 
-export type AgentRow = {
-  id: string;
-  name: string;
-  isLead: number;
-  status: AgentStatus;
-  description: string | null;
-  role: string | null;
-  capabilities: string | null;
-  maxTasks: number | null;
-  emptyPollCount: number | null;
-  claudeMd: string | null;
-  soulMd: string | null;
-  identityMd: string | null;
-  setupScript: string | null;
-  toolsMd: string | null;
-  heartbeatMd: string | null;
-  lastActivityAt: string | null;
-  provider: string | null;
-  createdAt: string;
-  lastUpdatedAt: string;
-  /** JSON array of env-var names; populated only when status is `waiting_for_credentials`. */
-  credentialMissing: string | null;
-  /** Phase 1.5: per-agent harness provider pushed on worker registration. */
-  harness_provider: string | null;
-  /** Migration 055: worker-self-reported credential snapshot (JSON of AgentCredStatus). NULL = unreported. */
-  cred_status: string | null;
-  /** Migration 119: custom avatar (JSON of AgentAvatar). NULL = deterministic hash-derived fallback. */
-  avatar: string | null;
-};
+/** The storage row type: one canonical shape for the repository and its callers. */
+export type AgentRow = StorageAgentRow;
 
 /** Safe-parse the `avatar` JSON column. Malformed/invalid content (e.g. a
  * hand-edited row, or a future downgrade) falls back to `null` so rendering
@@ -72,6 +54,17 @@ function parseAgentAvatar(raw: string | null): AgentAvatar | null {
   if (!raw) return null;
   try {
     const parsed = AgentAvatarSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Malformed content falls back to `null`, like `parseAgentAvatar`. */
+function parseAgentSlackIcon(raw: string | null): AgentSlackIcon | null {
+  if (!raw) return null;
+  try {
+    const parsed = AgentSlackIconSchema.safeParse(JSON.parse(raw));
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
@@ -91,6 +84,11 @@ export function rowToAgent(row: AgentRow, slim = false): Agent {
     name: row.name,
     isLead: row.isLead === 1,
     status: row.status,
+    runtimePoolId: row.runtime_pool_id ?? null,
+    runtimeProvisionAttempts: row.runtime_provision_attempts ?? 0,
+    runtimeProvisionRetryAt: row.runtime_provision_retry_at ?? null,
+    sourceAgentProfileId: row.sourceAgentProfileId ?? null,
+    sourceAgentProfileRevision: row.sourceAgentProfileRevision ?? null,
     description: row.description ?? undefined,
     role: row.role ?? undefined,
     capabilities: row.capabilities ? JSON.parse(row.capabilities) : [],
@@ -106,6 +104,7 @@ export function rowToAgent(row: AgentRow, slim = false): Agent {
       : null,
     credStatus: row.cred_status ? (JSON.parse(row.cred_status) as AgentCredStatus) : null,
     avatar: parseAgentAvatar(row.avatar),
+    slackIcon: parseAgentSlackIcon(row.slack_icon),
   };
   if (slim) return base;
   return {
@@ -135,13 +134,13 @@ export async function updateAgentCredentialState(
   ready: boolean,
   missing: string[] | null,
 ): Promise<Agent | null> {
-  const prev = await getAgentById(agentId);
+  const prev = await getAgentHeader(agentId);
   const status: AgentStatus = ready ? "idle" : "waiting_for_credentials";
   const missingJson = ready ? null : missing && missing.length > 0 ? JSON.stringify(missing) : null;
-  const row = await getDbClient().get<AgentRow>(
-    "UPDATE agents SET status = ?, credentialMissing = ?, lastUpdatedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *",
-    [status, missingJson, agentId],
-  );
+  const row = await agentsRepo().setAgentColumns(agentId, {
+    status,
+    credentialMissing: missingJson,
+  });
   // Only clear the accumulated empty-poll count on a genuine recovery
   // (waiting_for_credentials -> ready), so routine post-task `ready:true`
   // reports don't clobber a legitimately accumulated count and defeat the
@@ -159,35 +158,63 @@ export async function updateAgentCredentialMissing(
   missing: string[] | null,
 ): Promise<void> {
   const json = missing && missing.length > 0 ? JSON.stringify(missing) : null;
-  await getDbClient().run(
-    "UPDATE agents SET credentialMissing = ?, lastUpdatedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
-    [json, agentId],
-  );
+  await agentsRepo().setAgentColumns(agentId, { credentialMissing: json });
+}
+
+/** An operator deleted this id (agent_history); only restore may reinsert it. */
+export class AgentDeletedError extends Error {
+  constructor(readonly agentId: string) {
+    super(`Agent "${agentId}" was deleted by an operator. Restore it first.`);
+    this.name = "AgentDeletedError";
+  }
+}
+
+/** Whether the latest agent_history event for `agentId` is `deleted`. */
+export async function isAgentDeleted(agentId: string): Promise<boolean> {
+  const last = await agentsRepo().latestHistory(agentId);
+  return last?.event === "deleted";
 }
 
 export async function createAgent(
   agent: Omit<Agent, "id" | "createdAt" | "lastUpdatedAt"> & { id?: string },
 ): Promise<Agent> {
   const id = agent.id ?? crypto.randomUUID();
+  // `extension:` is an extension's actor ID, which its scope rules trust: no agent may hold it.
+  if (claimsExtensionActor(id)) throw new Error(`Agent ID "${id}" cannot start with "extension:"`);
   const maxTasks = agent.maxTasks ?? 1;
-  const row = await getDbClient().get<AgentRow>(
-    "INSERT INTO agents (id, name, isLead, status, maxTasks, provider, harness_provider, createdAt, lastUpdatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) RETURNING *",
-    [
+  // Check and insert share one write transaction (a savepoint inside the caller's), so an
+  // operator delete cannot commit between them. Every agents insert but restore comes here.
+  const storage = getStorage();
+  const row = await storage.transaction(async () => {
+    if (await isAgentDeleted(id)) throw new AgentDeletedError(id);
+    return storage.repos.agents.insertAgent({
       id,
-      agent.name,
-      agent.isLead ? 1 : 0,
-      agent.status,
+      name: agent.name,
+      isLead: agent.isLead === true,
+      status: agent.status,
       maxTasks,
-      agent.provider ?? null,
-      agent.harnessProvider ?? null,
-    ],
-  );
+      provider: agent.provider ?? null,
+      harnessProvider: agent.harnessProvider ?? null,
+      description: agent.description ?? null,
+      role: agent.role ?? null,
+      capabilities: JSON.stringify(agent.capabilities ?? []),
+    });
+  });
   if (!row) throw new Error("Failed to create agent");
   try {
     await dependencies.installSystemDefaultSkillsForAgent(id);
   } catch (err) {
     console.warn(
       "[db] Failed to install system-default skills for new agent:",
+      (err as Error).message,
+    );
+  }
+  let importChanged = false;
+  try {
+    importChanged = await dependencies.resolvePendingImportAssignments({ id, name: agent.name });
+  } catch (err) {
+    console.warn(
+      "[db] Failed to apply pending import assignments for new agent:",
       (err as Error).message,
     );
   }
@@ -198,17 +225,155 @@ export async function createAgent(
       newValue: agent.status,
     });
   } catch {}
-  return rowToAgent(row);
+  return importChanged ? ((await getAgentById(id)) ?? rowToAgent(row)) : rowToAgent(row);
+}
+
+/** Names of the agents among `ids`, in one narrow read; unknown ids are absent. */
+export async function getAgentNamesByIds(ids: readonly string[]): Promise<Map<string, string>> {
+  const rows = await agentsRepo().listAgentNamesByIds([...new Set(ids)]);
+  return new Map(rows.map((row) => [row.id, row.name]));
+}
+
+/** Narrow inline agent fields for hot auth, poll, ping, and capacity reads (no profile markdown). */
+export type AgentHeader = Pick<
+  Agent,
+  | "id"
+  | "name"
+  | "isLead"
+  | "status"
+  | "role"
+  | "capabilities"
+  | "maxTasks"
+  | "emptyPollCount"
+  | "provider"
+  | "harnessProvider"
+  | "lastUpdatedAt"
+>;
+
+/**
+ * Hot-path agent read without the ~32 KB of profile markdown columns.
+ */
+export async function getAgentHeader(id: string): Promise<AgentHeader | null> {
+  // Disjoint keys per projection: a custom agent id can be any string, so a
+  // bare id could equal another agent's projection key. Same kind, so the
+  // same write epoch invalidates both.
+  return memoizedRead("agent", `header\u0000${id}`, async () => {
+    const row = await agentsRepo().findAgentHeaderById(id);
+    return row
+      ? {
+          id: row.id,
+          name: row.name,
+          isLead: row.isLead === 1,
+          status: row.status,
+          role: row.role ?? undefined,
+          capabilities: row.capabilities ? JSON.parse(row.capabilities) : [],
+          maxTasks: row.maxTasks ?? 1,
+          emptyPollCount: row.emptyPollCount ?? 0,
+          provider: (row.provider as ProviderName | null) ?? undefined,
+          harnessProvider: (row.harness_provider as ProviderName | null) ?? null,
+          lastUpdatedAt: row.lastUpdatedAt,
+        }
+      : null;
+  });
 }
 
 export async function getAgentById(id: string): Promise<Agent | null> {
-  const row = await getDbClient().get<AgentRow>("SELECT * FROM agents WHERE id = ?", [id]);
-  return row ? rowToAgent(row) : null;
+  return memoizedRead("agent", `full\u0000${id}`, async () => {
+    const row = await agentsRepo().findAgentById(id);
+    return row ? rowToAgent(row) : null;
+  });
 }
 
-export async function getAllAgents(opts?: { slim?: boolean }): Promise<Agent[]> {
-  const rows = await getDbClient().query<AgentRow>("SELECT * FROM agents ORDER BY name");
+/**
+ * Role stamped on the `ext:<name>` agent row an extension authenticates as
+ * (`src/extensions/identity.ts`). These rows are API identities, not workers:
+ * they are hidden from agent listings and can never be assigned, offered, or
+ * claim tasks. The rows themselves are kept so the extension can keep calling
+ * the API and re-enabling it finds the same identity.
+ */
+export const EXTENSION_AGENT_ROLE = "extension";
+
+/** SQL predicate that drops extension-identity rows from an `agents` scan. */
+export const NOT_EXTENSION_AGENT_SQL = `COALESCE(role, '') != '${EXTENSION_AGENT_ROLE}'`;
+
+export function isExtensionAgent(agent: Pick<Agent, "role"> | null | undefined): boolean {
+  return agent?.role === EXTENSION_AGENT_ROLE;
+}
+
+export function extensionAgentAssignmentError(agent: Pick<Agent, "id" | "name">): string {
+  return `Agent "${agent.name}" (${agent.id}) is an extension identity and cannot be assigned, offered, or scheduled tasks. Target a worker or lead agent instead.`;
+}
+
+/**
+ * Thrown when an ordinary registration or profile update tries to grant the
+ * reserved extension role, or to strip it from an extension identity. Only
+ * `ensureExtensionAgent` may set it.
+ */
+export class ReservedAgentRoleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReservedAgentRoleError";
+  }
+}
+
+/**
+ * Returns the reason a role change is refused, or null when it is allowed.
+ * `allowExtensionRole` is passed only by the extension identity lifecycle.
+ */
+export function reservedRoleViolation(
+  currentRole: string | null | undefined,
+  nextRole: string | undefined,
+  opts?: { allowExtensionRole?: boolean },
+): string | null {
+  if (nextRole === undefined || nextRole === currentRole) return null;
+  if (currentRole === EXTENSION_AGENT_ROLE) {
+    return `Extension identities keep the "${EXTENSION_AGENT_ROLE}" role; it cannot be changed.`;
+  }
+  if (nextRole === EXTENSION_AGENT_ROLE && !opts?.allowExtensionRole) {
+    return `Role "${EXTENSION_AGENT_ROLE}" is reserved for extension identities.`;
+  }
+  return null;
+}
+
+/** Thrown by task creation when the assignee or offer target is an extension identity. */
+export class ExtensionAgentAssignmentError extends Error {
+  constructor(agent: Pick<Agent, "id" | "name">) {
+    super(extensionAgentAssignmentError(agent));
+    this.name = "ExtensionAgentAssignmentError";
+  }
+}
+
+/**
+ * Lists agents ordered by name. Extension identities are excluded unless
+ * `includeExtensions` is set; only the extension identity lifecycle and
+ * name-collision checks need them.
+ */
+export async function getAllAgents(opts?: {
+  slim?: boolean;
+  includeExtensions?: boolean;
+}): Promise<Agent[]> {
+  const rows = await agentsRepo().listAgents({
+    includeExtensions: opts?.includeExtensions === true,
+  });
   return rows.map((row) => rowToAgent(row, opts?.slim ?? false));
+}
+
+/** Counts non-extension agents by status without loading their profile fields. */
+export async function getAgentStatusCounts(): Promise<{
+  total: number;
+  idle: number;
+  busy: number;
+  offline: number;
+}> {
+  const rows = await agentsRepo().countAgentsByStatus();
+  const counts = { total: 0, idle: 0, busy: 0, offline: 0 };
+  for (const { status, count } of rows) {
+    counts.total += count;
+    if (status === "idle" || status === "busy" || status === "offline") {
+      counts[status] = count;
+    }
+  }
+  return counts;
 }
 
 export async function getLeadAgent(): Promise<Agent | null> {
@@ -221,12 +386,23 @@ export async function getLeadAgent(): Promise<Agent | null> {
   return leads.find((a) => a.status !== "offline") ?? leads[0] ?? null;
 }
 
-export async function updateAgentStatus(id: string, status: AgentStatus): Promise<Agent | null> {
-  const oldAgent = await getAgentById(id);
-  const row = await getDbClient().get<AgentRow>(
-    "UPDATE agents SET status = ?, lastUpdatedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? RETURNING *",
-    [status, id],
-  );
+/**
+ * `previous` is the agent row the caller read in the same transaction. Passing it
+ * skips the re-read, and an unchanged status then only bumps `lastUpdatedAt`
+ * (liveness readers such as `listLiveInFlightTaskIds` rely on it) and logs nothing.
+ */
+export async function updateAgentStatus(
+  id: string,
+  status: AgentStatus,
+  opts?: { previous?: Agent },
+): Promise<Agent | null> {
+  const previous = opts?.previous;
+  if (previous && previous.status === status) {
+    const lastUpdatedAt = await agentsRepo().touchAgentUpdatedAt(id);
+    return lastUpdatedAt ? { ...previous, lastUpdatedAt } : null;
+  }
+  const oldAgent = previous ?? (await getAgentHeader(id));
+  const row = await agentsRepo().setAgentColumns(id, { status });
   if (row && oldAgent) {
     try {
       await dependencies.createLogEntry({
@@ -241,11 +417,7 @@ export async function updateAgentStatus(id: string, status: AgentStatus): Promis
 }
 
 export async function updateAgentMaxTasks(id: string, maxTasks: number): Promise<Agent | null> {
-  const row = await getDbClient().get<AgentRow>(
-    `UPDATE agents SET maxTasks = ?, lastUpdatedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE id = ? RETURNING *`,
-    [maxTasks, id],
-  );
+  const row = await agentsRepo().setAgentColumns(id, { maxTasks });
   return row ? rowToAgent(row) : null;
 }
 
@@ -253,11 +425,7 @@ export async function updateAgentProvider(
   id: string,
   provider: ProviderName,
 ): Promise<Agent | null> {
-  const row = await getDbClient().get<AgentRow>(
-    `UPDATE agents SET provider = ?, lastUpdatedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE id = ? RETURNING *`,
-    [provider, id],
-  );
+  const row = await agentsRepo().setAgentColumns(id, { provider });
   return row ? rowToAgent(row) : null;
 }
 
@@ -272,11 +440,9 @@ export async function setAgentHarnessProvider(
   id: string,
   provider: ProviderName | null,
 ): Promise<Agent | null> {
-  const row = await getDbClient().get<AgentRow>(
-    `UPDATE agents SET harness_provider = ?, lastUpdatedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE id = ? RETURNING *`,
-    [provider, id],
-  );
+  const row = await agentsRepo().setAgentColumns(id, {
+    harness_provider: provider,
+  });
   return row ? rowToAgent(row) : null;
 }
 
@@ -295,11 +461,7 @@ export async function updateAgentCredStatus(
   credStatus: AgentCredStatus | null,
 ): Promise<Agent | null> {
   const json = credStatus ? JSON.stringify(credStatus) : null;
-  const row = await getDbClient().get<AgentRow>(
-    `UPDATE agents SET cred_status = ?, lastUpdatedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE id = ? RETURNING *`,
-    [json, id],
-  );
+  const row = await agentsRepo().setAgentColumns(id, { cred_status: json });
   return row ? rowToAgent(row) : null;
 }
 
@@ -312,10 +474,7 @@ export async function updateAgentCredStatus(
  * are still returned — the caller surfaces them as "unreported".
  */
 export async function listAgentsWithCredStatusByProvider(provider: string): Promise<Agent[]> {
-  const rows = await getDbClient().query<AgentRow>(
-    `SELECT * FROM agents WHERE harness_provider = ? ORDER BY name`,
-    [provider],
-  );
+  const rows = await agentsRepo().listAgentsByHarnessProvider(provider);
   return rows.map((row) => rowToAgent(row));
 }
 
@@ -330,21 +489,12 @@ export async function listAgentsWithCredStatusByProvider(provider: string): Prom
 export async function getAgentHarnessProviders(): Promise<
   Array<{ provider: string; count: number }>
 > {
-  const rows = await getDbClient().query<{ provider: string; count: number }>(
-    `SELECT harness_provider AS provider, COUNT(*) AS count
-       FROM agents
-       WHERE harness_provider IS NOT NULL
-       GROUP BY harness_provider
-       ORDER BY harness_provider`,
-  );
+  const rows = await agentsRepo().countAgentsByHarnessProvider();
   return rows.map((r) => ({ provider: r.provider, count: r.count }));
 }
 
 export async function updateAgentActivity(id: string): Promise<void> {
-  await getDbClient().run(
-    `UPDATE agents SET lastActivityAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?`,
-    [id],
-  );
+  await agentsRepo().touchAgentActivity(id);
 }
 
 // ============================================================================
@@ -359,15 +509,7 @@ export const MAX_EMPTY_POLLS = 2;
  * Returns the new count after incrementing.
  */
 export async function incrementEmptyPollCount(agentId: string): Promise<number> {
-  const row = await getDbClient().get<{ emptyPollCount: number }>(
-    `UPDATE agents
-       SET emptyPollCount = emptyPollCount + 1,
-           lastUpdatedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-       WHERE id = ?
-       RETURNING emptyPollCount`,
-    [agentId],
-  );
-  return row?.emptyPollCount ?? 0;
+  return (await agentsRepo().incrementEmptyPollCount(agentId)) ?? 0;
 }
 
 /**
@@ -375,25 +517,20 @@ export async function incrementEmptyPollCount(agentId: string): Promise<number> 
  * Called when a task is assigned or agent re-registers.
  */
 export async function resetEmptyPollCount(agentId: string): Promise<void> {
-  await getDbClient().run(
-    `UPDATE agents
-     SET emptyPollCount = 0,
-         lastUpdatedAt = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-     WHERE id = ?`,
-    [agentId],
-  );
+  const touchedSince = new Date(Date.now() - AGENT_TOUCH_MIN_INTERVAL_MS).toISOString();
+  await agentsRepo().resetEmptyPollCount(agentId, touchedSince);
 }
 
 /**
  * Check if an agent has exceeded the maximum empty poll count.
  */
 export async function shouldBlockPolling(agentId: string): Promise<boolean> {
-  const agent = await getAgentById(agentId);
+  const agent = await getAgentHeader(agentId);
   return (agent?.emptyPollCount ?? 0) >= MAX_EMPTY_POLLS;
 }
 
 export async function deleteAgent(id: string): Promise<boolean> {
-  const agent = await getAgentById(id);
+  const agent = await getAgentHeader(id);
   if (agent) {
     try {
       await dependencies.createLogEntry({
@@ -403,8 +540,7 @@ export async function deleteAgent(id: string): Promise<boolean> {
       });
     } catch {}
   }
-  const result = await getDbClient().run("DELETE FROM agents WHERE id = ?", [id]);
-  return result.changes > 0;
+  return (await agentsRepo().deleteAgent(id)) > 0;
 }
 
 // ============================================================================
@@ -424,20 +560,21 @@ export async function deleteAgent(id: string): Promise<boolean> {
  * that created it, which would otherwise consume the lead's own capacity.
  */
 export async function getActiveTaskCount(agentId: string): Promise<number> {
-  const result = await getDbClient().get<{ count: number }>(
-    `SELECT COUNT(*) as count FROM agent_tasks
-     WHERE (agentId = ? AND status = 'in_progress')
-        OR (offeredTo = ? AND status = 'reviewing')`,
-    [agentId, agentId],
-  );
-  return result?.count ?? 0;
+  return agentsRepo().countActiveTasks(agentId);
+}
+
+/** `getActiveTaskCount` for many agents in one query. An agent with no active task maps to absent. */
+export async function getActiveTaskCounts(
+  agentIds: readonly string[],
+): Promise<Map<string, number>> {
+  return agentsRepo().countActiveTasksByAgent(agentIds);
 }
 
 /**
  * Check if an agent has capacity to accept more tasks.
  */
 export async function hasCapacity(agentId: string): Promise<boolean> {
-  const agent = await getAgentById(agentId);
+  const agent = await getAgentHeader(agentId);
   if (!agent) return false;
   const activeCount = await getActiveTaskCount(agentId);
   return activeCount < (agent.maxTasks ?? 1);
@@ -447,7 +584,7 @@ export async function hasCapacity(agentId: string): Promise<boolean> {
  * Get remaining capacity (available task slots) for an agent.
  */
 export async function getRemainingCapacity(agentId: string): Promise<number> {
-  const agent = await getAgentById(agentId);
+  const agent = await getAgentHeader(agentId);
   if (!agent) return 0;
   const activeCount = await getActiveTaskCount(agentId);
   return Math.max(0, (agent.maxTasks ?? 1) - activeCount);
@@ -459,7 +596,7 @@ export async function getRemainingCapacity(agentId: string): Promise<number> {
  * Does not modify 'offline' status.
  */
 export async function updateAgentStatusFromCapacity(agentId: string): Promise<void> {
-  const agent = await getAgentById(agentId);
+  const agent = await getAgentHeader(agentId);
   if (!agent || agent.status === "offline") return;
   // `waiting_for_credentials` is owned by the worker's credential-wait
   // tick — task-completion shouldn't accidentally promote a blocked agent
@@ -501,7 +638,7 @@ export function isPoolAffinityEnforcementEnabled(): boolean {
 export async function buildRoutingAffinityFromAgent(
   agentId: string,
 ): Promise<RoutingAffinity | null> {
-  const agent = await getAgentById(agentId);
+  const agent = await getAgentHeader(agentId);
   if (!agent) return null;
   return {
     sourceAgentId: agent.id,
@@ -516,11 +653,13 @@ export async function buildRoutingAffinityFromAgent(
  * `task-action claim`, `autoAssignPoolTasks`) MUST use before handing a task
  * to an agent. Exact-match on the snapshotted role string (no keyword
  * taxonomy in v1); `harnessProvider` is informational only and never
- * enforced (native session resume is deprecated). Missing role data on
- * either side is treated as INELIGIBLE — never fail-open to "anyone" — so a
- * capability-only requirement (no `role` set) can only ever be claimed by
- * its `sourceAgentId`, and otherwise queues until the starvation escalation
- * hands it to the Lead. Lead-only work is different: any Lead may claim it
+ * enforced (native session resume is deprecated). A caller-declared affinity
+ * (no `role`, no `sourceAgentId`, e.g. `requiredCapabilities` on send-task)
+ * matches on capabilities alone: any agent holding every required capability
+ * is eligible. A snapshot affinity (has `sourceAgentId`) with missing role
+ * data on either side stays INELIGIBLE — never fail-open to "anyone" — so it
+ * can only be claimed by its `sourceAgentId`, and otherwise queues until the
+ * starvation escalation hands it to the Lead. Lead-only work is different: any Lead may claim it
  * (subject to explicitly required capabilities), because its source/role is
  * only recovery provenance and must not turn a worker's old role into a
  * constraint on the Lead pool.
@@ -529,6 +668,8 @@ export function isAgentEligibleForTask(
   agent: Pick<Agent, "id" | "isLead" | "role" | "capabilities">,
   task: Pick<AgentTask, "routingAffinity" | "routingAffinityInvalid">,
 ): boolean {
+  // Extension identities are API principals, never task executors.
+  if (isExtensionAgent(agent)) return false;
   const affinity = task.routingAffinity;
   // A malformed persisted blob is a security boundary failure, not an
   // untagged task. Quarantine it from every assignment/claim path.
@@ -549,8 +690,28 @@ export function isAgentEligibleForTask(
 
   if (affinity.sourceAgentId && affinity.sourceAgentId === agent.id) return true; // Own work.
 
+  // A caller-declared capability requirement (`send-task`/`task-action`
+  // `requiredCapabilities`) carries neither `role` nor `sourceAgentId` — those
+  // are only stamped by `buildRoutingAffinityFromAgent` snapshots. Match it on
+  // capabilities alone; requiring a role here made every such task unclaimable
+  // and every direct assignment inheriting it rejected (issue #1601).
+  if (!affinity.role && !affinity.sourceAgentId) return hasRequiredCapabilities();
+
   if (!agent.role || !affinity.role) return false; // Missing role data — no fail-open.
   if (agent.role !== affinity.role) return false;
 
   return hasRequiredCapabilities();
+}
+
+/**
+ * Tasks created per UTC day for one agent, oldest first, over the last `days`
+ * days. Days with no tasks are omitted; the caller fills the gaps. Backs the
+ * dashboard activity heatmap on /agents/:id.
+ */
+export async function getAgentDailyTaskCounts(
+  agentId: string,
+  days: number,
+): Promise<{ date: string; count: number }[]> {
+  const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+  return agentsRepo().dailyTaskCounts(agentId, since);
 }

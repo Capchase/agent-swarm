@@ -18,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { cn } from "@/lib/utils";
+import { withNavInstant } from "../../lib/nav-instant";
 
 const SIDEBAR_COOKIE_NAME = "sidebar_state";
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7;
@@ -34,6 +35,9 @@ type SidebarContextProps = {
   setOpenMobile: (open: boolean) => void;
   isMobile: boolean;
   toggleSidebar: () => void;
+  /** The narrow layout's sheet opens and closes in one frame. */
+  mobileInstant: boolean;
+  setMobileInstant: (instant: boolean) => void;
 };
 
 const SidebarContext = React.createContext<SidebarContextProps | null>(null);
@@ -62,6 +66,10 @@ function SidebarProvider({
 }) {
   const isMobile = useIsMobile();
   const [openMobile, setOpenMobile] = React.useState(false);
+  // True while the last open or close of the narrow layout's sheet came from
+  // the keyboard (Ctrl+B, Escape): the sheet then lands in one frame. A tap on
+  // the trigger or the backdrop sets it back, so pointer toggles still slide.
+  const [mobileInstant, setMobileInstant] = React.useState(false);
 
   // This is the internal state of the sidebar.
   // We use openProp and setOpenProp for control from outside the component.
@@ -84,21 +92,29 @@ function SidebarProvider({
 
   // Helper to toggle the sidebar.
   const toggleSidebar = React.useCallback(() => {
+    setMobileInstant(false);
     return isMobile ? setOpenMobile((open) => !open) : setOpen((open) => !open);
   }, [isMobile, setOpen, setOpenMobile]);
 
-  // Adds a keyboard shortcut to toggle the sidebar.
+  // Adds a keyboard shortcut to toggle the sidebar. A keyboard toggle gets no
+  // animation (DESIGN.md § Motion): the rail snaps and the narrow layout's
+  // sheet lands in one frame; a click still glides or slides.
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === SIDEBAR_KEYBOARD_SHORTCUT && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
-        toggleSidebar();
+        if (isMobile) {
+          setMobileInstant(true);
+          setOpenMobile((open) => !open);
+        } else {
+          withNavInstant(toggleSidebar);
+        }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [toggleSidebar]);
+  }, [isMobile, toggleSidebar]);
 
   // We add a state so that we can do data-state="expanded" or "collapsed".
   // This makes it easier to style the sidebar with Tailwind classes.
@@ -113,8 +129,10 @@ function SidebarProvider({
       openMobile,
       setOpenMobile,
       toggleSidebar,
+      mobileInstant,
+      setMobileInstant,
     }),
-    [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar],
+    [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar, mobileInstant],
   );
 
   return (
@@ -154,7 +172,8 @@ function Sidebar({
   variant?: "sidebar" | "floating" | "inset";
   collapsible?: "offcanvas" | "icon" | "none";
 }) {
-  const { isMobile, state, openMobile, setOpenMobile } = useSidebar();
+  const { isMobile, state, openMobile, setOpenMobile, mobileInstant, setMobileInstant } =
+    useSidebar();
 
   if (collapsible === "none") {
     return (
@@ -175,6 +194,9 @@ function Sidebar({
     return (
       <Sheet open={openMobile} onOpenChange={setOpenMobile} {...props}>
         <SheetContent
+          instant={mobileInstant}
+          onEscapeKeyDown={() => setMobileInstant(true)}
+          onPointerDownOutside={() => setMobileInstant(false)}
           data-sidebar="sidebar"
           data-slot="sidebar"
           data-mobile="true"
@@ -235,7 +257,7 @@ function Sidebar({
         <div
           data-sidebar="sidebar"
           data-slot="sidebar-inner"
-          className="bg-sidebar group-data-[variant=floating]:border-sidebar-border flex h-full w-full flex-col group-data-[variant=floating]:rounded-lg group-data-[variant=floating]:border group-data-[variant=floating]:shadow-sm"
+          className="bg-sidebar group-data-[variant=floating]:border-border flex h-full w-full flex-col group-data-[variant=floating]:overflow-hidden group-data-[variant=floating]:rounded-xl group-data-[variant=floating]:border"
         >
           {children}
         </div>
@@ -253,7 +275,7 @@ function SidebarTrigger({ className, onClick, ...props }: React.ComponentProps<t
       data-slot="sidebar-trigger"
       variant="ghost"
       size="icon"
-      className={cn("size-7", className)}
+      className={cn("hit-area size-7", className)}
       onClick={(event) => {
         onClick?.(event);
         toggleSidebar();
@@ -278,13 +300,19 @@ function SidebarRail({ className, ...props }: React.ComponentProps<"button">) {
       onClick={toggleSidebar}
       title="Toggle Sidebar"
       className={cn(
-        // No resize cursor (stock shadcn ships w/e-resize): the rail is a
-        // click TOGGLE, not a drag handle — ↔ arrows promise resizing that
-        // doesn't exist (Taras). Normal cursor like the rest of the sidebar.
-        "hover:after:bg-sidebar-border absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-all ease-swift group-data-[side=left]:-right-4 group-data-[side=right]:left-0 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] sm:flex",
-        "hover:group-data-[collapsible=offcanvas]:bg-sidebar group-data-[collapsible=offcanvas]:translate-x-0 group-data-[collapsible=offcanvas]:after:left-full",
-        "[[data-side=left][data-collapsible=offcanvas]_&]:-right-2",
-        "[[data-side=right][data-collapsible=offcanvas]_&]:-left-2",
+        // Cursor: col-resize, set in globals.css (an un-layered rule there
+        // would beat a utility class here). A click toggles.
+        // Hit area: 16px, 8px inside the edge and 8px outside. Keep it
+        // narrow: the outside half lies over the page, and full-bleed pages
+        // (the sessions v2 sidebar) put controls right at that edge, so a
+        // wider rail steals their clicks. The header's collapse and expand
+        // buttons are the main target. The inside half stops at the
+        // sidebar's 8px gutter, so it never covers a nav row. The 2px line
+        // sits on the edge, outside the sidebar.
+        "hover:after:bg-sidebar-foreground/20 absolute inset-y-0 z-20 hidden w-4 transition-[left,right,background-color] ease-swift group-data-[side=left]:-right-2 group-data-[side=right]:-left-2 after:absolute after:inset-y-0 after:left-2 after:w-[2px] group-data-[side=right]:after:left-1.5 sm:flex",
+        "hover:group-data-[collapsible=offcanvas]:bg-sidebar",
+        "[[data-side=left][data-collapsible=offcanvas]_&]:-right-3 [[data-side=left][data-collapsible=offcanvas]_&]:after:left-full",
+        "[[data-side=right][data-collapsible=offcanvas]_&]:-left-3 [[data-side=right][data-collapsible=offcanvas]_&]:after:left-full",
         className,
       )}
       {...props}
@@ -292,9 +320,11 @@ function SidebarRail({ className, ...props }: React.ComponentProps<"button">) {
   );
 }
 
-function SidebarInset({ className, ...props }: React.ComponentProps<"main">) {
+// A div, not shadcn's `main`: the app shell renders its own
+// `<main id="main-content">` inside it, and a page has one `main` landmark.
+function SidebarInset({ className, ...props }: React.ComponentProps<"div">) {
   return (
-    <main
+    <div
       data-slot="sidebar-inset"
       className={cn(
         "bg-background relative flex min-w-0 w-full flex-1 flex-col overflow-x-hidden",
@@ -356,7 +386,11 @@ function SidebarContent({ className, ...props }: React.ComponentProps<"div">) {
       data-slot="sidebar-content"
       data-sidebar="content"
       className={cn(
-        "flex min-h-0 flex-1 flex-col gap-2 overflow-auto group-data-[collapsible=icon]:overflow-hidden",
+        // Collapsed (icon mode) still scrolls vertically: stock shadcn sets
+        // overflow-hidden, which cut off the lower nav icons on short
+        // windows. Only x is clipped (labels during the width transition),
+        // and the scrollbar is hidden so it does not shift the 48px rail.
+        "flex min-h-0 flex-1 flex-col gap-2 overflow-auto group-data-[collapsible=icon]:overflow-x-hidden group-data-[collapsible=icon]:[scrollbar-width:none] group-data-[collapsible=icon]:[&::-webkit-scrollbar]:hidden",
         className,
       )}
       {...props}
@@ -688,5 +722,6 @@ export {
   SidebarRail,
   SidebarSeparator,
   SidebarTrigger,
+  SIDEBAR_KEYBOARD_SHORTCUT,
   useSidebar,
 };

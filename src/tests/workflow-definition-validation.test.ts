@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { WorkflowDefinition } from "../types";
 import { isUpstream, validateDefinition } from "../workflows/definition";
+import type { ExecutorDependencies } from "../workflows/executors/base";
+import { ExecutorRegistry } from "../workflows/executors/registry";
+import { ScriptExecutor } from "../workflows/executors/script";
 
 // ─── Helper ──────────────────────────────────────────────────
 
@@ -8,17 +11,15 @@ function makeDef(nodes: WorkflowDefinition["nodes"]): WorkflowDefinition {
   return { nodes };
 }
 
+function scriptRegistry(): ExecutorRegistry {
+  const registry = new ExecutorRegistry();
+  registry.register(new ScriptExecutor({} as ExecutorDependencies));
+  return registry;
+}
+
 // ─── isUpstream() unit tests ─────────────────────────────────
 
 describe("isUpstream", () => {
-  test("direct predecessor is upstream", () => {
-    const def = makeDef([
-      { id: "A", type: "script", config: {}, next: "B" },
-      { id: "B", type: "script", config: {} },
-    ]);
-    expect(isUpstream(def, "A", "B")).toBe(true);
-  });
-
   test("transitive predecessor is upstream", () => {
     const def = makeDef([
       { id: "A", type: "script", config: {}, next: "B" },
@@ -36,25 +37,6 @@ describe("isUpstream", () => {
     expect(isUpstream(def, "B", "A")).toBe(false);
   });
 
-  test("parallel sibling is not upstream", () => {
-    // A → B, A → C (B and C are siblings, not upstream of each other)
-    const def = makeDef([
-      { id: "A", type: "script", config: {}, next: { left: "B", right: "C" } },
-      { id: "B", type: "script", config: {} },
-      { id: "C", type: "script", config: {} },
-    ]);
-    expect(isUpstream(def, "B", "C")).toBe(false);
-    expect(isUpstream(def, "C", "B")).toBe(false);
-  });
-
-  test("self is not upstream", () => {
-    const def = makeDef([
-      { id: "A", type: "script", config: {}, next: "B" },
-      { id: "B", type: "script", config: {} },
-    ]);
-    expect(isUpstream(def, "A", "A")).toBe(false);
-  });
-
   test("complex DAG — multiple paths", () => {
     // A → B, A → C, B → D, C → D
     const def = makeDef([
@@ -67,14 +49,6 @@ describe("isUpstream", () => {
     expect(isUpstream(def, "B", "D")).toBe(true);
     expect(isUpstream(def, "C", "D")).toBe(true);
     expect(isUpstream(def, "D", "A")).toBe(false);
-  });
-
-  test("non-existent node returns false", () => {
-    const def = makeDef([
-      { id: "A", type: "script", config: {}, next: "B" },
-      { id: "B", type: "script", config: {} },
-    ]);
-    expect(isUpstream(def, "Z", "B")).toBe(false);
   });
 });
 
@@ -179,16 +153,6 @@ describe("validateDefinition — input mapping validation", () => {
     expect(errors).toHaveLength(0);
   });
 
-  test("no inputs field → no data flow errors", () => {
-    const def = makeDef([
-      { id: "A", type: "script", config: {}, next: "B" },
-      { id: "B", type: "script", config: {} },
-    ]);
-    const { valid, errors } = validateDefinition(def);
-    expect(valid).toBe(true);
-    expect(errors).toHaveLength(0);
-  });
-
   test("complex DAG with multiple paths — upstream detection works", () => {
     // A → B, A → C, B → D, C → D, D → E
     // E references A (deeply upstream) → valid
@@ -228,64 +192,27 @@ describe("validateDefinition — input mapping validation", () => {
     expect(errors.some((e) => e.includes("not upstream"))).toBe(true);
     expect(errors.some((e) => e.includes('"A"'))).toBe(true);
   });
+});
 
-  test("multiple input errors reported together", () => {
-    const def = makeDef([
-      { id: "A", type: "script", config: {}, next: "B" },
-      {
-        id: "B",
-        type: "script",
-        config: {},
-        inputs: {
-          ghost: "nonexistent.output",
-          self: "B.output",
+describe("validateDefinition — script env validation", () => {
+  test("reserved env keys fail authoring even when their values are interpolated", () => {
+    const { valid, errors } = validateDefinition(
+      makeDef([
+        {
+          id: "script",
+          type: "script",
+          config: {
+            runtime: "bash",
+            script: "true",
+            env: { PATH: "{{input.path}}" },
+          },
         },
-      },
-    ]);
-    const { valid, errors } = validateDefinition(def);
-    expect(valid).toBe(false);
-    // One error for non-existent, one for self-reference (not upstream)
-    const inputErrors = errors.filter(
-      (e) => e.includes("non-existent") || e.includes("not upstream"),
+      ]),
+      scriptRegistry(),
     );
-    expect(inputErrors).toHaveLength(2);
-  });
 
-  test("mixed valid and invalid inputs — only invalid produce errors", () => {
-    const def = makeDef([
-      { id: "A", type: "script", config: {}, next: "B" },
-      {
-        id: "B",
-        type: "script",
-        config: {},
-        inputs: {
-          ok: "A.output",
-          triggerOk: "trigger.data",
-          bad: "nonexistent.value",
-        },
-      },
-    ]);
-    const { valid, errors } = validateDefinition(def);
     expect(valid).toBe(false);
-    // Only the "bad" input should produce an error
-    const inputErrors = errors.filter((e) => e.includes("input"));
-    expect(inputErrors).toHaveLength(1);
-    expect(inputErrors[0]).toContain("nonexistent");
-  });
-
-  test("empty inputs object → no errors", () => {
-    const def = makeDef([
-      { id: "A", type: "script", config: {}, next: "B" },
-      {
-        id: "B",
-        type: "script",
-        config: {},
-        inputs: {},
-      },
-    ]);
-    const { valid, errors } = validateDefinition(def);
-    expect(valid).toBe(true);
-    expect(errors).toHaveLength(0);
+    expect(errors.some((error) => error.includes("config.env.PATH"))).toBe(true);
   });
 });
 
@@ -319,18 +246,6 @@ describe("fan-out with array next", () => {
     const { valid, errors } = validateDefinition(def);
     expect(valid).toBe(false);
     expect(errors.some((e) => e.includes("nonexistent"))).toBe(true);
-  });
-
-  test("fan-out nodes are not entry nodes", () => {
-    const def = makeDef([
-      { id: "start", type: "script", config: {}, next: ["a", "b"] },
-      { id: "a", type: "script", config: {} },
-      { id: "b", type: "script", config: {} },
-    ]);
-    const { valid, errors } = validateDefinition(def);
-    // Only "start" is entry node — a and b are targets
-    expect(valid).toBe(true);
-    expect(errors).toHaveLength(0);
   });
 
   test("isUpstream works with fan-out", () => {

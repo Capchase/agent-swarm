@@ -1,5 +1,6 @@
 import pkg from "../../package.json";
 import { scrubSecrets } from "../utils/secret-scrubber";
+import { resolveCodexCommand } from "./runtime-dependencies";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const CLOSE_GRACE_MS = 250;
@@ -26,6 +27,7 @@ export interface CodexAppServerOptions {
   env: Readonly<Record<string, string | undefined>>;
   requestTimeoutMs?: number;
   onStderr?: (line: string) => void;
+  configOverrides?: Readonly<Record<string, CodexConfigValue | undefined>>;
 }
 
 type PendingRequest = {
@@ -53,6 +55,25 @@ export class CodexAppServerRpcError extends Error {
   }
 }
 
+/** `-c key=<TOML value>` pairs, one per top-level key; tables become inline tables. */
+export function configOverrideArgs(
+  overrides: Readonly<Record<string, CodexConfigValue | undefined>> = {},
+): string[] {
+  return Object.entries(overrides).flatMap(([key, value]) =>
+    value === undefined ? [] : ["-c", `${key}=${tomlValue(value)}`],
+  );
+}
+
+function tomlValue(value: CodexConfigValue): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return `[${value.map(tomlValue).join(", ")}]`;
+  const fields = Object.entries(value as Record<string, CodexConfigValue | undefined>).flatMap(
+    ([key, field]) => (field === undefined ? [] : [`${JSON.stringify(key)} = ${tomlValue(field)}`]),
+  );
+  return `{ ${fields.join(", ")} }`;
+}
+
 /** Thin JSONL client for one `codex app-server --listen stdio://` process. */
 export class CodexAppServer {
   private readonly proc: ReturnType<typeof Bun.spawn>;
@@ -78,8 +99,14 @@ export class CodexAppServer {
     }
     this.onStderr = options.onStderr;
 
-    const codexPath = options.codexPath ?? resolveCodexPath(options.env.PATH);
-    const command = [codexPath, "app-server", "--listen", "stdio://"];
+    const codexPath = options.codexPath ?? resolveCodexCommand(options.env);
+    const command = [
+      codexPath,
+      ...configOverrideArgs(options.configOverrides),
+      "app-server",
+      "--listen",
+      "stdio://",
+    ];
 
     const env = Object.fromEntries(
       Object.entries(options.env).filter(
@@ -110,9 +137,9 @@ export class CodexAppServer {
     void this.ready.catch(() => {});
   }
 
-  async request<T>(method: string, params?: unknown): Promise<T> {
+  async request<T>(method: string, params?: unknown, options?: { timeoutMs: number }): Promise<T> {
     await this.ready;
-    return this.requestRaw<T>(method, params);
+    return this.requestRaw<T>(method, params, options?.timeoutMs);
   }
 
   get version(): string | undefined {
@@ -158,7 +185,11 @@ export class CodexAppServer {
     this.write({ method: "initialized" });
   }
 
-  private requestRaw<T>(method: string, params?: unknown): Promise<T> {
+  private requestRaw<T>(
+    method: string,
+    params?: unknown,
+    timeoutMs = this.requestTimeoutMs,
+  ): Promise<T> {
     if (this.terminalError) return Promise.reject(this.terminalError);
     if (this.closePromise) return Promise.reject(new Error("Codex app-server closed"));
 
@@ -166,8 +197,8 @@ export class CodexAppServer {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Codex app-server ${method} timed out after ${this.requestTimeoutMs}ms`));
-      }, this.requestTimeoutMs);
+        reject(new Error(`Codex app-server ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
       this.pending.set(id, {
         method,
         resolve: resolve as (value: unknown) => void,
@@ -380,16 +411,6 @@ async function readLines(
     }
   } finally {
     reader.releaseLock();
-  }
-}
-
-function resolveCodexPath(path: string | undefined): string {
-  const fromPath = Bun.which("codex", { PATH: path ?? process.env.PATH });
-  if (fromPath) return fromPath;
-  try {
-    return Bun.resolveSync("@openai/codex/bin/codex.js", import.meta.dir);
-  } catch {
-    return "codex";
   }
 }
 

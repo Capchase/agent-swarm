@@ -2,7 +2,7 @@
  * Conversion utilities between CodexOAuthCredentials (our internal type)
  * and ~/.codex/auth.json (the format the Codex CLI reads natively).
  *
- * The Codex CLI expects auth.json in this exact format:
+ * The Codex CLI expects these native auth.json fields:
  * {
  *   "auth_mode": "chatgpt",
  *   "OPENAI_API_KEY": null,
@@ -14,6 +14,7 @@
  *   },
  *   "last_refresh": "<ISO 8601>"
  * }
+ * Swarm also writes optional `expires` metadata for lossless conversion.
  *
  * Note: `id_token` is set to the `access_token` value because the token
  * exchange endpoint doesn't return a separate `id_token`. This matches
@@ -22,29 +23,26 @@
  * purposes and doesn't validate it as a separate JWT.
  */
 
-import { extractChatgptUserId } from "./flow.js";
+import { codexPlanFromClaim } from "../../utils/subscription-plans.js";
+import { decodeJwt, extractChatgptPlanType, extractChatgptUserId } from "./flow.js";
 import type { CodexAuthJson, CodexOAuthCredentials } from "./types.js";
 
 /**
- * Derive the slot-unique `keySuffix` used to identify a Codex OAuth
- * credential in logs, failure messages, and the `codex-auth-watch` KV bench
- * namespace. Prefers the per-grant `chatgpt_user_id` so two slots
- * authenticated against the same ChatGPT Team workspace get distinct
- * suffixes; falls back to `accountId` when the token can't be decoded or
- * lacks the claim — preserves callers for any unexpected token shape, at the
- * cost of re-introducing the slot-collision bug for that specific slot only.
- * The warn is a deliberate canary.
+ * Derive the slot-unique `keySuffix` that identifies a Codex OAuth pool slot
+ * in `api_key_status`, the `codex-auth-watch` KV bench namespace, task
+ * history, logs and failure messages: `<last 5 of chatgpt_user_id>-<slot>`.
+ *
+ * The slot is part of the identity because two slots signed in by the same
+ * ChatGPT user carry the same `chatgpt_user_id`, and a shared suffix made
+ * them share one status row and one bench marker: an auth failure on one slot
+ * benched the other. Slot keys (`codex_oauth_<n>`) are stable; deleting an
+ * account never renumbers the others. The user tail keeps the suffix
+ * readable and gives a re-login by a different user a fresh status row.
+ * `accountId` stands in for the tail when the token has no user claim.
  */
-export function deriveCodexKeySuffix(accessToken: string, accountId: string): string {
+export function deriveCodexKeySuffix(accessToken: string, accountId: string, slot: number): string {
   const userId = extractChatgptUserId(accessToken);
-  const suffixSource = userId ?? accountId;
-  if (!userId) {
-    console.warn(
-      "[codex-oauth] No chatgpt_user_id in JWT — falling back to account_id for keySuffix derivation. " +
-        "If two slots share an account, their suffixes will collide.",
-    );
-  }
-  return suffixSource.slice(-5);
+  return `${(userId ?? accountId).slice(-5)}-${slot}`;
 }
 
 export function authJsonToCredentialSelection(auth: CodexAuthJson, slot = 0, total = 1) {
@@ -55,9 +53,12 @@ export function authJsonToCredentialSelection(auth: CodexAuthJson, slot = 0, tot
     selected: auth.tokens.account_id,
     index: slot,
     total,
-    keySuffix: deriveCodexKeySuffix(auth.tokens.access_token, auth.tokens.account_id),
+    keySuffix: deriveCodexKeySuffix(auth.tokens.access_token, auth.tokens.account_id, slot),
     keyType: "CODEX_OAUTH",
     isRateLimitFallback: false,
+    // The ChatGPT plan rides in the token itself (`chatgpt_plan_type`).
+    planRaw: extractChatgptPlanType(auth.tokens.access_token),
+    plan: codexPlanFromClaim(extractChatgptPlanType(auth.tokens.access_token)),
   };
 }
 
@@ -93,15 +94,31 @@ export function credentialsToAuthJson(
       refresh_token: includeRefreshToken ? creds.refresh : "",
       account_id: creds.accountId,
     },
-    last_refresh: new Date(creds.expires).toISOString(),
+    last_refresh: new Date().toISOString(),
+    // Swarm-only metadata keeps opaque-token round trips lossless. Codex
+    // ignores this field and may drop it when it rewrites auth.json.
+    expires: creds.expires,
   };
 }
 
 export function authJsonToCredentials(auth: CodexAuthJson): CodexOAuthCredentials {
+  // A CLI refresh may replace the access token and discard our metadata.
+  // Prefer its JWT expiry, which describes the token actually in the file.
+  const exp = decodeJwt(auth.tokens.access_token)?.exp;
+  const jwtExpires = typeof exp === "number" ? exp * 1000 : NaN;
+  const expires =
+    Number.isFinite(jwtExpires) && jwtExpires >= 0
+      ? jwtExpires
+      : typeof auth.expires === "number" && Number.isFinite(auth.expires)
+        ? auth.expires
+        : new Date(auth.last_refresh).getTime();
+
   return {
     access: auth.tokens.access_token,
     refresh: auth.tokens.refresh_token,
-    expires: new Date(auth.last_refresh).getTime(),
+    // Legacy swarm files put expiry in last_refresh; keep that fallback
+    // only when neither the token nor the explicit metadata carries it.
+    expires,
     accountId: auth.tokens.account_id,
   };
 }

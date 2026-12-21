@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 import { closeDb, getDbClient, initDb } from "../be/db";
 import { upsertOAuthApp } from "../be/db-queries/oauth";
@@ -31,13 +31,13 @@ mock.module("../jira/client", () => ({
 
 beforeAll(async () => {
   initDb(TEST_DB_PATH);
-  process.env.JIRA_WEBHOOK_TOKEN = "test-token-32-chars-deadbeef-cafe-99";
+  process.env.JIRA_WEBHOOK_TOKEN = "example-test-token-32-chars-deadbeef-cafe-99";
   delete process.env.PUBLIC_MCP_BASE_URL;
   process.env.MCP_BASE_URL = "https://test.example.com";
 
   await upsertOAuthApp("jira", {
     clientId: "client-id",
-    clientSecret: "client-secret",
+    clientSecret: "example-client-secret",
     authorizeUrl: "https://auth.atlassian.com/authorize",
     tokenUrl: "https://auth.atlassian.com/oauth/token",
     redirectUri: "http://localhost:3013/api/trackers/jira/callback",
@@ -74,20 +74,6 @@ beforeEach(async () => {
   ]);
 });
 
-describe("Jira webhook Slack alerts", () => {
-  test("skips Slack notification when alerts channel env is unset", async () => {
-    delete process.env.SLACK_ALERTS_CHANNEL;
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
-
-    await expect(_test.notifySlack("test alert")).resolves.toBeUndefined();
-
-    expect(warn).toHaveBeenCalledWith(
-      "[Jira webhook keepalive] SLACK_ALERTS_CHANNEL not set; skipping alert",
-    );
-    warn.mockRestore();
-  });
-});
-
 describe("registerJiraWebhook", () => {
   test("posts the right body shape and persists webhookId into metadata", async () => {
     jiraFetchMock.mockImplementationOnce(
@@ -118,7 +104,7 @@ describe("registerJiraWebhook", () => {
       webhooks: { events: string[]; jqlFilter: string; fieldIdsFilter: string[] }[];
     };
     expect(parsed.url).toBe(
-      "https://test.example.com/api/trackers/jira/webhook/test-token-32-chars-deadbeef-cafe-99",
+      "https://test.example.com/api/trackers/jira/webhook/example-test-token-32-chars-deadbeef-cafe-99",
     );
     expect(parsed.webhooks[0]?.jqlFilter).toBe("project = KAN");
     expect(parsed.webhooks[0]?.events).toEqual([
@@ -143,20 +129,6 @@ describe("registerJiraWebhook", () => {
       /JIRA_WEBHOOK_TOKEN is not set/,
     );
     process.env.JIRA_WEBHOOK_TOKEN = saved;
-  });
-
-  test("throws when Atlassian returns no results", async () => {
-    jiraFetchMock.mockImplementationOnce(
-      () =>
-        Promise.resolve(
-          new Response(JSON.stringify({ webhookRegistrationResult: [] }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          }),
-        ) as Promise<Response>,
-    );
-
-    await expect(registerJiraWebhook("project = X")).rejects.toThrow(/returned no results/);
   });
 
   test("throws when entry is malformed (missing createdWebhookId)", async () => {

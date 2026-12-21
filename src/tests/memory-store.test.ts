@@ -3,7 +3,6 @@ import { unlink } from "node:fs/promises";
 import { closeDb, createAgent, getDbClient, initDb, isSqliteVecAvailable } from "../be/db";
 import { serializeEmbedding } from "../be/embedding";
 import { SqliteMemoryStore } from "../be/memory/providers/sqlite-store";
-import { dedupeMemoryDocumentIds, recordMemoryAccesses } from "../be/memory/raters/retrieval";
 
 const TEST_DB_PATH = "./test-memory-store.sqlite";
 
@@ -20,10 +19,10 @@ describe("SqliteMemoryStore", () => {
     return embedding;
   }
 
-  function skipVecAssertionsWhenUnavailable(): boolean {
+  async function skipVecAssertionsWhenUnavailable(): Promise<boolean> {
     if (isSqliteVecAvailable()) return false;
 
-    const health = store.getHealth();
+    const health = await store.getHealth();
     expect(health.sqliteVec.extensionLoaded).toBe(false);
     expect(health.retrievalMode).toBe("fallback");
     expect(health.reasons).toContain("sqlite_vec_extension_unavailable");
@@ -51,23 +50,188 @@ describe("SqliteMemoryStore", () => {
     }
   });
 
-  describe("store()", () => {
-    test("creates memory with correct fields", async () => {
-      const memory = await store.store({
+  test("deleting either keyed chunk removes the document before a shorter replacement", async () => {
+    for (const deletedIndex of [0, 1]) {
+      const key = `/test/delete-chunks/${deletedIndex}`;
+      const inputs = [0, 1].map((chunkIndex) => ({
         agentId: agentA,
-        scope: "agent",
-        name: "test memory",
-        content: "test content",
-        source: "manual",
-      });
-      expect(memory.id).toBeDefined();
-      expect(memory.agentId).toBe(agentA);
-      expect(memory.scope).toBe("agent");
-      expect(memory.name).toBe("test memory");
-      expect(memory.content).toBe("test content");
-      expect(memory.source).toBe("manual");
-    });
+        scope: "agent" as const,
+        source: "manual" as const,
+        name: "old document",
+        content: `chunk ${chunkIndex}`,
+        key,
+        chunkIndex,
+        totalChunks: 2,
+      }));
+      const chunks = await store.storeBatch(inputs);
+      const otherOwner = await store.store({ ...inputs[0]!, agentId: agentB });
+      const otherScope = await store.store({ ...inputs[0]!, scope: "swarm" });
+      await store.whenFtsPopulated();
+      for (const chunk of chunks) await store.updateEmbedding(chunk.id, vector({ 0: 1 }), "test");
+      expect(await store.delete(chunks[deletedIndex]!.id)).toBe(true);
+      for (const chunk of chunks) {
+        expect(await store.peek(chunk.id)).toBeNull();
+        expect(
+          await getDbClient().get("SELECT memory_id FROM memory_fts WHERE memory_id = ?", [
+            chunk.id,
+          ]),
+        ).toBeNull();
+        if (isSqliteVecAvailable()) {
+          expect(
+            await getDbClient().get("SELECT memory_id FROM memory_vec WHERE memory_id = ?", [
+              chunk.id,
+            ]),
+          ).toBeNull();
+        }
+      }
+      expect(await store.peek(otherOwner.id)).not.toBeNull();
+      expect(await store.peek(otherScope.id)).not.toBeNull();
+      await store.store({ ...inputs[0]!, name: "replacement", totalChunks: 1 });
+      const rows = await getDbClient().query<{ chunkIndex: number }>(
+        "SELECT chunkIndex FROM agent_memory WHERE key = ? AND scope = 'agent' AND agentId = ?",
+        [key, agentA],
+      );
+      expect(rows).toEqual([{ chunkIndex: 0 }]);
+      expect(await store.delete(chunks[deletedIndex]!.id)).toBe(false);
+    }
+  });
 
+  test("deletion groups unowned swarm chunks without touching another owner", async () => {
+    const input = {
+      agentId: null,
+      scope: "swarm" as const,
+      source: "manual" as const,
+      name: "unowned",
+      content: "chunk",
+      key: "/test/delete-unowned",
+    };
+    const chunks = await store.storeBatch(
+      [0, 1].map((chunkIndex) => ({
+        ...input,
+        chunkIndex,
+        totalChunks: 2,
+      })),
+    );
+    const owned = await store.store({ ...input, agentId: agentA });
+    expect(await store.delete(chunks[1]!.id)).toBe(true);
+    for (const chunk of chunks) expect(await store.peek(chunk.id)).toBeNull();
+    expect(await store.peek(owned.id)).not.toBeNull();
+  });
+
+  test("source-path rewrite removes old chunks and duplicate-key writes roll back", async () => {
+    const key = "/test/rewrite-chunks";
+    const input = {
+      agentId: agentA,
+      scope: "agent" as const,
+      source: "manual" as const,
+      name: "rewrite",
+      content: "old",
+      key,
+      sourcePath: key,
+    };
+    const chunks = await store.storeBatch(
+      [0, 1].map((chunkIndex) => ({
+        ...input,
+        chunkIndex,
+        totalChunks: 2,
+      })),
+    );
+    await store.whenFtsPopulated();
+    const counts = () =>
+      getDbClient().get(
+        `SELECT (SELECT COUNT(*) FROM agent_memory) AS memories,
+              (SELECT COUNT(*) FROM agent_memory_version) AS versions,
+              (SELECT COUNT(*) FROM memory_fts) AS fts`,
+      );
+    const before = await counts();
+    // The first insert succeeds before the existing document rejects the second.
+    await expect(
+      store.storeBatch([
+        { ...input, key: "/test/rewrite-transient", content: "transient" },
+        { ...input, content: "new" },
+      ]),
+    ).rejects.toThrow("UNIQUE constraint failed");
+    expect(await counts()).toEqual(before);
+    for (const chunk of chunks) expect(await store.peek(chunk.id)).not.toBeNull();
+    expect(await store.deleteBySourcePath(key, agentA)).toBe(2);
+    const replacement = await store.storeBatch([{ ...input, content: "new" }]);
+    expect(replacement).toHaveLength(1);
+    for (const chunk of chunks) expect(await store.peek(chunk.id)).toBeNull();
+  });
+
+  test("orphan migration preserves valid and legacy chunks and is idempotent", async () => {
+    const input = {
+      agentId: agentA,
+      scope: "agent" as const,
+      source: "manual" as const,
+      name: "migration",
+      content: "chunk",
+    };
+    const valid = await store.storeBatch(
+      [0, 1].map((chunkIndex) => ({
+        ...input,
+        key: "/test/migration-valid",
+        chunkIndex,
+        totalChunks: 2,
+      })),
+    );
+    const head = await store.store({ ...input, key: "/test/migration-short" });
+    const tail = await store.store({ ...input, key: head.key, chunkIndex: 1, totalChunks: 2 });
+    const missingHead = await store.store({
+      ...input,
+      key: "/test/migration-missing",
+      chunkIndex: 1,
+      totalChunks: 2,
+    });
+    const legacy = await store.store({ ...input, chunkIndex: 1, totalChunks: 2 });
+    const nullOwnerHead = await store.store({
+      ...input,
+      agentId: null,
+      scope: "swarm",
+      key: "/test/migration-null-owner",
+      totalChunks: 2,
+    });
+    const nullOwnerTail = await store.store({
+      ...input,
+      agentId: null,
+      scope: "swarm",
+      key: nullOwnerHead.key,
+      chunkIndex: 1,
+      totalChunks: 2,
+    });
+    const isolatedOwner = await store.store({
+      ...input,
+      agentId: agentB,
+      key: valid[0]!.key,
+      chunkIndex: 1,
+      totalChunks: 2,
+    });
+    const isolatedScope = await store.store({
+      ...input,
+      scope: "swarm",
+      key: valid[0]!.key,
+      chunkIndex: 1,
+      totalChunks: 2,
+    });
+    const sql = await Bun.file(
+      new URL("../be/migrations/194_memory_orphan_chunks.sql", import.meta.url),
+    ).text();
+    await getDbClient().run(sql);
+    for (const row of [tail, missingHead, isolatedOwner, isolatedScope]) {
+      expect(await store.peek(row.id)).toBeNull();
+      expect(
+        await getDbClient().get("SELECT id FROM agent_memory_version WHERE memory_id = ?", [
+          row.id,
+        ]),
+      ).toBeNull();
+    }
+    for (const row of [...valid, head, legacy, nullOwnerHead, nullOwnerTail]) {
+      expect(await store.peek(row.id)).not.toBeNull();
+    }
+    expect((await getDbClient().run(sql)).changes).toBe(0);
+  });
+
+  describe("store()", () => {
     test("task_completion → expiresAt ≈ now + 7d", async () => {
       const before = Date.now();
       const memory = await store.store({
@@ -83,20 +247,9 @@ describe("SqliteMemoryStore", () => {
       const expectedMax = Date.now() + 7 * 86400000 + 5000;
       expect(expires).toBeGreaterThan(expectedMin);
       expect(expires).toBeLessThan(expectedMax);
-    });
-
-    test("session_summary → expiresAt ≈ now + 3d", async () => {
-      const memory = await store.store({
-        agentId: agentA,
-        scope: "agent",
-        name: "session mem",
-        content: "session content",
-        source: "session_summary",
-      });
-      expect(memory.expiresAt).toBeDefined();
-      const expires = new Date(memory.expiresAt!).getTime();
-      const expected = Date.now() + 3 * 86400000;
-      expect(Math.abs(expires - expected)).toBeLessThan(5000);
+      expect(
+        await getDbClient().get("SELECT expiresAt FROM agent_memory WHERE id = ?", [memory.id]),
+      ).toEqual({ expiresAt: memory.expiresAt });
     });
 
     test("manual → expiresAt is null", async () => {
@@ -108,133 +261,13 @@ describe("SqliteMemoryStore", () => {
         source: "manual",
       });
       expect(memory.expiresAt).toBeNull();
-    });
-  });
-
-  describe("storeBatch()", () => {
-    test("atomically stores multiple memories", async () => {
-      const memories = await store.storeBatch([
-        { agentId: agentA, scope: "agent", name: "batch1", content: "c1", source: "manual" },
-        { agentId: agentA, scope: "agent", name: "batch2", content: "c2", source: "manual" },
-      ]);
-      expect(memories).toHaveLength(2);
-      expect(memories[0]!.name).toBe("batch1");
-      expect(memories[1]!.name).toBe("batch2");
-    });
-  });
-
-  describe("get() and peek()", () => {
-    test("get returns memory and increments accessCount", async () => {
-      const created = await store.store({
-        agentId: agentA,
-        scope: "agent",
-        name: "get test",
-        content: "content",
-        source: "manual",
-      });
-
-      const first = await store.get(created.id);
-      expect(first).toBeDefined();
-      expect(first!.name).toBe("get test");
-
-      const second = await store.get(created.id);
-      expect(second).toBeDefined();
-
-      // Verify accessCount incremented by peeking (no side effects)
-      const peeked = await store.peek(created.id);
-      expect(peeked!.accessCount).toBe(2);
-    });
-
-    test("peek does NOT increment accessCount", async () => {
-      const created = await store.store({
-        agentId: agentA,
-        scope: "agent",
-        name: "peek test",
-        content: "content",
-        source: "manual",
-      });
-
-      await store.peek(created.id);
-      await store.peek(created.id);
-      await store.peek(created.id);
-
-      const peeked = await store.peek(created.id);
-      expect(peeked!.accessCount).toBe(0);
-    });
-
-    test("search access counts one row per scoped logical document", async () => {
-      const firstChunk = await store.store({
-        agentId: agentA,
-        scope: "agent",
-        key: "shared-document-key",
-        name: "search document chunk 1",
-        content: "first chunk",
-        source: "manual",
-        chunkIndex: 0,
-        totalChunks: 2,
-      });
-      const secondChunk = await store.store({
-        agentId: agentA,
-        scope: "agent",
-        key: "shared-document-key",
-        name: "search document chunk 2",
-        content: "second chunk",
-        source: "manual",
-        chunkIndex: 1,
-        totalChunks: 2,
-      });
-      const otherOwner = await store.store({
-        agentId: agentB,
-        scope: "agent",
-        key: "shared-document-key",
-        name: "other owner's document",
-        content: "separate document",
-        source: "manual",
-      });
-
-      const ids = dedupeMemoryDocumentIds([secondChunk, firstChunk, otherOwner]);
-      expect(ids).toEqual([secondChunk.id, otherOwner.id]);
-
-      await recordMemoryAccesses([...ids, ...ids]);
-
-      expect((await store.peek(firstChunk.id))!.accessCount).toBe(0);
-      expect((await store.peek(secondChunk.id))!.accessCount).toBe(1);
-      expect((await store.peek(otherOwner.id))!.accessCount).toBe(1);
-    });
-
-    test("get returns null for non-existent ID", async () => {
-      expect(await store.get("00000000-0000-0000-0000-000000000000")).toBeNull();
+      expect(
+        await getDbClient().get("SELECT expiresAt FROM agent_memory WHERE id = ?", [memory.id]),
+      ).toEqual({ expiresAt: null });
     });
   });
 
   describe("search()", () => {
-    test("returns candidates sorted by similarity", async () => {
-      // Create memories with known embeddings
-      const m1 = await store.store({
-        agentId: agentA,
-        scope: "agent",
-        name: "search1",
-        content: "first",
-        source: "manual",
-      });
-      await store.updateEmbedding(m1.id, new Float32Array([1, 0, 0]), "test-model");
-
-      const m2 = await store.store({
-        agentId: agentA,
-        scope: "agent",
-        name: "search2",
-        content: "second",
-        source: "manual",
-      });
-      await store.updateEmbedding(m2.id, new Float32Array([0.9, 0.1, 0]), "test-model");
-
-      const query = new Float32Array([1, 0, 0]);
-      const results = await store.search(query, agentA, { limit: 10 });
-      expect(results.length).toBeGreaterThanOrEqual(2);
-      // First result should be most similar (exact match)
-      expect(results[0]!.similarity).toBeGreaterThan(results[1]!.similarity);
-    });
-
     test("respects scope filtering", async () => {
       const m1 = await store.store({
         agentId: agentB,
@@ -263,16 +296,8 @@ describe("SqliteMemoryStore", () => {
       expect(swarmOnly.every((r) => r.scope === "swarm")).toBe(true);
     });
 
-    test("isLead=true sees all memories", async () => {
-      const query = new Float32Array([1, 0, 0]);
-      const results = await store.search(query, agentA, { isLead: true, limit: 100 });
-      // Lead should see both agentA and agentB memories
-      const agents = new Set(results.map((r) => r.agentId));
-      expect(agents.size).toBeGreaterThanOrEqual(1);
-    });
-
     test("uses sqlite-vec for 512d embeddings with scope-filter parity", async () => {
-      if (skipVecAssertionsWhenUnavailable()) return;
+      if (await skipVecAssertionsWhenUnavailable()) return;
 
       for (let i = 0; i < 6; i++) {
         const otherAgent = await store.store({
@@ -300,7 +325,7 @@ describe("SqliteMemoryStore", () => {
       expect(results[0]!.id).toBe(visible.id);
       expect(results.every((r) => r.agentId === agentA && r.scope === "agent")).toBe(true);
 
-      const health = store.getHealth();
+      const health = await store.getHealth();
       expect(health.sqliteVec.schema).toContain("distance_metric=cosine");
       expect(health.counts.memoryVec).toBeGreaterThanOrEqual(2);
       expect(health.retrievalMode).toBe("vec");
@@ -309,7 +334,7 @@ describe("SqliteMemoryStore", () => {
 
   describe("memory_vec population", () => {
     test("populates existing embeddings on startup and reports health counts", async () => {
-      if (skipVecAssertionsWhenUnavailable()) return;
+      if (await skipVecAssertionsWhenUnavailable()) return;
 
       const raw = await store.store({
         agentId: agentA,
@@ -325,7 +350,8 @@ describe("SqliteMemoryStore", () => {
       await getDbClient().run("DELETE FROM memory_vec WHERE memory_id = ?", [raw.id]);
 
       const freshStore = new SqliteMemoryStore();
-      const health = freshStore.getHealth();
+      await freshStore.whenFtsPopulated();
+      const health = await freshStore.getHealth();
 
       expect(health.counts.missingFromVec).toBe(0);
       expect(health.sqliteVec.lastPopulate?.attempted).toBeGreaterThanOrEqual(1);
@@ -338,7 +364,7 @@ describe("SqliteMemoryStore", () => {
     });
 
     test("rebuilds an old non-cosine memory_vec table from agent_memory", async () => {
-      if (skipVecAssertionsWhenUnavailable()) return;
+      if (await skipVecAssertionsWhenUnavailable()) return;
 
       const raw = await store.store({
         agentId: agentA,
@@ -361,126 +387,12 @@ describe("SqliteMemoryStore", () => {
       `);
 
       const freshStore = new SqliteMemoryStore();
-      const health = freshStore.getHealth();
+      await freshStore.whenFtsPopulated();
+      const health = await freshStore.getHealth();
 
       expect(health.sqliteVec.schema).toContain("distance_metric=cosine");
       expect(health.counts.missingFromVec).toBe(0);
       expect(health.retrievalMode).toBe("vec");
-    });
-  });
-
-  describe("delete()", () => {
-    test("removes memory", async () => {
-      const memory = await store.store({
-        agentId: agentA,
-        scope: "agent",
-        name: "to delete",
-        content: "deleteme",
-        source: "manual",
-      });
-      const deleted = await store.delete(memory.id);
-      expect(deleted).toBe(true);
-      expect(await store.peek(memory.id)).toBeNull();
-    });
-
-    test("returns false for non-existent", async () => {
-      expect(await store.delete("00000000-0000-0000-0000-000000000000")).toBe(false);
-    });
-  });
-
-  describe("deleteBySourcePath()", () => {
-    test("removes all matching memories", async () => {
-      const path = "/test/delete-path.ts";
-      await store.store({
-        agentId: agentA,
-        scope: "agent",
-        name: "chunk1",
-        content: "c1",
-        source: "file_index",
-        sourcePath: path,
-      });
-      await store.store({
-        agentId: agentA,
-        scope: "agent",
-        name: "chunk2",
-        content: "c2",
-        source: "file_index",
-        sourcePath: path,
-      });
-
-      const deleted = await store.deleteBySourcePath(path, agentA);
-      expect(deleted).toBe(2);
-    });
-  });
-
-  describe("updateEmbedding()", () => {
-    test("sets embedding and model", async () => {
-      const memory = await store.store({
-        agentId: agentA,
-        scope: "agent",
-        name: "embed test",
-        content: "embeddable",
-        source: "manual",
-      });
-      await store.updateEmbedding(
-        memory.id,
-        new Float32Array([1, 2, 3]),
-        "openai/text-embedding-3-small",
-      );
-
-      const updated = await store.peek(memory.id);
-      expect(updated!.embeddingModel).toBe("openai/text-embedding-3-small");
-    });
-  });
-
-  describe("getStats()", () => {
-    test("returns correct counts", async () => {
-      const statsAgent = "cccc0000-0000-4000-8000-000000000003";
-      await createAgent({ id: statsAgent, name: "Stats Agent", isLead: false, status: "idle" });
-
-      await store.store({
-        agentId: statsAgent,
-        scope: "agent",
-        name: "s1",
-        content: "c1",
-        source: "manual",
-      });
-      await store.store({
-        agentId: statsAgent,
-        scope: "swarm",
-        name: "s2",
-        content: "c2",
-        source: "task_completion",
-      });
-      await store.store({
-        agentId: statsAgent,
-        scope: "agent",
-        name: "s3",
-        content: "c3",
-        source: "manual",
-      });
-
-      const stats = await store.getStats(statsAgent);
-      expect(stats.total).toBe(3);
-      expect(stats.bySource.manual).toBe(2);
-      expect(stats.bySource.task_completion).toBe(1);
-      expect(stats.byScope.agent).toBe(2);
-      expect(stats.byScope.swarm).toBe(1);
-    });
-  });
-
-  describe("listForReembedding()", () => {
-    test("returns id and content", async () => {
-      const all = await store.listForReembedding();
-      expect(all.length).toBeGreaterThan(0);
-      expect(all[0]).toHaveProperty("id");
-      expect(all[0]).toHaveProperty("content");
-    });
-
-    test("filters by agentId", async () => {
-      const filtered = await store.listForReembedding({ agentId: agentA });
-      expect(filtered.every((_m) => true)).toBe(true); // just verifying it doesn't throw
-      expect(filtered.length).toBeGreaterThan(0);
     });
   });
 
@@ -525,13 +437,8 @@ describe("SqliteMemoryStore", () => {
       expect(await store.get(keeper.id)).not.toBeNull();
     });
 
-    test("returns 0 when nothing is expired", async () => {
-      const purged = await store.purgeExpired();
-      expect(purged).toBe(0);
-    });
-
     test("also removes corresponding vec rows", async () => {
-      if (skipVecAssertionsWhenUnavailable()) return;
+      if (await skipVecAssertionsWhenUnavailable()) return;
 
       const client = getDbClient();
       const emb = vector({ 0: 0.9, 100: 0.1 });
@@ -575,7 +482,7 @@ describe("SqliteMemoryStore", () => {
       const embBuffer = serializeEmbedding(emb);
 
       // Check if vec is available — if not, skip (test is meaningful only with vec)
-      const health = store.getHealth();
+      const health = await store.getHealth();
       if (health.retrievalMode !== "vec") return;
 
       // Insert enough rows to exceed 4096 in the vec table

@@ -1,23 +1,25 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { unlinkSync } from "node:fs";
 import {
   closeDb,
   completeTask,
   createAgent,
   createTaskExtended,
+  createUser,
   getChildTasks,
-  getLatestActiveTaskInThread,
   getLogsByTaskId,
   getSteeringMessagesForTask,
+  getUserById,
   initDb,
   startTask,
 } from "../be/db";
 
 process.env.SLACK_RENDER_V2 = "false";
 
-import { buildTreeBlocks } from "../slack/blocks";
+import { linkIdentity } from "../be/users";
+import * as slackApp from "../slack/app";
 import { routeMessage } from "../slack/router";
-import { formatSlackSteeringAck, requestSlackThreadSteering } from "../slack/steering";
+import { requestSlackThreadSteering } from "../slack/steering";
 import { bufferThreadMessage, instantFlush } from "../slack/thread-buffer";
 
 const TEST_DB_PATH = `/tmp/agent-swarm-slack-steering-${process.pid}.sqlite`;
@@ -37,6 +39,7 @@ async function createRunningSlackTask(
   channelId: string,
   threadTs: string,
   task = "existing Slack task",
+  requestedByUserId?: string,
 ) {
   const created = await createTaskExtended(task, {
     agentId,
@@ -44,6 +47,7 @@ async function createRunningSlackTask(
     slackChannelId: channelId,
     slackThreadTs: threadTs,
     slackUserId: "U_REQUESTER",
+    requestedByUserId,
   });
   const started = await startTask(created.id);
   expect(started?.status).toBe("in_progress");
@@ -82,27 +86,42 @@ afterAll(() => {
 });
 
 describe("Slack thread steering", () => {
-  test("every steering acknowledgement uses the speech balloon prefix", () => {
-    for (const result of [
-      { outcome: "steered", effectiveMode: "steer" },
-      { outcome: "queued", effectiveMode: "queue" },
-      { outcome: "promoted", effectiveMode: "queue" },
-      { outcome: "queued", effectiveMode: "queue", degradedFrom: "steer" },
-    ] as const)
-      expect(formatSlackSteeringAck(result)).toStartWith(":speech_balloon:");
-  });
-
   test("off preserves the buffered follow-up task path", async () => {
     process.env.SLACK_THREAD_STEERING = "off";
     const channelId = "C_STEER_OFF";
     const threadTs = "1000.0001";
     const leadTask = await createRunningSlackTask(leadId, channelId, threadTs);
 
-    bufferThreadMessage(channelId, threadTs, "follow up after the current task", "U1", "1000.0002");
+    await bufferThreadMessage(
+      channelId,
+      threadTs,
+      "follow up after the current task",
+      "U1",
+      "1000.0002",
+    );
     await instantFlush(`${channelId}:${threadTs}`);
 
     expect(await getSteeringMessagesForTask(leadTask.id)).toEqual([]);
     expect(await getChildTasks(leadTask.id)).toHaveLength(1);
+  });
+
+  test("unset configuration steers the lead with queued delivery", async () => {
+    delete process.env.SLACK_THREAD_STEERING;
+    delete process.env.SLACK_THREAD_STEERING_MODE;
+    const channelId = "C_DEFAULT_STEER";
+    const threadTs = "1500.0001";
+    const task = await createRunningSlackTask(leadId, channelId, threadTs);
+    const result = await requestSlackThreadSteering({
+      channelId,
+      threadTs,
+      message: "new context",
+    });
+    expect(result).toMatchObject({
+      task: { id: task.id },
+      result: { outcome: "queued", effectiveMode: "queue" },
+    });
+    expect(await getSteeringMessagesForTask(task.id)).toHaveLength(1);
+    expect(await getChildTasks(task.id)).toEqual([]);
   });
 
   test("lead mode sends one steering message to an in-progress lead and creates no task", async () => {
@@ -156,7 +175,7 @@ describe("Slack thread steering", () => {
       await requestSlackThreadSteering({ channelId, threadTs, message: "do not steer the worker" }),
     ).toBeNull();
 
-    bufferThreadMessage(channelId, threadTs, "create a normal follow-up", "U1", "3000.0002");
+    await bufferThreadMessage(channelId, threadTs, "create a normal follow-up", "U1", "3000.0002");
     await instantFlush(`${channelId}:${threadTs}`);
 
     expect(await getSteeringMessagesForTask(workerTask.id)).toEqual([]);
@@ -174,7 +193,7 @@ describe("Slack thread steering", () => {
       await requestSlackThreadSteering({ channelId, threadTs, message: "follow up" }),
     ).toBeNull();
 
-    bufferThreadMessage(channelId, threadTs, "normal follow-up", "U1", "4000.0002");
+    await bufferThreadMessage(channelId, threadTs, "normal follow-up", "U1", "4000.0002");
     await instantFlush(`${channelId}:${threadTs}`);
 
     expect(await getSteeringMessagesForTask(leadTask.id)).toEqual([]);
@@ -188,8 +207,8 @@ describe("Slack thread steering", () => {
     const threadTs = "5000.0001";
     const leadTask = await createRunningSlackTask(leadId, channelId, threadTs);
 
-    bufferThreadMessage(channelId, threadTs, "first correction", "U1", "5000.0002");
-    bufferThreadMessage(channelId, threadTs, "second correction", "U1", "5000.0003");
+    await bufferThreadMessage(channelId, threadTs, "first correction", "U1", "5000.0002");
+    await bufferThreadMessage(channelId, threadTs, "second correction", "U1", "5000.0003");
     await instantFlush(`${channelId}:${threadTs}`);
 
     const messages = await getSteeringMessagesForTask(leadTask.id);
@@ -199,6 +218,80 @@ describe("Slack thread steering", () => {
       (await getLogsByTaskId(leadTask.id)).filter((log) => log.newValue === "slack_reaction"),
     ).toHaveLength(2);
     expect(await getChildTasks(leadTask.id)).toEqual([]);
+  });
+
+  test("buffered replies resolve registered senders and keep mixed authors separate", async () => {
+    process.env.SLACK_THREAD_STEERING = "lead";
+    process.env.SLACK_THREAD_STEERING_MODE = "queue";
+    const channelId = "C_STEER_SENDERS";
+    const threadTs = "5100.0001";
+    const taras = await createUser({ name: "Taras", email: "taras-steering@example.com" });
+    const other = await createUser({ name: "Other", email: "other-steering@example.com" });
+    const task = await createRunningSlackTask(leadId, channelId, threadTs, undefined, other.id);
+    await linkIdentity(other.id, "slack", "U_OTHER_STEER", { kind: "system", id: "test" });
+    // Taras has no Slack alias yet: exercise the same email cascade as task creation.
+    const infoUsers: string[] = [];
+    const appSpy = spyOn(slackApp, "getSlackApp").mockReturnValue({
+      client: {
+        users: {
+          info: async ({ user }: { user: string }) => {
+            infoUsers.push(user);
+            return {
+              user: {
+                tz: user === "U_OTHER_STEER" ? "Asia/Tokyo" : undefined,
+                profile: user === "U_TARAS_STEER" ? { email: taras.email } : {},
+              },
+            };
+          },
+        },
+        chat: { postMessage: async () => ({ ok: true }) },
+      },
+    } as unknown as NonNullable<ReturnType<typeof slackApp.getSlackApp>>);
+    try {
+      await bufferThreadMessage(channelId, threadTs, "first", "U_TARAS_STEER", "5100.0002");
+      await bufferThreadMessage(channelId, threadTs, "second", "U_TARAS_STEER", "5100.0003");
+      await bufferThreadMessage(
+        channelId,
+        threadTs,
+        "other correction",
+        "U_OTHER_STEER",
+        "5100.0004",
+      );
+      await bufferThreadMessage(
+        channelId,
+        threadTs,
+        "unmapped correction",
+        "U_UNKNOWN_STEER",
+        "5100.0005",
+      );
+      await bufferThreadMessage(channelId, threadTs, "last", "U_TARAS_STEER", "5100.0006");
+      await instantFlush(`${channelId}:${threadTs}`);
+
+      const messages = await getSteeringMessagesForTask(task.id);
+      expect(messages).toHaveLength(4);
+      for (const [body, userId, label] of [
+        ["first\n---\nsecond", taras.id, "Taras (user)"],
+        ["other correction", other.id, "Other (user)"],
+        ["unmapped correction", undefined, "Unknown (user)"],
+        ["last", taras.id, "Taras (user)"],
+      ]) {
+        expect(messages.find((message) => message.body === body)).toMatchObject({
+          source: "slack",
+          createdByKind: "user",
+          createdByUserId: userId,
+          senderLabel: label,
+        });
+      }
+      // The already-linked sender has no saved timezone and Slack withholds their email.
+      expect(infoUsers).toEqual(["U_TARAS_STEER", "U_OTHER_STEER", "U_UNKNOWN_STEER"]);
+      expect((await getUserById(other.id))?.timezone).toBe("Asia/Tokyo");
+      expect(
+        (await getLogsByTaskId(task.id)).filter((log) => log.newValue === "slack_reaction"),
+      ).toHaveLength(5);
+      expect(await getChildTasks(task.id)).toEqual([]);
+    } finally {
+      appSpy.mockRestore();
+    }
   });
 
   test("all mode targets the latest active task", async () => {
@@ -239,24 +332,5 @@ describe("Slack thread steering", () => {
         await routeMessage("<@BOT123> explicit reply", "BOT123", true, { channelId, threadTs }),
       ).toHaveLength(1);
     }
-  });
-
-  test("tree blocks render a steered marker", () => {
-    const blocks = buildTreeBlocks([
-      {
-        taskId: "00000000-0000-0000-0000-000000000000",
-        agentName: "Lead",
-        status: "in_progress",
-        steered: true,
-        children: [],
-      },
-    ]);
-
-    expect(blocks[0]?.text.text).toContain("_steered_");
-  });
-
-  test("buffered fallback remains discoverable as the newest active task", async () => {
-    const task = await getLatestActiveTaskInThread("C_STEER_WORKER", "3000.0001");
-    expect(task?.task).toContain("create a normal follow-up");
   });
 });

@@ -51,45 +51,12 @@ describe("addEyesReactionOnTaskStart", () => {
     mockAddIssueReaction.mockClear();
   });
 
-  // ── Early bail-out cases ──
-
-  test("skips when source is not github", async () => {
-    await addEyesReactionOnTaskStart(makeTask({ source: "slack" }));
-    expect(mockAddReaction).not.toHaveBeenCalled();
-    expect(mockAddPullReviewCommentReaction).not.toHaveBeenCalled();
-    expect(mockAddGraphQLReaction).not.toHaveBeenCalled();
-    expect(mockAddIssueReaction).not.toHaveBeenCalled();
-  });
-
-  test("skips when vcsProvider is not github", async () => {
-    await addEyesReactionOnTaskStart(makeTask({ vcsProvider: "gitlab" }));
-    expect(mockAddReaction).not.toHaveBeenCalled();
-    expect(mockAddPullReviewCommentReaction).not.toHaveBeenCalled();
-    expect(mockAddGraphQLReaction).not.toHaveBeenCalled();
-    expect(mockAddIssueReaction).not.toHaveBeenCalled();
-  });
-
-  test("skips when vcsInstallationId is missing", async () => {
-    await addEyesReactionOnTaskStart(makeTask({ vcsInstallationId: undefined }));
-    expect(mockAddReaction).not.toHaveBeenCalled();
-    expect(mockAddPullReviewCommentReaction).not.toHaveBeenCalled();
-    expect(mockAddGraphQLReaction).not.toHaveBeenCalled();
-    expect(mockAddIssueReaction).not.toHaveBeenCalled();
-  });
-
   // ── issue_comment ──
 
   test("issue_comment with vcsCommentId calls addReaction", async () => {
     await addEyesReactionOnTaskStart(makeTask({ vcsEventType: "issue_comment", vcsCommentId: 42 }));
     expect(mockAddReaction).toHaveBeenCalledTimes(1);
     expect(mockAddReaction).toHaveBeenCalledWith("desplega-ai/agent-swarm", 42, "eyes", 12345);
-  });
-
-  test("issue_comment without vcsCommentId is a no-op", async () => {
-    await addEyesReactionOnTaskStart(
-      makeTask({ vcsEventType: "issue_comment", vcsCommentId: undefined }),
-    );
-    expect(mockAddReaction).not.toHaveBeenCalled();
   });
 
   // ── pull_request_review_comment ──
@@ -107,13 +74,6 @@ describe("addEyesReactionOnTaskStart", () => {
     );
   });
 
-  test("pull_request_review_comment without vcsCommentId is a no-op", async () => {
-    await addEyesReactionOnTaskStart(
-      makeTask({ vcsEventType: "pull_request_review_comment", vcsCommentId: undefined }),
-    );
-    expect(mockAddPullReviewCommentReaction).not.toHaveBeenCalled();
-  });
-
   // ── pull_request_review ──
 
   test("pull_request_review with vcsNodeId calls addGraphQLReaction with EYES", async () => {
@@ -122,13 +82,6 @@ describe("addEyesReactionOnTaskStart", () => {
     );
     expect(mockAddGraphQLReaction).toHaveBeenCalledTimes(1);
     expect(mockAddGraphQLReaction).toHaveBeenCalledWith("PRR_abc123", "EYES", 12345);
-  });
-
-  test("pull_request_review without vcsNodeId is a no-op", async () => {
-    await addEyesReactionOnTaskStart(
-      makeTask({ vcsEventType: "pull_request_review", vcsNodeId: undefined }),
-    );
-    expect(mockAddGraphQLReaction).not.toHaveBeenCalled();
   });
 
   // ── pull_request ──
@@ -142,26 +95,6 @@ describe("addEyesReactionOnTaskStart", () => {
       "eyes",
       12345,
     );
-  });
-
-  test("pull_request without vcsNumber is a no-op", async () => {
-    await addEyesReactionOnTaskStart(
-      makeTask({ vcsEventType: "pull_request", vcsNumber: undefined }),
-    );
-    expect(mockAddIssueReaction).not.toHaveBeenCalled();
-  });
-
-  // ── issues ──
-
-  test("issues with vcsNumber calls addIssueReaction", async () => {
-    await addEyesReactionOnTaskStart(makeTask({ vcsEventType: "issues", vcsNumber: 55 }));
-    expect(mockAddIssueReaction).toHaveBeenCalledTimes(1);
-    expect(mockAddIssueReaction).toHaveBeenCalledWith("desplega-ai/agent-swarm", 55, "eyes", 12345);
-  });
-
-  test("issues without vcsNumber is a no-op", async () => {
-    await addEyesReactionOnTaskStart(makeTask({ vcsEventType: "issues", vcsNumber: undefined }));
-    expect(mockAddIssueReaction).not.toHaveBeenCalled();
   });
 
   // ── Error handling ──

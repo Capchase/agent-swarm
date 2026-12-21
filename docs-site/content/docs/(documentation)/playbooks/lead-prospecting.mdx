@@ -1,6 +1,8 @@
 ---
 title: Lead Prospecting
 description: Plug your prospecting stack into the swarm — daily discovery, drafting, and scheduling — with a human-in-the-loop gate before anything sends. Tracks "already contacted" so re-runs don't double-touch.
+agent:
+  when: "Someone wants prospects found and outreach drafted on a schedule, with a person approving before anything sends"
 ---
 
 <JsonLd
@@ -24,7 +26,7 @@ description: Plug your prospecting stack into the swarm — daily discovery, dra
 
 Plug your prospecting tools into the swarm and let agents handle discovery, drafting, and scheduling — with a human gate before anything goes out.
 
-<Mermaid chart={`flowchart LR
+<Mermaid title="Lead prospecting: a daily cron discovers companies and contacts, skips those already contacted, drafts outreach and emails a digest. A human gate then either sends via AgentMail or archives the drafts." chart={`flowchart LR
   C["Cron: daily"] --> D["Discover companies<br/>w/ growth signals"]
   D --> F["Find marketing/<br/>growth contacts"]
   F --> X{"Already<br/>contacted?"}
@@ -39,6 +41,10 @@ Plug your prospecting tools into the swarm and let agents handle discovery, draf
 ## What it does
 
 Every morning the swarm discovers companies with growth signals, finds the right contact (marketing, growth, ops), drafts personalized outreach per prospect, drops everything into a review folder, emails a summary, and **waits for explicit human approval** before sending. Tracks who's been contacted so re-runs don't double-touch.
+
+For an illustrative adaptation of this pattern to a public policy source, where the agent drafts a change brief and a person decides what applies, see [reviewing changes to external rules](https://www.agent-swarm.dev/blog/omnia/ai-external-policy-change-review).
+
+For the same shape applied to competitor pages, where the brief a sales team reads is built from public sources and a person verifies each claim, see [briefing sales and leadership on competitor changes](/docs/playbooks/use-cases/competitor-change-brief).
 
 ## Agents
 

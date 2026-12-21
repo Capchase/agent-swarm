@@ -1,6 +1,9 @@
 ---
 title: Observability Alert Management
 description: Plug your alerting tools (Datadog, New Relic, Sentry, SigNoz) into the swarm. Real signals kick off fixes or proposals; noise gets filtered. Daily/weekly health audits catch slow rot before it ships.
+agent:
+  when: "Someone wants Datadog, Sentry, New Relic or SigNoz alerts filtered for noise, plus recurring production health audits"
+  notWhen: "Alerts that page a person and should be investigated and fixed as they fire; offer Open Oncall instead"
 ---
 
 <JsonLd
@@ -21,7 +24,7 @@ description: Plug your alerting tools (Datadog, New Relic, Sentry, SigNoz) into 
 
 Plug your alerting ([Datadog](https://www.datadoghq.com/) / [New Relic](https://newrelic.com/) / [Sentry](https://sentry.io/) / [SigNoz](https://signoz.io/)) into the swarm. Real signals kick off fixes or proposals; noise gets filtered. Daily/weekly health audits catch slow rot.
 
-<Mermaid chart={`flowchart LR
+<Mermaid title="Alert management: the Lead filters incoming alerts into noise, which is dropped, and signal, which becomes a Linear ticket that a Coder fixes and a Reviewer checks. Scheduled audits produce digests and bundled fix PRs." chart={`flowchart LR
   AL["Alert<br/>Sentry/DD/NR/SigNoz"] --> LT{"Lead<br/>signal vs. noise"}
   LT -- noise --> DROP["Filter out"]
   LT -- signal --> TI["Linear ticket"]
@@ -35,7 +38,7 @@ Plug your alerting ([Datadog](https://www.datadoghq.com/) / [New Relic](https://
 Three independent flows:
 
 1. **Reactive** — alert webhooks fire, the lead triages signal vs. noise (some alerts are expected — e.g. customer-test failures shouldn't go to [Sentry](https://sentry.io/)), and routes real bugs to a code-capable agent.
-2. **Scheduled audits** — daily infra triage, daily workflow-health audit, weekly code-health scans, weekly dependency-upgrade bundling.
+2. **Scheduled audits** — daily infra triage, daily status report (workflow and schedule health), weekly code-health scans, weekly dependency-upgrade bundling.
 3. **Proposal mode** — for slow-burn issues, the agent opens a PR with a *proposed* fix and a writeup, not a silent merge.
 
 ## Agents
@@ -67,7 +70,7 @@ Three independent flows:
 ## Workflows / Schedules
 
 - **`daily-infra-morning-triage`** — daily. [SigNoz](https://signoz.io/)-driven checklist (alert fires + resolutions, host peaks, collector uptime, container counts, metric volume). Posts a tight digest. **Observation-only.**
-- **`daily-workflow-health-audit`** — daily. Surfaces hard failures, halted runs, silent empty-output completions, cron-stuck schedules, consecutive-error schedules. One digest.
+- **`daily-status-report`** — daily. Surfaces hard failures, halted runs, silent empty-output completions, cron-stuck schedules and consecutive-error schedules, alongside agent capacity and classified task failures. One digest.
 - **`daily-blocker-digest`** — daily. Verifies every PR/issue reference in the operational runbook is still open; flags merged-but-still-listed items.
 - **`weekly-dependabot-triage`** — weekly. Closes out-of-scope dependabot PRs, bundles in-scope upgrades into one unified PR per path.
 - **`weekly-harness-upgrade-check`** — weekly. Checks worker-image harness versions vs. upstream, opens ONE bundled PR.

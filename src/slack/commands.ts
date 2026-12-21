@@ -1,10 +1,30 @@
 import type { App } from "@slack/bolt";
 import { getAllAgents, getAllTasks } from "../be/db";
 import { isEnvFlagEnabled } from "../utils/env-flag";
+import { EXTERNAL_CHANNEL_BLOCKED_REPLY, shouldBlockChannel } from "./external-channel";
+import { isUserAllowed, LOOKUP_USER_TEAM } from "./handlers";
+import { ignoreSlackInbound } from "./inbound-dispatch";
+import { isSlackLeaveThreadDisabled } from "./left-threads";
+
+const STATUS_NOT_ALLOWED_REPLY = "Only users this swarm allows can see its status.";
 
 export function registerCommandHandler(app: App): void {
-  app.command("/agent-swarm-status", async ({ ack, respond }) => {
+  app.command("/agent-swarm-status", async ({ ack, respond, command, client }) => {
     await ack();
+
+    // The status reply lists task summaries; never show them in an external channel.
+    if (await shouldBlockChannel(client, command.channel_id)) {
+      console.log(`[Slack] Refusing /agent-swarm-status in external channel ${command.channel_id}`);
+      await respond({ response_type: "ephemeral", text: EXTERNAL_CHANNEL_BLOCKED_REPLY });
+      return;
+    }
+
+    // Same SLACK_ALLOWED_* sender gate as the message handler: the reply lists task summaries.
+    if (!(await isUserAllowed(client, command.user_id, LOOKUP_USER_TEAM))) {
+      console.log(`[Slack] Refusing /agent-swarm-status for unauthorized user ${command.user_id}`);
+      await respond({ response_type: "ephemeral", text: STATUS_NOT_ALLOWED_REPLY });
+      return ignoreSlackInbound("unauthorized_user");
+    }
 
     const agents = await getAllAgents();
     const tasks = await getAllTasks({ status: "in_progress" });
@@ -62,7 +82,7 @@ export function registerCommandHandler(app: App): void {
     await ack();
     console.log("[Slack] /agent-swarm-help command invoked");
 
-    const additiveSlack = isEnvFlagEnabled("ADDITIVE_SLACK", false);
+    const additiveSlack = isEnvFlagEnabled("ADDITIVE_SLACK", true);
 
     const sections = [
       `*How to assign tasks:*
@@ -80,9 +100,12 @@ export function registerCommandHandler(app: App): void {
 • Follow-up tasks auto-depend on the active task in the thread for natural sequencing`);
     }
 
+    const leaveLine = isSlackLeaveThreadDisabled()
+      ? ""
+      : "\n• `!leave` in a thread - Make the swarm ignore that thread until someone @mentions it";
     sections.push(`*Commands:*
 • \`/agent-swarm-status\` - Show all agents and their current status
-• \`/agent-swarm-help\` - Show this help message`);
+• \`/agent-swarm-help\` - Show this help message${leaveLine}`);
 
     const blocks = [
       {

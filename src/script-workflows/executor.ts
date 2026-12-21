@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chown, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { type RunDirFileCheck, readRunDirFile } from "../scripts-runtime/executors/native";
 import { SCRIPT_SDK_RESPONSE_LIMIT_BYTES } from "../scripts-runtime/response-limit";
 import type { ScriptRun } from "../types";
 import {
@@ -15,13 +16,20 @@ import {
 } from "../utils/process-group";
 import {
   buildSandboxedCommand,
+  DEFAULT_SANDBOX_LIMITS,
   readStreamCapped,
+  resolveSandboxIdentity,
   sandboxSpawnEnv,
 } from "../utils/sandboxed-process";
 import { handleCapabilityRequest, MAX_PENDING_CAPABILITY_CALLS } from "./capability-bridge";
 import { scriptRunMaxWallMs } from "./limits";
 import { isWorkflowSwarmCapabilityAllowed } from "./swarm-capabilities";
-import { type BuiltWorkflowCtx, buildWorkflowCtx } from "./workflow-ctx";
+import {
+  type BuiltWorkflowCtx,
+  buildWorkflowCtx,
+  durableToolCallKey,
+  type SwarmCapabilityOptions,
+} from "./workflow-ctx";
 
 /** Matches the inline scripts-runtime cap (src/scripts-runtime/executors/types.ts). */
 const MAX_STDERR_BYTES = 1_048_576;
@@ -32,6 +40,7 @@ export const MAX_ACTIVE_CAPABILITY_DISPATCHES = 8;
 export type ScriptExecutionResult = {
   exitCode: number | null;
   stderr: string;
+  terminated?: boolean;
 };
 
 export type ScriptExecutionHandle = {
@@ -88,7 +97,19 @@ export async function dispatchCapability(
     }
     const capability = built.ctx.swarm[method];
     if (!capability) throw new Error(`Unknown workflow capability: ${path}`);
-    return stringifyResult(await capability(args));
+    // The guest sends `[args, options]`; tool args are always an object, so a
+    // bare value is a caller without options.
+    if (!Array.isArray(args)) return stringifyResult(await capability(args));
+    const [toolArgs, options] = args as [unknown, SwarmCapabilityOptions | undefined];
+    const idempotencyKey =
+      options && "idempotencyKey" in options && typeof options.idempotencyKey === "string"
+        ? options.idempotencyKey
+        : options && "ordinal" in options && Number.isSafeInteger(options.ordinal)
+          ? durableToolCallKey(built.ctx.run.id, method, options.ordinal)
+          : undefined;
+    return stringifyResult(
+      await capability(toolArgs, idempotencyKey ? { idempotencyKey } : undefined),
+    );
   }
 
   if (path === "step.humanInTheLoop") {
@@ -169,6 +190,8 @@ export class LocalProcessScriptExecutor implements ScriptExecutor {
     const { run, apiKey } = input;
     const baseUrl = input.baseUrl.replace(/\/$/, "");
     const harnessPath = getScriptWorkflowHarnessPath();
+    // Same identity as the native script executor: nobody:nogroup on a root API.
+    const runAs = resolveSandboxIdentity();
     const tmpdir = await mkdtemp(join(process.env.TMPDIR ?? "/tmp", `script-workflow-${run.id}-`));
     const sourceFile = `${tmpdir}/source.ts`;
     const argsFile = `${tmpdir}/args.json`;
@@ -193,6 +216,7 @@ export class LocalProcessScriptExecutor implements ScriptExecutor {
     let proc: Bun.Subprocess<"ignore", "ignore", "pipe"> | undefined;
     let capabilitySocket: Socket | undefined;
     let protocolFailure: Error | undefined;
+    let terminated = false;
     const sockets = new Set<Socket>();
     const server = createServer((socket) => {
       sockets.add(socket);
@@ -356,7 +380,8 @@ export class LocalProcessScriptExecutor implements ScriptExecutor {
     // or API base URL; status, heartbeat, and ctx.swarm HTTP stay above it.
     const harnessEnv = {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: process.env.HOME ?? "/tmp",
+      // The dropped identity cannot use the API's HOME.
+      HOME: runAs ? tmpdir : (process.env.HOME ?? "/tmp"),
       LANG: process.env.LANG ?? "C.UTF-8",
       LC_ALL: process.env.LC_ALL ?? "C.UTF-8",
       TMPDIR: tmpdir,
@@ -372,8 +397,24 @@ export class LocalProcessScriptExecutor implements ScriptExecutor {
     };
 
     try {
+      if (runAs) {
+        // The guest writes its user module and result files into the run dir
+        // and connects to the capability socket.
+        await Promise.all(
+          [tmpdir, sourceFile, argsFile, socketPath].map((path) =>
+            chown(path, runAs.uid, runAs.gid),
+          ),
+        );
+      }
+      const command = buildSandboxedCommand(
+        ["bun", "run", harnessPath],
+        harnessEnv,
+        DEFAULT_SANDBOX_LIMITS,
+        "inline",
+        runAs,
+      );
       proc = registerProcessGroup(
-        Bun.spawn(buildSandboxedCommand(["bun", "run", harnessPath], harnessEnv), {
+        Bun.spawn(command, {
           cwd: tmpdir,
           detached: detachedProcessGroup,
           // On POSIX, Bun.spawn only needs PATH itself to find the `sh` binary
@@ -408,24 +449,34 @@ export class LocalProcessScriptExecutor implements ScriptExecutor {
       () => "",
     );
     const spawned = proc;
+    // The guest owns the run dir: read its files only through the checked reader.
+    const runDirCheck: RunDirFileCheck = {
+      // ulimit -f already bounds what the guest can write.
+      maxBytes: DEFAULT_SANDBOX_LIMITS.maxFileKb * 1024,
+      ...(runAs ? { ownerUid: runAs.uid } : {}),
+    };
     const exited = spawned.exited.then(async (processExitCode) => {
       clearInterval(heartbeat);
       await terminateProcessGroup(spawned.pid);
       let stderr = await stderrPromise;
+      // The caller owns the status for pause/cancel/limits. On API shutdown,
+      // leaving it running lets the next supervisor replay the durable journal.
+      if (terminated) return { exitCode: processExitCode, stderr, terminated: true };
       try {
         if (protocolFailure) throw protocolFailure;
         if (processExitCode !== 0) {
-          const file = Bun.file(errorFile);
-          const failure = (await file.exists())
-            ? (JSON.parse(await file.text()) as { message?: unknown })
-            : undefined;
+          const errorText = await readRunDirFile(errorFile, runDirCheck);
+          const failure =
+            errorText === undefined ? undefined : (JSON.parse(errorText) as { message?: unknown });
           const message =
             typeof failure?.message === "string"
               ? failure.message
               : `guest exited with ${processExitCode}`;
           throw new Error(message);
         }
-        const output = JSON.parse(await Bun.file(resultFile).text());
+        const resultText = await readRunDirFile(resultFile, runDirCheck);
+        if (resultText === undefined) throw new Error("guest wrote no readable result file");
+        const output = JSON.parse(resultText);
         await postStatus(run, baseUrl, apiKey, { status: "completed", output });
         return { exitCode: 0, stderr };
       } catch (error) {
@@ -450,6 +501,7 @@ export class LocalProcessScriptExecutor implements ScriptExecutor {
       startedAtMs: Date.now(),
       exited,
       terminate: async (signal = "SIGTERM") => {
+        terminated = true;
         built.abortInFlightSteps();
         if (signal === "SIGTERM") await terminateProcessGroup(spawned.pid);
         else if (signal === "SIGKILL") forceTerminateProcessGroup(spawned.pid);
@@ -466,11 +518,13 @@ export class LocalProcessScriptExecutor implements ScriptExecutor {
   }
 
   isRunning(pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
     try {
       process.kill(pid, 0);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // EPERM means the process exists, though this UID cannot signal it (e.g. dropped to nobody without CAP_KILL).
+      return (error as NodeJS.ErrnoException).code === "EPERM";
     }
   }
 

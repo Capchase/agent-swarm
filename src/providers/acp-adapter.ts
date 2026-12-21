@@ -1,15 +1,25 @@
+// `/unstable` keeps the full ACP v1 surface the 1.x default import carried:
+// turn `usage` on the prompt response is unstable, and the stable entrypoint
+// does not type it. Both entrypoints speak ACP v1 on the wire.
 import {
-  type Client,
-  ClientSideConnection,
+  client as acpClient,
+  type ClientContext,
+  type ContentBlock,
+  type InitializeResponse,
   type McpServer,
+  methods,
+  type NewSessionRequest,
   ndJsonStream,
   PROTOCOL_VERSION,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionConfigOption,
   type SessionNotification,
+  type SessionUpdate,
+  type SetSessionConfigOptionRequest,
+  type SetSessionConfigOptionResponse,
   type Usage,
-} from "@agentclientprotocol/sdk";
+} from "@agentclientprotocol/sdk/unstable";
 import pkg from "../../package.json";
 import type { AcpSessionConfigOption } from "../types";
 import { mintAcpSessionToken, revokeAcpSessionToken } from "../utils/acp-session-token";
@@ -20,8 +30,13 @@ import {
   terminateProcessGroup,
 } from "../utils/process-group";
 import { scrubSecrets } from "../utils/secret-scrubber";
-import { translateAcpSessionNotification } from "./acp-swarm-events";
-import { resolveAcpTarget } from "./acp-targets";
+import { acpReportedCostUsd, translateAcpSessionNotification } from "./acp-swarm-events";
+import { type AcpTargetProfile, resolveAcpTarget } from "./acp-targets";
+import {
+  type McpLoopbackProxy,
+  needsLoopbackProxy,
+  startMcpLoopbackProxy,
+} from "./mcp-loopback-proxy";
 import type {
   CostData,
   ProviderAdapter,
@@ -30,10 +45,20 @@ import type {
   ProviderSession,
   ProviderSessionConfig,
   ProviderTraits,
+  SteerDelivery,
+  SteerDeliveryResult,
 } from "./types";
 
 type EventListener = (event: ProviderEvent) => void;
+/** Providers that run on this ACP client. */
+export type AcpProviderName = "acp" | "grok" | "fx";
 const ACP_LOG_MAX_CHARS = 30_000;
+/**
+ * How long an abort waits after `session/cancel` for the prompt to answer
+ * `cancelled`. That answer carries the turn's usage (Grok's `_meta.usage`),
+ * so killing the process first would drop the session's cost row.
+ */
+const ACP_CANCEL_SETTLE_MS = 3_000;
 const ACP_LOG_FIELD_MAX_CHARS = 12_000;
 const ACP_LOG_PREVIEW_MAX_CHARS = 10_000;
 const CREDENTIAL_HEADER_NAMES = new Set([
@@ -146,8 +171,15 @@ function boundedAcpLogScalar(value: unknown): unknown {
   return typeof value === "string" ? value.slice(0, 500) : value;
 }
 
-class SwarmAcpClient implements Client {
-  constructor(private readonly emit: (event: ProviderEvent) => void) {}
+class SwarmAcpClient {
+  /** Latest cumulative USD cost the target reported for the session. */
+  reportedCostUsd: number | null = null;
+  private readonly updateListeners = new Set<(update: SessionUpdate) => void>();
+
+  constructor(
+    private readonly emit: (event: ProviderEvent) => void,
+    private readonly target?: AcpTargetProfile,
+  ) {}
 
   async requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     const selected =
@@ -160,10 +192,30 @@ class SwarmAcpClient implements Client {
 
   async sessionUpdate(params: SessionNotification): Promise<void> {
     this.emit({ type: "raw_log", content: serializeAcpLog(params) });
+    const costUsd = acpReportedCostUsd(params.update);
+    if (costUsd !== null) this.reportedCostUsd = costUsd;
     for (const event of translateAcpSessionNotification(params)) {
-      this.emit(event);
+      this.emit(this.target?.rewriteEvent?.(event, params.update) ?? event);
     }
+    for (const listener of this.updateListeners) listener(params.update);
   }
+
+  /** Observe raw session updates (a target's steer hook); returns the unsubscribe. */
+  onUpdate(listener: (update: SessionUpdate) => void): () => void {
+    this.updateListeners.add(listener);
+    return () => {
+      this.updateListeners.delete(listener);
+    };
+  }
+}
+
+/** What `ACPSession` needs beyond the connection, for the opt-in target hooks. */
+interface AcpSessionExtras {
+  initResult: InitializeResponse;
+  /** `harnessVariantMeta` on `session_init` (the agent's `agentInfo.version`). */
+  harnessVariantMeta?: Record<string, unknown>;
+  /** Loopback MCP forwarders this session owns; stopped when it finishes. */
+  proxies: McpLoopbackProxy[];
 }
 
 class ACPSession implements ProviderSession {
@@ -181,22 +233,50 @@ class ACPSession implements ProviderSession {
    * the fallback operator key is in use (e.g. during tests or if the API is
    * not yet upgraded). Revoked in finish(). */
   private ephemeralTokenId: string | null = null;
+  /** Present only when the target has a `steer` hook. */
+  readonly deliverSteering?: (delivery: SteerDelivery) => Promise<SteerDeliveryResult>;
 
   constructor(
-    private readonly connection: ClientSideConnection,
+    private readonly agent: ClientContext,
+    private readonly client: SwarmAcpClient,
     private readonly process: Bun.Subprocess<"pipe", "pipe", "pipe">,
     private readonly config: ProviderSessionConfig,
     sessionId: string,
+    private readonly providerName: AcpProviderName,
+    private readonly target: AcpTargetProfile,
     providerMeta?: Record<string, unknown>,
     ephemeralTokenId?: string,
+    private readonly extras?: AcpSessionExtras,
   ) {
     this.sessionId = sessionId;
     this.ephemeralTokenId = ephemeralTokenId ?? null;
     this.completionPromise = new Promise((resolve) => {
       this.completionResolve = resolve;
     });
+    const steer = target.steer;
+    if (steer && extras) {
+      const initResult = extras.initResult;
+      this.deliverSteering = async (delivery) => {
+        if (this.completed || this.aborted) {
+          return { delivered: false, reason: "The ACP session has already finished" };
+        }
+        return steer({
+          sessionId,
+          delivery,
+          initResult,
+          prompt: (params) => this.agent.request(methods.agent.session.prompt, params),
+          onUpdate: (listener) => this.client.onUpdate(listener),
+        });
+      };
+    }
     void this.consumeStderr();
-    this.emit({ type: "session_init", sessionId, provider: "acp", providerMeta });
+    this.emit({
+      type: "session_init",
+      sessionId,
+      provider: providerName,
+      providerMeta,
+      ...(extras?.harnessVariantMeta ? { harnessVariantMeta: extras.harnessVariantMeta } : {}),
+    });
     void this.runPrompt();
   }
 
@@ -215,7 +295,8 @@ class ACPSession implements ProviderSession {
     if (this.aborted) return;
     this.aborted = true;
     try {
-      await this.connection.cancel({ sessionId: this.sessionId });
+      await this.agent.notify(methods.agent.session.cancel, { sessionId: this.sessionId });
+      await Promise.race([this.completionPromise, Bun.sleep(ACP_CANCEL_SETTLE_MS)]);
     } catch (err) {
       this.emit({
         type: "error",
@@ -262,7 +343,7 @@ class ACPSession implements ProviderSession {
   private async runPrompt(): Promise<void> {
     let result: ProviderResult;
     try {
-      const response = await this.connection.prompt({
+      const response = await this.agent.request(methods.agent.session.prompt, {
         sessionId: this.sessionId,
         prompt: [{ type: "text", text: this.config.prompt }],
       });
@@ -279,8 +360,10 @@ class ACPSession implements ProviderSession {
           },
         }),
       });
+      const context = this.target.promptContext?.(response._meta, this.config.model);
+      if (context) this.emit(context);
       const isError = response.stopReason === "refusal" || response.stopReason === "cancelled";
-      const cost = this.buildCostData(isError, response.usage);
+      const cost = this.buildCostData(isError, response.usage, response._meta);
       result = {
         exitCode: isError ? 1 : 0,
         sessionId: this.sessionId,
@@ -291,7 +374,7 @@ class ACPSession implements ProviderSession {
       };
       this.emit({ type: "result", cost, output: this.output, isError });
     } catch (err) {
-      const message = scrubSecrets(formatError(err));
+      const message = describeTargetError(this.target, scrubSecrets(formatError(err)));
       this.emit({ type: "error", message, category: "protocol" });
       result = {
         exitCode: 1,
@@ -315,7 +398,11 @@ class ACPSession implements ProviderSession {
         const { done, value } = await reader.read();
         if (done) break;
         if (value.length > 0) {
-          this.emit({ type: "raw_stderr", content: scrubSecrets(decoder.decode(value)) });
+          // Targets such as Grok color their tracing output; the log view shows text.
+          this.emit({
+            type: "raw_stderr",
+            content: scrubSecrets(Bun.stripANSI(decoder.decode(value))),
+          });
         }
       }
     } catch {
@@ -323,12 +410,19 @@ class ACPSession implements ProviderSession {
     }
   }
 
-  private buildCostData(isError: boolean, usage?: Usage | null): CostData {
+  private buildCostData(
+    isError: boolean,
+    usage?: Usage | null,
+    responseMeta?: Record<string, unknown> | null,
+  ): CostData {
+    const targetCost = this.target.promptCost?.(responseMeta, this.config.model);
     return {
       sessionId: this.sessionId,
       taskId: this.config.taskId,
       agentId: this.config.agentId,
-      totalCostUsd: 0,
+      // A swarm session sends one prompt, so the target's cumulative session
+      // cost is the task's total. No USD report keeps 0 and the row unpriced.
+      totalCostUsd: this.client.reportedCostUsd ?? 0,
       inputTokens: usage?.inputTokens,
       outputTokens: usage?.outputTokens,
       cacheReadTokens: usage?.cachedReadTokens ?? undefined,
@@ -337,7 +431,8 @@ class ACPSession implements ProviderSession {
       numTurns: 1,
       model: this.config.model,
       isError,
-      provider: "acp",
+      provider: this.providerName,
+      ...targetCost,
     };
   }
 
@@ -345,6 +440,7 @@ class ACPSession implements ProviderSession {
     if (this.completed) return;
     this.completed = true;
     this.completionResolve(result);
+    void stopProxies(this.extras?.proxies ?? []);
     // Revoke the ephemeral token now that the session is done. Best-effort:
     // the token expires on its own, so a failure here is not critical.
     if (this.ephemeralTokenId) {
@@ -353,41 +449,71 @@ class ACPSession implements ProviderSession {
   }
 }
 
+export interface ACPAdapterOptions {
+  /** Provider recorded on session_init and cost rows. Defaults to `acp`. */
+  providerName?: AcpProviderName;
+  /** A fixed target profile. Defaults to the `ACP_TARGET` resolution. */
+  target?: AcpTargetProfile;
+}
+
 export class ACPAdapter implements ProviderAdapter {
-  readonly name = "acp";
+  readonly name: AcpProviderName;
 
   readonly traits: ProviderTraits = {
     hasMcp: true,
+    hasToolSearch: false,
     hasLocalEnvironment: true,
   };
 
+  constructor(private readonly options: ACPAdapterOptions = {}) {
+    this.name = options.providerName ?? "acp";
+  }
+
   async createSession(config: ProviderSessionConfig): Promise<ProviderSession> {
-    const target = resolveAcpTarget(config);
+    const target = this.options.target ?? resolveAcpTarget(config);
     await target.writeSystemPromptArtifact(config);
-    const command = target.command(config);
-    const proc = registerProcessGroup(
-      Bun.spawn(command, {
-        cwd: config.cwd,
-        detached: detachedProcessGroup,
-        env: target.env(config),
-        stdin: "pipe",
-        stdout: "pipe",
-        stderr: "pipe",
-      }),
-    );
+    const cleanupArtifact = async () => {
+      try {
+        await target.cleanupSystemPromptArtifact?.(config);
+      } catch (err) {
+        console.warn(`\x1b[33m[acp]\x1b[0m System prompt cleanup failed: ${formatError(err)}`);
+      }
+    };
+    let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
+    try {
+      proc = registerProcessGroup(
+        Bun.spawn(target.command(config), {
+          cwd: config.cwd,
+          detached: detachedProcessGroup,
+          env: target.env(config),
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        }),
+      );
+    } catch (err) {
+      await cleanupArtifact();
+      throw err;
+    }
 
     let session: ACPSession | null = null;
     const preSessionEvents: ProviderEvent[] = [];
     const client = new SwarmAcpClient((event) => {
       if (session) session.emitFromAcp(event);
       else preSessionEvents.push(event);
-    });
+    }, target);
     const stream = ndJsonStream(fileSinkWritableStream(proc.stdin), proc.stdout);
-    const connection = new ClientSideConnection(() => client, stream);
+    const agent = acpClient()
+      .onRequest(methods.client.session.requestPermission, ({ params }) =>
+        client.requestPermission(params),
+      )
+      .onNotification(methods.client.session.update, ({ params }) => client.sessionUpdate(params))
+      .connect(stream).agent;
 
     let ephemeralToken: { tokenId: string; plaintext: string } | null = null;
+    const proxies: McpLoopbackProxy[] = [];
     try {
-      await connection.initialize({
+      const initResult = await agent.request(methods.agent.initialize, {
         protocolVersion: PROTOCOL_VERSION,
         clientInfo: { name: "agent-swarm", version: pkg.version },
         clientCapabilities: { session: { configOptions: { boolean: {} } } },
@@ -414,40 +540,95 @@ export class ACPAdapter implements ProviderAdapter {
       // (mcp/connect, mcp/message, mcp/disconnect) instead of a network hop -- the
       // shape for an ACP agent with no network route to the swarm API. Gated on
       // `mcpCapabilities.acp` and UNSTABLE; not adopted here.
-      const newSession = await connection.newSession({
-        cwd: config.cwd,
-        mcpServers: [
-          {
-            type: "http",
-            name: "swarm",
-            url: `${config.apiUrl.replace(/\/+$/, "")}/mcp`,
-            headers: [
-              { name: "Authorization", value: `Bearer ${ephemeralToken.plaintext}` },
-              { name: "X-Agent-ID", value: config.agentId },
-              { name: "X-Source-Task-Id", value: config.taskId },
-            ],
-          },
-          ...toAcpMcpServers(installedServers),
-        ],
-      });
+      let mcpServers: McpServer[] = [
+        {
+          type: "http",
+          name: "swarm",
+          url: `${config.apiUrl.replace(/\/+$/, "")}/mcp`,
+          headers: [
+            { name: "Authorization", value: `Bearer ${ephemeralToken.plaintext}` },
+            { name: "X-Agent-ID", value: config.agentId },
+            { name: "X-Source-Task-Id", value: config.taskId },
+            ...(config.claimEpoch !== undefined
+              ? [{ name: "X-Task-Claim-Epoch", value: String(config.claimEpoch) }]
+              : []),
+            ...Object.entries(config.traceHeaders ?? {}).map(([name, value]) => ({ name, value })),
+          ],
+        },
+        ...toAcpMcpServers(installedServers),
+      ];
+      if (target.requiresSecureMcpUrl) {
+        mcpServers = await secureMcpServers(
+          mcpServers,
+          initResult.agentCapabilities?.mcpCapabilities?.sse === true,
+          proxies,
+        );
+      }
+      const sessionMeta = target.sessionMeta?.(config);
+      const resumeId = target.resume ? config.resumeSessionId?.trim() : undefined;
+      let sessionId: string;
+      let advertisedOptions: SessionConfigOption[];
+      if (resumeId && initResult.agentCapabilities?.sessionCapabilities?.resume) {
+        // The target restores the session's history and system prompt itself.
+        const resumed = await agent.request(methods.agent.session.resume, {
+          ...(sessionMeta ? { _meta: sessionMeta } : {}),
+          sessionId: resumeId,
+          cwd: config.cwd,
+          mcpServers,
+        });
+        sessionId = resumeId;
+        advertisedOptions = resumed.configOptions ?? [];
+      } else {
+        if (resumeId) {
+          console.warn(
+            "\x1b[33m[acp]\x1b[0m Target does not advertise session/resume; starting a new session",
+          );
+        }
+        const systemPrompt = await sessionSystemPromptBlocks(target, config, initResult);
+        // fx 0.0.15 takes `systemPrompt` as a bare content-block array (append
+        // mode) and rejects the `{ mode, content }` object the SDK types, so the
+        // request is built untyped.
+        const newSessionParams = {
+          ...(sessionMeta ? { _meta: sessionMeta } : {}),
+          cwd: config.cwd,
+          mcpServers,
+          ...(systemPrompt ? { systemPrompt } : {}),
+        } as NewSessionRequest;
+        const newSession = await agent.request(methods.agent.session.new, newSessionParams);
+        sessionId = newSession.sessionId;
+        advertisedOptions = newSession.configOptions ?? [];
+      }
       const configOptions = await applyConfiguredOptions(
-        connection,
-        newSession.sessionId,
-        newSession.configOptions ?? [],
+        {
+          setSessionConfigOption: (params) =>
+            agent.request(methods.agent.session.setConfigOption, params),
+        },
+        sessionId,
+        advertisedOptions,
         target.configuredOptions(config),
       );
+      const agentVersion = initResult.agentInfo?.version?.trim();
       session = new ACPSession(
-        connection,
+        agent,
+        client,
         proc,
         config,
-        newSession.sessionId,
+        sessionId,
+        this.name,
+        target,
         {
           target: target.target,
           configOptions: sanitizeAcpConfigOptions(configOptions),
         },
         ephemeralToken.tokenId,
+        {
+          initResult,
+          ...(agentVersion ? { harnessVariantMeta: { version: scrubSecrets(agentVersion) } } : {}),
+          proxies,
+        },
       );
       for (const event of preSessionEvents) session.emitFromAcp(event);
+      void session.waitForCompletion().finally(cleanupArtifact);
       return session;
     } catch (err) {
       // Revoke the ephemeral token before re-throwing if ACPSession has not yet
@@ -457,12 +638,17 @@ export class ACPAdapter implements ProviderAdapter {
         void revokeAcpSessionToken(config.apiUrl, config.apiKey, ephemeralToken.tokenId);
       }
       await terminateProcessGroup(proc.pid);
-      throw new Error(`ACP target failed during startup: ${scrubSecrets(formatError(err))}`);
+      await stopProxies(proxies);
+      await cleanupArtifact();
+      throw new Error(
+        `ACP target failed during startup: ${describeTargetError(target, scrubSecrets(formatError(err)))}`,
+      );
     }
   }
 
-  async canResume(_sessionId: string): Promise<boolean> {
-    return false;
+  async canResume(sessionId: string): Promise<boolean> {
+    const resume = this.options.target?.resume;
+    return resume ? resume.canResume(sessionId) : false;
   }
 
   formatCommand(commandName: string): string {
@@ -470,8 +656,14 @@ export class ACPAdapter implements ProviderAdapter {
   }
 }
 
+export interface AcpConfigOptionSetter {
+  setSessionConfigOption(
+    params: SetSessionConfigOptionRequest,
+  ): Promise<SetSessionConfigOptionResponse>;
+}
+
 export async function applyConfiguredOptions(
-  connection: Pick<ClientSideConnection, "setSessionConfigOption">,
+  connection: AcpConfigOptionSetter,
   sessionId: string,
   advertised: SessionConfigOption[],
   configured: Record<string, string | boolean>,
@@ -591,6 +783,73 @@ export function toAcpMcpServers(
     );
   }
   return servers;
+}
+
+/**
+ * The `systemPrompt` content blocks a target's `sessionSystemPrompt` hook
+ * produces, when the agent advertises `sessionCapabilities.systemPrompt`.
+ */
+async function sessionSystemPromptBlocks(
+  target: AcpTargetProfile,
+  config: ProviderSessionConfig,
+  initResult: InitializeResponse,
+): Promise<ContentBlock[] | undefined> {
+  if (!target.sessionSystemPrompt) return undefined;
+  if (!initResult.agentCapabilities?.sessionCapabilities?.systemPrompt) {
+    console.warn(
+      "\x1b[33m[acp]\x1b[0m Target does not advertise sessionCapabilities.systemPrompt; the swarm system prompt is not sent",
+    );
+    return undefined;
+  }
+  const plan = await target.sessionSystemPrompt(config);
+  return plan?.blocks.length ? plan.blocks : undefined;
+}
+
+/**
+ * MCP servers a target that only accepts HTTPS or explicit-loopback URLs can
+ * reach: each plain-HTTP, non-loopback origin gets one 127.0.0.1 forwarder
+ * (added to `proxies`), and SSE servers are dropped unless `sseSupported`.
+ */
+export async function secureMcpServers(
+  servers: McpServer[],
+  sseSupported: boolean,
+  proxies: McpLoopbackProxy[],
+): Promise<McpServer[]> {
+  const byOrigin = new Map<string, McpLoopbackProxy>();
+  const result: McpServer[] = [];
+  for (const server of servers) {
+    if (!("url" in server)) {
+      result.push(server);
+      continue;
+    }
+    if (server.type === "sse" && !sseSupported) {
+      console.warn(
+        `\x1b[33m[acp]\x1b[0m Skipping installed MCP server "${server.name}": the target does not support SSE MCP servers`,
+      );
+      continue;
+    }
+    if (!needsLoopbackProxy(server.url)) {
+      result.push(server);
+      continue;
+    }
+    const url = new URL(server.url);
+    let proxy = byOrigin.get(url.origin);
+    if (!proxy) {
+      proxy = await startMcpLoopbackProxy(url.origin);
+      byOrigin.set(url.origin, proxy);
+      proxies.push(proxy);
+    }
+    result.push({ ...server, url: `${proxy.url}${url.pathname}${url.search}` });
+  }
+  return result;
+}
+
+async function stopProxies(proxies: McpLoopbackProxy[]): Promise<void> {
+  await Promise.all(proxies.splice(0).map((proxy) => proxy.stop().catch(() => {})));
+}
+
+function describeTargetError(target: AcpTargetProfile, message: string): string {
+  return target.describeError?.(message) ?? message;
 }
 
 function formatError(err: unknown): string {

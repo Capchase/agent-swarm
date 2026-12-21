@@ -1,14 +1,22 @@
-// Integrations catalog — single source of truth for the Integrations UI.
+// Integrations catalog: single source of truth for the Integrations UI.
 //
 // Each `IntegrationDef` describes a third-party integration: its human-facing
 // metadata, the `swarm_config` global rows it maps to, and any special flow
 // (Linear OAuth, Codex CLI) that needs custom UI.
 //
 // Reserved keys (`API_KEY`, `SECRETS_ENCRYPTION_KEY`) are intentionally NOT
-// listed here — they're rejected server-side by `swarm-config-guard.ts` and
+// listed here: they're rejected server-side by `swarm-config-guard.ts` and
 // must never be stored in `swarm_config`.
 //
 // See plan: thoughts/taras/plans/2026-04-21-integrations-ui.md (Phase 1).
+
+import {
+  baseUrlEnvVar,
+  type OpenAICompatibleProviderId,
+  openAICompatibleProviders,
+} from "@desplega/model-catalog";
+import type { ProviderIconKey } from "./agent-runtime-models";
+import { TRANSCRIPTION_PRESENCE_KEYS, TRANSCRIPTION_PROVIDERS } from "./transcription-status";
 
 export type IntegrationFieldType = "text" | "password" | "textarea" | "select" | "boolean";
 
@@ -28,10 +36,28 @@ export interface IntegrationField {
   /** Collapsed under "Advanced" by default. */
   advanced?: boolean;
   default?: string;
-  /** Comma-separated list hint (credential pool). */
+  /**
+   * A credential pool (`CREDENTIAL_POOL_VARS` on the API). The field renders
+   * `PoolKeysList`, which adds and removes one key at a time, outside the
+   * page Save and Clear.
+   */
   credentialPool?: boolean;
   /** Shows restart hint when true. */
   affectsRestart?: boolean;
+  /** Other env keys accepted in place of `key` (e.g. `HELMCODE_API_NAN` for NaN). */
+  aliasKeys?: string[];
+}
+
+/**
+ * A credential set accepted in place of the required fields, such as GitHub
+ * App mode instead of a personal access token. Status is `configured` when
+ * every key of one alternative is present.
+ */
+export interface IntegrationAlternative {
+  id: string;
+  label: string;
+  /** Config keys. A key that ends with `*` matches every global key with that prefix. */
+  keys: string[];
 }
 
 export interface IntegrationConfigGroup {
@@ -52,11 +78,70 @@ export type IntegrationCategory =
   | "email"
   | "other";
 
+/** The Connect page that lists a category: channels, AI providers, or tools. */
+export function connectPagePath(category: IntegrationCategory): string {
+  if (category === "comm") return "/integrations/channels";
+  if (category === "llm") return "/integrations/ai";
+  return "/integrations/tools";
+}
+
+/** The name of `connectPagePath(category)`, as the sidebar shows it. */
+export function connectPageTitle(category: IntegrationCategory): string {
+  if (category === "comm") return "Channels";
+  if (category === "llm") return "AI providers";
+  return "Tools";
+}
+
+/** Integrations whose overview is a tab of Connect › AI providers. */
+const AI_TAB_OF: Record<string, string> = {
+  memory: "?tab=embeddings",
+  transcription: "?tab=transcription",
+};
+
+/**
+ * Routes whose URL prefix differs from the sidebar item that owns them
+ * (for example `/workflow-runs/:id` belongs to Workflows, and `/people`
+ * renders inside Settings).
+ */
+const NAV_PATH_PREFIXES: readonly [prefix: string, target: string][] = [
+  ["/workflow-runs", "/workflows"],
+  ["/script-runs", "/scripts"],
+  ["/people", "/settings"],
+  ["/templates", "/settings"],
+  ["/repos", "/settings"],
+];
+
+function matchesPathPrefix(pathname: string, prefix: string): boolean {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+/**
+ * The path the sidebar highlights for `pathname`: an integration's own page
+ * (`/integrations/slack`) counts as the Connect page that lists it, and nested
+ * or standalone routes map back to the top-level sidebar section that owns them.
+ */
+export function navActivePath(pathname: string): string {
+  const match = /^\/integrations\/([^/]+)\/?$/.exec(pathname);
+  const def = match ? INTEGRATIONS.find((item) => item.id === match[1]) : undefined;
+  if (def) return connectPagePath(def.category);
+  const alias = NAV_PATH_PREFIXES.find(([prefix]) => matchesPathPrefix(pathname, prefix));
+  return alias ? alias[1] : pathname;
+}
+
+/** The Connect page (and tab) that lists one integration. */
+export function connectPageHref(def: { id: string; category: IntegrationCategory }): string {
+  return `${connectPagePath(def.category)}${AI_TAB_OF[def.id] ?? ""}`;
+}
+
 export type IntegrationSpecialFlow =
   | "linear-oauth"
   | "jira-oauth"
   | "codex-cli"
-  | "claude-managed-cli";
+  | "claude-managed-cli"
+  | "memory-embeddings"
+  | "signoz"
+  | "chat-sdk"
+  | "transcription";
 
 /** Which agent role(s) the swarm needs to have a given skill installed on. */
 export type AgentRole = "lead" | "worker";
@@ -73,7 +158,7 @@ export type AgentRole = "lead" | "worker";
 export type SkillSource = "swarm-registry" | "template";
 
 export interface RecommendedSkill {
-  /** Canonical name — matches the `name` column in the swarm skills registry. */
+  /** Canonical name: matches the `name` column in the swarm skills registry. */
   name: string;
   /** Where this skill lives (see {@link SkillSource}). */
   source: SkillSource;
@@ -95,7 +180,7 @@ export interface RecommendedSkill {
   templatePath?: string;
   /**
    * When true, the skill is automatically installed (via `skill-install-remote`)
-   * as part of integration setup — the operator doesn't need to visit
+   * as part of integration setup, so the operator doesn't need to visit
    * /settings/skills to install it manually.
    * Only meaningful when `source === 'template'` and `templateRepo` is set.
    */
@@ -110,8 +195,15 @@ export interface IntegrationDef {
   category: IntegrationCategory;
   /** Maps to a lucide-react icon name at render time. */
   iconKey: string;
-  /** Optional brand/logo asset path. Falls back to iconKey when unset. */
+  /** Optional monochrome brand mark (tinted with the text colour). Falls back to iconKey when unset. */
   logoSrc?: string;
+  /** Optional full-colour logo image (a PNG or multi-colour SVG). Wins over `logoSrc`. */
+  logoImg?: string;
+  /**
+   * Optional `ProviderIcon` glyph (an original drawing, not a vendor mark).
+   * Wins over `logoSrc` and `iconKey` when set.
+   */
+  providerIconKey?: ProviderIconKey;
   /** External docs URL or in-repo docs path. */
   docsUrl: string;
   fields: IntegrationField[];
@@ -121,15 +213,26 @@ export interface IntegrationDef {
   disableKey?: string;
   /** Changes require API server restart to take effect. */
   restartRequired?: boolean;
-  /** Custom flow that overrides the generic field form. */
+  /**
+   * Custom section rendered above the generic field form. Its component, and
+   * whether the generic form stays shown, moves under Advanced, or is replaced,
+   * live in `SPECIAL_FLOWS` (components/integrations/special-flows.tsx).
+   */
   specialFlow?: IntegrationSpecialFlow;
   /**
    * Skills recommended alongside this integration. Env-var configuration is
-   * not always enough — some integrations depend on procedural knowledge (a
+   * not always enough: some integrations depend on procedural knowledge (a
    * skill) installed on a specific agent role. Each entry declares where the
    * skill lives so the operator knows how to get it.
    */
   recommendedSkills?: RecommendedSkill[];
+  /**
+   * Env keys outside `fields` whose presence feeds this integration's status,
+   * such as another integration's API key it reuses.
+   */
+  presenceKeys?: readonly string[];
+  /** Credential sets accepted in place of the required fields. */
+  alternatives?: IntegrationAlternative[];
 }
 
 export function getIntegrationFields(def: IntegrationDef): IntegrationField[] {
@@ -146,18 +249,121 @@ export function getIntegrationFields(def: IntegrationDef): IntegrationField[] {
   return fields;
 }
 
+/**
+ * Every env key whose presence can feed this integration's status: field keys
+ * and their aliases, alternative keys, `presenceKeys` and the disable key.
+ */
+export function getPresenceKeys(def: IntegrationDef): string[] {
+  const keys = new Set<string>();
+  for (const field of getIntegrationFields(def)) {
+    keys.add(field.key);
+    for (const alias of field.aliasKeys ?? []) keys.add(alias);
+  }
+  for (const alternative of def.alternatives ?? []) {
+    for (const key of alternative.keys) if (!key.endsWith("*")) keys.add(key);
+  }
+  for (const key of def.presenceKeys ?? []) keys.add(key);
+  if (def.disableKey) keys.add(def.disableKey);
+  return Array.from(keys);
+}
+
+/**
+ * The catalog field for a swarm_config key and the integration it belongs to,
+ * or null. Used by HITL `config` questions for the label, help text,
+ * placeholder and docs link.
+ */
+export function findCatalogField(
+  key: string,
+): { field: IntegrationField; integration: IntegrationDef } | null {
+  for (const integration of INTEGRATIONS) {
+    const field = getIntegrationFields(integration).find((candidate) => candidate.key === key);
+    if (field) return { field, integration };
+  }
+  return null;
+}
+
+/** Docs section that covers every OpenAI-compatible registry provider. */
+const OPENAI_COMPATIBLE_DOCS_URL =
+  "https://docs.agent-swarm.dev/docs/guides/harness-configuration#nan-and-helmcode";
+
+/**
+ * One integration card per OpenAI-compatible registry provider
+ * (`@desplega/model-catalog`): its key (a credential pool) and its optional
+ * `<ID>_BASE_URL`. No restart: pi and opencode read both from the per-task
+ * env the runner fetches before each task, so a saved value applies on the
+ * next task.
+ */
+function openAICompatibleIntegrations(): IntegrationDef[] {
+  return openAICompatibleProviders().map((p) => {
+    const aliases =
+      p.aliasEnvVars.length > 0 ? ` ${p.aliasEnvVars.join(" and ")} is accepted as an alias.` : "";
+    return {
+      id: p.id,
+      name: p.displayName,
+      description: p.description,
+      category: "llm",
+      iconKey: "route",
+      providerIconKey: p.id as OpenAICompatibleProviderId,
+      docsUrl: OPENAI_COMPATIBLE_DOCS_URL,
+      restartRequired: false,
+      fields: [
+        {
+          key: p.envVar,
+          label: "API key",
+          type: "password",
+          required: true,
+          isSecret: true,
+          placeholder: "sk-...",
+          helpText: `${p.displayName} API key for \`${p.id}/<model>\` on pi and opencode.${aliases}${
+            p.keyNote ? ` ${p.keyNote}` : ""
+          } Agents rotate across the keys.`,
+          credentialPool: true,
+          aliasKeys: [...p.aliasEnvVars],
+        },
+        // A locked provider has one endpoint: no field, so no wrong URL to type.
+        ...(p.baseUrlLocked
+          ? []
+          : [
+              {
+                key: baseUrlEnvVar(p),
+                label: "Base URL",
+                type: "text" as const,
+                isSecret: false,
+                placeholder: p.baseUrl,
+                helpText: `OpenAI-compatible API root. Leave blank for ${p.baseUrl}.`,
+                advanced: true,
+              },
+            ]),
+      ],
+    };
+  });
+}
+
 export const INTEGRATIONS: IntegrationDef[] = [
   // ---------------------------------------------------------------- Slack
   {
     id: "slack",
     name: "Slack",
-    description: "Chat with the swarm from Slack — assign tasks, get alerts, follow-up in threads.",
+    description: "Chat with the swarm from Slack: assign tasks, get alerts, follow-up in threads.",
     category: "comm",
     iconKey: "message-square",
+    logoSrc: "/integration-logos/slack.svg",
     docsUrl: "https://docs.agent-swarm.dev/docs/integrations/slack",
     disableKey: "SLACK_DISABLE",
     restartRequired: true,
     fields: [
+      {
+        key: "SLACK_MODE",
+        label: "Transport",
+        type: "select",
+        default: "socket",
+        options: [
+          { value: "socket", label: "Socket Mode" },
+          { value: "http", label: "HTTP" },
+        ],
+        helpText:
+          "HTTP requires a bot token and signing secret. Set the Events API, interactivity, and slash-command request URLs to /api/integrations/slack/events on your API server.",
+      },
       {
         key: "SLACK_BOT_TOKEN",
         label: "Bot token",
@@ -170,9 +376,8 @@ export const INTEGRATIONS: IntegrationDef[] = [
       },
       {
         key: "SLACK_APP_TOKEN",
-        label: "App-level token",
+        label: "App-level token (required for Socket Mode)",
         type: "password",
-        required: true,
         isSecret: true,
         placeholder: "xapp-...",
         helpText: "App-level token with `connections:write` scope, used for Socket Mode.",
@@ -183,6 +388,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
         label: "Signing secret",
         type: "password",
         isSecret: true,
+        writeOnly: true,
         helpText:
           "Only required for HTTP events. Socket Mode (the default) doesn't use it. Found under Basic Information → App Credentials.",
         affectsRestart: true,
@@ -218,11 +424,20 @@ export const INTEGRATIONS: IntegrationDef[] = [
         helpText: "When true, the bot only responds to in-thread follow-ups that @mention it.",
       },
       {
+        key: "SLACK_THREAD_WAKE_ON_ANY_MESSAGE",
+        label: "Wake on thread replies to other users",
+        type: "boolean",
+        advanced: true,
+        helpText:
+          "When true, in-thread replies that @mention another user (and not the bot) still count as follow-ups.",
+      },
+      {
         key: "ADDITIVE_SLACK",
         label: "Additive Slack mode",
         type: "boolean",
         advanced: true,
-        helpText: "Combine multiple Slack messages within a short window into a single task input.",
+        helpText:
+          "Combine multiple Slack messages within a short window into a single task input. On by default.",
       },
       {
         key: "ADDITIVE_SLACK_BUFFER_MS",
@@ -240,9 +455,10 @@ export const INTEGRATIONS: IntegrationDef[] = [
     id: "kapso",
     name: "Kapso (WhatsApp)",
     description:
-      "Chat with the swarm over WhatsApp via Kapso — inbound messages become tasks, agents reply in-thread.",
+      "Chat with the swarm over WhatsApp via Kapso: inbound messages become tasks, agents reply in-thread.",
     category: "comm",
     iconKey: "message-circle",
+    logoSrc: "/integration-logos/whatsapp.svg",
     docsUrl: "https://docs.agent-swarm.dev/docs/integrations/kapso",
     recommendedSkills: [
       {
@@ -293,17 +509,52 @@ export const INTEGRATIONS: IntegrationDef[] = [
     ],
   },
 
+  // ------------------------------------------- Chat SDK (Telegram, Slack, ...)
+  {
+    id: "chat-sdk",
+    name: "Chat SDK",
+    description:
+      "Chat with the swarm on Telegram, Slack, Discord, Microsoft Teams, or Rocket.Chat. Mentions and DMs become tasks, results post back to the thread. Agents use the built-in chat-sdk skill (no install).",
+    category: "comm",
+    iconKey: "message-square",
+    docsUrl: "https://docs.agent-swarm.dev/docs/integrations/chat-sdk",
+    specialFlow: "chat-sdk",
+    // No recommendedSkills: the chat-sdk skill is seeded for every agent.
+    fields: [
+      {
+        key: "CHAT_SDK_ENABLED",
+        label: "Enabled",
+        type: "boolean",
+        helpText: "Start the Chat SDK channel. A change applies within a few seconds.",
+      },
+      {
+        key: "CHAT_SDK_ADAPTERS",
+        label: "Adapters (JSON)",
+        type: "textarea",
+        advanced: true,
+        placeholder:
+          '{"telegram":{"botToken":{"$config":"CHAT_SDK_TELEGRAM_BOT_TOKEN"},"secretToken":{"$config":"CHAT_SDK_TELEGRAM_SECRET_TOKEN"},"mode":"webhook"}}',
+        helpText:
+          'One entry per adapter (telegram, slack, discord, teams). Reference secrets as {"$config": "KEY"}, where KEY is a global swarm_config row. Saving replaces the whole object.',
+      },
+    ],
+  },
+
   // --------------------------------------------------------------- GitHub
   {
     id: "github",
     name: "GitHub",
     description:
-      "React to issues/PRs, run CI, open PRs from agents. Defaults to PAT mode; App mode available under Advanced.",
+      "React to issues/PRs, run CI, open PRs from agents. Defaults to PAT mode; App mode available under Advanced. For GitHub Enterprise Server, set GITHUB_URL (and optionally GITHUB_API_URL) in the deployment env; they are not editable here.",
     category: "issues",
     iconKey: "github",
+    logoSrc: "/integration-logos/github.svg",
     docsUrl: "https://docs.agent-swarm.dev/docs/integrations/github",
     disableKey: "GITHUB_DISABLE",
     restartRequired: true,
+    alternatives: [
+      { id: "github-app", label: "GitHub App", keys: ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY"] },
+    ],
     fields: [
       {
         key: "GITHUB_TOKEN",
@@ -321,7 +572,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
         type: "password",
         required: true,
         isSecret: true,
-        helpText: "Secret configured on your GitHub webhook — verifies incoming payloads.",
+        helpText: "Secret configured on your GitHub webhook. Verifies incoming payloads.",
         affectsRestart: true,
       },
       {
@@ -394,6 +645,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
       "React to GitLab issues/MRs and push commits from agents. Supports self-hosted instances.",
     category: "issues",
     iconKey: "git-merge",
+    logoSrc: "/integration-logos/gitlab.svg",
     docsUrl: "https://docs.agent-swarm.dev/docs/integrations/gitlab",
     disableKey: "GITLAB_DISABLE",
     restartRequired: true,
@@ -415,7 +667,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
         type: "password",
         required: true,
         isSecret: true,
-        helpText: "Secret configured on your GitLab webhook — verifies incoming payloads.",
+        helpText: "Secret configured on your GitLab webhook. Verifies incoming payloads.",
         affectsRestart: true,
       },
       {
@@ -451,6 +703,75 @@ export const INTEGRATIONS: IntegrationDef[] = [
     ],
   },
 
+  // ------------------------------------------------------------ Bitbucket
+  {
+    id: "bitbucket",
+    name: "Bitbucket",
+    description:
+      "React to Bitbucket Cloud pull request mentions and review requests, and push commits from agents.",
+    category: "issues",
+    iconKey: "git-merge",
+    logoSrc: "/integration-logos/bitbucket.svg",
+    docsUrl: "https://docs.agent-swarm.dev/docs/integrations/bitbucket",
+    disableKey: "BITBUCKET_DISABLE",
+    restartRequired: true,
+    fields: [
+      {
+        key: "BITBUCKET_TOKEN",
+        label: "API token",
+        type: "password",
+        required: true,
+        isSecret: true,
+        placeholder: "ATATT3x...",
+        helpText:
+          "Atlassian API token of the bot service account, or a workspace access token. Used for REST calls and worker git clone and push.",
+        affectsRestart: true,
+      },
+      {
+        key: "BITBUCKET_WEBHOOK_SECRET",
+        label: "Webhook secret",
+        type: "password",
+        required: true,
+        isSecret: true,
+        helpText:
+          "Secret configured on your Bitbucket webhook. Verifies the `X-Hub-Signature` of incoming payloads and enables the integration.",
+        affectsRestart: true,
+      },
+      {
+        key: "BITBUCKET_EMAIL",
+        label: "Commit author email",
+        type: "text",
+        placeholder: "agent-swarm-bot@example.com",
+        helpText:
+          "Used as `user.email` on workers, only when no GitHub, GitLab, or Azure DevOps token is set.",
+      },
+      {
+        key: "BITBUCKET_NAME",
+        label: "Commit author name",
+        type: "text",
+        placeholder: "Agent Swarm Bot",
+        helpText: "Used as `user.name` on workers, with the same rule as the email.",
+      },
+      {
+        key: "BITBUCKET_BOT_NAME",
+        label: "Bot name",
+        type: "text",
+        advanced: true,
+        placeholder: "agent-swarm-bot",
+        helpText: "Name matched by plain-text `@name` mentions. Defaults to `agent-swarm-bot`.",
+      },
+      {
+        key: "BITBUCKET_BOT_ACCOUNT_ID",
+        label: "Bot account ID",
+        type: "text",
+        advanced: true,
+        placeholder: "557058:00000000-0000-0000-0000-000000000000",
+        helpText:
+          "The bot's Atlassian `account_id`. Resolved from the token by default; required with a workspace access token.",
+      },
+    ],
+  },
+
   // --------------------------------------------------------------- Linear
   {
     id: "linear",
@@ -459,6 +780,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
       "Sync Linear issues to tasks, comment from agents, respond to mentions. Uses OAuth.",
     category: "issues",
     iconKey: "square-check-big",
+    logoSrc: "/integration-logos/linear.svg",
     docsUrl: "https://docs.agent-swarm.dev/docs/integrations/linear",
     disableKey: "LINEAR_DISABLE",
     restartRequired: true,
@@ -501,6 +823,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
       "Sync Jira Cloud issues to tasks via OAuth 3LO. Inbound on assignee→bot or @-mention; outbound lifecycle comments back to the issue.",
     category: "issues",
     iconKey: "square-check-big",
+    logoSrc: "/integration-logos/jira.svg",
     docsUrl: "https://docs.agent-swarm.dev/docs/integrations/jira",
     disableKey: "JIRA_DISABLE",
     restartRequired: true,
@@ -591,6 +914,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
     description: "Give agents access to Sentry issues and project info via the Sentry CLI.",
     category: "observability",
     iconKey: "activity",
+    logoSrc: "/integration-logos/sentry.svg",
     docsUrl: "https://docs.agent-swarm.dev/docs/integrations/sentry",
     fields: [
       {
@@ -613,6 +937,19 @@ export const INTEGRATIONS: IntegrationDef[] = [
     ],
   },
 
+  // --------------------------------------------------------------- SigNoz
+  {
+    id: "signoz",
+    name: "SigNoz",
+    description: "Investigate errors and slow requests with traces, logs, and metrics from SigNoz.",
+    category: "observability",
+    iconKey: "activity",
+    logoImg: "/integration-logos/signoz.svg",
+    docsUrl: "https://docs.agent-swarm.dev/docs/integrations/signoz",
+    specialFlow: "signoz",
+    fields: [],
+  },
+
   // ------------------------------------------------------------ AgentMail
   {
     id: "agentmail",
@@ -620,6 +957,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
     description: "Receive email and reply from agents. Useful for customer-support-like flows.",
     category: "email",
     iconKey: "mail",
+    logoImg: "/integration-logos/agentmail.png",
     docsUrl: "https://docs.agent-swarm.dev/docs/integrations/agentmail",
     disableKey: "AGENTMAIL_DISABLE",
     restartRequired: true,
@@ -657,19 +995,21 @@ export const INTEGRATIONS: IntegrationDef[] = [
       },
       {
         key: "AGENTMAIL_INBOX_DOMAIN_FILTER",
-        label: "Inbox domain filter",
+        label: "Inbox filter",
         type: "text",
         advanced: true,
-        placeholder: "support.example.com",
-        helpText: "Only process mail addressed to these inbox domains.",
+        placeholder: "bot@example.com,support.example.com",
+        helpText:
+          "Only process mail addressed to these inboxes. Comma-separated full addresses (exact match) or domains.",
       },
       {
         key: "AGENTMAIL_SENDER_DOMAIN_FILTER",
-        label: "Sender domain filter",
+        label: "Sender filter",
         type: "text",
         advanced: true,
-        placeholder: "example.com",
-        helpText: "Only accept mail from senders in these domains (allow-list).",
+        placeholder: "me@gmail.com,example.com",
+        helpText:
+          "Only accept mail from these senders (allow-list). Comma-separated full addresses (exact match) or domains.",
       },
     ],
   },
@@ -682,6 +1022,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
       "Route agents to connected user accounts in Composio through the `x composio` CLI and `swarm_x` MCP tool.",
     category: "other",
     iconKey: "route",
+    logoImg: "/integration-logos/composio.png",
     docsUrl: "https://docs.agent-swarm.dev/docs/integrations/composio",
     restartRequired: true,
     // No recommendedSkills entry: the composio skill (+ its google siblings) is
@@ -720,6 +1061,41 @@ export const INTEGRATIONS: IntegrationDef[] = [
     ],
   },
 
+  // --------------------------------------------------------------- Serply
+  {
+    id: "serply",
+    name: "Serply",
+    description:
+      "Google search, news and scholar results for agent research, over the Serply REST API.",
+    category: "other",
+    iconKey: "search",
+    logoImg: "/integration-logos/serply.png",
+    docsUrl: "https://serply.io/docs",
+    recommendedSkills: [
+      {
+        name: "serply-search",
+        source: "template",
+        templateRepo: "desplega-ai/agent-swarm",
+        templatePath: "templates/skills/serply-search",
+        roles: ["lead", "worker"],
+        reason:
+          "Endpoints, response field names, and the Cloudflare User-Agent requirement. The key on its own does not tell an agent that scholar rows live under `articles` while `results` comes back empty.",
+        installOnSetup: true,
+      },
+    ],
+    fields: [
+      {
+        key: "SERPLY_API_KEY",
+        label: "API key",
+        type: "password",
+        required: true,
+        isSecret: true,
+        helpText:
+          "Serply API key, read by the serply-search skill and sent as the `X-Api-Key` header. Get one at https://serply.io",
+      },
+    ],
+  },
+
   // -------------------------------------------------------------- Anthropic
   {
     id: "anthropic",
@@ -727,6 +1103,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
     description: "Claude API access for workers. Supports API key or OAuth (Claude Code).",
     category: "llm",
     iconKey: "brain",
+    providerIconKey: "anthropic",
     docsUrl: "https://docs.agent-swarm.dev/docs/guides/harness-configuration",
     restartRequired: true,
     fields: [
@@ -737,7 +1114,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
         isSecret: true,
         placeholder: "sk-ant-oat01-...",
         helpText:
-          "Run `claude setup-token` (Claude Code CLI) to generate. Takes precedence over ANTHROPIC_API_KEY when both are set. Comma-separate multiple tokens to form a credential pool.",
+          "Run `claude setup-token` (Claude Code CLI) to generate. Takes precedence over ANTHROPIC_API_KEY when both are set. Agents rotate across the tokens.",
         credentialPool: true,
         affectsRestart: true,
       },
@@ -748,7 +1125,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
         isSecret: true,
         placeholder: "sk-ant-...",
         helpText:
-          "Anthropic API key. Used when no Claude Code OAuth token is set. Comma-separate multiple keys to form a credential pool.",
+          "Anthropic API key. Used when no Claude Code OAuth token is set. Agents rotate across the keys.",
         credentialPool: true,
         affectsRestart: true,
       },
@@ -762,6 +1139,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
     description: "Route model calls through OpenRouter (Claude, Gemini, GPT, Mistral, etc.).",
     category: "llm",
     iconKey: "route",
+    providerIconKey: "openrouter",
     docsUrl: "https://docs.agent-swarm.dev/docs/guides/harness-configuration",
     restartRequired: true,
     fields: [
@@ -772,12 +1150,16 @@ export const INTEGRATIONS: IntegrationDef[] = [
         required: true,
         isSecret: true,
         placeholder: "sk-or-...",
-        helpText: "OpenRouter API key. Comma-separate multiple keys to form a credential pool.",
+        helpText: "OpenRouter API key. Agents rotate across the keys.",
         credentialPool: true,
         affectsRestart: true,
       },
     ],
   },
+
+  // ------------------------------------- OpenAI-compatible registry providers
+  // NaN, Helmcode, ...: one card per `@desplega/model-catalog` registry entry.
+  ...openAICompatibleIntegrations(),
 
   // ---------------------------------------------------------------- OpenAI
   {
@@ -786,6 +1168,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
     description: "OpenAI API access for Codex workers and other OpenAI-backed harnesses.",
     category: "llm",
     iconKey: "sparkles",
+    providerIconKey: "openai",
     docsUrl: "https://docs.agent-swarm.dev/docs/guides/harness-configuration",
     restartRequired: true,
     fields: [
@@ -802,6 +1185,96 @@ export const INTEGRATIONS: IntegrationDef[] = [
     ],
   },
 
+  // ------------------------------------------------------ Memory (embeddings)
+  {
+    id: "memory",
+    name: "Memory (embeddings)",
+    description:
+      "Embed agent memories for semantic recall through any OpenAI-compatible embeddings endpoint.",
+    category: "llm",
+    iconKey: "brain",
+    docsUrl: "https://docs.agent-swarm.dev/docs/architecture/memory",
+    specialFlow: "memory-embeddings",
+    alternatives: [{ id: "openai-fallback", label: "OpenAI API key", keys: ["OPENAI_API_KEY"] }],
+    fields: [
+      {
+        key: "EMBEDDING_API_KEY",
+        label: "API key",
+        type: "password",
+        required: true,
+        isSecret: true,
+        helpText: "Key for the embeddings endpoint. Falls back to OPENAI_API_KEY when unset.",
+      },
+      {
+        key: "EMBEDDING_API_BASE_URL",
+        label: "Base URL",
+        type: "text",
+        placeholder: "https://api.openai.com/v1",
+        helpText:
+          "OpenAI-compatible base URL. Azure / Microsoft Foundry: https://<resource>.services.ai.azure.com/openai/v1.",
+      },
+      {
+        key: "EMBEDDING_MODEL",
+        label: "Model",
+        type: "text",
+        placeholder: "text-embedding-3-small",
+        helpText: "Embedding model id. On Azure, the embedding deployment name.",
+      },
+    ],
+  },
+
+  // ---------------------------------------------------------- Transcription
+  {
+    id: "transcription",
+    name: "Transcription",
+    description:
+      "Transcribe voice notes and audio files into task text with ElevenLabs, OpenAI or Groq.",
+    category: "llm",
+    iconKey: "mic",
+    docsUrl: "https://docs.agent-swarm.dev/docs/integrations/chat-sdk#voice-notes",
+    specialFlow: "transcription",
+    restartRequired: false,
+    presenceKeys: TRANSCRIPTION_PRESENCE_KEYS,
+    fields: [
+      {
+        key: "TRANSCRIPTION_PROVIDER",
+        label: "Provider",
+        type: "select",
+        placeholder: "Auto-detect",
+        options: TRANSCRIPTION_PROVIDERS.map((p) => ({ value: p.id, label: p.label })),
+        helpText:
+          "Unset: auto-detect from the keys above. Set: use this provider. Without an API key below, it uses that provider's own key. openai also covers self-hosted whisper servers.",
+      },
+      {
+        key: "TRANSCRIPTION_API_KEY",
+        label: "API key",
+        type: "password",
+        isSecret: true,
+        writeOnly: true,
+        helpText:
+          "Optional. Overrides the auto-detected key. Only the API server reads it: it is never exported to agents or scripts.",
+      },
+      {
+        key: "TRANSCRIPTION_BASE_URL",
+        label: "Base URL",
+        type: "text",
+        placeholder: "Provider default",
+        helpText:
+          "Applies only with the API key above; an auto-detected key always goes to its provider. Empty uses the provider's default: https://api.elevenlabs.io/v1, https://api.openai.com/v1 or https://api.groq.com/openai/v1.",
+        advanced: true,
+      },
+      {
+        key: "TRANSCRIPTION_MODEL",
+        label: "Model",
+        type: "text",
+        placeholder: "Provider default",
+        helpText:
+          "Empty uses the provider's default: scribe_v2 (ElevenLabs), whisper-1 (OpenAI) or whisper-large-v3-turbo (Groq).",
+        advanced: true,
+      },
+    ],
+  },
+
   // ---------------------------------------------------------- Amazon Bedrock
   {
     id: "bedrock",
@@ -810,6 +1283,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
       "Route pi/pi-mono and Claude Code harness calls to Amazon Bedrock with auth delegated to the AWS SDK credential chain.",
     category: "llm",
     iconKey: "cloud",
+    providerIconKey: "amazon-bedrock",
     docsUrl:
       "https://docs.agent-swarm.dev/docs/guides/harness-providers#pi-mono--amazon-bedrock-auth",
     restartRequired: true,
@@ -1019,13 +1493,19 @@ export const INTEGRATIONS: IntegrationDef[] = [
     id: "codex-oauth",
     name: "Codex (ChatGPT OAuth)",
     description:
-      "Authenticate codex workers with your ChatGPT account. Requires a CLI step — cannot be configured from the UI.",
+      "Authenticate codex workers with your ChatGPT accounts. Sign in with the codex-login CLI command.",
     category: "llm",
     iconKey: "key-round",
+    logoSrc: "/harness-logos/codex.svg",
     docsUrl: "https://docs.agent-swarm.dev/docs/guides/provider-auth/codex-oauth",
     specialFlow: "codex-cli",
     restartRequired: true,
     fields: [],
+    // Each sign-in stores a global `codex_oauth_<n>` row. `codex_oauth` is the legacy slot 0.
+    alternatives: [
+      { id: "oauth", label: "ChatGPT OAuth", keys: ["codex_oauth_*"] },
+      { id: "legacy", label: "ChatGPT OAuth (legacy row)", keys: ["codex_oauth"] },
+    ],
   },
 
   // -------------------------------------------------- Claude Managed Agents
@@ -1036,6 +1516,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
       "Run swarm tasks in Anthropic's managed cloud sandbox. Requires running the claude-managed-setup CLI once to create the Anthropic-side agent + environment.",
     category: "llm",
     iconKey: "cloud",
+    logoSrc: "/harness-logos/claude-managed.svg",
     docsUrl: "https://docs.agent-swarm.dev/docs/guides/harness-configuration#claude-managed-agents",
     specialFlow: "claude-managed-cli",
     restartRequired: true,
@@ -1095,8 +1576,12 @@ export const INTEGRATIONS: IntegrationDef[] = [
     description: "Let reporting automations query Search Console performance data.",
     category: "observability",
     iconKey: "chart-line",
+    logoSrc: "/integration-logos/google-search-console.svg",
     docsUrl:
       "https://docs.agent-swarm.dev/docs/reference/environment-variables#google-search-console",
+    alternatives: [
+      { id: "json", label: "Service account JSON (plain)", keys: ["GSC_SERVICE_ACCOUNT_JSON"] },
+    ],
     fields: [
       {
         key: "GSC_SERVICE_ACCOUNT_BASE64",
@@ -1127,7 +1612,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
     name: "AgentFS",
     description: "Use shared persistent storage for agent work and task attachments.",
     category: "other",
-    iconKey: "cloud",
+    iconKey: "hard-drive",
     docsUrl: "https://docs.agent-swarm.dev/docs/guides/agent-fs-co-deployment",
     fields: [
       {

@@ -1,4 +1,4 @@
-import { AlertCircle, CheckCircle2, Loader2, RefreshCw, XCircle } from "lucide-react";
+import { AlertCircle, CheckCircle2, RefreshCw, XCircle } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -11,6 +11,7 @@ import {
   useStartMcpOAuthConnect,
 } from "@/api/hooks";
 import type { McpOAuthStatus, McpServer } from "@/api/types";
+import { SecretInput } from "@/components/shared/secret-input";
 import { AlertCallout } from "@/components/ui/alert-callout";
 import {
   AlertDialog,
@@ -26,6 +27,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -37,6 +39,7 @@ import {
 } from "@/components/ui/dialog";
 import { InfoRow } from "@/components/ui/info-row";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { SettingsRow } from "@/components/ui/settings-row";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatRelativeTime } from "@/lib/utils";
@@ -142,11 +145,11 @@ function ManualClientDialog({ mcpServerId }: ManualClientDialogProps) {
               />
             </SettingsRow>
             <SettingsRow label="Client secret" htmlFor="oauth-client-secret" className="space-y-1">
-              <Input
+              <SecretInput
                 id="oauth-client-secret"
-                type="password"
                 value={clientSecret}
-                onChange={(e) => setClientSecret(e.target.value)}
+                onChange={setClientSecret}
+                autoComplete="new-password"
                 placeholder="(optional for public clients)"
               />
             </SettingsRow>
@@ -213,6 +216,8 @@ export function McpOAuthPanel({ server }: { server: McpServer }) {
   const refresh = useRefreshMcpOAuth();
   const disconnect = useDisconnectMcpOAuth();
   const startConnect = useStartMcpOAuthConnect();
+  // null until the user changes a box: the server's default set applies.
+  const [pickedScopes, setPickedScopes] = useState<string[] | null>(null);
 
   if (!supportsOAuth) {
     return (
@@ -233,10 +238,29 @@ export function McpOAuthPanel({ server }: { server: McpServer }) {
     );
   }
 
+  const availableScopes =
+    metadata?.requiresOAuth === false ? [] : (metadata?.availableScopes ?? []);
+  // A manually registered client keeps the scopes it was registered with.
+  const showScopePicker =
+    availableScopes.length > 0 && statusData?.token?.clientSource !== "manual";
+  const selectedScopes = pickedScopes ?? metadata?.scopes ?? [];
+  const toggleScope = (scope: string, checked: boolean) =>
+    // Keep the provider's order so the request reads the same on every connect.
+    setPickedScopes(
+      availableScopes.filter((s) => (s === scope ? checked : selectedScopes.includes(s))),
+    );
+
   const handleConnect = () => {
     const redirect = `${window.location.origin}${window.location.pathname}`;
     startConnect.mutate(
-      { mcpServerId: server.id, options: { redirect } },
+      {
+        mcpServerId: server.id,
+        // Untouched boxes send nothing, so the server applies the same default they show.
+        options: {
+          redirect,
+          scopes: (showScopePicker && pickedScopes?.join(" ")) || undefined,
+        },
+      },
       {
         onSuccess: ({ providerUrl }) => {
           window.location.href = providerUrl;
@@ -327,7 +351,22 @@ export function McpOAuthPanel({ server }: { server: McpServer }) {
             {token?.lastRefreshedAt && (
               <InfoRow label="Last refreshed">{formatRelativeTime(token.lastRefreshedAt)}</InfoRow>
             )}
+            {token && (
+              <InfoRow label="Refresh token">{token.hasRefreshToken ? "Held" : "None"}</InfoRow>
+            )}
           </div>
+        )}
+
+        {connected && token && !token.hasRefreshToken && (
+          <AlertCallout tone="active" icon={AlertCircle} title="This connection will not renew">
+            The provider issued no refresh token, so this server needs reconnecting
+            {token.expiresAt
+              ? ` at ${new Date(token.expiresAt).toLocaleString()}`
+              : " when its token expires"}
+            .
+            {availableScopes.includes("offline_access") &&
+              " Reconnect with offline_access selected to stay connected."}
+          </AlertCallout>
         )}
 
         {token?.lastErrorMessage && (
@@ -349,31 +388,55 @@ export function McpOAuthPanel({ server }: { server: McpServer }) {
           </p>
         )}
 
+        {showScopePicker && (
+          <fieldset className="space-y-2">
+            <legend className="text-xs text-muted-foreground">
+              Scopes to request on {connected ? "reconnect" : "connect"}
+            </legend>
+            <div className="flex flex-wrap gap-x-4 gap-y-2">
+              {availableScopes.map((scope) => (
+                <div key={scope} className="flex items-center gap-2">
+                  <Checkbox
+                    id={`oauth-scope-${scope}`}
+                    checked={selectedScopes.includes(scope)}
+                    onCheckedChange={(checked) => toggleScope(scope, checked === true)}
+                  />
+                  <Label htmlFor={`oauth-scope-${scope}`} className="font-mono text-xs">
+                    {scope}
+                  </Label>
+                  {scope === "offline_access" && (
+                    <span className="text-xs text-muted-foreground">needed to stay connected</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </fieldset>
+        )}
+
         <div className="flex flex-wrap gap-2 pt-1">
           <Button
             size="sm"
             onClick={handleConnect}
-            disabled={refresh.isPending || disconnect.isPending || startConnect.isPending}
+            disabled={
+              refresh.isPending ||
+              disconnect.isPending ||
+              (showScopePicker && pickedScopes?.length === 0)
+            }
+            // Stays loading after success while the browser leaves for the provider.
+            status={startConnect.isPending || startConnect.isSuccess ? "loading" : "idle"}
           >
-            {startConnect.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : connected ? (
-              "Reconnect"
-            ) : (
-              "Connect"
-            )}
+            {connected ? "Reconnect" : "Connect"}
           </Button>
           <Button
             size="sm"
             variant="outline"
             onClick={handleRefresh}
-            disabled={!token?.hasRefreshToken || refresh.isPending}
+            disabled={!token?.hasRefreshToken}
+            status={refresh.isPending ? "loading" : refresh.isSuccess ? "success" : "idle"}
+            successLabel="Refreshed"
+            onStatusChange={refresh.reset}
           >
-            {refresh.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
-            ) : (
-              <RefreshCw className="h-3.5 w-3.5 mr-1" />
-            )}
+            <RefreshCw className="h-3.5 w-3.5 mr-1" />
             Refresh now
           </Button>
           {token && (

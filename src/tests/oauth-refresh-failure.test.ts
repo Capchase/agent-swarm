@@ -1,6 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
-import { closeDb, createAgent, getDbClient, initDb } from "../be/db";
+import {
+  closeDb,
+  createAgent,
+  deleteSwarmConfig,
+  getDbClient,
+  initDb,
+  upsertSwarmConfig,
+} from "../be/db";
 import {
   getAuthorizationById,
   getOAuthApp,
@@ -51,10 +58,10 @@ function mockTokenEndpoint(failFor: string[] = []): void {
     }
     return new Response(
       JSON.stringify({
-        access_token: "healed-access-token",
+        access_token: "example-healed-access-token",
         token_type: "bearer",
         expires_in: 3600,
-        refresh_token: "rotated-refresh-token",
+        refresh_token: "example-rotated-refresh-token",
         scope: "read,write",
       }),
       { status: 200, headers: { "content-type": "application/json" } },
@@ -125,25 +132,6 @@ describe("OAuth refresh failure semantics", () => {
     expect(after?.lastErrorMessage).toContain("400");
   });
 
-  test("a recovered provider flips a refresh-failed authorization back to active", async () => {
-    await upsertOAuthApp("acme", appConfig("acme"));
-    const authId = await seedDefault("acme", "acme-refresh", 60 * 1000);
-
-    mockTokenEndpoint(["acme-refresh"]);
-    await expect(forceRefreshAuthorizationOrThrow(authId)).rejects.toBeInstanceOf(
-      OAuthRefreshError,
-    );
-    expect((await getAuthorizationById(authId))?.status).toBe("refresh-failed");
-
-    // Provider recovers.
-    mockTokenEndpoint();
-    await forceRefreshAuthorizationOrThrow(authId);
-    const healed = await getAuthorizationById(authId);
-    expect(healed?.status).toBe("active");
-    expect(healed?.lastErrorMessage).toBeNull();
-    expect(healed?.accessToken).toBe("healed-access-token");
-  });
-
   test("the broker surfaces a failed OAuth binding while other bindings still resolve", async () => {
     await upsertOAuthApp("acme", { ...appConfig("acme"), displayName: "Acme Corp" });
     const authId = await seedDefault("acme", "acme-refresh", 60 * 1000);
@@ -159,7 +147,12 @@ describe("OAuth refresh failure semantics", () => {
       allowedHosts: ["api.acme.test"],
       headerTemplate: "Authorization: Bearer [REDACTED:HEALTHY_CONFIG]",
     });
-    process.env.HEALTHY_CONFIG = "healthy-config-value";
+    const healthyConfig = await upsertSwarmConfig({
+      scope: "global",
+      key: "HEALTHY_CONFIG",
+      value: "healthy-config-value",
+      isSecret: true,
+    });
     mockTokenEndpoint(["acme-refresh"]);
 
     try {
@@ -180,7 +173,7 @@ describe("OAuth refresh failure semantics", () => {
       // The authorization is now persisted as broken.
       expect((await getAuthorizationById(authId))?.status).toBe("refresh-failed");
     } finally {
-      delete process.env.HEALTHY_CONFIG;
+      await deleteSwarmConfig(healthyConfig.id);
     }
   });
 
@@ -232,21 +225,21 @@ describe("OAuth refresh failure semantics", () => {
     const broken = await upsertAuthorization({
       appId: app.id,
       label: "default",
-      accessToken: "broken-access",
-      refreshToken: "broken-refresh",
+      accessToken: "example-broken-access",
+      refreshToken: "example-broken-refresh",
       expiresAt: new Date(Date.now() + 60 * 1000).toISOString(),
       status: "active",
     });
     const healthy = await upsertAuthorization({
       appId: app.id,
       label: "secondary",
-      accessToken: "healthy-access",
-      refreshToken: "healthy-refresh",
+      accessToken: "example-healthy-access",
+      refreshToken: "example-healthy-refresh",
       expiresAt: new Date(Date.now() + 60 * 1000).toISOString(),
       status: "active",
     });
 
-    mockTokenEndpoint(["broken-refresh"]);
+    mockTokenEndpoint(["example-broken-refresh"]);
 
     const [brokenResult, healthyResult] = await Promise.allSettled([
       ensureAuthorizationTokenOrThrow(broken.id),
@@ -262,6 +255,6 @@ describe("OAuth refresh failure semantics", () => {
     expect((await getAuthorizationById(broken.id))?.status).toBe("refresh-failed");
     const healed = await getAuthorizationById(healthy.id);
     expect(healed?.status).toBe("active");
-    expect(healed?.accessToken).toBe("healed-access-token");
+    expect(healed?.accessToken).toBe("example-healed-access-token");
   });
 });

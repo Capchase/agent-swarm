@@ -16,7 +16,9 @@ export {
   useAgent,
   useAgentRuntime,
   useAgentRuntimeInstances,
+  useAgentSummary,
   useAgents,
+  useSetAgentHarnessProvider,
   useUpdateAgentMaxTasks,
   useUpdateAgentName,
   useUpdateAgentProfile,
@@ -37,16 +39,6 @@ export {
   usePricing,
   useUpsertBudget,
 } from "./use-budgets";
-export type { MessageFilters } from "./use-channels";
-export {
-  useChannels,
-  useCreateChannel,
-  useDeleteChannel,
-  useInfiniteMessages,
-  useMessages,
-  usePostMessage,
-  useThreadMessages,
-} from "./use-channels";
 export type { ConfigFilters } from "./use-config-api";
 export { useConfigs, useDeleteConfig, useUpsertConfig } from "./use-config-api";
 export type { SessionCostFilters } from "./use-costs";
@@ -60,7 +52,13 @@ export {
   useUsageSummary,
 } from "./use-costs";
 export { useCredentialMissingAgents } from "./use-credential-missing-agents";
-export { useDbQuery, useTableColumns, useTableList } from "./use-db-query";
+export {
+  defaultDebugSql,
+  useDbDialect,
+  useDbQuery,
+  useTableColumns,
+  useTableList,
+} from "./use-db-query";
 export type { FeatureGateResult } from "./use-feature-gate";
 export { useFeatureGate } from "./use-feature-gate";
 export type {
@@ -100,7 +98,7 @@ export {
   useUninstallMcpServer,
   useUpdateMcpServer,
 } from "./use-mcp-servers";
-export { useDeleteMemory, useMemoryList } from "./use-memory";
+export { useDeleteMemory, useMemoryChunks, useMemoryKeys, useMemoryList } from "./use-memory";
 export type { MetricDefinitionsFilters } from "./use-metric-definitions";
 export {
   useCreateMetric,
@@ -110,6 +108,14 @@ export {
   useUpdateMetric,
 } from "./use-metric-definitions";
 export { useMetrics } from "./use-metrics";
+export {
+  useCreateModelProfile,
+  useDeleteModelProfile,
+  useModelProfileCheck,
+  useModelProfiles,
+  useUpdateModelProfile,
+} from "./use-model-profiles";
+export { useModelTiers } from "./use-model-tiers";
 export { useModelsCatalog } from "./use-models-catalog";
 export type { PromptTemplateFilters } from "./use-prompt-templates";
 export {
@@ -146,8 +152,6 @@ export {
   useUpsertOAuthApp,
   useUpsertScriptConnection,
 } from "./use-script-connections";
-export type { ServiceFilters } from "./use-services";
-export { useServices } from "./use-services";
 export type { UseSessionsOptions } from "./use-sessions";
 export { useSession, useSessions } from "./use-sessions";
 export type { SkillFilters } from "./use-skills";
@@ -161,12 +165,19 @@ export {
   useSkillFile,
   useSkillFiles,
   useSkills,
+  useSkillUsage,
+  useSkillUsageDetail,
   useSyncRemoteSkills,
   useUninstallSkill,
   useUpdateSkill,
 } from "./use-skills";
 export { useApiVersion, useHealth, useLogs, useStats, useSteeringEnabled } from "./use-stats";
 export { useStatus, useTestConnection } from "./use-status";
+export {
+  useDeleteModelGroup,
+  useSaveModelGroup,
+  useSwarmModelGroups,
+} from "./use-swarm-model-groups";
 export type { UseTaskTemplatesOptions } from "./use-task-templates";
 export { useTaskTemplates } from "./use-task-templates";
 export type { SteerTaskInput, TaskFilters } from "./use-tasks";
@@ -174,10 +185,12 @@ export {
   useCancelTask,
   useCreateTask,
   usePauseTask,
+  useRequestComposition,
   useResumeTask,
   useSteerTask,
   useTask,
   useTaskContext,
+  useTaskLineage,
   useTaskSessionLogs,
   useTaskSteeringMessages,
   useTasks,
@@ -192,6 +205,7 @@ export {
   useUpdateUser,
   useUser,
   useUserEvents,
+  useUserMergeJob,
   useUsers,
 } from "./use-users";
 export {

@@ -1,5 +1,5 @@
 import * as z from "zod";
-import { getDbClient } from "../be/db";
+import { getStorage } from "../be/storage";
 import { scrubSecrets } from "../utils/secret-scrubber";
 import {
   type AppDefinition,
@@ -8,14 +8,17 @@ import {
   type AppValidationIssue,
   type ColumnDef,
   isIso8601Date,
+  isValidColumnValue,
   type ModelDef,
   parseAppDefinition,
   type SourceDef,
+  SWARM_TASK_REF,
   SYSTEM_COLUMN_KINDS,
 } from "./definition";
 import { upgradeAppDefinition } from "./format-upgrades";
 import {
   type AppRow,
+  existingRefTargets,
   listAllAppRowsForMigrationUnlocked,
   rebuildAppColumnIndexUnlocked,
   withMutationLock,
@@ -23,7 +26,18 @@ import {
 } from "./row-store";
 import { invalidateChangedSyncStatus } from "./sync";
 
-const MigrationValueSchema = z.union([z.string(), z.number(), z.boolean()]);
+/**
+ * Literal directive values (`set`, `map` targets, `else`): scalars, plus the
+ * objects and arrays a `json` column holds. The per-column kind check in
+ * `validateDirectiveValues` is what rejects a shape the target column cannot take.
+ */
+const MigrationValueSchema = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+  z.record(z.string(), z.unknown()),
+  z.array(z.unknown()),
+]);
 
 export const AppMigrationDirectiveSchema = z.union([
   z.object({ set: MigrationValueSchema }).strict(),
@@ -302,10 +316,8 @@ async function exportedElementCompatibilityIssues(
   // Phase 4 has no reverse ElementRef index yet. This scan shares no lock with
   // consumer writes, so a concurrent consumer-add can race a producer removal;
   // Phase 6's unresolved-reference error card is the fallback for that TOCTOU.
-  const rows = await getDbClient().query<StoredAppDefinitionRow>(
-    "SELECT id, name, definition FROM apps WHERE id != ? ORDER BY name, id",
-    [appId],
-  );
+  const rows: StoredAppDefinitionRow[] =
+    await getStorage().repos.pages.listOtherAppDefinitions(appId);
   for (const row of rows) {
     let raw: unknown;
     let parseable = false;
@@ -366,13 +378,55 @@ function isPurgeDirective(
   return directive !== undefined && "purge" in directive;
 }
 
+/**
+ * The directive that applies to a changed column of one model. A migration is
+ * keyed by column name across every model, and a purge applies only where the
+ * column is hidden or removed (the same rule the apply loop of `planModel`
+ * uses). A purge aimed at a hidden column of another model must not count as a
+ * directive for a visible column of this one: that would waive its
+ * compatibility, unhide and required checks while the purge never touches it.
+ */
+function directiveFor(
+  migration: AppMigration,
+  columnName: string,
+  nextColumn: ColumnDef | undefined,
+): AppMigrationDirective | undefined {
+  const directive = Object.hasOwn(migration, columnName) ? migration[columnName] : undefined;
+  if (isPurgeDirective(directive) && nextColumn !== undefined && nextColumn.hidden !== true) {
+    return undefined;
+  }
+  return directive;
+}
+
+/**
+ * The values that resolve, for each changed ref column of the plan being
+ * built (`planModel` fills it), so `columnAccepts` keeps only refs that name a
+ * row and reports the rest like any other invalid value. Every changed ref
+ * column gets an entry, even with `to` unchanged: a `set`, `map` or `else`
+ * value is new data all the same.
+ */
+const resolvedRefs = new WeakMap<ColumnDef, ReadonlySet<string>>();
+
 function columnAccepts(column: ColumnDef, value: unknown): boolean {
   if (value === null) return column.hidden === true || column.required !== true;
-  if (column.kind === "string") return typeof value === "string";
-  if (column.kind === "number") return typeof value === "number" && Number.isFinite(value);
-  if (column.kind === "boolean") return typeof value === "boolean";
-  if (column.kind === "date") return typeof value === "string" && isIso8601Date(value);
-  return typeof value === "string" && Boolean(column.enum?.includes(value));
+  if (!isValidColumnValue(column, value)) return false;
+  return resolvedRefs.get(column)?.has(value as string) ?? true;
+}
+
+/** Every string a ref column could end up holding after `directive`. */
+function refCandidates(
+  rows: AppRow[],
+  columnName: string,
+  directive: AppMigrationDirective | undefined,
+): string[] {
+  const values: unknown[] = rows.map((row) => row[columnName]);
+  if (directive && "set" in directive) values.push(directive.set);
+  if (directive && "from" in directive) {
+    values.push(...rows.map((row) => row[directive.from]));
+    values.push(...Object.values(directive.map ?? {}));
+  }
+  if (directive && "else" in directive) values.push(directive.else);
+  return values.filter((value): value is string => typeof value === "string");
 }
 
 function coerceValue(
@@ -732,9 +786,22 @@ async function planModel(
   planSources(modelName, oldModel, nextModel, rows, report, issues);
 
   for (const columnName of changedColumns) {
+    const nextColumn = ownColumn(nextModel, columnName);
+    if (nextColumn?.kind !== "ref" || nextColumn.to === undefined) continue;
+    resolvedRefs.set(
+      nextColumn,
+      await existingRefTargets(
+        appId,
+        nextColumn.to,
+        refCandidates(rows, columnName, directiveFor(migration, columnName, nextColumn)),
+      ),
+    );
+  }
+
+  for (const columnName of changedColumns) {
     const oldColumn = ownColumn(oldModel, columnName);
     const nextColumn = ownColumn(nextModel, columnName);
-    const directive = migration[columnName];
+    const directive = directiveFor(migration, columnName, nextColumn);
     const path = `models.${modelName}.columns.${columnName}`;
 
     const exactUnhide =
@@ -833,9 +900,13 @@ async function planModel(
     const compatibilityChanged =
       oldColumn !== undefined &&
       (oldColumn.kind !== nextColumn.kind ||
+        (nextColumn.kind === "ref" && oldColumn.to !== nextColumn.to) ||
         (nextColumn.kind === "enum" &&
           !definitionsEqual(oldColumn.enum ?? [], nextColumn.enum ?? [])));
-    if (!directive && compatibilityChanged) {
+    // A hidden ref is not indexed, so deleting its target never saw it: its
+    // values can name rows that are gone by the time it is unhidden.
+    const unhiddenRef = exactUnhide && nextColumn.kind === "ref";
+    if (!directive && (compatibilityChanged || unhiddenRef)) {
       const counts = valueCounts(rows, columnName, nextColumn);
       if (counts) {
         issues.push({
@@ -1004,6 +1075,30 @@ export function withAppDefinitionLock<T>(
   return withMutationLock(appId, APP_DEFINITION_LOCK_SENTINEL, operation);
 }
 
+/**
+ * The model locks a migration holds from planning through commit: the models
+ * it rewrites, plus every model a ref column of theirs points at. A delete of
+ * a target row takes the target's lock, so it cannot slip in between the ref
+ * check and the commit and leave a migrated ref pointing nowhere. Sorted, the
+ * same order `deleteAppRows` locks in.
+ */
+function migrationLockModels(
+  previousDefinition: AppDefinition | undefined,
+  nextDefinition: AppDefinition,
+  migration: AppMigration,
+): string[] {
+  const affected = affectedModelNames(previousDefinition, nextDefinition, migration);
+  const names = new Set(affected);
+  for (const modelName of affected) {
+    for (const column of Object.values(modelAt(nextDefinition, modelName)?.columns ?? {})) {
+      if (column.kind === "ref" && column.to !== undefined && column.to !== SWARM_TASK_REF) {
+        names.add(column.to);
+      }
+    }
+  }
+  return [...names].sort();
+}
+
 function withModelLocks<T>(
   appId: string,
   modelNames: string[],
@@ -1014,6 +1109,21 @@ function withModelLocks<T>(
     return withMutationLock(appId, modelNames[index]!, () => acquire(index + 1));
   };
   return acquire(0);
+}
+
+/**
+ * The definition lock, then the locks of `models` in sorted order: the lock order of a
+ * definition write, held for all of `operation`. An extension install takes them before it
+ * opens its transaction, so it can migrate an app inside it (`modelLocksHeld`). `models` must
+ * cover every model of the stored and the next definition.
+ */
+export function withAppLocks<T>(
+  appId: string,
+  models: Iterable<string>,
+  operation: () => T | Promise<T>,
+): Promise<T> {
+  const sorted = [...new Set(models)].sort();
+  return withAppDefinitionLock(appId, () => withModelLocks(appId, sorted, operation));
 }
 
 /**
@@ -1030,6 +1140,35 @@ function withModelLocks<T>(
  * duration, and one that itself needs the DB lock hangs the process
  * permanently. Keep them pure-DB.
  */
+/**
+ * The migration plan `migrateAppSchema` would run, without writing a row,
+ * the snapshot or the definition. Throws `AppSchemaMigrationError` on the
+ * same issues the real write would.
+ */
+export async function planAppSchemaMigration(input: {
+  appId: string;
+  previousDefinition?: AppDefinition;
+  previousRawDefinition?: unknown;
+  nextDefinition: AppDefinition;
+  migration?: AppMigration;
+  forceElementBreak?: string[];
+}): Promise<AppMigrationReport> {
+  const migration = input.migration ?? {};
+  const modelNames = migrationLockModels(input.previousDefinition, input.nextDefinition, migration);
+  return withModelLocks(input.appId, modelNames, async () => {
+    const plan = await buildPlan(
+      input.appId,
+      input.previousDefinition,
+      input.previousRawDefinition,
+      input.nextDefinition,
+      migration,
+      input.forceElementBreak ?? [],
+    );
+    if (plan.issues.length > 0) throw new AppSchemaMigrationError(plan.issues);
+    return plan.report;
+  });
+}
+
 export async function migrateAppSchema<T>(input: {
   appId: string;
   previousDefinition?: AppDefinition;
@@ -1039,9 +1178,16 @@ export async function migrateAppSchema<T>(input: {
   forceElementBreak?: string[];
   snapshot: () => void | Promise<void>;
   writeDefinition: () => T | Promise<T>;
+  /**
+   * The caller holds the definition lock and every model lock (`withAppLocks`) and may run
+   * this inside its own transaction. Taking them again here would deadlock.
+   */
+  modelLocksHeld?: boolean;
 }): Promise<{ result: T; migration: AppMigrationReport }> {
   const migration = input.migration ?? {};
-  const modelNames = affectedModelNames(input.previousDefinition, input.nextDefinition, migration);
+  const modelNames = input.modelLocksHeld
+    ? []
+    : migrationLockModels(input.previousDefinition, input.nextDefinition, migration);
   return withModelLocks(input.appId, modelNames, async () => {
     const plan = await buildPlan(
       input.appId,
@@ -1053,7 +1199,7 @@ export async function migrateAppSchema<T>(input: {
     );
     if (plan.issues.length > 0) throw new AppSchemaMigrationError(plan.issues);
 
-    const result = await getDbClient().transaction(async () => {
+    const result = await getStorage().transaction(async () => {
       await input.snapshot();
       for (const modelPlan of plan.models) {
         for (const row of modelPlan.changedRows) {

@@ -5,6 +5,8 @@ description: Add context to a running agent, request an interrupt, and understan
 
 Task steering sends new instructions to work that has already started. Use it to correct an assumption, add missing context, or redirect an agent without cancelling the task and starting over.
 
+Steering messages identify the sender by name and kind (human or agent) in the agent prompt and dashboard. Buffered Slack steering retains the human sender's attribution when delivered.
+
 ## Choose a delivery mode
 
 | Mode | Meaning | Use when |
@@ -20,14 +22,25 @@ Not every harness can interrupt. Task responses include `supportedSteerModes`, a
 | Claude Managed | `steer`, `queue` | `steered` |
 | opencode | `queue` | `queued` |
 | Devin | `queue` | `queued` |
-| Claude Code | `queue` | `queued` |
-| Codex | `queue` | `queued` (delivered by Codex lifecycle hooks at the next tool-call boundary) |
+| Claude Code (CLI) | `queue` | `queued` |
+| Claude Code (SDK) | `steer`, `queue` | `steered` in the same task and session |
+| Codex | `steer`, `queue` | `steered` (native `turn/steer` on the per-task app-server) |
+| Cursor | `steer`, `queue` | `steered` (`run.steer()` on the in-flight run) |
+| Amp | `queue` | `queued` (appended to the next tool result) |
 
-Claude Code queue delivery additionally depends on a supported stock CLI invocation. See [Harness Providers: Claude queue-steering gate](/docs/guides/harness-providers#claude-queue-steering-gate). Codex delivery is harness-side: the worker image registers managed Codex hooks that inject queued messages into the running session; there is no mid-turn interrupt. See [Harness Providers: Codex harness-side delivery](/docs/guides/harness-providers#codex-harness-side-delivery-codex-hook).
+Claude Code queue delivery additionally depends on a supported stock CLI invocation. See [Harness Providers: Claude queue-steering gate](/docs/guides/harness-providers#claude-queue-steering-gate). Codex steers the active turn through its per-task app-server and starts queued messages after that turn ends; legacy `codex exec` sessions still use hook delivery. See [Harness Providers: Live task steering](/docs/guides/harness-providers#live-task-steering). Amp has no interrupt primitive: a queued message is appended to the next tool result, so the model reads it mid-turn.
+
+Claude SDK redirect stops the active turn before delivering the new instruction.
+It preserves messages already queued, which can run before the redirect.
+Queue leaves the active turn running; cancellation ends the session and starts
+no replacement turn. The dashboard enables Interrupt after the task records
+SDK transport at session initialization. Its modes follow that running session,
+not subsequent changes to the agent's transport setting.
+See [Claude SDK redirect](/docs/guides/harness-providers#claude-sdk-redirect).
 
 ## Enable steering
 
-Steering is **disabled by default**. Set `STEERING_ENABLED=true` (or `1`) on the API server and worker containers to turn it on. While disabled, new steering requests are rejected across HTTP, MCP, scripts, and Slack; the dashboard hides its steering controls and the server does not register `steer-task` or `accept-steer`. Existing message history stays readable, and delivery callbacks plus terminal-status promotion remain enabled so messages already in flight can finish safely if the flag is turned off again.
+Steering is **enabled by default**. Set `STEERING_ENABLED=false` (or `0`) on the API server and worker containers to turn it off. While disabled, new steering requests are rejected across HTTP, MCP, scripts, and Slack; the dashboard hides its steering controls and the server does not register `steer-task` or `accept-steer`. Existing message history stays readable, and delivery callbacks plus terminal-status promotion remain enabled so messages already in flight can finish safely if the flag is turned off again.
 
 The flag can also be set as a global `swarm_config` entry — global config rows are injected into the server environment at startup and on config reload.
 
@@ -56,6 +69,8 @@ Tasks that haven't started yet (`unassigned`, `offered`, `pending`) also accept 
 ### Dashboard
 
 Open an in-progress task and use the steering composer. The mode selector follows `supportedSteerModes`, and the result reports whether the message interrupted, queued, or became a follow-up. The task page's Steering section refreshes the message lifecycle from the API.
+
+Attach files the way you would on a follow-up: pick them, paste a screenshot, or drop them on the box. A send uploads them to the task, then steers with their ids. If one upload fails, nothing is sent and the text and files stay in the box. A voice clip still sends a follow-up task, because only a new task gets its transcript.
 
 ### MCP
 
@@ -107,11 +122,14 @@ curl -X POST "http://localhost:3013/api/tasks/$TASK_ID/steer" \
   }'
 ```
 
+To send files, upload each one to the task first (`POST /api/fs/tasks/{id}/files?name=<file>`, raw body), then pass the returned ids as `"attachmentIds": ["<id>", ...]` (at most 20). An id that is not an attachment of that task is a 400. The worker receives the message with one fetch command per file, and a message that becomes a follow-up task names the files in its text. No harness gets the image bytes inline: the agent fetches them, as it does a task's attachments.
+
 Inspect the audit trail with `GET /api/tasks/{id}/steering-messages`. Worker delivery callbacks live under `/api/steering-messages/{id}/{delivered,undeliverable,handled}` and require the assigned worker's `X-Agent-ID`; normal clients should not call them.
 
 ### Slack
 
-Slack thread steering is opt-in:
+Slack thread steering defaults to the lead with queued delivery. Set
+`SLACK_THREAD_STEERING=off` to disable it, or choose another mode:
 
 ```bash
 SLACK_THREAD_STEERING=lead       # or all

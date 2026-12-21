@@ -8,8 +8,10 @@
  * Run with: bun run docs:mcp
  */
 
-import { Glob } from "bun";
 import path from "node:path";
+import { openAICompatibleProviderIds } from "@desplega/model-catalog";
+import { Glob } from "bun";
+import ts from "typescript";
 
 const TOOLS_DIR = path.join(import.meta.dir, "../src/tools");
 const TYPES_FILE = path.join(import.meta.dir, "../src/types.ts");
@@ -70,6 +72,7 @@ interface ToolInfo {
   title: string;
   description: string;
   fields: FieldInfo[];
+  schemaSource?: string;
 }
 
 interface FieldInfo {
@@ -122,7 +125,13 @@ const CATEGORY_TITLE_OVERRIDES: Record<string, string> = {
   kv: "KV Tools",
   agentmail: "AgentMail Tools",
   kapso: "Kapso (WhatsApp) Tools",
+  "chat-sdk": "Chat SDK Tools",
   "swarm-x": "Swarm X Tools",
+};
+
+// Capabilities switched on by something other than the CAPABILITIES list.
+const CAPABILITY_ENABLE_HINTS: Record<string, string> = {
+  "chat-sdk": "set `CHAT_SDK_ENABLED=true` to enable (the `CAPABILITIES` list does not switch it)",
 };
 
 /**
@@ -130,9 +139,18 @@ const CATEGORY_TITLE_OVERRIDES: Record<string, string> = {
  * createServer() is gated by `if (hasCapability("<cap>"))`; whether the
  * capability is on by default comes from the DEFAULT_CAPABILITIES array.
  */
-async function discoverCategories(): Promise<ToolCategory[]> {
+async function discoverCategories(fileToolsMap: Map<string, string[]>): Promise<ToolCategory[]> {
   const serverContent = await Bun.file(SERVER_FILE).text();
   const defaults = parseDefaultCapabilities(serverContent);
+  const registrarFiles = new Map<string, string>();
+  for (const imported of serverContent.matchAll(
+    /import\s*\{([^}]+)\}\s*from\s*["']\.\/tools\/([^"']+)["']/g,
+  )) {
+    for (const specifier of imported[1]!.split(",")) {
+      const [name, alias] = specifier.trim().split(/\s+as\s+/);
+      if (name?.startsWith("register")) registrarFiles.set(alias ?? name, imported[2]!);
+    }
+  }
   const categories: ToolCategory[] = [];
 
   const ifRe = /if\s*\(hasCapability\(["']([\w-]+)["']\)\)\s*\{/g;
@@ -154,12 +172,16 @@ async function discoverCategories(): Promise<ToolCategory[]> {
     const block = serverContent.slice(bodyStart, i - 1);
 
     // Both singular (`registerFooTool`) and plural (`registerFooTools`)
-    // registrars are captured; plural ones name a tool FILE that registers
-    // several tools and are expanded against the parsed files in
-    // generateDocs (e.g. registerScriptRunsTools → script-runs.ts's tools).
+    // registrars are captured and resolved through their imported tool file.
+    // Barrel imports that have no parsed tool file use the legacy name fallback.
     const tools: string[] = [];
     for (const call of block.matchAll(/register(\w+?)Tools?\(server\)/g)) {
-      tools.push(camelToKebab(call[1]!));
+      const fallback = camelToKebab(call[1]!);
+      const file = registrarFiles.get(call[0].slice(0, -"(server)".length));
+      const registered = file ? fileToolsMap.get(file) : undefined;
+      // A file can export several individual registrars as well as one group
+      // registrar. Select the individual tool when its name matches.
+      tools.push(...(registered?.includes(fallback) ? [fallback] : (registered ?? [fallback])));
     }
     if (tools.length === 0) continue;
 
@@ -173,7 +195,7 @@ async function discoverCategories(): Promise<ToolCategory[]> {
       name: capName,
       title: CATEGORY_TITLE_OVERRIDES[capName] ?? formatCategoryTitle(capName),
       description: commentAbove(serverContent, match.index),
-      tools,
+      tools: [...new Set(tools)],
       enabledByDefault: defaults.has(capName),
     });
   }
@@ -190,11 +212,85 @@ async function discoverToolFiles(): Promise<string[]> {
 
   for await (const file of glob.scan(TOOLS_DIR)) {
     // Skip utility files and index files
-    if (file === "utils.ts" || file.endsWith("index.ts")) continue;
+    if (file === "utils.ts" || file === "index.ts") continue;
     files.push(file.replace(".ts", ""));
   }
 
   return files;
+}
+
+type ResolveInterpolation = (expression: string) => string;
+
+/** Read literal constants without loading tool modules or their runtime dependencies. */
+function interpolationResolver(filePath: string, toolName: string): ResolveInterpolation {
+  const sources = new Map<string, ts.SourceFile>();
+  function source(file: string): ts.SourceFile {
+    let parsed = sources.get(file);
+    if (!parsed) {
+      parsed = ts.createSourceFile(file, ts.sys.readFile(file) ?? "", ts.ScriptTarget.Latest, true);
+      sources.set(file, parsed);
+    }
+    return parsed;
+  }
+  function literal(file: string, name: string): string | undefined {
+    for (const statement of source(file).statements) {
+      if (!ts.isVariableStatement(statement)) continue;
+      if (!(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+      for (const declaration of statement.declarationList.declarations) {
+        if (!ts.isIdentifier(declaration.name) || declaration.name.text !== name) continue;
+        const value = declaration.initializer;
+        if (value && (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value))) {
+          return value.text;
+        }
+        if (value && ts.isNumericLiteral(value)) return String(Number(value.text));
+        if (
+          value &&
+          ts.isPrefixUnaryExpression(value) &&
+          ts.isNumericLiteral(value.operand) &&
+          (value.operator === ts.SyntaxKind.MinusToken ||
+            value.operator === ts.SyntaxKind.PlusToken)
+        ) {
+          return String(
+            Number(value.operand.text) * (value.operator === ts.SyntaxKind.MinusToken ? -1 : 1),
+          );
+        }
+      }
+    }
+    return undefined;
+  }
+  return (expression) => {
+    if (/^openAICompatibleProviderIds\(\)\.join\(["'], ["']\)$/.test(expression)) {
+      return openAICompatibleProviderIds().join(", ");
+    }
+    if (/^[A-Za-z_$][\w$]*$/.test(expression)) {
+      const local = literal(filePath, expression);
+      if (local !== undefined) return local;
+      for (const statement of source(filePath).statements) {
+        if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier))
+          continue;
+        const specifier = statement.moduleSpecifier.text;
+        if (!specifier.startsWith(".") && !specifier.startsWith("@/")) continue;
+        const bindings = statement.importClause?.namedBindings;
+        if (!bindings || !ts.isNamedImports(bindings)) continue;
+        const binding = bindings.elements.find((element) => element.name.text === expression);
+        if (!binding) continue;
+        const target = specifier.startsWith("@/")
+          ? path.join(TOOLS_DIR, "..", specifier.slice(2))
+          : path.resolve(path.dirname(filePath), specifier);
+        let importedFile: string;
+        try {
+          importedFile = Bun.resolveSync(target, path.dirname(filePath));
+        } catch {
+          break;
+        }
+        const value = literal(importedFile, binding.propertyName?.text ?? binding.name.text);
+        if (value !== undefined) return value;
+      }
+    }
+    throw new Error(
+      `Tool "${toolName}": cannot resolve description interpolation \${${expression}}`,
+    );
+  };
 }
 
 /**
@@ -209,13 +305,13 @@ async function discoverToolFiles(): Promise<string[]> {
  * captured in full instead of being truncated at the first inner quote.
  *
  * Backslash escapes are decoded for common cases (`\n`, `\t`, `\r`, `\\`,
- * matching the opening quote) — anything else passes through as-is. Template
- * literals are treated as plain strings (no `${}` interpolation handling)
- * because no MCP tool description uses interpolation today.
+ * matching the opening quote) — anything else passes through as-is. Known
+ * provider-id and literal-constant interpolations resolve without evaluating tool source.
  */
 function parseStringLiteralChain(
   source: string,
   startIdx: number,
+  resolveInterpolation: ResolveInterpolation,
 ): { value: string; endIdx: number } | null {
   let i = startIdx;
   while (i < source.length && /\s/.test(source[i]!)) i++;
@@ -241,6 +337,13 @@ function parseStringLiteralChain(
         i += 2;
         continue;
       }
+      if (quote === "`" && c === "$" && source[i + 1] === "{") {
+        const end = source.indexOf("}", i + 2);
+        const expression = source.slice(i + 2, end === -1 ? undefined : end).trim();
+        result += resolveInterpolation(expression);
+        i = end === -1 ? source.length : end + 1;
+        continue;
+      }
       if (c === quote) {
         i++;
         break;
@@ -264,15 +367,22 @@ function parseStringLiteralChain(
   }
 
   if (!parsedAtLeastOne) return null;
-  return { value: result, endIdx: i };
+  return {
+    value: result,
+    endIdx: i,
+  };
 }
 
 /**
  * Convenience: parse a literal chain at `startIdx` and return the cleaned-up
  * single-line description, or empty string when no literal is found.
  */
-function readDescriptionAt(source: string, startIdx: number): string {
-  const parsed = parseStringLiteralChain(source, startIdx);
+function readDescriptionAt(
+  source: string,
+  startIdx: number,
+  resolveInterpolation: ResolveInterpolation,
+): string {
+  const parsed = parseStringLiteralChain(source, startIdx, resolveInterpolation);
   if (!parsed) return "";
   return parsed.value.replace(/\s+/g, " ").trim();
 }
@@ -282,12 +392,16 @@ function readDescriptionAt(source: string, startIdx: number): string {
  * inside `content`. Returns the resolved string, or empty string when the
  * constant's RHS isn't a string-literal chain.
  */
-function resolveStringConstant(constName: string, content: string): string {
+function resolveStringConstant(
+  constName: string,
+  content: string,
+  resolveInterpolation: ResolveInterpolation,
+): string {
   const re = new RegExp(`(?:const|let|var)\\s+${constName}(?:\\s*:\\s*[^=;]+)?\\s*=\\s*`);
   const match = re.exec(content);
   if (!match || match.index === undefined) return "";
   const startIdx = match.index + match[0].length;
-  return readDescriptionAt(content, startIdx);
+  return readDescriptionAt(content, startIdx, resolveInterpolation);
 }
 
 /**
@@ -296,15 +410,37 @@ function resolveStringConstant(constName: string, content: string): string {
 async function parseToolFile(toolFileName: string): Promise<ToolInfo[]> {
   const filePath = path.join(TOOLS_DIR, `${toolFileName}.ts`);
   const content = await Bun.file(filePath).text();
-  const registrations = [...content.matchAll(/(?:createToolRegistrar\(server\)|register)\(\s*["']([^"']+)["']/g)];
+  const registrations = [
+    ...content.matchAll(/(?:createToolRegistrar\(server\)|register)\(\s*["']([^"']+)["']/g),
+  ];
   if (registrations.length === 0) return [];
+
+  // Read shared tool-schema declarations as source, without importing their
+  // runtime dependencies (which can initialize the database or integrations).
+  let schemaContent = content;
+  for (const imported of content.matchAll(
+    /import\s*\{([^}]+)\}\s*from\s*["'](@\/tools\/[^"']+)["']/g,
+  )) {
+    const shared = await Bun.file(
+      path.join(TOOLS_DIR, `${imported[2]!.slice("@/tools/".length)}.ts`),
+    ).text();
+    for (const name of imported[1]!.split(",").map((part) => part.trim())) {
+      if (!/^\w+$/.test(name)) continue;
+      const declaration = new RegExp(`const\\s+${name}\\s*=\\s*z\\s*\\.[^;]+;`).exec(shared);
+      if (declaration) schemaContent += `\n${declaration[0]}`;
+    }
+  }
 
   const infos: ToolInfo[] = [];
   for (let idx = 0; idx < registrations.length; idx++) {
     const match = registrations[idx]!;
     const name = match[1]!;
+    const resolveInterpolation = interpolationResolver(filePath, name);
     const start = match.index ?? 0;
-    const end = idx + 1 < registrations.length ? (registrations[idx + 1]!.index ?? content.length) : content.length;
+    const end =
+      idx + 1 < registrations.length
+        ? (registrations[idx + 1]!.index ?? content.length)
+        : content.length;
     const snippet = content.slice(start, end);
 
     const titleMatch = snippet.match(/title:\s*["']([^"']+)["']/);
@@ -315,14 +451,52 @@ async function parseToolFile(toolFileName: string): Promise<ToolInfo[]> {
     let descKeyMatch: RegExpExecArray | null;
     while ((descKeyMatch = descKeyRegex.exec(snippet)) !== null) {
       const startIdx = descKeyMatch.index + descKeyMatch[0].length;
-      const parsed = parseStringLiteralChain(snippet, startIdx);
+      const parsed = parseStringLiteralChain(snippet, startIdx, resolveInterpolation);
       if (!parsed) continue;
       description = parsed.value.replace(/\s+/g, " ").trim();
       break;
     }
 
-    const fields = parseSchemaFields(snippet, content);
-    infos.push({ name, title, description, fields });
+    // Helper calls pass description and raw input shape as their second and
+    // third arguments, rather than a registrar options object.
+    let fields = parseSchemaFields(snippet, schemaContent, resolveInterpolation);
+    if (!description && match[0].startsWith("register(")) {
+      const descriptionStart = snippet.indexOf(",", match[0].length);
+      const positional = parseStringLiteralChain(
+        snippet,
+        descriptionStart + 1,
+        resolveInterpolation,
+      );
+      if (positional) {
+        description = positional.value.replace(/\s+/g, " ").trim();
+        const shapeStart = snippet.indexOf(",", positional.endIdx) + 1;
+        fields = parseSchemaFields(
+          `inputSchema: z.object(${snippet.slice(shapeStart)}`,
+          schemaContent,
+          resolveInterpolation,
+        );
+        // Resolve a helper's shared literal shape, e.g. {...base, ...shape}.
+        const shared = content.match(
+          /inputSchema:\s*z\.object\(\{\s*\.\.\.(\w+),\s*\.\.\.shape\s*\}/,
+        );
+        const sharedDecl =
+          shared && new RegExp(`const\\s+${shared[1]}\\s*=\\s*(?=\\{)`).exec(content);
+        if (sharedDecl) {
+          fields.unshift(
+            ...parseSchemaFields(
+              `inputSchema: z.object(${content.slice(sharedDecl.index + sharedDecl[0].length)}`,
+              content,
+              resolveInterpolation,
+            ),
+          );
+        }
+      }
+    }
+    const schemaSource =
+      fields.length === 0 && /inputSchema:\s*(?!z\b)[A-Za-z_$][\w$]*/.test(snippet)
+        ? toolFileName
+        : undefined;
+    infos.push({ name, title, description, fields, schemaSource });
   }
 
   return infos;
@@ -333,7 +507,11 @@ async function parseToolFile(toolFileName: string): Promise<ToolInfo[]> {
  * threaded through so `parseField` can resolve `.describe(CONST_NAME)`
  * references back to their string-literal definitions.
  */
-function parseSchemaFields(content: string, fullContent: string): FieldInfo[] {
+function parseSchemaFields(
+  content: string,
+  fullContent: string,
+  resolveInterpolation: ResolveInterpolation,
+): FieldInfo[] {
   const fields: FieldInfo[] = [];
 
   // Find inputSchema block
@@ -398,7 +576,7 @@ function parseSchemaFields(content: string, fullContent: string): FieldInfo[] {
     const isEndOfField = (char === "," && depth === 0) || j === objectContent.length - 1;
 
     if (isEndOfField && currentField.trim()) {
-      const field = parseField(currentField, fullContent);
+      const field = parseField(currentField, fullContent, resolveInterpolation);
       if (field) fields.push(field);
       currentField = "";
     }
@@ -426,7 +604,11 @@ function findSchemaConstantObjectStart(constName: string, source: string): numbe
  * source; it's used to resolve `.describe(CONST_NAME)` references back to the
  * string literal the constant holds.
  */
-function parseField(fieldStr: string, fullContent: string): FieldInfo | null {
+function parseField(
+  fieldStr: string,
+  fullContent: string,
+  resolveInterpolation: ResolveInterpolation,
+): FieldInfo | null {
   // Strip line comments preceding the field name — a `// note` above a field
   // would otherwise make the name regex fail and silently drop the parameter
   // row from the generated docs.
@@ -434,11 +616,21 @@ function parseField(fieldStr: string, fullContent: string): FieldInfo | null {
   // Match field name and type chain. Allow whitespace/newlines between `z` and
   // the first `.method(...)` so multi-line zod chains (e.g. `z\n  .string()`)
   // are parsed too.
-  const fieldMatch = withoutLeadingComments.match(/^\s*(\w+):\s*([\s\S]+)/);
+  const fieldMatch = withoutLeadingComments.match(/^\s*(\w+)(?::\s*([\s\S]+)|\s*,?\s*$)/);
   if (!fieldMatch) return null;
 
   const [, name, rawTypeChain] = fieldMatch;
-  const typeChain = rawTypeChain!.trim().replace(/^z\s*\.\s*/, "");
+  let expression = rawTypeChain?.trim().replace(/,$/, "") ?? name!;
+  // Resolve local zod constants used in helper shapes, including shorthand
+  // properties ({ rowId }) and chained references (limit.optional()).
+  const reference = /^([A-Za-z_$][\w$]*)(?=\.|$)/.exec(expression);
+  if (reference && reference[1] !== "z") {
+    const declaration = new RegExp(`const\\s+${reference[1]}\\s*=\\s*(z\\s*\\.[^;]+);`).exec(
+      fullContent,
+    );
+    if (declaration) expression = declaration[1]! + expression.slice(reference[1]!.length);
+  }
+  const typeChain = expression.replace(/^z\s*\.\s*/, "");
 
   // Determine type
   let type = "unknown";
@@ -446,8 +638,12 @@ function parseField(fieldStr: string, fullContent: string): FieldInfo | null {
   if (typeChain.startsWith("string")) type = "string";
   else if (typeChain.startsWith("number")) type = "number";
   else if (typeChain.startsWith("boolean")) type = "boolean";
-  else if (typeChain.startsWith("array")) type = "array";
-  else if (typeChain.startsWith("uuid")) type = "uuid";
+  else if (typeChain.startsWith("array")) {
+    type =
+      reference && reference[1] !== "z" && /^array\(z\.string\(/.test(typeChain)
+        ? "string[]"
+        : "array";
+  } else if (typeChain.startsWith("uuid")) type = "uuid";
   else if (typeChain.startsWith("object")) type = "object";
   else if (typeChain.startsWith("record")) type = "object";
   else if (typeChain.startsWith("providerSchema")) type = "string";
@@ -513,7 +709,7 @@ function parseField(fieldStr: string, fullContent: string): FieldInfo | null {
     const openMatch = /\.describe\s*\(\s*/.exec(typeChain.slice(describeOpen))!;
     const argStart = describeOpen + openMatch[0].length;
     if (typeChain[argStart] === '"' || typeChain[argStart] === "'" || typeChain[argStart] === "`") {
-      description = readDescriptionAt(typeChain, argStart);
+      description = readDescriptionAt(typeChain, argStart, resolveInterpolation);
     } else {
       // `.describe(CONSTANT)` — resolve UPPER_SNAKE identifiers from the
       // full file. Lower-case identifiers are deliberately ignored: they're
@@ -522,7 +718,7 @@ function parseField(fieldStr: string, fullContent: string): FieldInfo | null {
       const tail = typeChain.slice(argStart);
       const constRefMatch = /^([A-Z_][A-Z0-9_]*)\s*\)/.exec(tail);
       if (constRefMatch) {
-        description = resolveStringConstant(constRefMatch[1]!, fullContent);
+        description = resolveStringConstant(constRefMatch[1]!, fullContent, resolveInterpolation);
       }
     }
   }
@@ -583,6 +779,8 @@ function generateToolMarkdown(tool: ToolInfo): string {
       md += `| \`${field.name}\` | \`${field.type}\` | ${req} | ${def} | ${desc} |\n`;
     }
     md += "\n";
+  } else if (tool.schemaSource) {
+    md += `See the [input schema](https://github.com/desplega-ai/agent-swarm/blob/main/src/tools/${tool.schemaSource}.ts) for parameters.\n\n`;
   } else {
     md += "*No parameters*\n\n";
   }
@@ -594,40 +792,27 @@ function generateToolMarkdown(tool: ToolInfo): string {
  * Main generation function
  */
 async function generateDocs() {
-  console.log("Discovering tool categories from server.ts...");
-  const categories = await discoverCategories();
-
   console.log("Discovering tool files...");
   const allToolFiles = await discoverToolFiles();
 
   console.log(`Found ${allToolFiles.length} tool files`);
-  console.log(`Found ${categories.length} categories:`);
-  for (const cat of categories) {
-    console.log(`  - ${cat.name}: ${cat.tools.length} tools`);
-  }
-
-  // Parse all tool files. fileToolsMap keys on the file's base name so plural
-  // registrar entries (registerScriptRunsTools → "script-runs") can be
-  // expanded to the tools that file actually registers.
+  // Key by the tools-relative import path, including subdirectories, so
+  // registrar imports can be expanded to the tools their file registers.
   const toolInfoMap = new Map<string, ToolInfo>();
   const fileToolsMap = new Map<string, string[]>();
   for (const fileName of allToolFiles) {
     const infos = await parseToolFile(fileName);
-    const baseName = fileName.split("/").pop()!;
     for (const info of infos) {
       toolInfoMap.set(info.name, info);
-      fileToolsMap.set(baseName, [...(fileToolsMap.get(baseName) ?? []), info.name]);
+      fileToolsMap.set(fileName, [...(fileToolsMap.get(fileName) ?? []), info.name]);
     }
   }
 
-  const toolExists = (name: string): boolean =>
-    toolInfoMap.has(name) || toolInfoMap.has(name.replace(/-/g, "_"));
-
-  // Expand plural-registrar placeholders into their file's tools.
-  for (const category of categories) {
-    category.tools = category.tools.flatMap((t) =>
-      toolExists(t) ? [t] : (fileToolsMap.get(t) ?? [t]),
-    );
+  console.log("Discovering tool categories from server.ts...");
+  const categories = await discoverCategories(fileToolsMap);
+  console.log(`Found ${categories.length} categories:`);
+  for (const cat of categories) {
+    console.log(`  - ${cat.name}: ${cat.tools.length} tools`);
   }
 
   console.log(`Parsed ${toolInfoMap.size} tools`);
@@ -694,9 +879,12 @@ SDK allowlist instead), and HTTP REST routes are generally not gated.
     if (category.description) {
       markdown += `*${category.description}*\n\n`;
     }
+    const enableHint =
+      CAPABILITY_ENABLE_HINTS[category.name] ??
+      `add \`${category.name}\` to \`CAPABILITIES\` to enable`;
     markdown += category.enabledByDefault
       ? `Capability: \`${category.name}\` (enabled by default)\n\n`
-      : `Capability: \`${category.name}\` — **disabled by default**; add \`${category.name}\` to \`CAPABILITIES\` to enable.\n\n`;
+      : `Capability: \`${category.name}\` — **disabled by default**; ${enableHint}.\n\n`;
 
     for (const toolName of category.tools) {
       const tool = lookupTool(toolName);
@@ -736,4 +924,7 @@ SDK allowlist instead), and HTTP REST routes are generally not gated.
 }
 
 // Run
-generateDocs().catch(console.error);
+generateDocs().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

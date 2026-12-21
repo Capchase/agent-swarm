@@ -3,7 +3,8 @@
 # downstream job behind a per-domain path filter. The `files` regexes below
 # mirror those filters so a push only runs a hook when files it actually
 # validates changed. Meta-only pushes (workflows, docs, runbooks, this config)
-# match nothing and run no hooks — same as CI skipping every gated job.
+# run only the match-all `gitleaks` hook — same as CI skipping every gated job
+# except `secret-scan`.
 #
 # Mechanics: with `always_run` unset (default false) + `pass_filenames = false`,
 # prek runs the whole-project entry once, but only if a pushed file matches
@@ -27,11 +28,22 @@ fail_fast = true
 
 [[repos.hooks]]
 id = "biome-lint"
-name = "Biome lint"
+name = "Biome lint (changed files; PRE_PUSH_FULL=1 for the whole scope)"
 language = "system"
-entry = "bun run lint"
+entry = "bash scripts/pre-push-lint.sh biome"
 # CI "lint" domain: biome runs on src/ + apps/evals/; config + lockfile + tsconfig.
 files = '^(src/|apps/evals/|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|biome\.json$)'
+pass_filenames = false
+stages = ["pre-push"]
+fail_fast = true
+
+[[repos.hooks]]
+id = "anti-slop-lint"
+name = "Anti-slop rules (Oxlint, changed files; PRE_PUSH_FULL=1 for the whole scope)"
+language = "system"
+entry = "bash scripts/pre-push-lint.sh oxlint"
+# Same CI "lint" domain, plus the Oxlint config and the vendored plugin.
+files = '^(src/|apps/evals/|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|oxlint\.config\.ts$|tools/oxlint/)'
 pass_filenames = false
 stages = ["pre-push"]
 fail_fast = true
@@ -42,21 +54,23 @@ name = "TypeScript type check"
 language = "system"
 entry = "bun run tsc:check"
 # Same CI "lint" domain (tsc:check is bundled in the lint-and-typecheck job).
-files = '^(src/|apps/evals/|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|biome\.json$)'
+# tsc:check runs Bun's built-in `bun check`; CI keeps `tsc --noEmit` (tsc:check:tsc) as the authority.
+files = '^(src/|apps/evals/|tools/oxlint/|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$|biome\.json$)'
 pass_filenames = false
 stages = ["pre-push"]
 fail_fast = true
 
 [[repos.hooks]]
 id = "test"
-name = "Unit tests (bun test --parallel=4, scoped with --changed)"
+name = "Unit tests (bun test --parallel=4, nearest affected files)"
 language = "system"
-# scripts/pre-push-tests.sh runs `--changed=<merge-base with origin/main>` and
-# falls back to the full suite when migrations, templates/, bunfig.toml,
-# bun.lock, or package.json beyond its version field changed (those reach every
-# test outside the import graph), or when origin/main is missing. A file-backed
+# scripts/pre-push-tests.sh runs the test files nearest to the change since the
+# merge-base with origin/main (scripts/pre-push-affected-tests.ts, bounded per
+# changed file). The full suite runs with PRE_PUSH_FULL=1, when the preload,
+# bunfig.toml or tsconfig.json changed, or when origin/main is missing. A file-backed
 # Bun probe detects host-load RLIMIT_NPROC failures and skips only sandbox-spawn
-# tests when it exits 134; CI leaves the env gate unset. Blocking; CI stays authoritative.
+# tests when it exits 134; CI leaves the env gate unset. A per-user machine lock
+# lets one worktree run its tests at a time. Blocking; CI stays authoritative.
 entry = "bash scripts/pre-push-tests.sh"
 # CI "test" domain: src/ + scripts tests import + lockfile/tsconfig/bunfig + templates.
 files = '^(src/|scripts/|templates/|package\.json$|bun\.lock|bunfig\.toml$|tsconfig\.json$)'
@@ -96,6 +110,17 @@ stages = ["pre-push"]
 fail_fast = true
 
 [[repos.hooks]]
+id = "check-node-env-access"
+name = "NODE_ENV runtime-read check"
+language = "system"
+entry = "bash scripts/check-node-env-access.sh"
+# Compiled binaries inline process.env.NODE_ENV; src/ must use getNodeEnv().
+files = '^(src/|scripts/check-node-env-access\.sh$)'
+pass_filenames = false
+stages = ["pre-push"]
+fail_fast = true
+
+[[repos.hooks]]
 id = "pi-skills-freshness"
 name = "Pi-skills freshness check"
 language = "system"
@@ -104,6 +129,21 @@ entry = "bash -c 'bun run build:pi-skills && test -z \"$(git diff --name-only pl
 files = '^(plugin/commands/|plugin/pi-skills/|plugin/build-pi-skills\.ts$)'
 pass_filenames = false
 stages = ["pre-push"]
+
+[[repos.hooks]]
+id = "gitleaks"
+name = "Secret scan (gitleaks, commits since origin/main)"
+language = "system"
+# Same pinned, checksum-verified binary as the CI `secret-scan` job. Scans
+# commits since the merge base with origin/main, findings redacted. If the
+# download host is down, `SKIP=gitleaks git push`; CI stays authoritative.
+# Never --no-verify.
+entry = "bash scripts/gitleaks.sh"
+# Any pushed file can carry a secret, like the ungated CI job.
+files = '.'
+pass_filenames = false
+stages = ["pre-push"]
+fail_fast = true
 
 [[repos]]
 repo = "local"
@@ -121,7 +161,7 @@ stages = ["pre-push"]
 id = "ui-typecheck"
 name = "UI TypeScript type check"
 language = "system"
-entry = "bash -c 'cd apps/ui && bunx tsc -b'"
+entry = "bash -c 'cd apps/ui && bun check -b'"
 files = "^apps/ui/"
 pass_filenames = false
 stages = ["pre-push"]

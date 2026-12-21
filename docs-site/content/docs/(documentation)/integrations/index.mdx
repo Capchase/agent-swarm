@@ -21,6 +21,8 @@ This section is the canonical home for each integration's setup, behavior, and o
 - [**Jira Cloud**](/docs/integrations/jira) — OAuth 3LO + dynamic webhooks. Assignee or @-mention triggers a task; lifecycle events post back as Jira comments.
 - [**GitHub**](/docs/integrations/github) — App + webhooks. Issues, PRs, and review threads create or update swarm tasks; the agent comments back inline.
 - [**GitLab**](/docs/integrations/gitlab) — token-based webhooks. Merge requests and issues map to swarm tasks the same way GitHub does.
+- [**Azure DevOps**](/docs/integrations/azure-devops) — PAT plus service hooks. A bot mention in an Azure Repos pull request creates a swarm task; workers clone, push, and open PRs with `git` and `az`.
+- [**Bitbucket Cloud**](/docs/integrations/bitbucket) — API token plus a signed webhook. A bot mention or review request on a pull request creates a swarm task; merge or decline cancels it. Workers clone and push with `git` and use the REST API through `curl`.
 
 ### Chat & email
 
@@ -28,6 +30,7 @@ This section is the canonical home for each integration's setup, behavior, and o
 - [**AgentMail**](/docs/integrations/agentmail) — per-agent inboxes for email-driven workflows.
 - [**Composio**](/docs/integrations/composio) — managed connected accounts and Tool Router sessions for third-party app tools such as Gmail and GitHub. Prototype access via `agent-swarm x composio` and `swarm_x`.
 - [**Kapso (WhatsApp)**](/docs/integrations/kapso) — inbound WhatsApp messages become swarm tasks; agents reply in-thread. Native webhook + outbound send/reply tools, with the `kapso-whatsapp` skill for media/templates/reactions.
+- [**Chat SDK**](/docs/integrations/chat-sdk): one channel for Telegram, Slack, Discord, Microsoft Teams and Rocket.Chat through Vercel's Chat SDK. Mentions and DMs become tasks, and results post back to the thread.
 
 ### CRM & data
 
@@ -36,7 +39,14 @@ This section is the canonical home for each integration's setup, behavior, and o
 
 ### Observability
 
-- [**Sentry**](/docs/integrations/sentry) — error issues become triage tasks.
+- [**Sentry**](/docs/integrations/sentry) — workers ship with `sentry-cli`, and the `/investigate-sentry-issue` command lets agents read, triage, and resolve or mute Sentry issues.
+- [**SigNoz**](/docs/integrations/signoz) — give agents access to traces, logs, and metrics through the SigNoz MCP server, or [send swarm telemetry to SigNoz](/docs/guides/observability-opentelemetry#signoz-cloud) with OpenTelemetry.
+
+### Search
+
+- [**Serply**](/docs/integrations/serply) — Google web, news, and scholar results through a configured API key and the `serply-search` skill.
+
+Which requests a business team should route through these integrations, and who approves the irreversible ones, is covered in [Small tech team operating model](/docs/playbooks/use-cases/small-tech-team-operating-model).
 
 ## Adding a new integration
 

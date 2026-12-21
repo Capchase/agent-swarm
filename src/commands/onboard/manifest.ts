@@ -18,6 +18,7 @@ export function generateManifest(state: OnboardState): object {
     providerLabel: PROVIDER_LABELS[state.provider],
     providerNotice: state.provider === "bedrock" ? BEDROCK_ALPHA_NOTICE : undefined,
     harness: state.harness,
+    containerEngine: state.containerEngine,
     services: expanded.map((svc) => ({
       name: svc.name,
       templateId: svc.entry.template,
@@ -32,6 +33,7 @@ export function generateManifest(state: OnboardState): object {
       gitlab: state.integrations.gitlab,
       sentry: state.integrations.sentry,
     },
+    slackMode: state.slackMode,
     composePath: "./docker-compose.yml",
     envPath: "./.env",
     apiUrl: `http://localhost:${state.apiPort || 3013}`,

@@ -9,8 +9,8 @@
  * (MCP) need to read them without importing each other.
  */
 
-import { Database } from "bun:sqlite";
-import { getDb, resolveSqliteVecExtensionPath } from "../be/db";
+import { DB_QUERY_DENIED_TABLES, QueryReaderDeniedError } from "@desplega/storage";
+import { sqliteDbQuery } from "../be/storage-root";
 import { isEnvFlagEnabled } from "../utils/env-flag";
 
 export interface DbQueryResult {
@@ -57,13 +57,56 @@ export function assertSingleStatement(sql: string): void {
 }
 
 /**
+ * Tables whose rows are credentials: OAuth tokens and client secrets, PKCE
+ * verifiers, API and session token hashes, encrypted script-API bearers, and
+ * encrypted Codex device-login state.
+ * `db-query` is open to every authenticated agent, so it refuses any query
+ * that reads one of these, however the table is reached (alias, CTE, view,
+ * subquery, join or covering index). `swarm_config` stays readable: its
+ * secret values are ciphertext and agents query its non-secret keys.
+ */
+export { DB_QUERY_DENIED_TABLES };
+
+/** Thrown when a query would read a table in {@link DB_QUERY_DENIED_TABLES}. */
+export class DbQueryDeniedTableError extends Error {
+  constructor(readonly tables: string[]) {
+    super(
+      `db-query cannot read ${tables.join(", ")}: ${tables.length === 1 ? "this table holds" : "these tables hold"} credentials. ` +
+        "Use the dedicated OAuth, token or config tools instead.",
+    );
+    this.name = "DbQueryDeniedTableError";
+  }
+}
+
+/** The SQLite reader's denial, as the error db-query callers know. */
+function withDeniedTableError<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (err) {
+    if (err instanceof QueryReaderDeniedError) throw new DbQueryDeniedTableError(err.tables);
+    throw err;
+  }
+}
+
+/**
+ * Reject `sql` if it reads a denied table. The SQLite reader works on the
+ * compiled program, not the SQL text (packages/storage-sqlite/src/db-query.ts),
+ * so views, CTEs, subqueries and covering indexes are covered. A user
+ * `EXPLAIN ...` returns bytecode, never row data, so it is allowed as is.
+ */
+export function assertNoDeniedTables(sql: string): void {
+  withDeniedTableError(() => sqliteDbQuery.assertNoDeniedTables(sql));
+}
+
+/**
  * Execute a read-only SQL query against the swarm database, synchronously,
- * on the caller's own thread.
+ * on the caller's own thread, on a read-only handle (never the writable
+ * application connection).
  *
  * Lives here (not db-query.ts) so db-query-bounded.ts can fall back to it
  * without a circular import — db-query.ts already imports the bounded
  * executor. Two callers rely on this fallback path: the
- * `DB_QUERY_BOUNDED_ENABLED=false` kill switch, and runBoundedQueryChild when
+ * `DB_QUERY_BOUNDED_ENABLED=false` kill switch, and the bounded path when
  * no `bun` executable can be spawned (see warnDbQuerySpawnUnavailableOnce).
  */
 export function executeReadOnlyQuery(
@@ -72,51 +115,7 @@ export function executeReadOnlyQuery(
   maxRows?: number,
 ): DbQueryResult {
   assertSingleStatement(sql);
-  const database = getDb();
-  // Never prepare user SQL on the writable application connection. In-memory
-  // databases have no file to reopen, so query a read-only snapshot instead.
-  const reader =
-    !database.filename || database.filename === ":memory:"
-      ? Database.deserialize(database.serialize(), { readonly: true })
-      : new Database(database.filename, { readonly: true });
-  try {
-    const vecExtensionPath = resolveSqliteVecExtensionPath();
-    if (vecExtensionPath) {
-      try {
-        reader.loadExtension(vecExtensionPath);
-      } catch {
-        // Match the bounded path: only vec queries require the extension.
-      }
-    }
-    using stmt = reader.prepare(sql);
-
-    // Require a result set; SQLite readonly mode is the write barrier.
-    // RETURNING statements have columns too, so columnNames alone is not a guard.
-    if (stmt.columnNames.length === 0) {
-      throw new Error("Only read-only queries are allowed");
-    }
-
-    const columns = stmt.columnNames as string[];
-    const start = performance.now();
-    // Iterate rather than `stmt.all()` + slice: a query against a huge table
-    // with a small maxRows would otherwise hold every matched row's object in
-    // memory at once just to throw most of them away. Iterating still visits
-    // every row (so `total` keeps meaning "rows SQLite matched"), but only the
-    // first `maxRows` are converted and retained.
-    const rowArrays: unknown[][] = [];
-    let total = 0;
-    for (const row of stmt.iterate(...(params as [string]))) {
-      total++;
-      if (maxRows === undefined || rowArrays.length < maxRows) {
-        rowArrays.push(columns.map((col) => (row as Record<string, unknown>)[col]));
-      }
-    }
-    const elapsed = Math.round(performance.now() - start);
-
-    return { columns, rows: rowArrays, elapsed, total };
-  } finally {
-    reader.close();
-  }
+  return withDeniedTableError(() => sqliteDbQuery.executeInProcess(sql, params, maxRows));
 }
 
 /** Hardcoded pre-flag defaults — kept equal to the values PR #87 shipped with, so adding the flag changes no behaviour out of the box. */
@@ -152,6 +151,15 @@ export const DB_QUERY_CONCURRENCY_CAP_DEFAULT = 3;
  */
 export function isDbQueryBoundedEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return isEnvFlagEnabled("DB_QUERY_BOUNDED_ENABLED", true, env);
+}
+
+/**
+ * Long-lived worker children for the bounded path, instead of one `bun -e`
+ * spawn per query. On by default; `false` restores the per-request spawn.
+ * Read dynamically on every call, like `isDbQueryBoundedEnabled`.
+ */
+export function isDbQueryWorkerPoolEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isEnvFlagEnabled("DB_QUERY_WORKER_POOL_ENABLED", true, env);
 }
 
 /**

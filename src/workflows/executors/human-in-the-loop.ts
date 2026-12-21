@@ -1,9 +1,14 @@
 import { z } from "zod";
+import {
+  ConfigQuestionSettingsSchema,
+  normalizeApprovalQuestions,
+} from "../../be/approval-config-question";
+import { getUserGrant } from "../../be/rbac-roles";
+import { can, isRbacEnabled } from "../../rbac";
 import type { ExecutorMeta } from "../../types";
-import { getAppUrl } from "../../utils/constants";
 import { scrubSecrets } from "../../utils/secret-scrubber";
-import { postApprovalCancellationUpdates } from "../approval-notifications";
-import type { ExecutorResult } from "./base";
+import { dispatchApprovalNotifications } from "../approval-notifications";
+import type { ExecutorDependencies, ExecutorInput, ExecutorResult } from "./base";
 import { BaseExecutor } from "./base";
 
 // ─── Config / Output Schemas ────────────────────────────────
@@ -38,6 +43,7 @@ const QuestionSchema = z.discriminatedUnion("type", [
     required: z.boolean().default(true),
     description: z.string().optional(),
     options: z.array(SelectOptionSchema),
+    allowOther: z.boolean().optional(),
   }),
   z.object({
     id: z.string(),
@@ -48,6 +54,7 @@ const QuestionSchema = z.discriminatedUnion("type", [
     options: z.array(SelectOptionSchema),
     minSelections: z.number().int().min(0).optional(),
     maxSelections: z.number().int().min(1).optional(),
+    allowOther: z.boolean().optional(),
   }),
   z.object({
     id: z.string(),
@@ -57,29 +64,65 @@ const QuestionSchema = z.discriminatedUnion("type", [
     description: z.string().optional(),
     defaultValue: z.boolean().optional(),
   }),
+  z.object({
+    id: z.string(),
+    type: z.literal("config"),
+    // Defaults to the config key during normalization in `run`.
+    label: z.string().optional(),
+    required: z.boolean().default(true),
+    description: z.string().optional(),
+    config: ConfigQuestionSettingsSchema,
+  }),
 ]);
 
-const ApproverConfigSchema = z.object({
+export const ApproverConfigSchema = z.object({
   users: z.array(z.string()).optional(),
   roles: z.array(z.string()).optional(),
   policy: z.union([z.literal("any"), z.literal("all"), z.object({ min: z.number().int().min(1) })]),
 });
 
-const NotificationConfigSchema = z.object({
-  channel: z.enum(["slack", "email"]),
+export const NotificationConfigSchema = z.object({
+  channel: z.enum(["slack", "email", "telegram"]),
+  // Telegram: a chat id, or a Chat SDK thread id (`telegram:<chat>[:<topic>]`).
   target: z.string(),
 });
 
+export const HITLTimeoutSchema = z.object({
+  seconds: z.number().int().min(1),
+  action: z.literal("reject"),
+});
+
+type HITLQuestion = z.infer<typeof QuestionSchema>;
+
+/** Exactly one `{{path}}` token: the dynamic-questions form. */
+const DYNAMIC_QUESTIONS_TOKEN_RE = /^\{\{[^}]+\}\}$/;
+
+/**
+ * Upper bound on questions per card. Not a render limit (the dashboard lists
+ * every question and Slack only shows a truncated summary); a guard against a
+ * runaway upstream producing a card nobody can answer. Over the limit the node
+ * fails instead of silently dropping items.
+ */
+export const MAX_HITL_QUESTIONS = 100;
+
+const MAX_REPORTED_ISSUES = 5;
+
 const HITLConfigSchema = z.object({
   title: z.string(),
-  questions: z.array(QuestionSchema).min(1),
+  // Static array, or one exact `{{token}}` resolved at execute time to an
+  // upstream array (see interpolateNodeConfig). `run` validates the resolved
+  // value before this schema sees it.
+  questions: z.union([
+    z.array(QuestionSchema).min(1),
+    z
+      .string()
+      .regex(
+        DYNAMIC_QUESTIONS_TOKEN_RE,
+        "questions must be an array or one exact {{interpolation}} token",
+      ),
+  ]),
   approvers: ApproverConfigSchema,
-  timeout: z
-    .object({
-      seconds: z.number().int().min(1),
-      action: z.literal("reject"),
-    })
-    .optional(),
+  timeout: HITLTimeoutSchema.optional(),
   notifications: z.array(NotificationConfigSchema).optional(),
 });
 
@@ -91,6 +134,136 @@ const HITLOutputSchema = z.object({
 
 type HITLOutput = z.infer<typeof HITLOutputSchema>;
 
+/**
+ * Validate the questions a HITL node will put on its card. Static arrays and
+ * arrays injected from upstream output (`questions: "{{node.field}}"`) take the
+ * same path, so a bad upstream value fails the node with a readable error and
+ * never creates a card with zero or malformed questions. Unknown fields are
+ * stripped by QuestionSchema; values are stored as display data only.
+ */
+export function resolveHitlQuestions(
+  value: unknown,
+): { ok: true; questions: HITLQuestion[] } | { ok: false; error: string } {
+  const fail = (reason: string) => ({
+    ok: false as const,
+    error: `human-in-the-loop questions ${reason}`,
+  });
+
+  if (typeof value === "string") {
+    return fail(
+      value.trim() === ""
+        ? "resolved to an empty value: the {{token}} did not resolve (check the node's inputs mapping and the upstream output)"
+        : "resolved to a string; they must resolve to an array of question objects (use one exact {{token}} pointing at an array)",
+    );
+  }
+  if (!Array.isArray(value)) {
+    return fail(
+      `must resolve to an array of question objects, got ${value === null ? "null" : typeof value}`,
+    );
+  }
+  if (value.length === 0) {
+    return fail(
+      "resolved to an empty array; refusing to create an approval card with no questions",
+    );
+  }
+  if (value.length > MAX_HITL_QUESTIONS) {
+    return fail(
+      `resolved to ${value.length} questions, over the limit of ${MAX_HITL_QUESTIONS} per card; split or group them upstream`,
+    );
+  }
+
+  const issues: string[] = [];
+  const questions: HITLQuestion[] = [];
+  const seenIds = new Set<string>();
+  value.forEach((raw, index) => {
+    const parsed = QuestionSchema.safeParse(raw);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        const path = issue.path.length > 0 ? `.${issue.path.map(String).join(".")}` : "";
+        issues.push(`[${index}]${path}: ${issue.message}`);
+      }
+      return;
+    }
+    const question = parsed.data;
+    if (question.id.trim() === "") {
+      issues.push(`[${index}].id: must be a non-empty string`);
+    } else if (seenIds.has(question.id)) {
+      issues.push(`[${index}].id: duplicate id "${question.id}" (responses are keyed by id)`);
+    }
+    seenIds.add(question.id);
+    if (
+      (question.type === "single-select" || question.type === "multi-select") &&
+      question.options.length === 0
+    ) {
+      issues.push(`[${index}].options: a ${question.type} question needs at least one option`);
+    }
+    questions.push(question);
+  });
+
+  if (issues.length > 0) {
+    const shown = issues.slice(0, MAX_REPORTED_ISSUES).join("; ");
+    const more =
+      issues.length > MAX_REPORTED_ISSUES
+        ? `; and ${issues.length - MAX_REPORTED_ISSUES} more issue(s)`
+        : "";
+    return fail(`are invalid: ${shown}${more}`);
+  }
+  return { ok: true, questions };
+}
+
+// ─── Telegram authorization ─────────────────────────────────
+
+export const TELEGRAM_HITL_NOTIFICATION_REFUSED =
+  "Telegram notifications require lead privileges (integration.chat.post): a writer of this workflow lacks them. Remove the telegram notification, or have the lead save the workflow.";
+
+type ExecutorDb = ExecutorDependencies["db"];
+
+/**
+ * May one writer of a workflow post to a Chat SDK destination? The same verb the
+ * REST create path and `chat-post` require. An agent needs `integration.chat.post`
+ * (lead-only by default); a user needs admin or a role granting it. A write with
+ * no recorded actor (operator key, system write) passes, as on the REST path.
+ */
+async function writerMayPostChat(
+  db: ExecutorDb,
+  agentId: string | undefined,
+  userId: string | undefined,
+): Promise<boolean> {
+  if (agentId) {
+    const agent = await db.getAgentById(agentId);
+    if (!agent) return false;
+    return can({
+      principal: { kind: "agent", agentId: agent.id, isLead: agent.isLead },
+      verb: "integration.chat.post",
+      resource: { kind: "none" },
+      source: "mcp",
+    }).allow;
+  }
+  if (userId) {
+    if (!isRbacEnabled()) return true;
+    const grant = await getUserGrant(userId);
+    return grant.grantsAll || grant.verbs.has("integration.chat.post");
+  }
+  return true;
+}
+
+/**
+ * A workflow node chooses its Telegram target and card text, so both its creator
+ * and its last writer must hold the chat post verb. Otherwise a non-lead agent
+ * could author a workflow that makes the bot post anywhere.
+ */
+export async function workflowMaySendTelegram(
+  db: ExecutorDb,
+  workflowId: string,
+): Promise<boolean> {
+  const workflow = await db.getWorkflow(workflowId);
+  if (!workflow) return false;
+  return (
+    (await writerMayPostChat(db, workflow.createdByAgentId, workflow.createdBy)) &&
+    (await writerMayPostChat(db, workflow.updatedByAgentId, workflow.updatedBy))
+  );
+}
+
 // ─── Executor ───────────────────────────────────────────────
 
 export class HumanInTheLoopExecutor extends BaseExecutor<
@@ -101,6 +274,23 @@ export class HumanInTheLoopExecutor extends BaseExecutor<
   readonly mode = "async" as const;
   readonly configSchema = HITLConfigSchema;
   readonly outputSchema = HITLOutputSchema;
+
+  override async run(input: ExecutorInput): Promise<ExecutorResult<HITLOutput>> {
+    const resolved = resolveHitlQuestions(input.config?.questions);
+    if (!resolved.ok) return { status: "failed", error: resolved.error };
+    // Config questions: the same create-time rules as the tool and REST paths.
+    const approvers = input.config?.approvers as { policy?: unknown } | undefined;
+    const normalized = await normalizeApprovalQuestions(resolved.questions, {
+      approvers: { policy: approvers?.policy },
+    });
+    if (!normalized.ok) {
+      return {
+        status: "failed",
+        error: `human-in-the-loop questions are invalid: ${normalized.error}`,
+      };
+    }
+    return super.run({ ...input, config: { ...input.config, questions: normalized.questions } });
+  }
 
   protected async execute(
     config: z.infer<typeof HITLConfigSchema>,
@@ -142,10 +332,20 @@ export class HumanInTheLoopExecutor extends BaseExecutor<
         async: true,
         waitFor: "approval.resolved",
         correlationId: existing.id,
-      } as unknown as ExecutorResult<HITLOutput>;
+      } as ExecutorResult<HITLOutput>;
     }
 
-    // 2. Create the approval request
+    // 2. Create the approval request. `run` already replaced a dynamic token
+    // with the validated array; this guards direct execute callers.
+    if (!Array.isArray(config.questions)) {
+      return { status: "failed", error: "human-in-the-loop questions did not resolve to an array" };
+    }
+    if (
+      config.notifications?.some((notification) => notification.channel === "telegram") &&
+      !(await workflowMaySendTelegram(db, meta.workflowId))
+    ) {
+      return { status: "failed", error: TELEGRAM_HITL_NOTIFICATION_REFUSED };
+    }
     const requestId = crypto.randomUUID();
     const created = await db.createApprovalRequest({
       id: requestId,
@@ -166,12 +366,21 @@ export class HumanInTheLoopExecutor extends BaseExecutor<
         async: true,
         waitFor: "approval.resolved",
         correlationId: requestId,
-      } as unknown as ExecutorResult<HITLOutput>;
+      } as ExecutorResult<HITLOutput>;
     }
 
     // 3. Dispatch notifications (fire-and-forget — failures must not block the workflow)
     if (config.notifications?.length) {
-      this.dispatchNotifications(requestId, config, db).catch((err) => {
+      dispatchApprovalNotifications(
+        {
+          requestId,
+          title: config.title,
+          questions: config.questions,
+          timeoutSeconds: config.timeout?.seconds,
+          notifications: config.notifications,
+        },
+        db,
+      ).catch((err) => {
         console.error(
           "[HITL] Unexpected error dispatching notifications:",
           scrubSecrets(err instanceof Error ? err.message : String(err)),
@@ -185,127 +394,6 @@ export class HumanInTheLoopExecutor extends BaseExecutor<
       async: true,
       waitFor: "approval.resolved",
       correlationId: requestId,
-    } as unknown as ExecutorResult<HITLOutput>;
+    } as ExecutorResult<HITLOutput>;
   }
-
-  /** Dispatch notifications for each configured channel. Updates DB with messageTs on success. */
-  private async dispatchNotifications(
-    requestId: string,
-    config: z.infer<typeof HITLConfigSchema>,
-    db: typeof import("../../be/db"),
-  ): Promise<void> {
-    if (!config.notifications?.length) return;
-
-    const approvalUrl = `${getAppUrl()}/approval-requests/${requestId}`;
-    const updatedChannels = [...config.notifications] as Array<
-      z.infer<typeof NotificationConfigSchema> & { messageTs?: string }
-    >;
-    let updated = false;
-
-    for (let i = 0; i < config.notifications.length; i++) {
-      const notification = config.notifications[i]!;
-
-      if (notification.channel === "email") {
-        console.warn(
-          `[HITL] Email notifications not yet supported (target: ${notification.target})`,
-        );
-        continue;
-      }
-
-      if (notification.channel === "slack") {
-        try {
-          const { getSlackApp } = await import("../../slack/app");
-          const slackApp = getSlackApp();
-          if (!slackApp) {
-            console.warn("[HITL] Slack not initialized — cannot send notification");
-            continue;
-          }
-
-          const questionsSummary = config.questions.map((q) => `• ${q.label}`).join("\n");
-
-          const timeoutText = config.timeout
-            ? `\n⏱ _Timeout: ${formatTimeout(config.timeout.seconds)} — auto-rejects if not responded_`
-            : "";
-
-          const blocks = [
-            {
-              type: "section",
-              text: {
-                type: "mrkdwn",
-                text: `🔔 *Approval Required: ${config.title}*`,
-              },
-            },
-            {
-              type: "section",
-              text: {
-                type: "mrkdwn",
-                text: `*Questions:*\n${questionsSummary}${timeoutText}`,
-              },
-            },
-            {
-              type: "actions",
-              elements: [
-                {
-                  type: "button",
-                  text: { type: "plain_text", text: "Review & Respond" },
-                  url: approvalUrl,
-                  style: "primary",
-                },
-              ],
-            },
-          ];
-
-          const result = await slackApp.client.chat.postMessage({
-            channel: notification.target,
-            text: `Approval Required: ${config.title} — ${approvalUrl}`,
-            unfurl_links: false,
-            unfurl_media: false,
-            // biome-ignore lint/suspicious/noExplicitAny: Block Kit objects
-            blocks: blocks as any,
-          });
-
-          if (result.ts) {
-            updatedChannels[i] = { ...notification, messageTs: result.ts };
-            updated = true;
-          }
-
-          console.log(
-            `[HITL] Slack notification sent to ${notification.target} for request ${requestId}`,
-          );
-        } catch (err) {
-          console.error(
-            `[HITL] Failed to send Slack notification to ${notification.target}:`,
-            scrubSecrets(err instanceof Error ? err.message : String(err)),
-          );
-        }
-      }
-    }
-
-    // Persist messageTs values back to DB
-    if (updated) {
-      try {
-        await db.updateApprovalRequestNotifications(requestId, updatedChannels);
-        const latest = await db.getApprovalRequestById(requestId);
-        if (latest?.status === "cancelled") {
-          await postApprovalCancellationUpdates(
-            [latest],
-            latest.resolutionReason ?? "Workflow run cancelled",
-          );
-        }
-      } catch (err) {
-        console.error(
-          "[HITL] Failed to update notification channels in DB:",
-          scrubSecrets(err instanceof Error ? err.message : String(err)),
-        );
-      }
-    }
-  }
-}
-
-function formatTimeout(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  if (seconds < 3600) return `${Math.round(seconds / 60)}m`;
-  const hours = Math.floor(seconds / 3600);
-  const mins = Math.round((seconds % 3600) / 60);
-  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
 }

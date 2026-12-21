@@ -1,17 +1,17 @@
 import { getOAuthApp, upsertOAuthApp } from "../be/db-queries/oauth";
 import { onAuthorizationRefreshed } from "../oauth/ensure-token";
 import { getPublicMcpBaseUrl } from "../utils/constants";
+import { isEnvFlagEnabled } from "../utils/env-flag";
 import { resetLinearClient } from "./client";
+import { linearApiUrl, linearWebUrl } from "./host";
 import { initLinearOutboundSync, teardownLinearOutboundSync } from "./outbound";
 
-let initialized = false;
+let initPromise: Promise<boolean> | null = null;
 let unsubscribeRefresh: (() => void) | null = null;
 
 export function isLinearEnabled(): boolean {
-  const disabled = process.env.LINEAR_DISABLE;
-  if (disabled === "true" || disabled === "1") return false;
-  const enabled = process.env.LINEAR_ENABLED;
-  if (enabled === "false" || enabled === "0") return false;
+  if (isEnvFlagEnabled("LINEAR_DISABLE", false)) return false;
+  if (!isEnvFlagEnabled("LINEAR_ENABLED", true)) return false;
   return !!process.env.LINEAR_CLIENT_ID;
 }
 
@@ -21,13 +21,25 @@ export function resetLinear(): void {
     unsubscribeRefresh();
     unsubscribeRefresh = null;
   }
-  initialized = false;
+  initPromise = null;
 }
 
-export async function initLinear(): Promise<boolean> {
-  if (initialized) return isLinearEnabled();
-  initialized = true;
+/** Idempotent: every caller awaits the same run. */
+export function initLinear(): Promise<boolean> {
+  initPromise ??= runInitLinear();
+  return initPromise;
+}
 
+/**
+ * Settles once a run that already started has finished (at once when none has). The boot path
+ * starts the run before /health answers, so a request that needs the oauth_apps row waits for
+ * the seed instead of reading an empty table.
+ */
+export async function linearInitSettled(): Promise<void> {
+  await initPromise?.catch(() => undefined);
+}
+
+async function runInitLinear(): Promise<boolean> {
   if (!isLinearEnabled()) {
     console.log("[Linear] Integration disabled or LINEAR_CLIENT_ID not set");
     return false;
@@ -62,8 +74,8 @@ export async function initLinear(): Promise<boolean> {
   await upsertOAuthApp("linear", {
     clientId,
     clientSecret,
-    authorizeUrl: "https://linear.app/oauth/authorize",
-    tokenUrl: "https://api.linear.app/oauth/token",
+    authorizeUrl: linearWebUrl("/oauth/authorize"),
+    tokenUrl: linearApiUrl("/oauth/token"),
     redirectUri,
     scopes: "read,write,issues:create,comments:create,app:assignable,app:mentionable",
     // Linear requires comma-separated scopes in the authorize URL (RFC default
