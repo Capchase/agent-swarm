@@ -35,8 +35,32 @@ async function removeDbFiles(): Promise<void> {
     await unlink(`${TEST_DB_PATH}${suffix}`).catch(() => undefined);
 }
 
+const SNAPSHOT_AGENT_ID = "retention-snapshot-agent";
+const SNAPSHOT_TASK_ID = "retention-snapshot-task";
+
+/** task_context_snapshots rows need an agent and a task; every snapshot row shares this pair. */
+async function ensureSnapshotParents(): Promise<void> {
+  const client = getDbClient();
+  await client.run(
+    "INSERT OR IGNORE INTO agents (id, name, status, createdAt, lastUpdatedAt) VALUES (?, 'Snapshot parent', 'idle', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+    [SNAPSHOT_AGENT_ID],
+  );
+  await client.run(
+    "INSERT OR IGNORE INTO agent_tasks (id, task, status, source, createdAt, lastUpdatedAt) VALUES (?, 'snapshot parent', 'completed', 'mcp', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+    [SNAPSHOT_TASK_ID],
+  );
+}
+
 async function insertRow(table: AgeTable["table"], id: string, createdAt: string): Promise<void> {
   const client = getDbClient();
+  if (table === "task_context_snapshots") {
+    await ensureSnapshotParents();
+    await client.run(
+      "INSERT INTO task_context_snapshots (id, taskId, agentId, sessionId, eventType, createdAt) VALUES (?, ?, ?, ?, 'progress', ?)",
+      [id, SNAPSHOT_TASK_ID, SNAPSHOT_AGENT_ID, `session-${id}`, createdAt],
+    );
+    return;
+  }
   if (table === "session_logs") {
     await client.run(
       "INSERT INTO session_logs (id, sessionId, iteration, cli, content, lineNumber, createdAt) VALUES (?, ?, 0, 'bun', 'log', 1, ?)",
@@ -137,7 +161,7 @@ afterEach(async () => {
 });
 
 describe("DB retention", () => {
-  test("keeps the closed allowlist limited to the seven approved tables", () => {
+  test("keeps the closed allowlist limited to the eight approved tables", () => {
     expect(DB_RETENTION_TABLES.map((table) => table.table)).toEqual([
       "session_logs",
       "agent_log",
@@ -146,6 +170,7 @@ describe("DB retention", () => {
       "script_runs",
       "workflow_runs",
       "session_tokens",
+      "task_context_snapshots",
     ]);
     expect([...DB_RETENTION_ENV_KEYS]).toEqual(RETENTION_KEYS);
   });
@@ -175,10 +200,37 @@ describe("DB retention", () => {
     expect(await countRows("session_logs")).toBe(1);
     expect(await countRows("agent_log")).toBe(2);
     expect(await countRows("events")).toBe(2);
+    expect(await countRows("task_context_snapshots")).toBe(2);
     expect(await getDbRetentionStats().sessionLogs).toMatchObject({
       rowsDeleted: 1,
       dryRun: false,
     });
+  });
+
+  test("sweeps old task_context_snapshots on the createdAt index and keeps the task", async () => {
+    await insertRow("task_context_snapshots", "snapshot-old", "2026-08-01T00:00:00.000Z");
+    await insertRow("task_context_snapshots", "snapshot-new", "2026-08-23T00:00:00.000Z");
+    process.env.TASK_CONTEXT_SNAPSHOT_RETENTION_DAYS = "1";
+
+    await runDbRetentionTick({ now: NOW });
+
+    const kept = await getDbClient().query<{ id: string }>(
+      "SELECT id FROM task_context_snapshots ORDER BY id",
+    );
+    expect(kept.map((row) => row.id)).toEqual(["snapshot-new"]);
+    expect(await getDbRetentionStats().taskContextSnapshots).toMatchObject({ rowsDeleted: 1 });
+    const task = await getDbClient().get<{ id: string }>(
+      "SELECT id FROM agent_tasks WHERE id = ?",
+      [SNAPSHOT_TASK_ID],
+    );
+    expect(task?.id).toBe(SNAPSHOT_TASK_ID);
+    const plan = await getDbClient().query<{ detail: string }>(
+      "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM task_context_snapshots WHERE createdAt < ?",
+      ["2026-08-22T12:00:00.000Z"],
+    );
+    expect(plan.map((row) => row.detail).join("\n")).toContain(
+      "idx_task_context_snapshots_createdAt",
+    );
   });
 
   test("never deletes old rows from critical tables", async () => {
@@ -332,9 +384,10 @@ describe("DB retention", () => {
     process.env.SESSION_LOG_RETENTION_DAYS = "1";
     process.env.AGENT_LOG_RETENTION_DAYS = "1";
     process.env.EVENTS_RETENTION_DAYS = "1";
+    process.env.TASK_CONTEXT_SNAPSHOT_RETENTION_DAYS = "1";
 
     const firstCounts: Partial<Record<string, number>> = {};
-    for (let tick = 0; tick < 6; tick++) {
+    for (let tick = 0; tick < AGE_TABLES.length * 2; tick++) {
       await runDbRetentionTick({ now: NOW });
       const order = _getLastSweepOrderForTests();
       const first = order[0]!;
