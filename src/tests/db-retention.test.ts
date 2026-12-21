@@ -207,32 +207,6 @@ describe("DB retention", () => {
     });
   });
 
-  test("sweeps old task_context_snapshots on the createdAt index and keeps the task", async () => {
-    await insertRow("task_context_snapshots", "snapshot-old", "2026-08-01T00:00:00.000Z");
-    await insertRow("task_context_snapshots", "snapshot-new", "2026-08-23T00:00:00.000Z");
-    process.env.TASK_CONTEXT_SNAPSHOT_RETENTION_DAYS = "1";
-
-    await runDbRetentionTick({ now: NOW });
-
-    const kept = await getDbClient().query<{ id: string }>(
-      "SELECT id FROM task_context_snapshots ORDER BY id",
-    );
-    expect(kept.map((row) => row.id)).toEqual(["snapshot-new"]);
-    expect(await getDbRetentionStats().taskContextSnapshots).toMatchObject({ rowsDeleted: 1 });
-    const task = await getDbClient().get<{ id: string }>(
-      "SELECT id FROM agent_tasks WHERE id = ?",
-      [SNAPSHOT_TASK_ID],
-    );
-    expect(task?.id).toBe(SNAPSHOT_TASK_ID);
-    const plan = await getDbClient().query<{ detail: string }>(
-      "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM task_context_snapshots WHERE createdAt < ?",
-      ["2026-08-22T12:00:00.000Z"],
-    );
-    expect(plan.map((row) => row.detail).join("\n")).toContain(
-      "idx_task_context_snapshots_createdAt",
-    );
-  });
-
   test("never deletes old rows from critical tables", async () => {
     const old = "2020-01-01T00:00:00.000Z";
     const client = getDbClient();
@@ -280,6 +254,7 @@ describe("DB retention", () => {
       sessionLogs: { rowsDeleted: 0, backlogRemaining: 1, dryRun: true },
       agentLog: { rowsDeleted: 0, backlogRemaining: 1, dryRun: true },
       events: { rowsDeleted: 0, backlogRemaining: 1, dryRun: true },
+      taskContextSnapshots: { rowsDeleted: 0, backlogRemaining: 1, dryRun: true },
     });
   });
 

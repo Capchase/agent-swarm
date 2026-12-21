@@ -1,13 +1,15 @@
 import { sql } from "../db";
 import { asRecord, asRecords, asString, expect, expectStatus, pollUntil } from "../http";
 import type { Scenario, ScenarioContext } from "../run";
-import { registerWorker } from "./core-helpers";
+import { claimTask, createAssignedTask, registerWorker } from "./core-helpers";
 
 const KEEP_LATEST = "CONTEXT_VERSIONS_KEEP_LATEST";
 const EVENTS_DAYS = "EVENTS_RETENTION_DAYS";
+const SNAPSHOT_DAYS = "TASK_CONTEXT_SNAPSHOT_RETENTION_DAYS";
 
 // Cleanup sweeps an operator can drive: the boot-time retention tick (keep the
-// newest N profile versions per agent and field, age out events) and lazy KV expiry.
+// newest N profile versions per agent and field, age out events and context
+// snapshots) and lazy KV expiry.
 // Each removes exactly the rows past its limit and keeps the rest.
 export const divergenceRetention: Scenario = {
   name: "divergence-retention",
@@ -53,7 +55,26 @@ export const divergenceRetention: Scenario = {
     expectStatus(event, [201], "record a fresh event");
     const eventId = asString(asRecord(asRecord(event.json).event).id, "event id");
 
-    const restore = await setGlobalConfig(ctx, { [KEEP_LATEST]: "2", [EVENTS_DAYS]: "1" });
+    const snapshotTask = await createAssignedTask(ctx, busy, `retention snapshots ${ctx.nonce}`);
+    await claimTask(ctx, busy, snapshotTask);
+    const snapshot = await ctx.api("POST", `/api/tasks/${snapshotTask}/context`, {
+      agentId: busy,
+      body: {
+        eventType: "progress",
+        sessionId: `retention-${ctx.nonce}`,
+        contextUsedTokens: 40_000,
+        contextTotalTokens: 200_000,
+        contextPercent: 20,
+      },
+    });
+    expectStatus(snapshot, [200], "record a fresh context snapshot");
+    const snapshotId = asString(asRecord(snapshot.json).snapshotId, "snapshot id");
+
+    const restore = await setGlobalConfig(ctx, {
+      [KEEP_LATEST]: "2",
+      [EVENTS_DAYS]: "1",
+      [SNAPSHOT_DAYS]: "1",
+    });
     try {
       // The first retention tick runs at boot.
       await ctx.restartSut();
@@ -94,11 +115,22 @@ export const divergenceRetention: Scenario = {
 
       const kept = ctx.db.get<{ id: string }>(sql`SELECT id FROM events WHERE id = ${eventId}`);
       expect(kept?.id === eventId, "a fresh event was deleted by a 1-day retention");
+      const keptSnapshot = ctx.db.get<{ id: string }>(
+        sql`SELECT id FROM task_context_snapshots WHERE id = ${snapshotId}`,
+      );
+      expect(
+        keptSnapshot?.id === snapshotId,
+        "a fresh context snapshot was deleted by a 1-day retention",
+      );
       // sutLog holds the restarted process only.
       const log = await ctx.sutLog();
       expect(
         /\[db-retention\] starting \([^)]*context_versions=2/.test(log),
         "the boot did not report context_versions=2 retention",
+      );
+      expect(
+        /\[db-retention\] starting \([^)]*task_context_snapshots=1\b/.test(log),
+        "the boot did not report task_context_snapshots=1 retention",
       );
     } finally {
       await restore();
