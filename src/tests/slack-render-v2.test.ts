@@ -5477,6 +5477,52 @@ describe("quiet Lead threads (SLACK_RENDER_V2_QUIET_LEAD_THREADS)", () => {
     return { lead, ask, channelId, threadTs, triggerTs };
   }
 
+  test.each([
+    "",
+    " \t\n",
+  ])("blank Lead follow-up %j does not post or replace a card", async (output) => {
+    process.env.SLACK_RENDER_V2_QUIET_LEAD_THREADS = "false";
+    const { lead, ask, channelId, threadTs } = await leadAsk("C_BLANK_FOLLOW_UP");
+    await completeTask(ask.id, "The worker already posted the result.");
+    await processSlackRenderV2();
+
+    const followUp = await createTaskExtended("close the task", {
+      agentId: lead.id,
+      source: "system",
+      taskType: "follow-up",
+      parentTaskId: ask.id,
+      slackChannelId: channelId,
+      slackThreadTs: threadTs,
+    });
+    await startTask(followUp.id);
+    await completeTask(followUp.id, output);
+    calls.length = 0;
+    await processSlackRenderV2();
+
+    expect(calls.filter((call) => call.method.startsWith("chat."))).toEqual([]);
+    expect((await getSlackOutcomeMessage(followUp.id))?.deliveryAbandonedAt).toBeTruthy();
+  });
+
+  test("a Lead follow-up with output posts its answer", async () => {
+    process.env.SLACK_RENDER_V2_QUIET_LEAD_THREADS = "false";
+    const { lead, ask, channelId, threadTs } = await leadAsk("C_FOLLOW_UP_ANSWER");
+    const followUp = await createTaskExtended("deliver the result", {
+      agentId: lead.id,
+      source: "system",
+      taskType: "follow-up",
+      parentTaskId: ask.id,
+      slackChannelId: channelId,
+      slackThreadTs: threadTs,
+    });
+    await startTask(followUp.id);
+    await completeTask(followUp.id, "The review passed.");
+    calls.length = 0;
+    await processSlackRenderV2();
+
+    const streams = calls.filter((call) => call.method === "chat.startStream");
+    expect(streams.map((call) => call.payload.markdown_text)).toEqual(["✅ The review passed."]);
+  });
+
   test("a Lead deferral posts no waiting card, and its wake-up still answers", async () => {
     const { lead, ask, channelId, triggerTs } = await leadAsk("C_QUIET_DEFER");
     await completeTask(ask.id, "Waiting on Reviewer — or today at 18:38 at the latest", {
