@@ -1139,6 +1139,10 @@
       "description": "send-task assign, offer, accept, poll-task start, cancel by creator and lead",
       "scenarios": ["core-task-tools"]
     },
+    "task-dedup-identity": {
+      "description": "send-task duplicate detection compares the explicit identity parts (key, tags, vcs number) and issue identifiers on their own: template tasks for different issues are created, a repeat with the same identity is rejected as a duplicate",
+      "scenarios": ["send-task-dedup"]
+    },
     "task-details-field-contract": {
       "description": "get-task-details keeps status, output, failureReason, attachments and the parent link reachable on an oversized task, and taskId stays the one required input",
       "scenarios": ["task-details-field-contract"]

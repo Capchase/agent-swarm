@@ -1816,7 +1816,7 @@ export async function findRecentSimilarTasks(opts: {
   creatorAgentId?: string;
   agentId?: string;
   limit?: number;
-}): Promise<AgentTask[]> {
+}): Promise<{ task: AgentTask; dedupIdentity: string | null }[]> {
   const since = new Date(Date.now() - (opts.windowMinutes ?? 10) * 60 * 1000).toISOString();
   // Excludes every terminal status (`TERMINAL_TASK_STATUSES` in src/types.ts).
   const rows = await getStorage().repos.tasks.listRecentSimilarTasks({
@@ -1825,7 +1825,7 @@ export async function findRecentSimilarTasks(opts: {
     agentId: opts.agentId,
     limit: opts.limit ?? 50,
   });
-  return rows.map((row) => rowToAgentTask(row));
+  return rows.map((row) => ({ task: rowToAgentTask(row), dedupIdentity: row.dedup_identity }));
 }
 
 type RoutingDecisionWorkerStatus = {
@@ -1910,8 +1910,9 @@ export async function createTaskExtended(
    * unkeyed REST create sets it; see the comment at the transaction.
    * `originChain`: the ontology origin chain (migration 456), server-set only;
    * when absent the task inherits it from its run, run token or source task.
+   * `dedupIdentity`: snapshot of the explicit send-task identity, when supplied.
    */
-  txMode?: { readCommitted?: boolean; originChain?: string[] },
+  txMode?: { readCommitted?: boolean; originChain?: string[]; dedupIdentity?: string },
 ): Promise<AgentTask> {
   if (typeof task !== "string" || task.trim().length === 0) {
     throw new Error("createTaskExtended: 'task' must be a non-empty string");
@@ -2436,6 +2437,7 @@ export async function createTaskExtended(
         vcsRepo: options?.vcsRepo ?? null,
         vcsEventType: options?.vcsEventType ?? null,
         vcsNumber: options?.vcsNumber ?? null,
+        dedup_identity: txMode?.dedupIdentity ?? null,
         vcsCommentId: options?.vcsCommentId ?? null,
         vcsAuthor: options?.vcsAuthor ?? null,
         vcsUrl: options?.vcsUrl ?? null,
