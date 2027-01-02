@@ -111,7 +111,7 @@ import {
   type StatusBudget,
 } from "./session-status";
 import { getSlackOutputAttachments } from "./task-attachments";
-import { isAwaitingWake, isDeferredTask, slackTaskOutput } from "./task-output";
+import { isAwaitingWake, isBlankCompletion, isDeferredTask, slackTaskOutput } from "./task-output";
 import {
   assertSlackTreeCurrent,
   canPresentSlackTree,
@@ -2924,7 +2924,8 @@ async function processSlackThread(
     const closure = closuresByAskId.get(askId) ?? [];
     let count = 0;
     for (const member of closure) {
-      if (await outcomeOf(member.id)) count++;
+      const card = await outcomeOf(member.id);
+      if (card && !(card.deliveryAbandonedAt && isBlankCompletion(member))) count++;
     }
     childCardCounts.set(askId, count);
     return count;
@@ -2984,6 +2985,10 @@ async function processSlackThread(
     const askId = ownerAskId.get(task.id);
     const ownerAsk = askId ? tasks.find((candidate) => candidate.id === askId) : undefined;
     if (!ownerAsk || ownerAsk.createdAt < delegationActivatedAt) continue;
+    if (isBlankCompletion(task) && (!card || isPendingSlackMessage(card))) {
+      if (card) await settleOutcomeWithoutCard(task, "blank_output: card not posted");
+      continue;
+    }
     if (childCardsThisTick >= CHILD_CARDS_PER_TICK) continue;
     if (askId && (await childCardCountFor(askId)) >= CHILD_CARDS_PER_ASK) continue;
     if (!(await checkOutcomeDeliveryGate(task, card, statusTick.budget))) continue;
@@ -3066,6 +3071,11 @@ async function processSlackThread(
         if (mayBeInert) markInertOldTask(task);
         continue;
       }
+      if ((!card || isPendingSlackMessage(card)) && isBlankCompletion(task)) {
+        await settleOutcomeWithoutCard(task, "blank_output: card not posted");
+        await finalizeTerminalSlackReactions([task]);
+        continue;
+      }
       if ((!card || isPendingSlackMessage(card)) && (await cardOnlyRepeatsSlackReply(task))) {
         await settleOutcomeWithoutCard(task, "slack_reply_sent: completed card not posted");
         await finalizeTerminalSlackReactions([task]);
@@ -3118,6 +3128,7 @@ async function processSlackThread(
       // represented in the conclusion digest rather than blocking it.
       if (existingChildCards >= CHILD_CARDS_PER_ASK) break;
       const memberCard = await outcomeOf(member.id);
+      if (isBlankCompletion(member) && (!memberCard || isPendingSlackMessage(memberCard))) continue;
       // The child pass never starts a card past the cutoff, so do not wait
       // for one; an in-flight card is still awaited.
       if (!memberCard && endedBefore(member, outcomeWindow.finishedAfter)) continue;
@@ -3131,13 +3142,18 @@ async function processSlackThread(
     if (state === "open") continue;
     if (!(await checkOutcomeDeliveryGate(task, card, statusTick.budget))) continue;
     try {
-      const outcome = await streamOutcomeCard(task, {
-        buildContent: (_t, slackReplySent) =>
-          askConclusionContent(task, closure, state, slackReplySent),
-        conclusionKind: state === "timedOut" ? "timeout" : "complete",
-        statusBudget: statusTick.budget,
-      });
-      if (outcome) {
+      const silent =
+        state === "settled" && isBlankCompletion(task) && (!card || isPendingSlackMessage(card));
+      if (silent) await settleOutcomeWithoutCard(task, "blank_output: card not posted");
+      const outcome = silent
+        ? null
+        : await streamOutcomeCard(task, {
+            buildContent: (_t, slackReplySent) =>
+              askConclusionContent(task, closure, state, slackReplySent),
+            conclusionKind: state === "timedOut" ? "timeout" : "complete",
+            statusBudget: statusTick.budget,
+          });
+      if (silent || outcome) {
         noteOutcomeDeliverySuccess(task.id);
         const app = getSlackApp();
         if (app && task.slackChannelId && task.slackTriggerMessageTs) {
@@ -3151,11 +3167,13 @@ async function processSlackThread(
           );
           await finalizeSlackSteerReactions([task], () => reaction);
         }
-        await recordSlackDelivery(
-          task,
-          outcome,
-          state === "timedOut" ? "conclusion_timeout" : "conclusion",
-        );
+        if (outcome) {
+          await recordSlackDelivery(
+            task,
+            outcome,
+            state === "timedOut" ? "conclusion_timeout" : "conclusion",
+          );
+        }
       }
       outcomeCreated ||= !!outcome;
     } catch (error) {
